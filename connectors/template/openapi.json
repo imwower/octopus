@@ -1,0 +1,145 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "demo_connector",
+    "version": "1.0.0",
+    "description": "最小可运行的 Octopus 第三方 HTTP/OpenAPI 连接器模板"
+  },
+  "servers": [
+    {
+      "url": "http://127.0.0.1:8791"
+    }
+  ],
+  "x-octopus": {
+    "id": "demo_connector",
+    "options_schema": {
+      "auth": {
+        "mode": "optional",
+        "types": ["token"]
+      },
+      "fields": [
+        {
+          "name": "base_url",
+          "label": "服务地址",
+          "type": "url",
+          "required": true,
+          "default": "http://127.0.0.1:8791"
+        },
+        {
+          "name": "environment",
+          "label": "运行环境",
+          "type": "select",
+          "default": "dev",
+          "options": ["dev", "staging", "prod"]
+        },
+        {
+          "name": "default_tag",
+          "label": "默认标签",
+          "type": "text",
+          "default": "general"
+        }
+      ]
+    },
+    "events": [
+      {
+        "name": "demo_connector.item_created",
+        "description": "创建条目后触发的示例事件",
+        "payload_schema": {
+          "type": "object",
+          "properties": {
+            "id": { "type": "string" },
+            "title": { "type": "string" },
+            "tag": { "type": "string" },
+            "environment": { "type": "string" }
+          },
+          "required": ["id", "title"]
+        }
+      }
+    ]
+  },
+  "components": {
+    "securitySchemes": {
+      "bearerAuth": {
+        "type": "http",
+        "scheme": "bearer"
+      }
+    }
+  },
+  "paths": {
+    "/healthz": {
+      "get": {
+        "operationId": "health",
+        "summary": "健康检查",
+        "description": "检查连接器服务是否正常运行。",
+        "responses": {
+          "200": { "description": "服务正常" }
+        }
+      }
+    },
+    "/items": {
+      "get": {
+        "operationId": "list_items",
+        "summary": "查询条目列表",
+        "description": "按可选标签与数量上限列出当前环境下的条目（只读）。",
+        "parameters": [
+          {
+            "name": "tag",
+            "in": "query",
+            "required": false,
+            "description": "按标签过滤",
+            "schema": { "type": "string", "minLength": 1, "maxLength": 64 }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "description": "返回条数上限（1–100）",
+            "schema": { "type": "integer", "minimum": 1, "maximum": 100 }
+          }
+        ],
+        "responses": {
+          "200": { "description": "查询成功" }
+        }
+      },
+      "post": {
+        "operationId": "create_item",
+        "summary": "创建条目",
+        "description": "创建一条新记录（外部写操作，默认需审批）。",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "title": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 120,
+                    "description": "条目标题"
+                  },
+                  "tag": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64,
+                    "description": "条目标签，省略时使用应用配置的默认标签"
+                  },
+                  "simulate_error": {
+                    "type": "boolean",
+                    "description": "为 true 时返回 422 结构化错误示例"
+                  }
+                },
+                "required": ["title"],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": { "description": "创建成功" },
+          "422": { "description": "业务校验失败（结构化错误示例）" }
+        }
+      }
+    }
+  }
+}

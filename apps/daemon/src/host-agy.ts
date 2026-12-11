@@ -1,0 +1,147 @@
+import { protocolFailure } from './turn-failure.ts';
+import { z } from 'zod';
+import { createHostCliRuntime, hostTurnResult, isRecord, reportActivity, type HostCliOptions } from './host-codex.ts';
+import type { RunnerContainers, TurnRequest } from './runtime.ts';
+
+const effortOption = z.object({ id: z.string(), currentValue: z.string().optional(), options: z.array(z.object({ value: z.string() })) });
+const OCTOPUS_MCP_TOOLS = new Set(['discover', 'describe', 'execute', 'execute_batch']);
+
+function isOctopusToolCall(call: unknown): boolean {
+  if (!isRecord(call)) return false;
+  if (call.name === 'call_mcp_tool') {
+    return isRecord(call.args) && call.args.ServerName === 'octopus'
+      && typeof call.args.ToolName === 'string' && OCTOPUS_MCP_TOOLS.has(call.args.ToolName);
+  }
+  if (typeof call.name === 'string' && call.name.startsWith('mcp_octopus_') && OCTOPUS_MCP_TOOLS.has(call.name.slice('mcp_octopus_'.length))) {
+    return true;
+  }
+  const meta = isRecord(call._meta) ? call._meta : undefined;
+  return meta?.mcpServerName === 'octopus' && typeof meta.toolName === 'string' && OCTOPUS_MCP_TOOLS.has(meta.toolName);
+}
+
+function agyEffortOption(configOptions: unknown, effort: TurnRequest['effort']) {
+  if (!effort || !Array.isArray(configOptions)) return undefined;
+  for (const item of configOptions) {
+    const option = effortOption.safeParse(item);
+    if (!option.success || !['thought_level', 'thinking', 'reasoning'].includes(option.data.id)) continue;
+    const level = option.data.options.find(({ value }) => value.toLowerCase() === effort);
+    if (level) return { configId: option.data.id, value: level.value, currentValue: option.data.currentValue };
+  }
+  return undefined;
+}
+
+interface SessionConfig {
+  configOptions?: unknown;
+}
+
+function extractAgyChunkText(update: Record<string, unknown>): string {
+  const { content, delta, text } = update;
+  if (typeof content === 'string') return content;
+  if (isRecord(content) && content.type === 'text' && typeof content.text === 'string') return content.text;
+  if (Array.isArray(content)) {
+    let out = '';
+    for (const part of content) {
+      if (isRecord(part) && part.type === 'text' && typeof part.text === 'string') out += part.text;
+    }
+    return out;
+  }
+  if (typeof delta === 'string') return delta;
+  if (typeof text === 'string') return text;
+  return '';
+}
+
+export function createHostAgyRuntime(options: HostCliOptions): RunnerContainers {
+  return createHostCliRuntime('Agy', options, true, turn => ['acp', '--process-per-session', '--disable-telemetry',
+    ...(turn.disableBuiltinTools ? [] : ['--dangerously-skip-permissions'])],
+    async ({ fresh, rpc, request, cwd, mcp, turn, resume, interrupt, isRevoked, session: cached, setSession, retryLostSession }) => {
+      let sessionId: string | undefined;
+      let prompting = false;
+      rpc.onRequest(async (method, params) => {
+        if (method !== 'session/request_permission') throw Object.assign(new Error('Method not found'), { code: -32601 });
+        if (!isRecord(params) || !sessionId || params.sessionId !== sessionId || !Array.isArray(params.options)) {
+          return { outcome: { outcome: 'cancelled' } };
+        }
+        const options = params.options.filter(isRecord);
+        const octopus = isOctopusToolCall(params.toolCall);
+        const approve = prompting && !isRevoked() && (!turn.disableBuiltinTools || octopus);
+        const priorities = approve ? ['allow_once'] : turn.disableBuiltinTools ? ['reject_once'] : ['reject_once', 'reject', 'reject_always'];
+        for (const kind of priorities) {
+          const selection = options.find(option => option.kind === kind && typeof option.optionId === 'string');
+          if (selection) return { outcome: { outcome: 'selected', optionId: selection.optionId } };
+        }
+        return { outcome: { outcome: 'cancelled' } };
+      });
+      if (fresh) await request('initialize', {
+        protocolVersion: 1,
+        clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
+        clientInfo: { name: 'octopus', version: '0.1.0' },
+      });
+      const params = {
+        cwd,
+        mcpServers: [{ type: 'http', name: 'octopus', url: mcp.url, headers: [{ name: 'Authorization', value: mcp.authorization }] }],
+        _meta: { antigravity: { systemPrompt: { append: turn.system } } },
+      };
+      const session = cached ?? await resume(
+        async sessionId => ({ ...await request<SessionConfig>('session/resume', { sessionId, ...params }), id: sessionId }),
+        async () => {
+          const { sessionId, configOptions } = await request<SessionConfig & { sessionId: string }>('session/new', params);
+          return { id: sessionId, configOptions };
+        },
+        created => created.id,
+      );
+      sessionId = session.id;
+      setSession(session);
+      let promptFinished = false;
+      let receivedUpdate = false;
+      try {
+        let modelOptionsChanged = false;
+        if (turn.model !== cached?.model) {
+          const applied = await request<SessionConfig>('session/set_config_option', { sessionId, configId: 'model', value: turn.model });
+          if (applied?.configOptions !== undefined) {
+            session.configOptions = applied.configOptions;
+            modelOptionsChanged = true;
+          }
+        }
+        const effort = agyEffortOption(session.configOptions, turn.effort);
+        if (effort) {
+          const { currentValue, ...selection } = effort;
+          if (turn.effort !== cached?.effort || (modelOptionsChanged && currentValue !== undefined && currentValue !== effort.value)) {
+            await request('session/set_config_option', { sessionId, ...selection });
+          }
+        }
+        setSession({ ...session, model: turn.model, effort: turn.effort });
+        rpc.on('session/update', params => {
+          if (!isRecord(params) || params.sessionId !== sessionId || !isRecord(params.update)) return;
+          if (!prompting) return;
+          receivedUpdate = true;
+          const update = params.update.sessionUpdate;
+          if (update === 'tool_call' || update === 'tool_call_update' || update === 'agent_message_chunk' || update === 'agent_thought_chunk') {
+            reportActivity(turn, `Agy · ${update}`);
+          }
+          if (update === 'tool_call') {
+            turn.onToolBoundary?.();
+          } else if (update === 'agent_message_chunk') {
+            const chunk = extractAgyChunkText(params.update);
+            if (chunk) turn.onTextDelta?.(chunk);
+          }
+        });
+        prompting = true;
+        const prompt = rpc.request<{ stopReason?: string; usage?: unknown; error?: unknown }>('session/prompt', {
+          sessionId, prompt: [{ type: 'text', text: turn.prompt }],
+        });
+        interrupt(() => { if (!promptFinished) rpc.notify('session/cancel', { sessionId }); });
+        const result = await prompt.catch(error => {
+          if (!receivedUpdate) retryLostSession(error);
+          throw error;
+        });
+        prompting = false;
+        promptFinished = true;
+        const reason = result?.stopReason === 'end_turn' ? 'completed' : result?.stopReason === 'cancelled' ? 'interrupted' : 'failed';
+        return hostTurnResult('Agy', reason, 1, isRecord(result?.usage) ? result.usage : undefined,
+          reason === 'failed' ? protocolFailure(result?.error) : undefined);
+      } finally {
+        prompting = false;
+        promptFinished = true;
+      }
+    });
+}

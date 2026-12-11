@@ -1,0 +1,874 @@
+// AI 提供商（design.md 第 6.7 节）最小版：记录存状态目录下的 JSON 文件，密钥单独存私有文件，只写不读。
+import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { z } from 'zod';
+import { CmdError } from '@octopus/catalog';
+import type { Register } from './index.ts';
+import { checkNativeOpenAi } from './native-openai.ts';
+import type { HostRuntime } from './runtime.ts';
+import { ensurePrivateDir, writePrivate } from './state.ts';
+
+import { probeHostCli, resolveHostBinary, type HostCliOptions, type HostCliProbe } from './host-cli.ts';
+
+export type ProviderStatus = 'unchecked' | HostCliProbe['status'];
+export const QUOTA_COOLDOWN_MS = 30 * 60 * 1000;
+
+
+export interface ProviderCommon {
+  id: string;
+  name: string;
+  models: string[];
+  disabled_models?: string[];
+  model_capabilities?: Record<string, { agent: boolean }>;
+  default_model: string;
+  status: ProviderStatus;
+  cli_path?: string | null;
+  cli_version?: string | null;
+  models_source?: 'default' | 'discovered' | 'manual' | 'cli' | 'builtin';
+  quota_exhausted_at?: string;
+  quota_reset_at?: string;
+  quota_reason?: string;
+  checked_at: string | null;
+  error: string | null;
+}
+
+// 第三方密钥只由 daemon 持有，其余认证方式由官方 CLI 维护。
+export type Provider = ProviderCommon & (
+  | { runtime: 'claude'; api: 'anthropic'; auth: 'api_key'; base_url: string }
+  | { runtime: 'openai'; api: 'openai'; auth: 'api_key'; base_url: string }
+  | { runtime: 'claude'; api: 'anthropic'; auth: 'oauth' }
+  | { runtime: 'codex'; api: 'responses'; auth: 'chatgpt' }
+  | { runtime: 'agy'; api: 'cloud_code'; auth: 'google' }
+);
+type LegacyProvider = ProviderCommon & { api: 'anthropic'; base_url: string; runtime?: 'claude'; auth?: 'api_key' };
+
+export interface ProviderRepository {
+  list(): Provider[];
+  get(id: string): Provider | undefined;
+  save(provider: Provider | LegacyProvider): void;
+  delete(id: string): void;
+}
+
+export interface ProviderKeys {
+  write(id: string, key: string): void;
+  has(id: string): boolean;
+  // 只给检查和以后的 desktop 配置用，不经任何 cmd 返回。
+  read(id: string): string;
+  delete(id: string): void;
+}
+
+export interface Providers {
+  repository: ProviderRepository;
+  keys: ProviderKeys;
+  // 账号登录的提供商（auth 不是 api_key）最近一次查到的登录状态。
+}
+
+// 检查执行器：调用成功则正常返回，失败则抛出错误；错误信息由 checkProvider 脱敏后写入记录。
+export type CheckRunner = (input: { base_url: string; model: string; key: string }) => Promise<void>;
+
+const idPattern = /^[a-z][a-z0-9-]*$/;
+const disabledModelsSchema = z.array(z.string());
+const normalizeDisabledModels = (models: string[] = []) => [...new Set(models.filter(model => model.trim()))];
+const capabilitySchema = z.object({
+  quota_exhausted_at: z.iso.datetime().optional(),
+  quota_reset_at: z.iso.datetime().optional(),
+  quota_reason: z.string().optional(),
+  models: z.array(z.string()),
+  disabled_models: disabledModelsSchema.optional(),
+  models_source: z.enum(['default', 'discovered', 'manual', 'cli', 'builtin']).optional(),
+  model_capabilities: z.record(z.string(), z.strictObject({ agent: z.boolean() })).optional(),
+}).refine(provider => Object.keys(provider.model_capabilities ?? {}).every(model => provider.models.includes(model)), '能力声明的模型须在 models 中');
+
+export function isProviderModelEnabled(provider: Provider, model: string): boolean {
+  return !provider.disabled_models?.includes(model);
+}
+
+export function modelAgentCapability(provider: Provider, model: string): boolean | null {
+  return Object.hasOwn(provider.model_capabilities ?? {}, model) ? provider.model_capabilities?.[model]?.agent ?? null : null;
+}
+
+export function isQuotaCooling(provider: Pick<Provider, 'quota_reset_at'>, now = Date.now()) {
+  return provider.quota_reset_at !== undefined && Date.parse(provider.quota_reset_at) > now;
+}
+
+export function markQuotaExhausted(repository: ProviderRepository, id: string, reason?: string, now = Date.now()) {
+  const provider = repository.get(id);
+  if (provider) repository.save({ ...provider, quota_exhausted_at: new Date(now).toISOString(),
+    quota_reset_at: new Date(now + QUOTA_COOLDOWN_MS).toISOString(), quota_reason: reason });
+}
+
+function withoutQuota({ quota_exhausted_at: _at, quota_reset_at: _reset, quota_reason: _reason, ...provider }: Provider): Provider {
+  return provider;
+}
+
+export function clearQuotaCooldown(repository: ProviderRepository, id: string) {
+  const provider = repository.get(id);
+  if (!provider) throw new CmdError('INVALID_ARGUMENTS', `未知 AI 提供商：${id}`);
+  if (provider.quota_exhausted_at === undefined && provider.quota_reset_at === undefined && provider.quota_reason === undefined) return provider;
+  const cleared = withoutQuota(provider);
+  repository.save(cleared);
+  return cleared;
+}
+
+type StoredProvider = (Provider | LegacyProvider) & { builtin_tools?: boolean; allow_cli_tools?: boolean; attrs?: unknown; model_attrs?: unknown };
+
+function cleanProvider(stored: StoredProvider): Provider {
+  capabilitySchema.parse(stored);
+  const { builtin_tools: _builtin, allow_cli_tools: _cli, attrs: _attrs, model_attrs: _modelAttrs, ...rest } = stored;
+  const provider = { ...rest, disabled_models: normalizeDisabledModels(rest.disabled_models) };
+  // 旧 Anthropic 记录没有 runtime 和 auth，使用 API 密钥。
+  return provider.api === 'anthropic' && provider.auth !== 'oauth' ? { ...provider, runtime: 'claude', auth: 'api_key' } : provider;
+}
+
+export function cachedStateFile<T>(file: string, parse: (text: string) => T, missing: () => NoInfer<T>) {
+  let cached: { signature: string; value: T } | undefined;
+  return {
+    read() {
+      const stat = statSync(file, { throwIfNoEntry: false });
+      if (!stat) {
+        cached = undefined;
+        return missing();
+      }
+      // ctime and inode also distinguish in-place edits and atomic replacements with preserved mtime.
+      const signature = `${stat.dev}:${stat.ino}:${stat.mtimeMs}:${stat.ctimeMs}:${stat.size}`;
+      if (cached?.signature === signature) return cached.value;
+      const value = parse(readFileSync(file, 'utf8'));
+      cached = { signature, value };
+      return value;
+    },
+    invalidate() { cached = undefined; },
+  };
+}
+
+export function openProviders(dir: string): Providers {
+  ensurePrivateDir(dir);
+  const file = join(dir, 'ai-providers.json');
+  const keyDir = join(dir, 'ai-provider-keys');
+  const config = cachedStateFile(file, text => {
+    const providers: StoredProvider[] = JSON.parse(text).providers;
+    return providers.map(cleanProvider);
+  }, () => []);
+  const keyCache = new Map<string, ReturnType<typeof cachedStateFile<string>>>();
+  function save(providers: Provider[]) {
+    writePrivate(file, `${JSON.stringify({ providers }, null, 2)}\n`);
+    config.invalidate();
+  }
+  function keyFile(id: string) {
+    if (!idPattern.test(id)) throw new Error(`AI 提供商 ID 须为小写字母、数字和连字符：${id}`);
+    return join(keyDir, id);
+  }
+  return {
+    repository: {
+      list: () => structuredClone(config.read()),
+      get: id => structuredClone(config.read().find(p => p.id === id)),
+      save(provider) {
+        const cleaned = cleanProvider(provider);
+        save([...config.read().filter(p => p.id !== provider.id), cleaned]);
+      },
+      delete(id) {
+        save(config.read().filter(p => p.id !== id));
+      },
+    },
+    keys: {
+      write(id, key) {
+        const target = keyFile(id);
+        ensurePrivateDir(keyDir);
+        writePrivate(target, key);
+        keyCache.delete(id);
+      },
+      has: id => existsSync(keyFile(id)),
+      read(id) {
+        let cached = keyCache.get(id);
+        if (!cached) {
+          const path = keyFile(id);
+          cached = cachedStateFile(path, text => text, () => {
+            keyCache.delete(id);
+            return readFileSync(path, 'utf8');
+          });
+          keyCache.set(id, cached);
+        }
+        return cached.read();
+      },
+      delete(id) {
+        rmSync(keyFile(id), { force: true });
+        keyCache.delete(id);
+      },
+    },
+  };
+}
+
+// 本机 Claude Code 配置（如 ~/.config/claude-d/settings.json）里取 base_url、模型和密钥。
+// 错误信息不带字段值，避免把密钥带进日志。
+export function parseClaudeSettings(text: string, file: string) {
+  let json: unknown;
+  try {
+    json = JSON.parse(text);
+  } catch (error) {
+    // JSON.parse 的错误信息带输入片段，可能含密钥，换成固定提示。
+    if (!(error instanceof SyntaxError)) throw error;
+    throw new Error(`settings 文件不是有效 JSON：${file}`);
+  }
+  const settings = z.object({
+    model: z.string().optional(),
+    env: z.record(z.string(), z.string()),
+  }).safeParse(json);
+  if (!settings.success) throw new Error('配置须含 env 对象，env 的值须为字符串');
+  const { env, model } = settings.data;
+  const base_url = env.ANTHROPIC_BASE_URL;
+  if (!base_url || !URL.canParse(base_url)) throw new Error('配置缺少合法的 env.ANTHROPIC_BASE_URL');
+  const key = env.ANTHROPIC_AUTH_TOKEN || env.ANTHROPIC_API_KEY;
+  if (!key) throw new Error('配置缺少 env.ANTHROPIC_AUTH_TOKEN 或 env.ANTHROPIC_API_KEY');
+  const models = [...new Set([model, env.ANTHROPIC_MODEL, env.ANTHROPIC_DEFAULT_OPUS_MODEL, env.ANTHROPIC_DEFAULT_SONNET_MODEL, env.ANTHROPIC_DEFAULT_HAIKU_MODEL]
+    .filter((m): m is string => Boolean(m)))];
+  if (!models.length) throw new Error('配置里没有模型');
+  return { base_url, models, default_model: models[0], key };
+}
+
+// 重复导入更新同一条记录和密钥；密钥替换后状态回到未检查。
+export function importProvider({ repository, keys }: Providers, { id, name, file }: { id: string; name: string; file: string }) {
+  const { key, ...config } = parseClaudeSettings(readFileSync(file, 'utf8'), file);
+  keys.write(id, key);
+  const old = repository.get(id);
+  const provider: Provider = { id, name, runtime: 'claude', auth: 'api_key', api: 'anthropic', ...config, disabled_models: old?.disabled_models,
+    quota_exhausted_at: old?.quota_exhausted_at, quota_reset_at: old?.quota_reset_at, quota_reason: old?.quota_reason,
+    status: 'unchecked', checked_at: null, error: null };
+  repository.save(provider);
+  return view({ repository, keys }, provider);
+}
+
+function view({ keys }: Providers, stored: Provider, now = Date.now()) {
+  const provider = isQuotaCooling(stored, now) ? stored : withoutQuota(stored);
+  const model_capabilities = Object.fromEntries(provider.models.map(model => [model, { agent: modelAgentCapability(provider, model) }]));
+  const disabled_models = provider.disabled_models ?? [];
+  return provider.auth === 'api_key'
+    ? { ...provider, model_capabilities, disabled_models, key_set: keys.has(provider.id) }
+    : { ...provider, model_capabilities, disabled_models,
+      cli_path: provider.cli_path ?? null, cli_version: provider.cli_version ?? null,
+      auth_status: provider.status === 'available' ? 'logged_in' as const : 'not_logged_in' as const,
+      account_email: null, account_plan: null };
+}
+
+export type ProviderView = ReturnType<typeof view>;
+
+const AGY_DEFAULT_MODELS: readonly string[] = Object.freeze([
+  'gemini-4-neon-high', 'gemini-4-neon-xhigh', 'gemini-4-neon-medium', 'gemini-4-neon-low',
+  'gemini-4-carbon-high', 'gemini-4-carbon-medium', 'gemini-4-carbon-low',
+  'gemini-4-hydrogen-high', 'gemini-4-hydrogen-xhigh', 'gemini-4-hydrogen-medium', 'gemini-4-hydrogen-low',
+  'gemini-4-argon-high', 'gemini-4-argon-medium', 'gemini-4-argon-low',
+  'gemini-3.8-flash-high', 'gemini-3.8-flash-medium', 'gemini-3.8-flash-low',
+  'gemini-3.7-flash-high', 'gemini-3.7-flash-medium', 'gemini-3.7-flash-low',
+  'gemini-3.6-flash-high', 'gemini-3.6-flash-medium', 'gemini-3.6-flash-low',
+  'gemini-3.1-pro-high', 'gemini-3.1-pro-low',
+]);
+
+const CODEX_MODELS: readonly string[] = Object.freeze([
+  'gpt-6-astra', 'gpt-6.1-sol', 'gpt-6.1-terra', 'gpt-6-sol', 'gpt-6-luna',
+  'gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5.6-luna', 'gpt-daybreak-blue-latest',
+  'gpt-daybreak-red-latest', 'gpt-5.5', 'codex-auto-review',
+]);
+
+const hostIds = ['claude', 'codex', 'agy'] as const;
+const hostProviders = {
+  claude: { id: 'claude', name: 'Claude', runtime: 'claude', auth: 'oauth', api: 'anthropic', models: ['claude-sonnet-5-5', 'claude-opus-5-5', 'claude-haiku-5-5'] },
+  codex: { id: 'codex', name: 'Codex', runtime: 'codex', auth: 'chatgpt', api: 'responses', models: CODEX_MODELS },
+  agy: { id: 'agy', name: 'Antigravity', runtime: 'agy', auth: 'google', api: 'cloud_code', models: AGY_DEFAULT_MODELS },
+} as const;
+
+export async function discoverHostProviders(providers: Providers, { id }: { id?: HostRuntime } = {}, opts?: HostCliOptions): Promise<ProviderView[]> {
+  const probes = await Promise.all((id ? [id] : hostIds).map(async runtime => ({ runtime, probe: await probeHostCli(runtime, opts) })));
+  return probes.flatMap(({ runtime, probe }) => {
+    const existing = providers.repository.get(runtime);
+    if (existing && existing.auth !== hostProviders[runtime].auth) return [];
+    const { models: detected, ...status } = probe;
+    const defaults = hostProviders[runtime];
+    const source = existing?.models_source;
+    const manual = existing && (source === 'manual' || source === undefined);
+    const refreshed = !manual && detected?.length ? detected : undefined;
+    const models = refreshed ?? existing?.models ?? defaults.models;
+    const previousDefault = existing?.default_model;
+    const models_source = refreshed || source === 'cli' ? 'discovered' : manual ? 'manual' : source ?? 'default';
+    const discovered: Provider = {
+      ...defaults, ...existing, ...status, checked_at: new Date().toISOString(), error: null,
+      models: [...models], default_model: previousDefault && models.includes(previousDefault) ? previousDefault : models[0],
+      models_source: models_source === 'builtin' ? 'default' : models_source,
+      ...(refreshed && existing?.model_capabilities ? { model_capabilities: Object.fromEntries(
+        Object.entries(existing.model_capabilities).filter(([model]) => models.includes(model)),
+      ) } : {}),
+    };
+    providers.repository.save(discovered);
+    return [view(providers, discovered)];
+  });
+}
+
+export function registerHostDiscoveryCmd(add: Register, providers: Providers, opts?: HostCliOptions) {
+  add({
+    name: 'account.discover',
+    description: '探测宿主机 AI CLI 的安装、登录和模型状态',
+    schema: z.object({ id: z.enum(hostIds).optional() }).strict(),
+    roles: ['user'], risk: 'internal',
+    execute: args => discoverHostProviders(providers, args, opts),
+  });
+}
+
+export function listProviders(providers: Providers, now = Date.now()) {
+  return providers.repository.list().map(p => view(providers, p, now));
+}
+
+function summarize(error: unknown, key: string) {
+  const message = error instanceof Error ? error.message : String(error);
+  return message.split(key).join('***').replace(/\s+/g, ' ').trim().slice(0, 200) || '检查失败';
+}
+
+const RESERVED_PROVIDER_IDS = new Set(['claude', 'codex', 'agy', 'claude-cli', 'codex-cli', 'agy-cli']);
+const PROVIDER_NAME_MAX = 64;
+const PROVIDER_ID_MAX = 64;
+const FETCH_MODELS_TIMEOUT_MS = 8_000;
+const FETCH_MODELS_MAX_BYTES = 1024 * 1024;
+const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '[::1]']);
+
+const normalizeModels = (models: string[]) => [...new Set(models.map(m => m.trim()).filter(Boolean))];
+
+export function normalizeProviderBaseUrl(raw: string): string {
+  return new URL(raw.trim()).toString().replace(/\/+$/, '');
+}
+
+function stripModelsSuffix(baseUrl: string): string {
+  return baseUrl.endsWith('/models') ? baseUrl.slice(0, -'/models'.length) : baseUrl;
+}
+
+export function resolveProviderUrl(baseUrl: string, suffix: string): string {
+  const base = baseUrl.replace(/\/+$/, '');
+  if (base.endsWith('/v1') && /^\/v1(?:\/|\?|$)/.test(suffix)) {
+    return base + suffix.slice(3);
+  }
+  return base + suffix;
+}
+
+export function validateProviderBaseUrl(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed || /[\x00-\x1f\x7f]/.test(trimmed)) {
+    throw new CmdError('INVALID_ARGUMENTS', '接口地址格式不正确');
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new CmdError('INVALID_ARGUMENTS', '接口地址格式不正确');
+  }
+  if (parsed.username || parsed.password) {
+    throw new CmdError('INVALID_ARGUMENTS', '接口地址不能包含账号或密码');
+  }
+  if (parsed.search || parsed.hash || trimmed.includes('?') || trimmed.includes('#')) {
+    throw new CmdError('INVALID_ARGUMENTS', '接口地址不能包含查询参数或锚点');
+  }
+  if (parsed.protocol === 'https:') return parsed.toString().replace(/\/+$/, '');
+  if (parsed.protocol === 'http:') {
+    if (LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase())) return parsed.toString().replace(/\/+$/, '');
+    throw new CmdError('INVALID_ARGUMENTS', '接口地址须使用 https，仅本机地址允许 http');
+  }
+  throw new CmdError('INVALID_ARGUMENTS', '接口地址仅支持 https 或本机 http');
+}
+
+function slugifyProviderId(name: string, repository: ProviderRepository): string {
+  let base = name.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
+  if (!base) base = 'provider';
+  else if (!/^[a-z]/.test(base)) base = `p-${base}`;
+  base = base.slice(0, 48).replace(/-+$/, '') || 'provider';
+  let candidate = base;
+  let seq = 2;
+  while (RESERVED_PROVIDER_IDS.has(candidate) || repository.get(candidate)) {
+    candidate = `${base}-${seq++}`;
+  }
+  return candidate;
+}
+
+export interface CreateProviderInput {
+  id?: string;
+  name: string;
+  api?: string;
+  base_url: string;
+  api_key: string;
+  models: string[];
+  disabled_models?: string[];
+  default_model?: string;
+}
+
+export function createProvider(providers: Providers, input: CreateProviderInput) {
+  const api = input.api ?? 'anthropic';
+  if (api !== 'anthropic' && api !== 'openai') {
+    throw new CmdError('INVALID_ARGUMENTS', '接口格式须为 anthropic 或 openai');
+  }
+  const name = input.name.trim();
+  if (!name) throw new CmdError('INVALID_ARGUMENTS', '请填写提供商名称');
+  if (name.length > PROVIDER_NAME_MAX) throw new CmdError('INVALID_ARGUMENTS', `提供商名称最长 ${PROVIDER_NAME_MAX} 个字符`);
+
+  let id: string;
+  if (input.id !== undefined) {
+    id = input.id.trim().toLowerCase();
+    if (!idPattern.test(id) || id.length > PROVIDER_ID_MAX) {
+      throw new CmdError('INVALID_ARGUMENTS', 'AI 提供商 ID 须以小写字母开头，仅含小写字母、数字和连字符');
+    }
+    if (RESERVED_PROVIDER_IDS.has(id)) {
+      throw new CmdError('INVALID_ARGUMENTS', `提供商 ID 为系统保留名称：${id}`);
+    }
+    if (providers.repository.get(id)) {
+      throw new CmdError('INVALID_ARGUMENTS', `AI 提供商已存在：${id}`);
+    }
+  } else {
+    id = slugifyProviderId(name, providers.repository);
+  }
+
+  const base_url = stripModelsSuffix(validateProviderBaseUrl(input.base_url));
+  const api_key = input.api_key.trim();
+  if (!api_key) throw new CmdError('INVALID_ARGUMENTS', '请填写 API 密钥');
+  const models = normalizeModels(input.models);
+  if (!models.length) throw new CmdError('INVALID_ARGUMENTS', '请至少添加一个模型');
+  const disabled_models = normalizeDisabledModels(input.disabled_models ?? []);
+  const default_model = input.default_model && models.includes(input.default_model)
+    ? input.default_model
+    : models.find(m => !disabled_models.includes(m)) ?? models[0];
+
+  providers.keys.write(id, api_key);
+  const provider: Provider = {
+    id, name, ...(api === 'openai' ? { runtime: 'openai', api } : { runtime: 'claude', api }), auth: 'api_key', base_url,
+    models, disabled_models, default_model, models_source: 'manual',
+    status: 'unchecked', checked_at: null, error: null,
+  };
+  try {
+    providers.repository.save(provider);
+  } catch (error) {
+    try { providers.keys.delete(id); } catch {}
+    throw error;
+  }
+  return view(providers, provider);
+}
+
+export interface UpdateProviderInput {
+  id: string;
+  name?: string;
+  base_url?: string;
+  api_key?: string;
+  models?: string[];
+  disabled_models?: string[];
+  default_model?: string;
+}
+
+export function updateProvider(providers: Providers, input: UpdateProviderInput) {
+  const provider = providers.repository.get(input.id);
+  if (!provider) throw new CmdError('INVALID_ARGUMENTS', `未知 AI 提供商：${input.id}`);
+
+  const mutatesCustom = input.name !== undefined || input.base_url !== undefined || input.api_key !== undefined
+    || input.models !== undefined || input.default_model !== undefined;
+  if (provider.auth !== 'api_key') {
+    if (mutatesCustom) {
+      throw new CmdError('INVALID_ARGUMENTS', '官方 CLI 提供商不支持修改连接信息或模型列表');
+    }
+    const next = { ...provider, disabled_models: normalizeDisabledModels(input.disabled_models ?? provider.disabled_models) };
+    providers.repository.save(next);
+    return view(providers, next);
+  }
+
+  let next: Provider = { ...provider };
+  let resetStatus = false;
+
+  if (input.name !== undefined) {
+    const name = input.name.trim();
+    if (!name) throw new CmdError('INVALID_ARGUMENTS', '请填写提供商名称');
+    if (name.length > PROVIDER_NAME_MAX) throw new CmdError('INVALID_ARGUMENTS', `提供商名称最长 ${PROVIDER_NAME_MAX} 个字符`);
+    next.name = name;
+  }
+  const hasNewKey = input.api_key !== undefined && input.api_key.trim().length > 0;
+  if (input.base_url !== undefined) {
+    const base_url = stripModelsSuffix(validateProviderBaseUrl(input.base_url));
+    const prevNormalized = normalizeProviderBaseUrl(provider.base_url);
+    if (base_url !== prevNormalized) {
+      if (!hasNewKey) {
+        throw new CmdError('INVALID_ARGUMENTS', '修改接口地址时须同时填写新的 API 密钥');
+      }
+      resetStatus = true;
+    }
+    next = { ...next, base_url };
+  }
+  if (input.models !== undefined) {
+    const models = normalizeModels(input.models);
+    if (!models.length) throw new CmdError('INVALID_ARGUMENTS', '请至少保留一个模型');
+    next.models = models;
+    next.models_source = 'manual';
+    if (next.model_capabilities) {
+      const kept = Object.fromEntries(Object.entries(next.model_capabilities).filter(([m]) => models.includes(m)));
+      if (Object.keys(kept).length) next.model_capabilities = kept;
+      else delete next.model_capabilities;
+    }
+  }
+  if (input.disabled_models !== undefined) {
+    next.disabled_models = normalizeDisabledModels(input.disabled_models);
+  } else if (input.models !== undefined) {
+    next.disabled_models = normalizeDisabledModels((next.disabled_models ?? []).filter(m => next.models.includes(m)));
+  } else {
+    next.disabled_models = normalizeDisabledModels(provider.disabled_models);
+  }
+
+  if (input.default_model !== undefined) {
+    if (!next.models.includes(input.default_model)) {
+      throw new CmdError('INVALID_ARGUMENTS', `默认模型不在模型列表中：${input.default_model}`);
+    }
+    next.default_model = input.default_model;
+  } else if (!next.models.includes(next.default_model)) {
+    next.default_model = next.models.find(m => !next.disabled_models?.includes(m)) ?? next.models[0];
+  }
+
+  let previousKey: string | undefined;
+  if (hasNewKey) {
+    if (providers.keys.has(provider.id)) previousKey = providers.keys.read(provider.id);
+    providers.keys.write(provider.id, input.api_key!.trim());
+    resetStatus = true;
+  }
+  if (resetStatus) {
+    next = { ...next, status: 'unchecked', checked_at: null, error: null };
+  }
+  try {
+    providers.repository.save(next);
+  } catch (error) {
+    if (hasNewKey) {
+      try {
+        if (previousKey !== undefined) providers.keys.write(provider.id, previousKey);
+        else providers.keys.delete(provider.id);
+      } catch {}
+    }
+    throw error;
+  }
+  return view(providers, next);
+}
+
+export function deleteProvider(
+  providers: Providers,
+  id: string,
+  references?: (id: string) => string[],
+  onDelete?: (id: string) => void,
+) {
+  const provider = providers.repository.get(id);
+  if (!provider) throw new CmdError('INVALID_ARGUMENTS', `未知 AI 提供商：${id}`);
+  if (provider.auth !== 'api_key') {
+    throw new CmdError('INVALID_ARGUMENTS', '官方 CLI 提供商不能删除');
+  }
+  const used = references?.(id) ?? [];
+  if (used.length) {
+    throw new CmdError('INVALID_ARGUMENTS', `AI 提供商仍被引用，无法删除：${used.join('、')}`, { used_by: used });
+  }
+  const previousKey = providers.keys.has(id) ? providers.keys.read(id) : undefined;
+  providers.keys.delete(id);
+  try {
+    providers.repository.delete(id);
+  } catch (error) {
+    if (previousKey !== undefined) {
+      try { providers.keys.write(id, previousKey); } catch {}
+    }
+    throw error;
+  }
+  onDelete?.(id);
+  return { id, deleted: true as const };
+}
+
+async function readBoundedText(response: Response, maxBytes: number): Promise<string> {
+  if (!response.body) {
+    const buf = await response.arrayBuffer();
+    if (buf.byteLength > maxBytes) throw new CmdError('EXECUTION_FAILED', '模型列表响应过大');
+    return new TextDecoder().decode(buf);
+  }
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new CmdError('EXECUTION_FAILED', '模型列表响应过大');
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder().decode(merged);
+}
+
+export async function fetchProviderModels(
+  providers: Providers,
+  input: { id?: string; base_url?: string; api_key?: string; api?: 'anthropic' | 'openai' },
+  opts?: { fetch?: typeof globalThis.fetch; timeoutMs?: number; maxBytes?: number },
+): Promise<{ models: string[] }> {
+  const existing = input.id ? providers.repository.get(input.id) : undefined;
+  if (input.id && !existing) throw new CmdError('INVALID_ARGUMENTS', `未知 AI 提供商：${input.id}`);
+  if (existing && existing.auth !== 'api_key') {
+    throw new CmdError('INVALID_ARGUMENTS', '官方 CLI 提供商请使用刷新探测模型');
+  }
+  const rawUrl = input.base_url?.trim() || (existing && existing.auth === 'api_key' ? existing.base_url : '');
+  if (!rawUrl) throw new CmdError('INVALID_ARGUMENTS', '请填写接口地址');
+  const baseUrl = validateProviderBaseUrl(rawUrl);
+
+  const explicitKey = input.api_key?.trim() ?? '';
+  let secret = explicitKey;
+  if (!secret && existing && existing.auth === 'api_key') {
+    if (baseUrl !== normalizeProviderBaseUrl(existing.base_url)) {
+      throw new CmdError('INVALID_ARGUMENTS', '修改接口地址时须重新填写 API 密钥');
+    }
+    if (providers.keys.has(existing.id)) secret = providers.keys.read(existing.id);
+  }
+  if (!secret) throw new CmdError('INVALID_ARGUMENTS', '请填写 API 密钥');
+
+  const openai = (existing?.api ?? input.api) === 'openai';
+  const primaryEndpoint = new URL(baseUrl.endsWith('/models') ? baseUrl :
+    resolveProviderUrl(baseUrl, openai ? '/models' : '/v1/models'),
+  ).toString();
+  const fallbackEndpoint = !openai && !baseUrl.endsWith('/models') && !baseUrl.endsWith('/v1')
+    ? new URL(resolveProviderUrl(baseUrl, '/models')).toString()
+    : null;
+
+  const fetchFn = opts?.fetch ?? globalThis.fetch;
+  const timeoutMs = opts?.timeoutMs ?? FETCH_MODELS_TIMEOUT_MS;
+  const maxBytes = opts?.maxBytes ?? FETCH_MODELS_MAX_BYTES;
+  const deadline = Date.now() + timeoutMs;
+
+  const requestModels = async (endpoint: string): Promise<{ ok: true; text: string } | { ok: false; status: number }> => {
+    const remainingMs = deadline - Date.now();
+    if (remainingMs <= 0) {
+      throw new CmdError('EXECUTION_FAILED', '读取模型超时，请检查接口地址');
+    }
+    try {
+      const res = await fetchFn(endpoint, {
+        method: 'GET',
+        headers: {
+          authorization: `Bearer ${secret}`,
+          ...(!openai ? { 'x-api-key': secret, 'anthropic-version': '2023-06-01' } : {}),
+          accept: 'application/json',
+        },
+        redirect: 'manual',
+        signal: AbortSignal.timeout(remainingMs),
+      });
+      if (res.status >= 300 && res.status < 400) {
+        throw new CmdError('EXECUTION_FAILED', '接口地址发生重定向，已拒绝');
+      }
+      if (res.status === 401 || res.status === 403) {
+        throw new CmdError('EXECUTION_FAILED', 'API 密钥无效或无权限');
+      }
+      if (!res.ok) {
+        await res.body?.cancel().catch(() => {});
+        return { ok: false, status: res.status };
+      }
+      const text = await readBoundedText(res, maxBytes);
+      return { ok: true, text };
+    } catch (error) {
+      if (error instanceof CmdError) throw error;
+      if ((error instanceof DOMException || error instanceof Error) && (error.name === 'TimeoutError' || error.name === 'AbortError')) {
+        throw new CmdError('EXECUTION_FAILED', '读取模型超时，请检查接口地址');
+      }
+      throw new CmdError('EXECUTION_FAILED', '连不上这个地址');
+    }
+  };
+
+  let fetched = await requestModels(primaryEndpoint);
+  if (!fetched.ok && fetched.status === 404 && fallbackEndpoint) {
+    fetched = await requestModels(fallbackEndpoint);
+  }
+  if (!fetched.ok) {
+    throw new CmdError('EXECUTION_FAILED', `读取模型失败（HTTP ${fetched.status}）`);
+  }
+
+  const text = fetched.text;
+  let json: unknown;
+  try {
+    json = JSON.parse(text);
+  } catch {
+    throw new CmdError('EXECUTION_FAILED', '模型列表返回格式无效');
+  }
+  const obj = typeof json === 'object' && json !== null ? json as Record<string, unknown> : null;
+  const rawList = Array.isArray(obj?.data) ? obj.data : Array.isArray(obj?.models) ? obj.models : null;
+  if (!rawList) throw new CmdError('EXECUTION_FAILED', '模型列表返回格式无效');
+
+  const ids = rawList.flatMap(item => {
+    if (typeof item === 'string') return [item];
+    if (typeof item === 'object' && item !== null && 'id' in item && typeof item.id === 'string') return [item.id];
+    return [];
+  });
+  return { models: normalizeModels(ids).sort((a, b) => a.localeCompare(b)) };
+}
+
+export async function checkProvider(providers: Providers, id: string, run: CheckRunner, now = () => new Date()) {
+  const provider = providers.repository.get(id);
+  if (!provider) throw new CmdError('INVALID_ARGUMENTS', `未知 AI 提供商：${id}`);
+  if (provider.auth !== 'api_key') throw new CmdError('EXECUTION_FAILED', '账号登录的提供商看登录状态，不做检查');
+  const key = providers.keys.read(id);
+  const snapshotBaseUrl = provider.base_url;
+  const snapshotKeyHash = createHash('sha256').update(key).digest('hex');
+  const started = performance.now();
+  let error: string | null = null;
+  const model = isProviderModelEnabled(provider, provider.default_model) ? provider.default_model
+    : provider.models.find(model => isProviderModelEnabled(provider, model)) ?? provider.default_model;
+  try {
+    await (provider.api === 'openai' ? checkNativeOpenAi : run)({ base_url: provider.base_url, model, key });
+  } catch (e) {
+    error = summarize(e, key);
+  }
+  const duration_ms = Math.round(performance.now() - started);
+  const current = providers.repository.get(id);
+  if (!current || current.auth !== 'api_key' || current.base_url !== snapshotBaseUrl) {
+    const stale = current ?? { ...provider, status: error ? 'unavailable' : 'available', checked_at: now().toISOString(), error };
+    return { provider: view(providers, stale), duration_ms };
+  }
+  let currentKeyHash: string | null = null;
+  if (providers.keys.has(id)) {
+    try {
+      currentKeyHash = createHash('sha256').update(providers.keys.read(id)).digest('hex');
+    } catch {
+      currentKeyHash = null;
+    }
+  }
+  if (currentKeyHash !== snapshotKeyHash) {
+    return { provider: view(providers, current), duration_ms };
+  }
+  const checked: Provider = { ...current, status: error ? 'unavailable' : 'available', checked_at: now().toISOString(), error };
+  const next = checked.status === 'available' ? withoutQuota(checked) : checked;
+  providers.repository.save(next);
+  return { provider: view(providers, next), duration_ms };
+}
+
+// 走以后 desktop 会用的路径：独立 CLAUDE_CONFIG_DIR + 权限 600 的 --settings 文件传入密钥，
+// 不放进命令行参数和继承的环境变量；--tools "" 关闭全部自带工具。
+export function claudeCheckRunner(claude?: string, timeout = 120_000): CheckRunner {
+  return async ({ base_url, model, key }) => {
+    const binary = claude ?? resolveHostBinary('claude');
+    if (!binary) throw new Error('宿主机未安装 Claude CLI');
+    const dir = mkdtempSync(join(tmpdir(), 'octopus-check-'));
+    try {
+      const settings = join(dir, 'settings.json');
+      const anthropicBaseUrl = base_url.replace(/\/+$/, '').replace(/\/v1$/, '');
+      writePrivate(settings, JSON.stringify({
+        env: {
+          ANTHROPIC_BASE_URL: anthropicBaseUrl,
+          ANTHROPIC_AUTH_TOKEN: key,
+          ANTHROPIC_API_KEY: key,
+          ANTHROPIC_MODEL: model,
+          ANTHROPIC_DEFAULT_HAIKU_MODEL: model,
+          CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
+        },
+      }));
+      const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^(ANTHROPIC_|CLAUDE_)/.test(name)));
+      const stdout = await new Promise<string>((resolve, reject) => {
+        execFile(binary, [
+          '-p', '只回复 OK', '--settings', settings, '--setting-sources', '', '--strict-mcp-config',
+          '--tools', '', '--max-turns', '1', '--no-session-persistence', '--output-format', 'json',
+        ], { cwd: dir, env: { ...env, CLAUDE_CONFIG_DIR: join(dir, 'config') }, timeout }, (error, out, err) => {
+          // stdout 前面可能有 CLI 的提示行，结果是最后一行 JSON。失败时也先看结果，没有再报退出原因和 stderr 末尾。
+          const last = out.trim().split('\n').at(-1) ?? '';
+          if (last.startsWith('{')) resolve(last);
+          else reject(new Error(error?.killed ? `Claude Code 超时（${timeout / 1000} 秒）` : `Claude Code 退出：${err.trim().slice(-200) || error?.message}`));
+        }).stdin?.end();
+      });
+      const result = z.object({ is_error: z.boolean(), result: z.string().optional() }).parse(JSON.parse(stdout));
+      if (result.is_error) throw new Error(result.result || 'Claude Code 返回错误');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  };
+}
+
+export const claudeSources: Record<string, { id: string; name: string }> = {
+  'claude-d': { id: 'deepseek', name: 'DeepSeek' },
+  'claude-o': { id: 'ollama-glm', name: 'Ollama GLM' },
+};
+
+// 设置类 cmd，只给 user（界面），Agent 看不到（第 7 节）。
+export function registerAccountCmds(
+  add: Register,
+  providers: Providers,
+  run: CheckRunner,
+  opts?: { references?: (id: string) => string[]; onDelete?: (id: string) => void; onModelsChanged?: (providerId: string) => void; fetch?: typeof globalThis.fetch },
+) {
+  add({
+    name: 'account.list',
+    description: '列出 AI 提供商及状态，不含密钥',
+    schema: z.object({}).strict(),
+    roles: ['user'], risk: 'internal',
+    execute: () => listProviders(providers),
+  });
+  add({
+    name: 'account.create',
+    description: '新增第三方 API Key AI 提供商，密钥按独立 0600 文件存储且不返回明文',
+    schema: z.object({
+      id: z.string().optional(),
+      name: z.string(),
+      api: z.string().optional(),
+      base_url: z.string(),
+      api_key: z.string(),
+      models: z.array(z.string()),
+      disabled_models: disabledModelsSchema.optional(),
+      default_model: z.string().optional(),
+    }).strict(),
+    roles: ['user'], risk: 'internal',
+    execute: args => createProvider(providers, args),
+  });
+  add({
+    name: 'account.update',
+    description: '更新 AI 提供商的禁用模型；第三方 API Key 提供商还可更新名称、接口地址、密钥和模型列表',
+    schema: z.object({
+      id: z.string(),
+      name: z.string().optional(),
+      base_url: z.string().optional(),
+      api_key: z.string().optional(),
+      models: z.array(z.string()).optional(),
+      disabled_models: disabledModelsSchema.optional(),
+      default_model: z.string().optional(),
+    }).strict(),
+    roles: ['user'], risk: 'internal',
+    execute: args => {
+      const updated = updateProvider(providers, args);
+      opts?.onModelsChanged?.(args.id);
+      return updated;
+    },
+  });
+  add({
+    name: 'account.delete',
+    description: '删除第三方 API Key AI 提供商及其密钥；官方 CLI 或仍被引用的提供商不可删除',
+    schema: z.object({ id: z.string() }).strict(),
+    roles: ['user'], risk: 'internal',
+    execute: ({ id }) => deleteProvider(providers, id, opts?.references, opts?.onDelete),
+  });
+  add({
+    name: 'account.fetch_models',
+    description: '只读探测第三方 AI 提供商的 /v1/models（或 /models）可用模型列表；传 id 且不传 api_key 时在服务端复用已存密钥',
+    schema: z.object({
+      id: z.string().optional(),
+      base_url: z.string().optional(),
+      api_key: z.string().optional(),
+      api: z.enum(['anthropic', 'openai']).optional(),
+    }).strict(),
+    roles: ['user'], risk: 'read',
+    execute: args => fetchProviderModels(providers, args, { fetch: opts?.fetch }),
+  });
+  add({
+    name: 'account.clear_quota',
+    description: '清除一个 AI 提供商的额度冷却，返回更新后的状态',
+    schema: z.object({ id: z.string() }).strict(),
+    roles: ['user'], risk: 'internal',
+    execute: ({ id }) => view(providers, clearQuotaCooldown(providers.repository, id)),
+  });
+  add({
+    name: 'account.check',
+    description: '对一个 AI 提供商做一次真实调用，按结果更新状态',
+    schema: z.object({ id: z.string() }).strict(),
+    roles: ['user'], risk: 'internal',
+    execute: args => checkProvider(providers, args.id, run),
+  });
+}

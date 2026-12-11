@@ -1,0 +1,160 @@
+import { test, type TestContext } from 'node:test';
+import assert from 'node:assert/strict';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { openCredentialSecrets } from './credential.ts';
+import { openStore } from './store.ts';
+
+function dbPath(t: TestContext) {
+  const dir = mkdtempSync(join(tmpdir(), 'octopus-store-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  return join(dir, 'octopus.sqlite');
+}
+
+test('宿主会话记录：按 Agent、按提供商整批删除', t => {
+  const store = openStore(dbPath(t));
+  t.after(() => store.close());
+  const sessions = store.providerSessions;
+  sessions.set('a.c1', 'codex', 's1', 'thr_1');
+  sessions.set('a.c1', 'agy', 's1', 'acp_1');
+  sessions.set('b.c1', 'codex', 's2', 'thr_2');
+  assert.deepEqual(sessions.get('a.c1', 'codex'), { session_id: 's1', external_id: 'thr_1' });
+  assert.deepEqual(sessions.listByAgent('a.c1').map(r => r.provider_id), ['agy', 'codex']);
+  sessions.deleteByProvider('codex');
+  assert.equal(sessions.get('a.c1', 'codex'), null);
+  assert.equal(sessions.get('b.c1', 'codex'), null);
+  assert.ok(sessions.get('a.c1', 'agy'));
+  sessions.deleteByAgent('a.c1');
+  assert.deepEqual(sessions.listByAgent('a.c1'), []);
+});
+
+
+
+
+
+test('connector_app_v1 使用新表，旧库打开失败且保留原结构', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'octopus-schema-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, 'fresh.sqlite');
+  openStore(file).close();
+  const db = new DatabaseSync(file, { readOnly: true });
+  t.after(() => db.close());
+  assert.equal(db.prepare("SELECT value FROM meta WHERE key = 'schema_version'").get()?.value, 'connector_app_v1');
+  const columns = (table: string) => db.prepare(`PRAGMA table_info(${table})`).all().map(row => row.name);
+  assert.deepEqual(columns('connectors'), ['name', 'protocol', 'spec', 'options_schema', 'version', 'description', 'created_at', 'updated_at', 'read_at']);
+  assert.deepEqual(columns('connector_cmds'), ['name', 'connector', 'description', 'input_schema', 'op', 'read_only', 'supported', 'canvas_readable']);
+  assert.deepEqual(columns('apps'), ['name', 'kind', 'connector', 'credential', 'config', 'enabled', 'created_at', 'updated_at']);
+  assert.deepEqual(columns('credentials'), ['id', 'name', 'type', 'fields', 'version', 'has_secret', 'header_names', 'status', 'created_at', 'updated_at', 'last_used_at']);
+  assert.deepEqual(columns('app_cmds'), ['app', 'cmd', 'enabled']);
+  assert.deepEqual(columns('project_apps'), ['project', 'app', 'enabled', 'options_json']);
+  assert.deepEqual(columns('channel_apps'), ['channel', 'app', 'enabled']);
+  const old = join(dir, 'old.sqlite');
+  const legacy = new DatabaseSync(old);
+  legacy.exec('CREATE TABLE extensions (name TEXT PRIMARY KEY)');
+  legacy.close();
+  assert.throws(() => openStore(old), /不兼容.*connector_app_v1/);
+  const reopened = new DatabaseSync(old, { readOnly: true });
+  assert.deepEqual(reopened.prepare("SELECT name FROM sqlite_schema WHERE type = 'table'").all().map(row => row.name), ['extensions']);
+  reopened.close();
+});
+
+
+test('磁盘库使用 WAL，只读连接能看见写入且最后一个连接关闭后清理边车', t => {
+  const file = dbPath(t);
+  const store = openStore(file);
+  try {
+    const reader = new DatabaseSync(file, { readOnly: true });
+    try {
+      assert.equal(reader.prepare('PRAGMA journal_mode').get()?.journal_mode, 'wal');
+      assert.equal(existsSync(`${file}-wal`), true);
+      store.providerSessions.set('a.c1', 'agy', 's1', 'external');
+      assert.equal(reader.prepare('SELECT external_id FROM agent_provider_sessions').get()?.external_id, 'external');
+    } finally {
+      reader.close();
+    }
+  } finally {
+    store.close();
+  }
+  assert.equal(existsSync(`${file}-wal`), false);
+  assert.equal(existsSync(`${file}-shm`), false);
+});
+
+test('性能索引、EXPLAIN QUERY PLAN、去冗余索引与 replay 列表投影剔除', t => {
+  const file = dbPath(t);
+  const store = openStore(file);
+  t.after(() => store.close());
+
+  const now = '2026-12-07T00:00:00.000Z';
+  store.addProject({ id: 'p1', name: 'p1', kind: 'user', auto_run: false, created_at: now });
+  store.addChannel({ id: 'ch1', project: 'p1', name: 'general', created_at: now });
+  store.setProjectApps('p1', ['browser', 'fetch', 'ui']);
+  store.setDisabledApps('p1', ['fetch']);
+  store.setChannelApps('ch1', { browser: false });
+  store.insert({
+    project: 'p1', channel: 'ch1', from: 'main.ch1.local', to: 'daemon', kind: 'call',
+    body: JSON.stringify({ arguments: { id: '1' } }), status: 'done', request_id: 'req_replay_1',
+    chain_id: 'c1', hops: 1, created_at: now, cmd: 'ext.read', state: 'result',
+    authorization: 'rule', outcome: 'succeeded', finished_at: now, replay: '{"secret":"big-replay"}', origin: 'main',
+  });
+  store.insert({
+    project: 'p1', channel: 'ch1', from: 'user:u1', to: 'chat.ch1.local', kind: 'message',
+    body: 'hello', status: 'queued', request_id: null, chain_id: 'c1', hops: 0, created_at: now, origin: 'user',
+  });
+
+  // 列表与范围查询不投影 replay，仅 findCall 读取 replay
+  const listed = store.search({ project: 'p1' }, { kind: 'call' }, { limit: 10, offset: 0, order: 'asc' }).rows;
+  assert.equal(listed.length, 1);
+  assert.equal(listed[0].replay, null);
+  assert.equal(store.get(listed[0].id)?.replay, null);
+  assert.equal(store.chain('c1').find(r => r.id === listed[0].id)?.replay, null);
+  assert.equal(store.findCall('main.ch1.local', 'ext.read', 'req_replay_1')?.replay, '{"secret":"big-replay"}');
+
+  // 批量读取与单项读取等价
+  assert.deepEqual(store.allChannelApps().get('ch1'), store.channelApps('ch1'));
+  assert.equal(store.inboxCounts().get('chat.ch1.local'), 1);
+  assert.ok(store.allProjectApps().get('p1')?.disabled.includes('fetch'));
+
+  // 核验索引与 EXPLAIN QUERY PLAN（老库存在冗余 messages_project 时重开自动删除）
+  const raw = new DatabaseSync(file);
+  t.after(() => raw.close());
+  raw.exec('CREATE INDEX IF NOT EXISTS messages_project ON messages (project, channel)');
+  const reopened = openStore(file);
+  reopened.close();
+
+  const indexNames = new Set(
+    raw.prepare("SELECT name FROM sqlite_schema WHERE type = 'index' AND name IS NOT NULL").all().map(r => String(r.name)),
+  );
+  assert.equal(indexNames.has('messages_project'), false, '冗余索引 messages_project 应已删除');
+  assert.equal(indexNames.has('messages_approval_decide'), true);
+  assert.equal(indexNames.has('messages_project_id'), true);
+  assert.equal(indexNames.has('messages_timeline_unread'), true);
+  assert.equal(indexNames.has('messages_active_inbox'), true);
+  assert.equal(indexNames.has('agent_turns_address_started'), true);
+
+  const plan = (sql: string) => raw.prepare(`EXPLAIN QUERY PLAN ${sql}`).all().map(r => String(r.detail)).join('\n');
+  assert.match(
+    plan(`SELECT 1 FROM messages d WHERE d.project = 'p1' AND d.kind = 'call' AND d.cmd = 'approval.decide' AND d.outcome = 'succeeded'`),
+    /messages_approval_decide/,
+  );
+  const projPlan = plan(`SELECT id FROM messages WHERE project = 'p1' ORDER BY id DESC LIMIT 50`);
+  assert.match(projPlan, /messages_project_id/);
+  assert.doesNotMatch(projPlan, /USE TEMP B-TREE FOR ORDER BY/);
+  assert.match(
+    plan(`SELECT m.channel, COUNT(*) FROM messages m LEFT JOIN channel_reads r ON r.reader = 'u1' AND r.channel = m.channel WHERE m.channel IS NOT NULL AND (m.kind = 'report' OR (m.kind = 'message' AND m.hops = 0)) AND m."from" <> 'u1' AND m.id > COALESCE(r.last_read, 0) GROUP BY m.channel`),
+    /messages_timeline_unread/,
+  );
+  assert.match(
+    plan(`SELECT "to", MAX(CASE WHEN origin = 'user' THEN 1 ELSE 0 END) FROM messages WHERE kind IN ('message', 'report') AND status IN ('queued', 'claimed') GROUP BY "to"`),
+    /messages_active_inbox/,
+  );
+  assert.match(
+    plan(`SELECT "to", COUNT(*) FROM messages WHERE kind IN ('message', 'report') AND status IN ('queued', 'claimed') AND status = 'queued' GROUP BY "to"`),
+    /messages_active_inbox/,
+  );
+  assert.match(
+    plan(`SELECT * FROM agent_turns WHERE address IN ('chat.ch1.local') AND started_at >= '2026-01-01' ORDER BY id`),
+    /agent_turns_address_started/,
+  );
+});

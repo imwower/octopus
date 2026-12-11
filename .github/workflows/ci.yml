@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm run typecheck
+      - name: Test without Docker images or host CLIs
+        shell: bash
+        env:
+          OCTOPUS_STATE_DIR: ${{ runner.temp }}/octopus-state
+        run: |
+          # The desktop, fs and shell suites need a prebuilt image; web smoke queries live Docker.
+          # The managed-connector fixture can stop fake Docker before it records startup.
+          # The M1 gate's no-Docker case assumes Docker is absent from /usr/bin and /bin.
+          git ls-files -z -- ':(glob)**/*.test.*' \
+            ':(exclude)apps/daemon/src/desktop.test.ts' \
+            ':(exclude)apps/daemon/src/fs.test.ts' \
+            ':(exclude)apps/daemon/src/managed-connectors.test.ts' \
+            ':(exclude)apps/daemon/src/shell.test.ts' \
+            ':(exclude)apps/web/smoke.test.mjs' \
+            ':(exclude)scripts/gate-m1.test.mjs' \
+            | xargs -0 node --test

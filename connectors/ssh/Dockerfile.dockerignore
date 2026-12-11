@@ -1,0 +1,8 @@
+*
+!package.json
+!pnpm-lock.yaml
+!pnpm-workspace.yaml
+!connectors/ssh/Dockerfile
+!connectors/ssh/package.json
+!connectors/ssh/server.mjs
+!connectors/ssh/workspace.mjs

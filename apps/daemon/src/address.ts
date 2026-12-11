@@ -1,0 +1,69 @@
+// 地址与角色。Agent 地址为 <名称>.<频道>.<host>：名称 chat、main 为频道固定的两个 Agent，其余都是 worker。
+// 界面的调用者不是地址，而是 user:<账号>，所以不会与 Agent 地址或 <名称>.<host> 形式的目标重名。见 docs/design.md 第 3、7 节。
+import type { Store } from './store.ts';
+
+export type AgentRole = 'chat' | 'main' | 'worker';
+export type Role = AgentRole | 'user';
+
+export interface AgentAddress { address: string; name: string; channel: string; host: string; role: AgentRole }
+export interface Agent extends AgentAddress { project: string }
+
+// 第一版只有本机。
+export const LOCAL = 'local';
+const ADDRESS = /^([a-z][a-z0-9_-]*)\.([a-z0-9][a-z0-9_-]*)\.([a-z][a-z0-9-]*)$/;
+
+export function parseAgent(address: string): AgentAddress | undefined {
+  const match = ADDRESS.exec(address);
+  if (!match) return undefined;
+  const [, name, channel, host] = match;
+  return { address, name, channel, host, role: name === 'chat' || name === 'main' ? name : 'worker' };
+}
+
+export function agentAddress(name: string, channel: string, host = LOCAL) {
+  return `${name}.${channel}.${host}`;
+}
+
+export function userCaller(account: string) {
+  return `user:${account}`;
+}
+
+export function roleOf(caller: string): Role | undefined {
+  if (caller.startsWith('user:')) return 'user';
+  return parseAgent(caller)?.role;
+}
+
+// 写进消息的来源类别：只由可信的 caller 推出，不接受参数。daemon 是系统；认不出的 caller 不记。
+export function originOf(caller: string): Role | 'system' | 'canvas' | undefined {
+  if (caller === 'daemon') return 'system';
+  if (parseCanvas(caller)) return 'canvas';
+  return roleOf(caller);
+}
+
+// 沙盒画布受控直调（第 5.8.4 节）：独立来源 origin='canvas'，强制绑定画布所属项目与频道，不复用 user。
+export function canvasCaller(canvasId: string, project: string, channel: string) {
+  return `canvas:${canvasId}@${project}/${channel}`;
+}
+
+export function parseCanvas(caller: string): { canvasId: string; project: string; channel: string } | undefined {
+  const match = /^canvas:([^@]+)@([^/]+)\/(.+)$/.exec(caller);
+  return match ? { canvasId: match[1], project: match[2], channel: match[3] } : undefined;
+}
+
+// 地址合法、host 是本机且频道存在才是 Agent。
+export function locateAgent(store: Store, address: string): Agent | undefined {
+  const parsed = parseAgent(address);
+  if (!parsed || parsed.host !== LOCAL) return undefined;
+  const channel = store.getChannel(parsed.channel);
+  return channel && { ...parsed, project: channel.project };
+}
+
+export function agentOf(store: Store, caller: string): Agent {
+  const agent = locateAgent(store, caller);
+  if (!agent) throw new Error('调用者不是已有频道里的 Agent');
+  return agent;
+}
+
+// user 不属于某个项目，能看到全部频道。
+export function callerOf(store: Store, caller: string): Agent | 'user' {
+  return roleOf(caller) === 'user' ? 'user' : agentOf(store, caller);
+}

@@ -1,0 +1,6 @@
+{
+  "name": "@octopus/bootloader",
+  "private": true,
+  "license": "0BSD",
+  "type": "module"
+}

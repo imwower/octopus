@@ -1,0 +1,36 @@
+{
+  "name": "octopus",
+  "private": true,
+  "license": "0BSD",
+  "description": "A self-hosted system for AI agents to collaborate in project channels.",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/imwower/octopus.git"
+  },
+  "homepage": "https://github.com/imwower/octopus#readme",
+  "bugs": {
+    "url": "https://github.com/imwower/octopus/issues"
+  },
+  "type": "module",
+  "packageManager": "pnpm@10.10.0",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "start": "node apps/daemon/src/main.ts",
+    "boot": "node apps/bootloader/src/index.ts",
+    "provider": "node apps/daemon/src/ai-provider-cli.ts",
+    "admin": "node apps/daemon/src/admin-cli.ts",
+    "desktop-image": "docker build -t octopus-desktop:1 images/desktop",
+    "browser-image": "docker build -t octopus-browser-chrome:2 images/browser-chrome",
+    "browser-firefox-image": "docker build -t octopus-browser-firefox:2 images/browser-firefox",
+    "connector-git-image": "docker build -f connectors/git/Dockerfile -t octopus-connector-git:latest connectors/git",
+    "connector-ssh-image": "docker build -f connectors/ssh/Dockerfile -t octopus-connector-ssh:latest .",
+    "typecheck": "tsc",
+    "test": "node --test"
+  },
+  "devDependencies": {
+    "@types/node": "^24.19.2",
+    "typescript": "^7.0.2"
+  }
+}

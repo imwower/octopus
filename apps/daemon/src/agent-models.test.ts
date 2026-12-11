@@ -1,0 +1,99 @@
+import { test, type TestContext } from 'node:test';
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { promisify } from 'node:util';
+import { openAgentModels } from './agent-models.ts';
+import { openProviders } from './ai-provider.ts';
+
+const cli = join(import.meta.dirname, 'ai-provider-cli.ts');
+
+function world(t: TestContext) {
+  const dir = mkdtempSync(join(tmpdir(), 'octopus-models-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const state = join(dir, 'state');
+  const providers = openProviders(state);
+  for (const [id, models] of [['fake', ['fake-flash', 'org/fake-pro']], ['other', ['o1']]] as const) {
+    providers.repository.save({ id, name: id, api: 'anthropic', base_url: 'https://fake.example', models: [...models], default_model: models[0], status: 'unchecked', checked_at: null, error: null });
+  }
+  const file = join(state, 'agent-models.json');
+  const provider = (...args: string[]) => promisify(execFile)(process.execPath, [cli, ...args], { env: { ...process.env, OCTOPUS_STATE_DIR: state } })
+    .then(({ stdout }) => ({ code: 0, stdout, stderr: '' }), (e: { code: number; stdout: string; stderr: string }) => e);
+  return { state, file, providers, provider, read: () => JSON.parse(readFileSync(file, 'utf8')) };
+}
+
+test('pnpm provider agent-model 按角色写入，文件 600，模型名里可以再有 /', async t => {
+  const w = world(t);
+  assert.deepEqual(await w.provider('agent-model', 'chat', 'fake/fake-flash'), { code: 0, stdout: 'chat 的模型已设为 fake/fake-flash\n', stderr: '' });
+  assert.equal(statSync(w.file).mode & 0o777, 0o600);
+  assert.equal((await w.provider('agent-model', 'main', 'fake/org/fake-pro')).code, 0);
+  assert.equal((await w.provider('agent-model', 'worker', 'other/o1')).code, 0);
+  assert.equal((await w.provider('agent-model', 'chat', 'other/o1')).code, 0);
+  assert.deepEqual(w.read(), { chat: 'other/o1', main: 'fake/org/fake-pro', worker: ['other/o1'] });
+});
+
+test('提供商不存在或模型不在它的 models 里时报错并列出可选引用，不写文件', async t => {
+  const w = world(t);
+  for (const ref of ['missing/fake-flash', 'fake/no-such', 'fake-flash', '/fake-flash', 'fake/']) {
+    const result = await w.provider('agent-model', 'chat', ref);
+    assert.equal(result.code, 1);
+    assert.equal(result.stderr, `模型引用不存在：${ref}；可选：fake/fake-flash、fake/org/fake-pro、other/o1\n`);
+  }
+  assert.ok(!existsSync(w.file));
+});
+
+test('旧 CLI 拒绝明确不兼容模型，未知能力保留原行为', async t => {
+  const w = world(t);
+  const provider = w.providers.repository.get('fake');
+  assert.ok(provider);
+  w.providers.repository.save({ ...provider, model_capabilities: { 'fake-flash': { agent: false } } });
+  const denied = await w.provider('agent-model', 'chat', 'fake/fake-flash');
+  assert.equal(denied.code, 1);
+  assert.ok(!existsSync(w.file));
+  assert.equal((await w.provider('agent-model', 'chat', 'fake/org/fake-pro')).code, 0);
+  assert.equal(w.read().chat, 'fake/org/fake-pro');
+});
+
+test('角色只能是 chat、main、worker，缺参数时提示用法', async t => {
+  const w = world(t);
+  for (const args of [['agent-model', 'user', 'fake/fake-flash'], ['agent-model', '__proto__', 'fake/fake-flash'], ['agent-model', 'chat'], ['agent-model']]) {
+    const result = await w.provider(...args);
+    assert.equal(result.code, 1);
+    assert.match(result.stderr, /provider agent-model <chat\|main\|worker> <提供商 id>\/<模型>/);
+  }
+  assert.ok(!existsSync(w.file));
+});
+
+test('worker 的可用模型：旧文件里的单值按一项的列表读，写入时存成列表；至少一个、不重复、引用要存在', t => {
+  const w = world(t);
+  mkdirSync(w.state, { recursive: true });
+  writeFileSync(w.file, JSON.stringify({ chat: 'other/o1', worker: 'fake/fake-flash' }));
+  const models = openAgentModels(w.state, w.providers);
+  assert.deepEqual(models.workers(), ['fake/fake-flash']);
+  models.setWorkers(['fake/fake-flash', 'other/o1']);
+  assert.deepEqual(w.read(), { chat: 'other/o1', worker: ['fake/fake-flash', 'other/o1'] });
+  assert.throws(() => models.setWorkers([]), /至少一个/);
+  assert.throws(() => models.setWorkers(['other/o1', 'other/o1']), /不能重复/);
+  assert.throws(() => models.setWorkers(['fake/no-such']), /模型引用不存在/);
+  assert.deepEqual(models.workers(), ['fake/fake-flash', 'other/o1']);
+  models.setWorkers(null);
+  assert.deepEqual(w.read(), { chat: 'other/o1' });
+});
+
+
+test('模型缓存立即看到外部改写、删除和本进程写入', t => {
+  const w = world(t);
+  const models = openAgentModels(w.state, w.providers);
+  models.set('main', 'fake/fake-flash');
+  assert.equal(models.get('main'), 'fake/fake-flash');
+  writeFileSync(w.file, JSON.stringify({ main: 'other/o1', worker: ['other/o1'] }));
+  assert.equal(models.get('main'), 'other/o1');
+  models.workers()?.pop();
+  assert.deepEqual(models.workers(), ['other/o1']);
+  models.set('main', 'fake/org/fake-pro');
+  assert.equal(models.get('main'), 'fake/org/fake-pro');
+  rmSync(w.file);
+  assert.equal(models.get('main'), undefined);
+});

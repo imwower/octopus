@@ -1,0 +1,12 @@
+node_modules/
+dist/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+.env*
+.DS_Store
+*.sw[op]
+*.log
+*.db
+*.db-wal
+*.db-shm

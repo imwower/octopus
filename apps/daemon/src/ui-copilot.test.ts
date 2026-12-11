@@ -1,0 +1,2440 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { DatabaseSync } from 'node:sqlite';
+import { z } from 'zod';
+import { once } from 'node:events';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { request } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import type { Duplex } from 'node:stream';
+import { createAuth, openPasswords } from './auth.ts';
+import { registerEventCmds } from './events.ts';
+import { createDaemon } from './index.ts';
+import { createMailbox } from './mailbox.ts';
+import { createTurns } from './runner.ts';
+import { openStore } from './store.ts';
+import {
+  buildUiManifest,
+  createUiBridge,
+  HOST_PROTECTED_SELECTORS,
+  HOST_THEME_TOKENS,
+  isAllowedSameOriginArtifactUrl,
+  parseUiCapability,
+  registerUiCopilotCmds,
+  scopeCustomCss,
+  synthesizeSandboxCsp,
+  SYSTEM_UI_CUSTOM_CSS_MAX_BYTES,
+  SYSTEM_UI_MAX_BYTES,
+  SYSTEM_UI_SANDBOX_HTML_MAX_BYTES,
+  validateSystemUiSpec,
+} from './ui-copilot.ts';
+
+function clientTextFrame(text: string) {
+  const payload = Buffer.from(text, 'utf8');
+  const length = payload.length;
+  const head = Buffer.alloc(length < 126 ? 2 : length < 65536 ? 4 : 10);
+  head[0] = 0x81; // FIN + TEXT
+  if (length < 126) head[1] = 0x80 | length;
+  else if (length < 65536) {
+    head[1] = 0x80 | 126;
+    head.writeUInt16BE(length, 2);
+  } else {
+    head[1] = 0x80 | 127;
+    head.writeBigUInt64BE(BigInt(length), 2);
+  }
+  const mask = Buffer.from([0x21, 0x43, 0x65, 0x87]);
+  const masked = Buffer.from(payload.map((b, i) => b ^ mask[i & 3]));
+  return Buffer.concat([head, mask, masked]);
+}
+
+function connectWs(port: number, cookie: string) {
+  return new Promise<{
+    socket: Duplex;
+    sendJson(obj: unknown): void;
+    nextJson(): Promise<Record<string, unknown>>;
+    close(): void;
+  }>((resolve, reject) => {
+    const req = request({
+      host: '127.0.0.1',
+      port,
+      path: '/ws',
+      headers: {
+        connection: 'Upgrade',
+        upgrade: 'websocket',
+        'sec-websocket-version': '13',
+        'sec-websocket-key': Buffer.alloc(16, 9).toString('base64'),
+        origin: `http://127.0.0.1:${port}`,
+        cookie,
+      },
+    });
+    req.on('response', res => reject(new Error(`WS 握手被拒绝：HTTP ${res.statusCode}`)));
+    req.on('upgrade', (_res, socket: Duplex, head: Buffer) => {
+      let buffer = head;
+      const messages: Record<string, unknown>[] = [];
+      const waiters: ((msg: Record<string, unknown>) => void)[] = [];
+      const drain = () => {
+        while (buffer.length >= 2) {
+          const opcode = buffer[0] & 0x0f;
+          const size = buffer[1] & 0x7f;
+          const extended = size === 126 ? 2 : size === 127 ? 8 : 0;
+          if (buffer.length < 2 + extended) return;
+          const length = size === 126 ? buffer.readUInt16BE(2) : size === 127 ? Number(buffer.readBigUInt64BE(2)) : size;
+          if (buffer.length < 2 + extended + length) return;
+          const payload = buffer.subarray(2 + extended, 2 + extended + length);
+          buffer = buffer.subarray(2 + extended + length);
+          if (opcode !== 1) continue;
+          const parsed = JSON.parse(payload.toString('utf8')) as Record<string, unknown>;
+          const waiter = waiters.shift();
+          if (waiter) waiter(parsed);
+          else messages.push(parsed);
+        }
+      };
+      socket.on('data', (chunk: Buffer) => {
+        buffer = Buffer.concat([buffer, chunk]);
+        drain();
+      });
+      socket.on('error', () => {});
+      drain();
+      resolve({
+        socket,
+        sendJson(obj) {
+          socket.write(clientTextFrame(JSON.stringify(obj)));
+        },
+        nextJson() {
+          const next = messages.shift();
+          if (next) return Promise.resolve(next);
+          return new Promise(r => waiters.push(r));
+        },
+        close() {
+          socket.destroy();
+        },
+      });
+    });
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+async function setupEnv(t: import('node:test').TestContext, { rpcTimeoutMs = 1500 } = {}) {
+  const dir = mkdtempSync(join(tmpdir(), 'octopus-ui-copilot-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const store = openStore(':memory:');
+  t.after(() => store.close());
+  const nowStr = '2026-12-06T00:00:00.000Z';
+  store.addProject({ id: 'p1', name: 'p1', kind: 'user', auto_run: false, created_at: nowStr });
+  store.addChannel({ id: 'ch1', project: 'p1', name: 'general', created_at: nowStr });
+  store.addChannel({ id: 'ch2', project: 'p1', name: 'empty', created_at: nowStr });
+
+  const passwords = openPasswords(dir);
+  await passwords.set('secret-pass-123');
+  const auth = createAuth({ passwords });
+  const turns = createTurns(store);
+  const mailbox = createMailbox({ store, turns });
+  const bridge = createUiBridge();
+  const daemon = createDaemon({ auth, mailbox, turns, uiBridge: bridge, uiStore: store });
+  registerUiCopilotCmds(daemon.register, { store, mailbox, bridge, turns, rpcTimeoutMs });
+  registerEventCmds(daemon.register, store, { onEvent: event => mailbox.schedules.receive(event) });
+
+  daemon.server.listen(0, '127.0.0.1');
+  await once(daemon.server, 'listening');
+  t.after(() => new Promise<void>(resolve => {
+    daemon.sockets.closeAll();
+    daemon.server.close(() => resolve());
+  }));
+  const address = daemon.server.address();
+  assert.ok(address && typeof address !== 'string');
+  const loginRes = await auth.login('admin', 'secret-pass-123');
+  assert.ok('session' in loginRes);
+  const cookie = `octopus_session=${loginRes.session}`;
+  return { store, mailbox, bridge, turns, daemon, port: address.port, cookie };
+}
+
+test('Batch 5：替换壳只绑定本 spec 的视图，viewport 高度不外溢', () => {
+  const block = { type: 'sandbox_html', id: 'frame', html: '<canvas></canvas>' };
+  const view = (height: number | 'viewport') => ({ id: 'immersive', title: '工作空间', blocks: [{ ...block, height }] });
+  const shell = { mode: 'replace', view_id: 'immersive' };
+  assert.deepEqual(validateSystemUiSpec({ shell, views: [view('viewport')] }).shell, shell);
+  assert.deepEqual(validateSystemUiSpec({ shell: { mode: 'default' }, views: [view(120), { ...view(900), id: 'second' }] }).shell, { mode: 'default' });
+  assert.throws(() => validateSystemUiSpec({ shell: { mode: 'replace' } }), /view_id/);
+  assert.throws(() => validateSystemUiSpec({ shell: { mode: 'replace', view_id: 'missing' }, views: [view(120)] }), /view_id/);
+  assert.throws(() => validateSystemUiSpec({ shell: { mode: 'invalid' } }), /shell/);
+  assert.throws(() => validateSystemUiSpec({ views: [view('viewport')] }), /viewport/);
+  assert.throws(() => validateSystemUiSpec({ shell, views: [view(120), { ...view('viewport'), id: 'other' }] }), /viewport/);
+  for (const height of [119, 901]) assert.throws(() => validateSystemUiSpec({ views: [view(height)] }), /height/);
+  assert.throws(() => validateSystemUiSpec({ shell, views: [view(120)], widgets: [{ id: 'w', slot: 'channel.top', blocks: [{ ...block, height: 'viewport' }] }] }), /viewport/);
+  assert.throws(() => validateSystemUiSpec({ shell, views: [view(120)], theme: { custom_css: '[data-ui-escape] { display: none }' } }));
+});
+
+test('validateSystemUiSpec：高表达力主题、个人专属视图、真实数据源与 sandbox_html 合法通过', () => {
+  const spec = validateSystemUiSpec({
+    version: 1,
+    theme: {
+      mode: 'dark',
+      accent: 'oklch(0.72 0.16 230)',
+      density: 'compact',
+      radius: 'rounded',
+      sidebar_width: 260,
+      font_scale: 'md',
+      surface: 'glass',
+      tokens: {
+        '--bg': 'linear-gradient(135deg, #0f172a, #1e293b)',
+        'accent-soft': 'rgba(56, 189, 248, 0.18)',
+        '--shadow': '0 10px 30px rgba(0, 0, 0, 0.35)',
+      },
+      custom_css: '.card { backdrop-filter: blur(12px); }',
+    },
+    layout: {
+      hidden_sections: ['system.charts'],
+      nav_order: ['view:ops-board', 'approvals', 'schedules', 'channels', 'settings'],
+      sidebar_collapsed: false,
+      default_route: '#view/ops-board',
+    },
+    views: [
+      {
+        id: 'ops-board',
+        title: '值班驾驶舱',
+        icon: 'chart',
+        description: '实时聚合审批与计划数据',
+        data_sources: [
+          { id: 'pending', kind: 'approvals', limit: 20 },
+          { id: 'recent_msgs', kind: 'messages', channel: 'ch1', limit: 30 },
+        ],
+        blocks: [
+          { type: 'hero', title: '今日值班总览', subtitle: '支持多栏布局与隔离沙盒', badge: 'LIVE', tone: 'accent' },
+          {
+            type: 'split',
+            ratio: '2:1',
+            left: [
+              {
+                type: 'table',
+                title: '待审批',
+                source: 'pending',
+                columns: [{ key: 'cmd', label: '指令' }, { key: 'status', label: '状态', align: 'right' }],
+              },
+            ],
+            right: [
+              {
+                type: 'chart',
+                kind: 'line',
+                title: '7日趋势',
+                items: [{ label: '周一', value: 12 }, { label: '周二', value: 19 }],
+              },
+            ],
+          },
+          {
+            type: 'sandbox_html',
+            id: 'interactive-canvas',
+            title: '实时交互画布',
+            height: 360,
+            sources: ['pending', 'recent_msgs'],
+            html: '<!doctype html><html><body><div id="app">hello</div><script>window.addEventListener("message", () => {});</script></body></html>',
+          },
+        ],
+      },
+    ],
+    widgets: [
+      {
+        id: 'ch-banner',
+        slot: 'channel.top',
+        title: '快捷提醒',
+        ui: { version: 1, blocks: [{ type: 'text', content: '当前为自定义工作台', tone: 'accent' }] },
+      },
+    ],
+  });
+  assert.equal(spec.version, 1);
+  assert.equal(spec.theme?.tokens?.['--accent-soft'], 'rgba(56, 189, 248, 0.18)');
+  assert.equal(spec.views?.[0].id, 'ops-board');
+  assert.equal(spec.layout?.default_route, '#view/ops-board');
+});
+
+test('validateSystemUiSpec：拒绝超 64 KiB、超 12 KiB CSS、超 32 KiB 沙盒、原型污染、安全壳篡改与越权隐藏', () => {
+  // 1. 原型污染键（含 JSON.parse 生成的自有 __proto__）
+  assert.throws(
+    () => validateSystemUiSpec(JSON.parse('{"version":1,"theme":{"tokens":{"__proto__":"bad"}}}')),
+    /保留键/,
+  );
+  assert.throws(
+    () => validateSystemUiSpec({ version: 1, theme: { tokens: { constructor: 'bad' } } }),
+    /保留键/,
+  );
+
+  // 2. custom_css 禁止危险指令与宿主安全壳选择器
+  for (const badCss of [
+    '@import "https://evil.test/x.css";',
+    '.a { background: url(https://evil.test/x.png); }',
+    '.a { width: expression(alert(1)); }',
+    '#copilot-dock { display: none !important; }',
+    '#copilot-layer { opacity: 0; }',
+    '[data-ui-escape] { visibility: hidden; }',
+    '[data-ui-host-safe] { pointer-events: none; }',
+  ]) {
+    assert.throws(() => validateSystemUiSpec({ version: 1, theme: { custom_css: badCss } }), /不允许|禁止触碰/);
+  }
+
+  // 3. custom_css 超 12 KiB 拒绝
+  assert.throws(
+    () => validateSystemUiSpec({ version: 1, theme: { custom_css: 'a'.repeat(SYSTEM_UI_CUSTOM_CSS_MAX_BYTES + 1) } }),
+    /12288/,
+  );
+
+  // 4. tokens 含注入字符拒绝
+  assert.throws(
+    () => validateSystemUiSpec({ version: 1, theme: { tokens: { '--accent': 'red; } body { display: none' } } }),
+    /不允许的 CSS 语法/,
+  );
+
+  // 5. 禁止隐藏宿主页头 / 设置逃生舱 / 聊天输入框
+  for (const forbidden of ['host.header', 'settings.ui_versions', 'channel.composer', 'copilot.dock']) {
+    assert.throws(() => validateSystemUiSpec({ version: 1, layout: { hidden_sections: [forbidden] } }), /不允许隐藏/);
+  }
+
+  // 6. sandbox_html 超 32 KiB 拒绝 & 引用未声明数据源拒绝
+  assert.throws(
+    () => validateSystemUiSpec({
+      version: 1,
+      views: [{
+        id: 'v1',
+        title: '过大沙盒',
+        blocks: [{ type: 'sandbox_html', id: 's1', html: 'x'.repeat(SYSTEM_UI_SANDBOX_HTML_MAX_BYTES + 1) }],
+      }],
+    }),
+    /32768/,
+  );
+  assert.throws(
+    () => validateSystemUiSpec({
+      version: 1,
+      views: [{
+        id: 'v1',
+        title: '未声明源',
+        blocks: [{ type: 'sandbox_html', id: 's1', html: '<p>ok</p>', sources: ['missing'] }],
+      }],
+    }),
+    /未在 data_sources 中声明/,
+  );
+
+  // 7. 总 Spec 体积超 64 KiB 拒绝（3 个合法 25 KiB 沙盒拼在一起超过 64 KiB）
+  const chunk = 'a'.repeat(25 * 1024);
+  assert.throws(
+    () => validateSystemUiSpec({
+      version: 1,
+      views: [
+        { id: 'v1', title: 'v1', blocks: [{ type: 'sandbox_html', id: 's1', html: chunk }] },
+        { id: 'v2', title: 'v2', blocks: [{ type: 'sandbox_html', id: 's2', html: chunk }] },
+        { id: 'v3', title: 'v3', blocks: [{ type: 'sandbox_html', id: 's3', html: chunk }] },
+      ],
+    }),
+    new RegExp(String(SYSTEM_UI_MAX_BYTES)),
+  );
+
+  // 8. 个人视图 id 不能与系统内置路由冲突；default_route 不能指向不存在的视图
+  assert.throws(
+    () => validateSystemUiSpec({
+      version: 1,
+      views: [{ id: 'accounts', title: '冲突', blocks: [{ type: 'text', content: 'x' }] }],
+    }),
+    /冲突/,
+  );
+  assert.throws(
+    () => validateSystemUiSpec({ version: 1, layout: { default_route: '#view/not-exist' } }),
+    /不在允许的路由白名单中/,
+  );
+});
+
+test('ui_versions 存储完整生命周期与 A/B 两用户严格千人千面隔离', t => {
+  const store = openStore(':memory:');
+  t.after(() => store.close());
+
+  const alice = 'user:alice';
+  const bob = 'user:bob';
+
+  // 初始为空
+  assert.deepEqual(store.getUiState(alice), { active: null, draft: null, versions: [], recent_discarded: [], active_capabilities: [] });
+
+  // Alice 保存草稿并覆盖，始终只有 1 条 draft
+  const d1 = store.saveUiDraft(alice, { title: '初版草稿', summary: '调暗主题', spec: { version: 1, theme: { mode: 'dark' } }, createdBy: 'chat.ch1.local' });
+  assert.equal(d1.status, 'draft');
+  assert.equal(d1.version, 0);
+  const d1Updated = store.saveUiDraft(alice, { title: '更新草稿', summary: '加宽侧栏', spec: { version: 1, theme: { sidebar_width: 280 } }, createdBy: 'chat.ch1.local' });
+  assert.notEqual(d1Updated.id, d1.id);
+  assert.equal(store.publishUiDraft(alice, d1.id), null);
+  assert.equal(d1Updated.title, '更新草稿');
+
+  // 撤回草稿
+  assert.equal(store.discardUiDraft(alice), true);
+  assert.equal(store.discardUiDraft(alice), false);
+  assert.equal(store.getUiState(alice).draft, null);
+
+  // 重新保存并固化为 v1 -> v2
+  const d2 = store.saveUiDraft(alice, { title: '蓝色主题', summary: 'v1', spec: { version: 1, theme: { accent: '#2563eb' } }, createdBy: alice });
+  const v1 = store.publishUiDraft(alice, d2.id);
+  assert.ok(v1);
+  assert.equal(v1.version, 1);
+  assert.equal(v1.status, 'published');
+  assert.equal(v1.active, true);
+
+  const d3 = store.saveUiDraft(alice, { title: '翡翠主题', summary: 'v2', spec: { version: 1, theme: { accent: '#10b981' } }, createdBy: alice });
+  const v2 = store.publishUiDraft(alice, d3.id);
+  assert.ok(v2);
+  assert.equal(v2.version, 2);
+  assert.equal(v2.active, true);
+
+  const aliceAfterV2 = store.getUiState(alice);
+  assert.equal(aliceAfterV2.active?.id, v2.id);
+  assert.equal(aliceAfterV2.draft, null);
+  assert.deepEqual(aliceAfterV2.versions.map(v => v.version), [2, 1]);
+
+  // Bob 独立保存并发布自己的 v1，不受 Alice 影响
+  const bobDraft = store.saveUiDraft(bob, { title: 'Bob 专属', summary: 'bob v1', spec: { version: 1, theme: { mode: 'light' } }, createdBy: bob });
+  const bobV1 = store.publishUiDraft(bob, bobDraft.id);
+  assert.ok(bobV1);
+  assert.equal(bobV1.version, 1);
+  assert.equal(store.getUiState(bob).active?.id, bobV1.id);
+  assert.equal(store.getUiState(alice).active?.id, v2.id);
+
+  // Alice 不能回滚到 Bob 的版本
+  assert.equal(store.rollbackUiVersion(alice, bobV1.id), null);
+
+  // Alice 写入新草稿后回滚到自己的 v1（回滚同步清理未发布草稿）
+  store.saveUiDraft(alice, { title: '待丢弃草稿', summary: 'tmp', spec: { version: 1 }, createdBy: alice });
+  const rolled = store.rollbackUiVersion(alice, v1.id);
+  assert.ok(rolled);
+  assert.equal(rolled.changed, true);
+  assert.equal(rolled.version.id, v1.id);
+  assert.equal(rolled.version.active, true);
+  assert.equal(store.getUiState(alice).draft, null);
+  assert.equal(store.getUiState(alice).active?.id, v1.id);
+
+  // Alice 一键恢复默认，Bob 保持生效不变
+  const reset = store.resetUiDefault(alice);
+  assert.equal(reset.hadActive, true);
+  assert.equal(store.getUiState(alice).active, null);
+  assert.equal(store.getUiState(alice).versions.length, 2);
+  assert.equal(store.getUiState(bob).active?.id, bobV1.id);
+});
+
+test('鉴权边界：Agent 不可调用版本发布/撤回/回滚/重置，不可绕过 human-only，不可跨用户猜测', async t => {
+  const { daemon, bridge } = await setupEnv(t);
+  const chat = 'chat.ch1.local';
+  const main = 'main.ch1.local';
+
+  // 1. Agent 调用仅限 user 的版本变更命令全部被拒绝（NOT_FOUND）
+  for (const cmd of ['ui.version_publish', 'ui.version_discard', 'ui.version_rollback', 'ui.version_reset']) {
+    for (const caller of [chat, main]) {
+      const res = await daemon.catalog.execute({ name: cmd, arguments: cmd === 'ui.version_rollback' ? { version_id: 'uiv_1' } : {} }, caller);
+      assert.ok('error' in res, `${caller} 不应能调用 ${cmd}`);
+      assert.equal(res.error.code, 'NOT_FOUND');
+    }
+  }
+
+  // 2. ui.manifest 对 Agent 和 user 均开放，返回真实 kit.css 变量与安全壳选择器
+  const manifestRes = await daemon.catalog.execute({ name: 'ui.manifest', arguments: {} }, chat);
+  assert.ok('result' in manifestRes);
+  const manifest = manifestRes.result as ReturnType<typeof buildUiManifest>;
+  assert.deepEqual(manifest.host_theme_tokens, [...HOST_THEME_TOKENS]);
+  assert.deepEqual(manifest.protected_selectors, [...HOST_PROTECTED_SELECTORS]);
+  assert.ok(manifest.data_sources.approvals.fields.includes('cmd'));
+  assert.ok(manifest.data_sources.projects.fields.includes('auto_run'));
+  assert.deepEqual(manifest.shell.modes, ['default', 'replace']);
+  assert.ok(manifest.sandbox_html_bridge.sandbox_to_host.routes.includes('#channel/<channel_id>'));
+  assert.deepEqual(manifest.sandbox_html_bridge.host_to_sandbox.types, ['ui.snapshot', 'ui.patch']);
+  assert.deepEqual(Object.keys(manifest.data_sources).sort(), ['approvals', 'apps', 'channels', 'messages', 'peers', 'projects', 'records', 'schedules']);
+  assert.equal(manifest.capabilities.requires_human_confirm, 'boolean');
+
+  // 3. Agent 对 human-only 目标执行 ui.act 直接被 FORBIDDEN 拦截
+  const humanOnlyRes = await daemon.catalog.execute({
+    name: 'ui.act',
+    arguments: { target: 'btn-submit-publish', action: 'click', base_rev: 1 },
+  }, chat);
+  assert.ok('error' in humanOnlyRes);
+  assert.equal(humanOnlyRes.error.code, 'FORBIDDEN');
+
+  const explicitHumanOnlyRes = await daemon.catalog.execute({
+    name: 'ui.act',
+    arguments: { target: 'custom-btn', action: 'click', base_rev: 1, human_only: true },
+  }, chat);
+  assert.ok('error' in explicitHumanOnlyRes);
+  assert.equal(explicitHumanOnlyRes.error.code, 'FORBIDDEN');
+
+  // 4. 多用户同时在线且新频道 ch2 无历史用户消息时，Agent 调用 ui.draft_save 返回 FORBIDDEN（绝不猜用户）
+  bridge.onConnect('conn-a', 'user:alice', () => true);
+  bridge.onConnect('conn-b', 'user:bob', () => true);
+  const multiRes = await daemon.catalog.execute({
+    name: 'ui.draft_save',
+    arguments: { title: '越权测试', summary: 'x', spec: { version: 1 } },
+  }, 'chat.ch2.local');
+  assert.ok('error' in multiRes);
+  assert.equal(multiRes.error.code, 'FORBIDDEN');
+});
+
+test('UiBridge 单元测试：多标签页选路、超时清理、断连快速失败、严格按 user_id 隔离推送', async () => {
+  let clock = 1000;
+  const bridge = createUiBridge({ now: () => ++clock });
+  const aliceTab1Frames: string[] = [];
+  const aliceTab2Frames: string[] = [];
+  const bobFrames: string[] = [];
+
+  bridge.onConnect('c-a1', 'user:alice', text => { aliceTab1Frames.push(text); return true; });
+  bridge.onConnect('c-a2', 'user:alice', text => { aliceTab2Frames.push(text); return true; });
+  bridge.onConnect('c-b1', 'user:bob', text => { bobFrames.push(text); return true; });
+
+  bridge.onMessage('c-a1', JSON.stringify({ type: 'ui.hello', session_id: 's-a1', route: '#channel', rev: 1, focused: false }));
+  bridge.onMessage('c-a2', JSON.stringify({ type: 'ui.hello', session_id: 's-a2', route: '#system', rev: 3, focused: true }));
+  bridge.onMessage('c-b1', JSON.stringify({ type: 'ui.hello', session_id: 's-b1', route: '#approvals', rev: 2, focused: true }));
+
+  // 1. 推送 presence 只到 Alice，Bob 绝不收到
+  bridge.emitPresence('user:alice', { agent: 'chat.ch1.local', role: 'chat', channel_id: 'ch1', state: 'acting', target: 'nav.system' });
+  assert.equal(aliceTab1Frames.length, 1);
+  assert.equal(aliceTab2Frames.length, 1);
+  assert.equal(bobFrames.length, 0);
+
+  // 2. callClient 优先路由到 focused=true 的 c-a2
+  const rpcPromise = bridge.callClient('user:alice', 'ui.snapshot', { include_elements: true }, 500);
+  assert.equal(aliceTab2Frames.length, 2);
+  const rpcMsg = JSON.parse(aliceTab2Frames[1]) as { type: string; rpc_id: string; method: string };
+  assert.equal(rpcMsg.type, 'ui.rpc');
+  assert.equal(rpcMsg.method, 'ui.snapshot');
+  bridge.onMessage('c-a2', JSON.stringify({ type: 'ui.rpc.result', rpc_id: rpcMsg.rpc_id, ok: true, result: { route: '#system', rev: 3 } }));
+  assert.deepEqual(await rpcPromise, { route: '#system', rev: 3 });
+
+  // 3. RPC 超时清理
+  await assert.rejects(
+    () => bridge.callClient('user:alice', 'ui.snapshot', {}, 30),
+    /超时/,
+  );
+
+  // 4. 连接断开时挂起 RPC 立即失败
+  const pendingBeforeClose = bridge.callClient('user:bob', 'ui.snapshot', {}, 5000);
+  bridge.onDisconnect('c-b1');
+  await assert.rejects(() => pendingBeforeClose, /已断开/);
+
+  // 5. 无活跃连接时报错
+  await assert.rejects(() => bridge.callClient('user:bob', 'ui.snapshot', {}, 500), /没有活跃的浏览器界面连接/);
+});
+
+test('端到端链路：真实 /ws 双向共驾（snapshot → navigate → act → draft_save → confirm → 真人 ui_respond 原子发布）', { timeout: 10000 }, async t => {
+  const { daemon, port, cookie } = await setupEnv(t);
+  const user = 'user:admin';
+  const chat = 'chat.ch1.local';
+
+  // 用户先在 ch1 发言以绑定频道归属用户
+  const postRes = await daemon.catalog.execute({
+    name: 'channel.post',
+    arguments: { channel: 'ch1', body: '帮我改成深色玻璃主题并跳到系统设置页' },
+  }, user);
+  assert.ok('result' in postRes);
+
+  // 建立真实 /ws 连接并上报 ui.hello
+  const ws = await connectWs(port, cookie);
+  t.after(() => ws.close());
+  const nextOfType = async (type: string) => {
+    for (;;) {
+      const msg = await ws.nextJson();
+      if (msg.type === type) return msg;
+    }
+  };
+  ws.sendJson({ type: 'ui.hello', session_id: 'tab-main', route: '#channel/ch1', rev: 1, copilot_active: false, focused: true });
+  // 等待服务端消费 ui.hello
+  await new Promise(r => setTimeout(r, 30));
+
+  // 1. ui.snapshot 经真实 /ws 往返
+  const snapCall = daemon.catalog.execute({ name: 'ui.snapshot', arguments: {} }, chat);
+  const snapRpc = await nextOfType('ui.rpc');
+  assert.equal(snapRpc.method, 'ui.snapshot');
+  ws.sendJson({ type: 'ui.rpc.result', rpc_id: snapRpc.rpc_id, ok: true, result: { route: '#channel/ch1', rev: 1, ime_composing: false, elements: [] } });
+  const snapRes = await snapCall;
+  assert.ok('result' in snapRes);
+  assert.equal((snapRes.result as { rev: number }).rev, 1);
+
+  // 2. ui.navigate 触发 ui.presence + ui.rpc
+  const navCall = daemon.catalog.execute({ name: 'ui.navigate', arguments: { route: '#system', label: '打开系统页' } }, chat);
+  const navPresence = await nextOfType('ui.presence');
+  assert.equal(navPresence.state, 'navigating');
+  assert.equal(navPresence.agent, chat);
+  const navRpc = await nextOfType('ui.rpc');
+  assert.equal(navRpc.method, 'ui.navigate');
+  ws.sendJson({ type: 'ui.rpc.result', rpc_id: navRpc.rpc_id, ok: true, result: { route: '#system', rev: 2 } });
+  const navRes = await navCall;
+  assert.ok('result' in navRes);
+  assert.equal((navRes.result as { route: string }).route, '#system');
+
+  // 3. ui.act 带 base_rev 触发 ui.presence + ui.rpc
+  const actCall = daemon.catalog.execute({
+    name: 'ui.act',
+    arguments: { target: 'filter.keyword', action: 'fill', value: 'warn', base_rev: 2 },
+  }, chat);
+  const actPresence = await nextOfType('ui.presence');
+  assert.equal(actPresence.state, 'acting');
+  assert.equal(actPresence.target, 'filter.keyword');
+  const actRpc = await nextOfType('ui.rpc');
+  assert.equal(actRpc.method, 'ui.act');
+  ws.sendJson({ type: 'ui.rpc.result', rpc_id: actRpc.rpc_id, ok: true, result: { ok: true, rev: 3 } });
+  const actRes = await actCall;
+  assert.ok('result' in actRes);
+  assert.equal((actRes.result as { rev: number }).rev, 3);
+
+  // 4. Agent 调用 ui.draft_save，自动推送 ui.version.updated 给当前用户
+  const draftRes = await daemon.catalog.execute({
+    name: 'ui.draft_save',
+    arguments: {
+      title: '深色玻璃工作台',
+      summary: '优化视觉与圆角',
+      spec: { version: 1, theme: { mode: 'dark', surface: 'glass', tokens: { '--r-lg': '18px' } } },
+    },
+  }, chat);
+  assert.ok('result' in draftRes);
+  const draftEvent = await nextOfType('ui.version.updated');
+  assert.equal(draftEvent.user_id, user);
+
+  // 5. Agent 调用 ui.confirm 高亮并发布频道审批确认卡
+  const confirmRes = await daemon.catalog.execute({
+    name: 'ui.confirm',
+    arguments: {
+      title: '确认发布深色玻璃工作台',
+      summary: '请在右下角点击确认以固化为 v1',
+      target: 'settings.ui_versions',
+      confirm_action: 'ui.version_publish',
+      confirm_label: '固化为 v1',
+    },
+  }, chat);
+  assert.ok('result' in confirmRes);
+  const confirmMsgId = (confirmRes.result as { message: { id: number } }).message.id;
+  assert.equal((await nextOfType('message')).type, 'message');
+  const confirmPresence = await nextOfType('ui.presence');
+  assert.equal(confirmPresence.state, 'confirming');
+
+  const respondRes = await daemon.catalog.execute({
+    name: 'channel.ui_respond',
+    arguments: { channel_id: 'ch1', message_id: confirmMsgId, action_id: 'confirm' },
+  }, user);
+  assert.ok('result' in respondRes, JSON.stringify(respondRes));
+  const published = z.object({ execution: z.object({ mode: z.literal('executed'), version: z.number() }) }).parse(respondRes.result);
+  assert.equal(published.execution.version, 1);
+  let publishedEvent = await ws.nextJson();
+  while (publishedEvent.type === 'record') publishedEvent = await ws.nextJson();
+  assert.equal(publishedEvent.type, 'ui.version.updated', '先推送版本变更，再广播并唤醒 Agent');
+  assert.equal(z.object({ state: z.object({ active: z.object({ version: z.number() }), draft: z.null() }) }).parse(publishedEvent).state.active.version, 1);
+
+  const listRes = await daemon.catalog.execute({ name: 'ui.version_list', arguments: {} }, user);
+  assert.ok('result' in listRes);
+  const state = listRes.result as { active: { version: number }; draft: null; versions: { version: number }[] };
+  assert.equal(state.active.version, 1);
+  assert.equal(state.draft, null);
+  assert.equal(state.versions.length, 1);
+});
+
+test('审批卡撤回、暂不发布、过期草稿、白名单和重复请求', { timeout: 10000 }, async t => {
+  const { daemon, store, port, cookie } = await setupEnv(t);
+  const user = 'user:admin', chat = 'chat.ch1.local';
+  const call = (caller: string, name: string, args: unknown, request_id?: string) => daemon.catalog.execute({ name, arguments: args, request_id }, caller);
+  const ok = async (result: ReturnType<typeof call>) => {
+    const res = await result;
+    assert.ok('result' in res, JSON.stringify(res));
+    return res.result;
+  };
+  const failed = async (result: ReturnType<typeof call>, code: string) => {
+    const res = await result;
+    assert.ok('error' in res, JSON.stringify(res));
+    assert.equal(res.error.code, code, JSON.stringify(res));
+  };
+  const save = async () => z.object({ draft: z.object({ id: z.string() }) }).parse(await ok(call(chat, 'ui.draft_save', {
+    title: '深色草稿', summary: '主题预览', spec: { version: 1, theme: { mode: 'dark' } },
+  }))).draft.id;
+  const card = async (overrides = {}) => z.object({ message: z.object({ id: z.number(), ui: z.unknown() }) }).parse(await ok(call(chat, 'ui.confirm', {
+    title: '确认草稿', summary: '确认当前草稿', confirm_action: 'ui.version_publish', ...overrides,
+  }))).message;
+  const respond = (id: number, action_id: string, key?: string, caller = user) => call(caller, 'channel.ui_respond', { channel_id: 'ch1', message_id: id, action_id }, key);
+  await ok(call(user, 'channel.post', { channel: 'ch1', body: '请修改界面' }));
+  const original = await save();
+  const stale = await card();
+  const latest = await save();
+  assert.notEqual(original, latest);
+  for (const id of ['discard', 'confirm']) await failed(respond(stale.id, id), 'CONFLICT');
+  assert.equal(store.get(stale.id)?.ui_answer, null);
+  assert.equal(store.getUiState(user).draft?.id, latest);
+  await failed(call(chat, 'ui.confirm', {
+    title: '越权动作', summary: '不能绑定', actions: [{ id: 'bad', label: '运行', exec: { cmd: 'account.delete' } }],
+  }), 'INVALID_ARGUMENTS');
+  const rollback = await card({ actions: [{ id: 'missing', label: '回滚', exec: { cmd: 'ui.version_rollback', args: { version_id: 'missing' } } }] });
+  await failed(respond(rollback.id, 'missing'), 'NOT_FOUND');
+  assert.equal(store.get(rollback.id)?.ui_answer, null);
+
+  const later = await card({ cancel_label: '撤回' });
+  assert.match(JSON.stringify(later.ui), /撤回草稿/);
+  assert.match(JSON.stringify(later.ui), /暂不发布/);
+  assert.doesNotMatch(JSON.stringify(later.ui), /_exec|draft_id/);
+  assert.deepEqual(z.object({ execution: z.unknown() }).parse(await ok(respond(later.id, 'cancel'))).execution, { mode: 'reply_only' });
+  assert.equal(store.getUiState(user).draft?.id, latest);
+  const target = await card();
+  await failed(respond(target.id, 'discard', undefined, 'user:other'), 'FORBIDDEN');
+  const first = await connectWs(port, cookie), second = await connectWs(port, cookie);
+  t.after(() => { first.close(); second.close(); });
+  const originalLock = store.answerUi;
+  store.answerUi = () => false;
+  try {
+    await failed(respond(target.id, 'discard'), 'CONFLICT');
+    assert.equal(store.getUiState(user).draft?.id, latest, '锁卡失败时回滚已执行动作');
+    assert.equal(store.get(target.id)?.ui_answer, null);
+  } finally {
+    store.answerUi = originalLock;
+  }
+  const result = await ok(respond(target.id, 'discard', 'discard-once'));
+  assert.deepEqual(await ok(respond(target.id, 'discard', 'discard-once')), result);
+  for (const ws of [first, second]) {
+    let update = await ws.nextJson();
+    while (update.type === 'record') update = await ws.nextJson();
+    assert.equal(update.type, 'ui.version.updated');
+    assert.equal(update.user_id, user);
+    z.object({ state: z.object({ draft: z.null() }) }).parse(update);
+  }
+  const execution = { mode: 'executed', cmd: 'ui.version_discard', status: 'ok', summary: '撤回草稿', draft_id: latest };
+  const out = z.object({ execution: z.unknown(), message: z.object({ id: z.number(), body: z.string(), event_type: z.string() }) }).parse(result);
+  assert.deepEqual(out.execution, execution);
+  assert.equal(out.message.event_type, 'ui_answer');
+  assert.equal(out.message.body, '已执行：撤回草稿');
+  assert.deepEqual(store.get(target.id)?.ui_answer?.execution, execution);
+  const answer = z.object({ body: z.string(), ui_response: z.object({ execution: z.unknown() }) }).parse(await ok(call(chat, 'history.get', { id: out.message.id })));
+  assert.match(answer.body, /系统已直接执行完成（executed），无需再次调用 ui.version_discard/);
+  assert.deepEqual(answer.ui_response.execution, execution);
+  await failed(respond(target.id, 'discard'), 'CONFLICT');
+  assert.equal(store.getUiState(user).draft, null);
+});
+
+test('普通 Gen UI 表单绑定：先校验字段和当前频道，再启停计划并通知 Agent', async t => {
+  const { daemon, store } = await setupEnv(t);
+  const user = 'user:admin', chat = 'chat.ch1.local';
+  async function run(caller: string, name: string, args: unknown) {
+    return daemon.catalog.execute({ name, arguments: args }, caller);
+  }
+  async function ok(caller: string, name: string, args: unknown) {
+    const result = await run(caller, name, args);
+    assert.ok('result' in result, JSON.stringify(result));
+    return result.result;
+  }
+  await ok(user, 'channel.post', { channel: 'ch1', body: '设置计划' });
+  const { schedule: { id } } = z.object({ schedule: z.object({ id: z.string() }) }).parse(await ok(user, 'schedule.create', {
+    project_id: 'p1', channel_id: 'ch1', name: '值班提醒', prompt: '提醒值班', trigger_kind: 'cron', cron_expr: '0 9 * * *', enabled: false,
+  }));
+  const { id: message_id, ui } = z.object({ id: z.number(), ui: z.unknown() }).parse(await ok(chat, 'channel.post', {
+    channel: 'ch1', ui: { blocks: [{ type: 'form', fields: [{ name: 'enabled', label: '启用计划', type: 'checkbox' }],
+      exec: { cmd: 'schedule.update', args: { id }, include_values: true },
+    }] },
+  }));
+  assert.doesNotMatch(JSON.stringify(ui), /schedule\.update|include_values/);
+  const invalid = await run(user, 'channel.ui_respond', { channel_id: 'ch1', message_id, values: { enabled: true, id: 'other' } });
+  assert.ok('error' in invalid);
+  assert.equal(invalid.error.code, 'INVALID_ARGUMENTS');
+  assert.equal(store.get(message_id)?.ui_answer, null);
+  assert.equal(store.schedules.get(id)?.enabled, false);
+  const output = z.object({ message: z.object({ id: z.number() }), execution: z.unknown() }).parse(await ok(user, 'channel.ui_respond', {
+    channel_id: 'ch1', message_id, values: { enabled: true },
+  }));
+  assert.equal(store.schedules.get(id)?.enabled, true);
+  assert.deepEqual(output.execution, { mode: 'executed', cmd: 'schedule.update', status: 'ok', summary: '启用计划', result: { id, enabled: true } });
+  const { messages } = z.object({ messages: z.array(z.object({ id: z.number(), body: z.string(), event_type: z.string().nullable() })) }).parse(await ok(chat, 'inbox.read', { ids: [output.message.id] }));
+  const answer = messages.find(msg => msg.id === output.message.id);
+  assert.equal(answer?.event_type, 'ui_answer');
+  assert.match(answer?.body ?? '', /无需再次调用 schedule.update/);
+});
+
+test('P1 回归：CSS 注释与转义绕过、schedule toggle 拦截、单在线用户不猜测、跨频道越权、CAS 409、审计脱敏与 /ui 端点', async t => {
+  const { store, daemon, bridge, port, cookie } = await setupEnv(t);
+  const user = 'user:admin';
+  const chatCh1 = 'chat.ch1.local';
+  const chatCh2 = 'chat.ch2.local';
+
+  // P1-2: CSS 注释拆分、十六进制转义绕过与兄弟/前导组合符穿透 #root 均被拦截，合法 CSS 强制加上 #root 作用域
+  assert.throws(() => validateSystemUiSpec({ version: 1, theme: { custom_css: '#cop/**/ilot-dock { display: none; }' } }), /禁止/);
+  assert.throws(() => validateSystemUiSpec({ version: 1, theme: { custom_css: '#\\63 opilot-dock { display: none; }' } }), /禁止/);
+  assert.throws(() => validateSystemUiSpec({ version: 1, theme: { custom_css: '@\\69 mport url("x");' } }), /禁止/);
+  for (const escapeCss of [
+    '~ div { display: none; }',
+    '+ * { opacity: 0; }',
+    '> aside { visibility: hidden; }',
+    '#root ~ div { display: none; }',
+    '#root + aside { display: none; }',
+    'body ~ aside { display: none; }',
+    ':root + div { opacity: 0; }',
+    '\\7e div { display: none; }',
+  ]) {
+    assert.throws(() => validateSystemUiSpec({ version: 1, theme: { custom_css: escapeCss } }), /禁止/, `应拦截越界 CSS: ${escapeCss}`);
+    assert.throws(() => scopeCustomCss(escapeCss), /禁止/, `scopeCustomCss 应拦截: ${escapeCss}`);
+  }
+  const scoped = scopeCustomCss('.card { border-radius: 12px; } #root .a + .b { margin-top: 8px; } #root > .app { opacity: 1; }');
+  assert.ok(scoped.includes('#root .card'));
+  assert.ok(scoped.includes('#root .a + .b'));
+  assert.ok(scoped.includes('#root > .app'));
+
+  // P1-2: schedules.toggle 在 click 与 toggle 上均被 human-only 拦截
+  for (const action of ['click', 'toggle'] as const) {
+    const res = await daemon.catalog.execute({
+      name: 'ui.act',
+      arguments: { target: 'schedules.toggle.sch_1', action, base_rev: 1 },
+    }, chatCh1);
+    assert.ok('error' in res);
+    assert.equal(res.error.code, 'FORBIDDEN');
+  }
+
+  // P1-4: 单用户在线但频道 ch2 无用户发言时，严禁回退猜测在线用户
+  bridge.onConnect('conn-only', user, () => true);
+  const noGuess = await daemon.catalog.execute({
+    name: 'ui.draft_save',
+    arguments: { title: '不应猜用户', summary: 'x', spec: { version: 1 } },
+  }, chatCh2);
+  assert.ok('error' in noGuess);
+  assert.equal(noGuess.error.code, 'FORBIDDEN');
+
+  // 先由 user:admin 在 ch1 发言建立归属
+  await daemon.catalog.execute({ name: 'channel.post', arguments: { channel: 'ch1', body: '开始共驾' } }, user);
+
+  // P1-4: chat.ch1.local 不可跨频道调用 ui.navigate 或 ui.confirm 指向 ch2
+  const crossNav = await daemon.catalog.execute({
+    name: 'ui.navigate',
+    arguments: { route: '#channel/ch2' },
+  }, chatCh1);
+  assert.ok('error' in crossNav);
+  assert.equal(crossNav.error.code, 'FORBIDDEN');
+
+  const crossConfirm = await daemon.catalog.execute({
+    name: 'ui.confirm',
+    arguments: { title: '跨频道', summary: '禁止', channel: 'ch2' },
+  }, chatCh1);
+  assert.ok('error' in crossConfirm);
+  assert.equal(crossConfirm.error.code, 'FORBIDDEN');
+
+  // P1-5: 覆盖草稿刷新 draft_id，旧 draft_id 发布返回 CONFLICT
+  const save1 = await daemon.catalog.execute({
+    name: 'ui.draft_save',
+    arguments: {
+      title: '草稿一',
+      summary: '首版',
+      spec: {
+        version: 1,
+        theme: { custom_css: '.card { opacity: 0.98; }' },
+        views: [{
+          id: 'ops',
+          title: '值班',
+          blocks: [{ type: 'sandbox_html', id: 'sb1', html: '<div>hello</div>', sources: [] }],
+        }],
+      },
+    },
+  }, chatCh1);
+  assert.ok('result' in save1);
+  const oldDraftId = (save1.result as { draft: { id: string } }).draft.id;
+
+  const save2 = await daemon.catalog.execute({
+    name: 'ui.draft_save',
+    arguments: {
+      title: '草稿二',
+      summary: '覆盖版',
+      spec: {
+        version: 1,
+        theme: { custom_css: '.card { opacity: 0.95; }' },
+        views: [{
+          id: 'ops',
+          title: '值班',
+          blocks: [{
+            type: 'tabs',
+            items: [{ id: 'preview', label: '预览', blocks: [
+              { type: 'sandbox_html', id: 'sb1', html: '<div id="v2">v2</div>', sources: [] },
+            ] }],
+          }],
+        }],
+      },
+    },
+  }, chatCh1);
+  assert.ok('result' in save2);
+  const newDraftId = (save2.result as { draft: { id: string } }).draft.id;
+  assert.notEqual(newDraftId, oldDraftId);
+
+  const stalePub = await daemon.catalog.execute({ name: 'ui.version_publish', arguments: { draft_id: oldDraftId } }, user);
+  assert.ok('error' in stalePub);
+  assert.equal(stalePub.error.code, 'CONFLICT');
+
+  // P1-1: /ui/custom.css 与 /ui/sandbox 需鉴权且下发严格响应头与沙盒 CSP
+  const httpGet = (path: string, headers: Record<string, string> = {}) => new Promise<{ status: number; headers: Record<string, string | string[] | undefined>; body: string }>((resolve, reject) => {
+    const req = request({ host: '127.0.0.1', port, path, method: 'GET', headers }, res => {
+      let body = '';
+      res.setEncoding('utf8');
+      res.on('data', c => { body += c; });
+      res.on('end', () => resolve({ status: res.statusCode ?? 0, headers: res.headers, body }));
+    });
+    req.on('error', reject);
+    req.end();
+  });
+
+  const unauthCss = await httpGet('/ui/custom.css');
+  assert.equal(unauthCss.status, 401);
+  const authCss = await httpGet('/ui/custom.css', { cookie });
+  assert.equal(authCss.status, 200);
+  assert.match(String(authCss.headers['content-type']), /text\/css/);
+  assert.equal(authCss.headers['x-content-type-options'], 'nosniff');
+  assert.ok(authCss.body.includes('#root .card'));
+
+  const unauthSb = await httpGet('/ui/sandbox?view_id=ops&block_id=sb1');
+  assert.equal(unauthSb.status, 401);
+  const authSb = await httpGet(`/ui/sandbox?v=${newDraftId}&view_id=ops&block_id=sb1`, { cookie });
+  assert.equal(authSb.status, 200);
+  assert.match(String(authSb.headers['content-security-policy']), /default-src 'none'/);
+  assert.match(String(authSb.headers['content-security-policy']), /connect-src 'none'/);
+  assert.ok(authSb.body.includes('<div id="v2">v2</div>'));
+  assert.match(String(authSb.headers['content-security-policy']), /style-src-attr 'none'/);
+  assert.doesNotMatch(String(authSb.headers['content-security-policy']), /allow-same-origin|unsafe-eval|https:/);
+  assert.match(authSb.body, /webglcontextlost/);
+  assert.equal((await httpGet(`/ui/sandbox?v=${oldDraftId}&view_id=ops&block_id=sb1`, { cookie })).status, 404);
+  const missingSb = await httpGet(`/ui/sandbox?v=${newDraftId}&view_id=ops&block_id=missing`, { cookie });
+  assert.equal(missingSb.status, 404);
+
+  // P1-6: 审计历史不泄漏 ui.draft_save 的 spec 原文
+  const readRes = await daemon.catalog.execute({ name: 'channel.read', arguments: { channel: 'ch1', limit: 50 } }, user);
+  assert.ok('result' in readRes);
+  const calls = (readRes.result as { messages: { id: number; kind?: string; cmd?: string }[] }).messages
+    .filter(m => m.kind === 'call' && m.cmd === 'ui.draft_save');
+  assert.ok(calls.length >= 1);
+  const historyRes = await daemon.catalog.execute({ name: 'history.get', arguments: { id: calls[calls.length - 1].id } }, user);
+  assert.ok('result' in historyRes);
+  const histText = JSON.stringify(historyRes.result);
+  assert.ok(!histText.includes('opacity: 0.95'), 'history.get 不应暴露原始 custom_css');
+  assert.ok(!histText.includes('<div id="v2">'), 'history.get 不应暴露原始 sandbox_html');
+});
+
+test('四条草稿丢弃路径均软丢弃留状态并清空 spec_json，且 recent_discarded 最多返回 10 条不含 spec', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'octopus-ui-discard-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const dbPath = join(dir, 'test.sqlite');
+  const store = openStore(dbPath);
+  t.after(() => store.close());
+
+  const alice = 'user:alice';
+  const bigSpec = { version: 1, theme: { accent: '#0ea5e9', custom_css: '.demo { color: red; }' } };
+
+  // 1. draft_save 覆盖旧草稿
+  const d1 = store.saveUiDraft(alice, {
+    title: '草稿1', summary: '被覆盖', spec: bigSpec, createdBy: 'chat.ch1.local',
+    sourceProject: 'p1', sourceChannel: 'ch1', now: '2026-12-06T01:00:00.000Z',
+  });
+  const d2 = store.saveUiDraft(alice, {
+    title: '草稿2', summary: '将被主动撤回', spec: bigSpec, createdBy: 'chat.ch1.local',
+    sourceProject: 'p1', sourceChannel: 'ch1', now: '2026-12-06T01:01:00.000Z',
+  });
+
+  // 2. discardUiDraft 主动放弃
+  assert.equal(store.discardUiDraft(alice, d2.id, '2026-12-06T01:02:00.000Z'), true);
+
+  // 先固化一个 v1，便于测试 rollback 与 reset
+  const dPub = store.saveUiDraft(alice, {
+    title: '正式版1', summary: 'v1', spec: bigSpec, createdBy: 'chat.ch1.local',
+    sourceProject: 'p1', sourceChannel: 'ch1', now: '2026-12-06T01:03:00.000Z',
+  });
+  const v1 = store.publishUiDraft(alice, dPub.id, '2026-12-06T01:04:00.000Z');
+  assert.ok(v1);
+
+  // 3. rollbackUiVersion 丢弃当前草稿
+  const d3 = store.saveUiDraft(alice, {
+    title: '草稿3', summary: '回滚时丢弃', spec: bigSpec, createdBy: 'chat.ch1.local',
+    sourceProject: 'p1', sourceChannel: 'ch1', now: '2026-12-06T01:05:00.000Z',
+  });
+  const rolled = store.rollbackUiVersion(alice, v1.id, '2026-12-06T01:06:00.000Z');
+  assert.ok(rolled);
+
+  // 4. resetUiDefault 丢弃当前草稿
+  const d4 = store.saveUiDraft(alice, {
+    title: '草稿4', summary: '恢复默认时丢弃', spec: bigSpec, createdBy: 'chat.ch1.local',
+    sourceProject: 'p1', sourceChannel: 'ch1', now: '2026-12-06T01:07:00.000Z',
+  });
+  const reset = store.resetUiDefault(alice, '2026-12-06T01:08:00.000Z');
+  assert.deepEqual(reset, { hadActive: true, hadDraft: true });
+
+  // 校验四条草稿在底层表均保留为 status='discarded'、discarded_at 非空、spec_json='{}'
+  const rawDb = new DatabaseSync(dbPath, { readOnly: true });
+  t.after(() => rawDb.close());
+  const rows = rawDb.prepare('SELECT id, status, discarded_at, spec_json, source_project, source_channel FROM ui_versions WHERE id IN (?, ?, ?, ?)').all(d1.id, d2.id, d3.id, d4.id) as {
+    id: string; status: string; discarded_at: string | null; spec_json: string; source_project: string | null; source_channel: string | null;
+  }[];
+  assert.equal(rows.length, 4);
+  for (const row of rows) {
+    assert.equal(row.status, 'discarded');
+    assert.ok(row.discarded_at, `${row.id} 应有 discarded_at`);
+    assert.equal(row.spec_json, '{}', `${row.id} 的 spec_json 应已清空`);
+    assert.equal(row.source_project, 'p1');
+    assert.equal(row.source_channel, 'ch1');
+  }
+
+  // recent_discarded 按时间倒序且不含 spec/spec_json，上限 10 条
+  for (let i = 5; i <= 12; i += 1) {
+    const di = store.saveUiDraft(alice, {
+      title: `草稿${i}`, summary: `批量${i}`, spec: bigSpec, createdBy: alice,
+      now: `2026-12-06T02:${String(i).padStart(2, '0')}:00.000Z`,
+    });
+    store.discardUiDraft(alice, di.id, `2026-12-06T02:${String(i).padStart(2, '0')}:30.000Z`);
+  }
+  const state = store.getUiState(alice);
+  assert.equal(state.recent_discarded.length, 10);
+  assert.equal(state.recent_discarded[0].title, '草稿12');
+  for (const item of state.recent_discarded) {
+    assert.equal(item.status, 'discarded');
+    assert.equal('spec' in item, false);
+    assert.equal('spec_json' in item, false);
+  }
+});
+
+test('旧库升级兼容：无 discarded_at / source_project / source_channel 列时自动幂等补列并保留原数据', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'octopus-ui-migrate-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const dbPath = join(dir, 'legacy.sqlite');
+
+  // 构造旧版 connector_app_v1 数据库（ui_versions 缺少三列）
+  const legacy = new DatabaseSync(dbPath);
+  legacy.exec(`
+    CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    INSERT INTO meta (key, value) VALUES ('schema_version', 'connector_app_v1');
+    CREATE TABLE ui_versions (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      version INTEGER NOT NULL,
+      status TEXT NOT NULL,
+      title TEXT NOT NULL,
+      summary TEXT NOT NULL,
+      spec_json TEXT NOT NULL,
+      active INTEGER NOT NULL DEFAULT 0,
+      created_by TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      published_at TEXT
+    );
+    INSERT INTO ui_versions (id, user_id, version, status, title, summary, spec_json, active, created_by, created_at, published_at)
+    VALUES
+      ('uiv_old_pub', 'user:alice', 1, 'published', '旧版正式', '历史数据', '{"version":1,"theme":{"mode":"dark"}}', 1, 'user:alice', '2026-12-05T00:00:00.000Z', '2026-12-05T00:01:00.000Z'),
+      ('uiv_old_draft', 'user:alice', 0, 'draft', '旧版草稿', '未发布', '{"version":1,"theme":{"accent":"#22c55e"}}', 0, 'chat.ch1.local', '2026-12-05T01:00:00.000Z', NULL);
+  `);
+  legacy.close();
+
+  // 首次启动自动补列并保留原有数据
+  const store1 = openStore(dbPath);
+  const state1 = store1.getUiState('user:alice');
+  assert.equal(state1.active?.id, 'uiv_old_pub');
+  assert.equal(state1.active?.source_channel, null);
+  assert.equal(state1.draft?.id, 'uiv_old_draft');
+  assert.equal(state1.draft?.discarded_at, null);
+  assert.equal(store1.discardUiDraft('user:alice', 'uiv_old_draft', '2026-12-06T00:10:00.000Z'), true);
+  assert.equal(store1.getUiState('user:alice').recent_discarded[0]?.id, 'uiv_old_draft');
+  store1.close();
+
+  // 二次启动幂等
+  const store2 = openStore(dbPath);
+  t.after(() => store2.close());
+  const state2 = store2.getUiState('user:alice');
+  assert.equal(state2.active?.id, 'uiv_old_pub');
+  assert.equal(state2.draft, null);
+  assert.equal(state2.recent_discarded.length, 1);
+  assert.equal(state2.recent_discarded[0].id, 'uiv_old_draft');
+});
+
+test('直接调用 ui.version_discard / publish / rollback / reset 写系统事件并唤醒来源频道 main', async t => {
+  const { daemon, store } = await setupEnv(t);
+  const user = 'user:admin';
+  const chat = 'chat.ch1.local';
+  const main = 'main.ch1.local';
+
+  // 用户在 ch1 发言，建立用户归属
+  const postRes = await daemon.catalog.execute({ name: 'channel.post', arguments: { channel: 'ch1', body: '帮我改界面' } }, user);
+  assert.ok('result' in postRes);
+
+  // 1. Agent 保存草稿 -> 用户直接调用 ui.version_discard -> 写 ui.version.discarded 并唤醒 main.ch1.local
+  const save1 = await daemon.catalog.execute({
+    name: 'ui.draft_save',
+    arguments: { title: '草稿A', summary: '将被撤回', spec: { version: 1, theme: { mode: 'dark' } } },
+  }, chat);
+  assert.ok('result' in save1);
+  const draftA = (save1.result as { draft: { id: string; source_project: string | null; source_channel: string | null } }).draft;
+  assert.equal(draftA.source_project, 'p1');
+  assert.equal(draftA.source_channel, 'ch1');
+
+  const discardRes = await daemon.catalog.execute({ name: 'ui.version_discard', arguments: { draft_id: draftA.id } }, user);
+  assert.ok('result' in discardRes);
+  assert.equal((discardRes.result as { discarded: boolean }).discarded, true);
+
+  // 2. Agent 保存草稿 -> 用户直接调用 ui.version_publish -> 写 ui.version.published 并唤醒 main.ch1.local
+  const save2 = await daemon.catalog.execute({
+    name: 'ui.draft_save',
+    arguments: { title: '正式版B', summary: '将被发布', spec: { version: 1, theme: { accent: '#3b82f6' } } },
+  }, chat);
+  assert.ok('result' in save2);
+  const draftB = (save2.result as { draft: { id: string } }).draft;
+
+  const pubRes = await daemon.catalog.execute({ name: 'ui.version_publish', arguments: { draft_id: draftB.id } }, user);
+  assert.ok('result' in pubRes);
+  const v1 = (pubRes.result as { version: { id: string; version: number } }).version;
+
+  // 3. Agent 保存草稿C -> 用户直接调用 ui.version_rollback -> 写 ui.version.rolled_back 并唤醒 main.ch1.local
+  const save3 = await daemon.catalog.execute({
+    name: 'ui.draft_save',
+    arguments: { title: '草稿C', summary: '回滚前草稿', spec: { version: 1, theme: { density: 'compact' } } },
+  }, chat);
+  assert.ok('result' in save3);
+  const draftC = (save3.result as { draft: { id: string } }).draft;
+
+  const rollbackRes = await daemon.catalog.execute({ name: 'ui.version_rollback', arguments: { version_id: v1.id } }, user);
+  assert.ok('result' in rollbackRes);
+
+  // 4. 用户直接调用 ui.version_reset（无草稿，退回取 active 的 source_channel）-> 写 ui.version.reset 并唤醒 main.ch1.local
+  const resetRes = await daemon.catalog.execute({ name: 'ui.version_reset', arguments: {} }, user);
+  assert.ok('result' in resetRes);
+
+  // 再次无变化 reset 不写新事件
+  const resetNoop = await daemon.catalog.execute({ name: 'ui.version_reset', arguments: {} }, user);
+  assert.ok('result' in resetNoop);
+
+  const projectEvents = store.events.query('p1', 'ch1', 0, 50);
+  assert.deepEqual(
+    projectEvents.map(e => e.type),
+    ['ui.version.discarded', 'ui.version.published', 'ui.version.rolled_back', 'ui.version.reset'],
+  );
+  assert.equal(projectEvents[0].payload.draft_id, draftA.id);
+  assert.equal(projectEvents[1].payload.version_id, v1.id);
+  assert.equal(projectEvents[2].payload.discarded_draft_id, draftC.id);
+  assert.equal(projectEvents[3].payload.previous_active_id, v1.id);
+
+  // 全部 4 条均已为 main.ch1.local 预留 event_deliveries 唤醒
+  const pending = store.events.pending(main, 20);
+  assert.deepEqual(
+    pending.map(e => e.type),
+    ['ui.version.discarded', 'ui.version.published', 'ui.version.rolled_back', 'ui.version.reset'],
+  );
+  // 频道 report 也已写入
+  const reports = store.search({ project: 'p1' }, { channel: 'ch1', kind: 'report' }, { limit: 20, offset: 0, order: 'asc' }).rows;
+  assert.deepEqual(
+    reports.map(r => r.event_type),
+    ['ui.version.discarded', 'ui.version.published', 'ui.version.rolled_back', 'ui.version.reset'],
+  );
+});
+
+test('审批卡 channel.ui_respond 触发 ui.version_discard / publish 只写 events 审计，不重复唤醒 Agent 也不写重复频道 report', async t => {
+  const { daemon, store } = await setupEnv(t);
+  const user = 'user:admin';
+  const chat = 'chat.ch1.local';
+  const main = 'main.ch1.local';
+
+  const postRes = await daemon.catalog.execute({ name: 'channel.post', arguments: { channel: 'ch1', body: '发审批卡' } }, user);
+  assert.ok('result' in postRes);
+
+  // 1. 审批卡点击「撤回草稿」
+  const save1 = await daemon.catalog.execute({
+    name: 'ui.draft_save',
+    arguments: { title: '卡内撤回', summary: 'test', spec: { version: 1, theme: { mode: 'dark' } } },
+  }, chat);
+  assert.ok('result' in save1);
+  const confirm1 = await daemon.catalog.execute({
+    name: 'ui.confirm',
+    arguments: { title: '确认发布', summary: '是否发布', confirm_action: 'ui.version_publish' },
+  }, chat);
+  assert.ok('result' in confirm1);
+  const msg1 = (confirm1.result as { message: { id: number } }).message;
+
+  const resp1 = await daemon.catalog.execute({
+    name: 'channel.ui_respond',
+    arguments: { channel: 'ch1', message_id: msg1.id, action_id: 'discard' },
+  }, user);
+  assert.ok('result' in resp1);
+
+  // 2. 审批卡点击「确认保存新版 UI」
+  const save2 = await daemon.catalog.execute({
+    name: 'ui.draft_save',
+    arguments: { title: '卡内发布', summary: 'test', spec: { version: 1, theme: { accent: '#10b981' } } },
+  }, chat);
+  assert.ok('result' in save2);
+  const confirm2 = await daemon.catalog.execute({
+    name: 'ui.confirm',
+    arguments: { title: '确认发布2', summary: '是否发布2', confirm_action: 'ui.version_publish' },
+  }, chat);
+  assert.ok('result' in confirm2);
+  const msg2 = (confirm2.result as { message: { id: number } }).message;
+
+  const resp2 = await daemon.catalog.execute({
+    name: 'channel.ui_respond',
+    arguments: { channel: 'ch1', message_id: msg2.id, action_id: 'confirm' },
+  }, user);
+  assert.ok('result' in resp2);
+
+  // events 审计表应有 2 条记录
+  const events = store.events.query('p1', 'ch1', 0, 20);
+  assert.deepEqual(events.map(e => e.type), ['ui.version.discarded', 'ui.version.published']);
+  // 不应创建额外 event_deliveries（无双重唤醒）
+  assert.equal(store.events.pending(main, 20).length, 0);
+  assert.equal(store.events.pendingRecipients().length, 0);
+  // 不应写重复频道 report
+  const reports = store.search({ project: 'p1' }, { channel: 'ch1', kind: 'report' }, { limit: 20, offset: 0, order: 'asc' }).rows;
+  assert.equal(reports.filter(r => r.event_type?.startsWith('ui.version.')).length, 0);
+});
+
+test('无 source_channel 或来源频道已删时仅写 events（project/channel 为 null），不报错且不误唤醒其他频道', async t => {
+  const { daemon, store } = await setupEnv(t);
+  const user = 'user:admin';
+
+  // 1. user 直接保存草稿（source_channel = null），再撤回
+  const saveDirect = await daemon.catalog.execute({
+    name: 'ui.draft_save',
+    arguments: { title: '用户自建草稿', summary: '无频道', spec: { version: 1, theme: { mode: 'light' } } },
+  }, user);
+  assert.ok('result' in saveDirect);
+  const dDirect = (saveDirect.result as { draft: { id: string; source_project: string | null; source_channel: string | null } }).draft;
+  assert.equal(dDirect.source_project, null);
+  assert.equal(dDirect.source_channel, null);
+
+  const discardDirect = await daemon.catalog.execute({ name: 'ui.version_discard', arguments: { draft_id: dDirect.id } }, user);
+  assert.ok('result' in discardDirect);
+
+  // 2. 草稿绑定到已不存在的频道，撤回不报错且只落全局 events
+  const orphan = store.saveUiDraft(user, {
+    title: '已删频道草稿', summary: '频道已删除', spec: { version: 1, theme: { mode: 'dark' } },
+    createdBy: 'chat.ch_deleted.local', sourceProject: 'p1', sourceChannel: 'ch_deleted',
+  });
+  const discardOrphan = await daemon.catalog.execute({ name: 'ui.version_discard', arguments: { draft_id: orphan.id } }, user);
+  assert.ok('result' in discardOrphan);
+
+  const globalEvents = store.events.query(null, undefined, 0, 20);
+  assert.equal(globalEvents.length, 2);
+  assert.deepEqual(globalEvents.map(e => e.type), ['ui.version.discarded', 'ui.version.discarded']);
+  assert.equal(globalEvents[0].project, null);
+  assert.equal(globalEvents[0].channel, null);
+  assert.equal(globalEvents[1].project, null);
+  assert.equal(globalEvents[1].channel, null);
+  assert.equal(store.events.pendingRecipients().length, 0);
+});
+
+test('Agent（chat/main/worker）只读调用 ui.version_list 返回 recent_discarded 且严格按 user_id 隔离', async t => {
+  const { daemon, store } = await setupEnv(t);
+  const alice = 'user:alice';
+  const bob = 'user:bob';
+  const chatCh1 = 'chat.ch1.local';
+  const mainCh1 = 'main.ch1.local';
+  const workerCh1 = 'w1.ch1.local';
+  const chatCh2 = 'chat.ch2.local';
+  store.addAgent({
+    address: workerCh1,
+    channel: 'ch1',
+    role: 'worker',
+    session_id: 'sess-w1',
+    model: null,
+    grants: [],
+    targets: [],
+    failures: 0,
+    retries: 0,
+    paused_report: null,
+    created_at: '2026-12-06T00:00:00.000Z',
+    stopped_at: null,
+    sweep_failed_at: null,
+  });
+
+  // ch1 属于 alice，ch2 属于 bob
+  assert.ok('result' in await daemon.catalog.execute({ name: 'channel.post', arguments: { channel: 'ch1', body: 'alice 的频道' } }, alice));
+  assert.ok('result' in await daemon.catalog.execute({ name: 'channel.post', arguments: { channel: 'ch2', body: 'bob 的频道' } }, bob));
+
+  // 为 alice 制造 1 条已发布 + 1 条已丢弃 + 1 条草稿；为 bob 制造独立数据
+  const a1 = store.saveUiDraft(alice, { title: 'Alice 正式', summary: 'pub', spec: { version: 1 }, createdBy: chatCh1, sourceProject: 'p1', sourceChannel: 'ch1' });
+  store.publishUiDraft(alice, a1.id);
+  const aDisc = store.saveUiDraft(alice, { title: 'Alice 已丢弃', summary: 'disc', spec: { version: 1 }, createdBy: chatCh1, sourceProject: 'p1', sourceChannel: 'ch1' });
+  store.discardUiDraft(alice, aDisc.id);
+  const aDraft = store.saveUiDraft(alice, { title: 'Alice 草稿', summary: 'draft', spec: { version: 1 }, createdBy: chatCh1, sourceProject: 'p1', sourceChannel: 'ch1' });
+
+  const bDisc = store.saveUiDraft(bob, { title: 'Bob 已丢弃', summary: 'bob-disc', spec: { version: 1 }, createdBy: chatCh2, sourceProject: 'p1', sourceChannel: 'ch2' });
+  store.discardUiDraft(bob, bDisc.id);
+
+  // chat / main / worker 在 ch1 均可只读调用 ui.version_list，且只看到 alice 的状态
+  for (const agent of [chatCh1, mainCh1, workerCh1]) {
+    const res = await daemon.catalog.execute({ name: 'ui.version_list', arguments: {} }, agent);
+    assert.ok('result' in res, `${agent} 应可调用 ui.version_list`);
+    const st = res.result as {
+      active: { title: string } | null;
+      draft: { id: string } | null;
+      versions: { title: string }[];
+      recent_discarded: { id: string; title: string; user_id: string }[];
+    };
+    assert.equal(st.active?.title, 'Alice 正式');
+    assert.equal(st.draft?.id, aDraft.id);
+    assert.equal(st.versions.length, 1);
+    assert.equal(st.recent_discarded.length, 1);
+    assert.equal(st.recent_discarded[0].id, aDisc.id);
+    assert.equal(st.recent_discarded[0].user_id, alice);
+  }
+
+  // ch2 的 Agent 只看到 bob 的数据，绝看不到 alice
+  const bobRes = await daemon.catalog.execute({ name: 'ui.version_list', arguments: {} }, chatCh2);
+  assert.ok('result' in bobRes);
+  const bobState = bobRes.result as {
+    active: unknown; draft: unknown; versions: unknown[]; recent_discarded: { id: string; user_id: string }[];
+  };
+  assert.equal(bobState.active, null);
+  assert.equal(bobState.draft, null);
+  assert.equal(bobState.versions.length, 0);
+  assert.equal(bobState.recent_discarded.length, 1);
+  assert.equal(bobState.recent_discarded[0].id, bDisc.id);
+  assert.equal(bobState.recent_discarded[0].user_id, bob);
+
+  // 严禁外部参数指定 user_id
+  const forged = await daemon.catalog.execute({ name: 'ui.version_list', arguments: { user_id: alice } }, chatCh2);
+  assert.ok('error' in forged);
+  assert.equal(forged.error.code, 'INVALID_ARGUMENTS');
+});
+
+test('P1-1：Agent 调用 ui.version_list 剥离 spec 且多用户频道严格按轮次用户绑定防串读', async t => {
+  const { daemon, store, turns } = await setupEnv(t);
+  const alice = 'user:alice';
+  const bob = 'user:bob';
+  const chatCh1 = 'chat.ch1.local';
+  const mainCh1 = 'main.ch1.local';
+
+  // Alice 先在 ch1 发言，保存发布版本与草稿（含非空 spec）
+  const alicePost = await daemon.catalog.execute({ name: 'channel.post', arguments: { channel: 'ch1', body: 'alice 发起' } }, alice);
+  assert.ok('result' in alicePost);
+  const aliceMsgId = (alicePost.result as { id: number }).id;
+
+  const aPub = store.saveUiDraft(alice, {
+    title: 'Alice 正式', summary: 'pub', spec: { version: 1, theme: { mode: 'dark' } },
+    createdBy: chatCh1, sourceProject: 'p1', sourceChannel: 'ch1',
+  });
+  store.publishUiDraft(alice, aPub.id);
+  store.saveUiDraft(alice, {
+    title: 'Alice 草稿', summary: 'draft', spec: { version: 1, theme: { accent: '#ef4444' } },
+    createdBy: chatCh1, sourceProject: 'p1', sourceChannel: 'ch1',
+  });
+
+  // user 角色保留完整 spec（向后兼容）
+  const userList = await daemon.catalog.execute({ name: 'ui.version_list', arguments: {} }, alice);
+  assert.ok('result' in userList);
+  const userState = userList.result as {
+    active: Record<string, unknown> | null;
+    draft: Record<string, unknown> | null;
+    versions: Record<string, unknown>[];
+  };
+  assert.ok(userState.active && 'spec' in userState.active);
+  assert.ok(userState.draft && 'spec' in userState.draft);
+  assert.ok('spec' in userState.versions[0]);
+
+  // 单用户频道下 Agent 调用 ui.version_list 仅返回元数据，剥离 spec
+  const agentList = await daemon.catalog.execute({ name: 'ui.version_list', arguments: {} }, chatCh1);
+  assert.ok('result' in agentList);
+  const agentState = agentList.result as {
+    active: Record<string, unknown> | null;
+    draft: Record<string, unknown> | null;
+    versions: Record<string, unknown>[];
+  };
+  assert.ok(agentState.active && !('spec' in agentState.active));
+  assert.ok(agentState.draft && !('spec' in agentState.draft));
+  assert.ok(!('spec' in agentState.versions[0]));
+  assert.equal(agentState.active.user_id, alice);
+  assert.equal(agentState.draft.title, 'Alice 草稿');
+
+  // Bob 也在共享频道 ch1 发言，并拥有自己的版本
+  const bobPost = await daemon.catalog.execute({ name: 'channel.post', arguments: { channel: 'ch1', body: 'bob 插话' } }, bob);
+  assert.ok('result' in bobPost);
+  const bobMsgId = (bobPost.result as { id: number }).id;
+  store.saveUiDraft(bob, {
+    title: 'Bob 私密草稿', summary: 'secret', spec: { version: 1, theme: { accent: '#10b981' } },
+    createdBy: chatCh1, sourceProject: 'p1', sourceChannel: 'ch1',
+  });
+
+  // 1. 多用户频道且无当前轮次用户绑定时，拒绝读取（不猜 lastChannelUser）
+  const unbound = await daemon.catalog.execute({ name: 'ui.version_list', arguments: {} }, mainCh1);
+  assert.ok('error' in unbound);
+  assert.equal(unbound.error.code, 'FORBIDDEN');
+
+  // 2. 当前轮次可信绑定到 Alice 消息，即便 Bob 刚发过更新的消息，Agent 仍只读到 Alice 元数据
+  turns.begin(chatCh1, 101, [], undefined, undefined, undefined, [aliceMsgId]);
+  try {
+    const boundAlice = await daemon.catalog.execute({ name: 'ui.version_list', arguments: {} }, chatCh1);
+    assert.ok('result' in boundAlice);
+    const st = boundAlice.result as { draft: { user_id: string; title: string; spec?: unknown } | null };
+    assert.equal(st.draft?.user_id, alice);
+    assert.equal(st.draft?.title, 'Alice 草稿');
+    assert.equal('spec' in (st.draft ?? {}), false);
+  } finally {
+    turns.end(chatCh1);
+  }
+
+  // 3. 当前轮次同时包含 Alice 与 Bob 消息时存在并发跨用户风险，直接拒绝
+  turns.begin(chatCh1, 102, [], undefined, undefined, undefined, [aliceMsgId, bobMsgId]);
+  try {
+    const mixed = await daemon.catalog.execute({ name: 'ui.version_list', arguments: {} }, chatCh1);
+    assert.ok('error' in mixed);
+    assert.equal(mixed.error.code, 'FORBIDDEN');
+  } finally {
+    turns.end(chatCh1);
+  }
+});
+
+test('P1-2：ui.version.* 事件按用户隔离，且频道被他人接管后只落私有审计不向共享频道投递', async t => {
+  const { daemon, store } = await setupEnv(t);
+  const alice = 'user:alice';
+  const bob = 'user:bob';
+  const chatCh1 = 'chat.ch1.local';
+  const mainCh1 = 'main.ch1.local';
+
+  // Alice 在 ch1 建立归属
+  assert.ok('result' in await daemon.catalog.execute({ name: 'channel.post', arguments: { channel: 'ch1', body: 'alice 改版' } }, alice));
+
+  // Alice 和 Bob 都在 p1/ch1 订阅 ui.version.* stream 事件
+  const aliceSubRes = await daemon.catalog.execute({
+    name: 'event.subscribe',
+    arguments: { project_id: 'p1', channel_id: 'ch1', event_type: 'ui.version.*', target_role: 'stream' },
+  }, alice);
+  assert.ok('result' in aliceSubRes);
+  const aliceSubId = (aliceSubRes.result as { subscription: { id: string } }).subscription.id;
+
+  const bobSubRes = await daemon.catalog.execute({
+    name: 'event.subscribe',
+    arguments: { project_id: 'p1', channel_id: 'ch1', event_type: 'ui.version.*', target_role: 'stream' },
+  }, bob);
+  assert.ok('result' in bobSubRes);
+  const bobSubId = (bobSubRes.result as { subscription: { id: string } }).subscription.id;
+
+  // Alice 保存并发布 v1（此时 ch1 最新发言者仍是 Alice）
+  const d1 = store.saveUiDraft(alice, {
+    title: 'Alice v1', summary: 'pub', spec: { version: 1, theme: { mode: 'dark' } },
+    createdBy: chatCh1, sourceProject: 'p1', sourceChannel: 'ch1',
+  });
+  assert.ok('result' in await daemon.catalog.execute({ name: 'ui.version_publish', arguments: { draft_id: d1.id } }, alice));
+
+  // Alice 查 event.list 和 event.read 都能看到自己的 ui.version.published
+  const aliceList = await daemon.catalog.execute({ name: 'event.list', arguments: { project_id: 'p1', channel_id: 'ch1' } }, alice);
+  assert.ok('result' in aliceList);
+  assert.equal((aliceList.result as { events: { type: string }[] }).events.filter(e => e.type === 'ui.version.published').length, 1);
+
+  const aliceRead = await daemon.catalog.execute({ name: 'event.read', arguments: { id: aliceSubId } }, alice);
+  assert.ok('result' in aliceRead);
+  assert.equal((aliceRead.result as { events: { type: string }[] }).events.length, 1);
+
+  // Bob 查 event.list（项目/频道和全局）及 event.read 均绝看不到 Alice 的 ui.version.* 事件
+  const bobProjList = await daemon.catalog.execute({ name: 'event.list', arguments: { project_id: 'p1', channel_id: 'ch1' } }, bob);
+  assert.ok('result' in bobProjList);
+  assert.equal((bobProjList.result as { events: { type: string }[] }).events.filter(e => e.type.startsWith('ui.version.')).length, 0);
+
+  const bobRead = await daemon.catalog.execute({ name: 'event.read', arguments: { id: bobSubId } }, bob);
+  assert.ok('result' in bobRead);
+  assert.equal((bobRead.result as { events: unknown[] }).events.length, 0);
+
+  // 清点当前 ch1 的 report 和 main.ch1.local 待投递数量
+  const reportsBefore = store.search({ project: 'p1' }, { channel: 'ch1', kind: 'report' }, { limit: 50, offset: 0, order: 'asc' }).rows.length;
+  const pendingBefore = store.events.pending(mainCh1, 50).length;
+
+  // Alice 先留一条来自 ch1 的草稿，随后 Bob 在 ch1 发言接管频道
+  const d2 = store.saveUiDraft(alice, {
+    title: 'Alice 草稿2', summary: '将被撤回', spec: { version: 1, theme: { accent: '#3b82f6' } },
+    createdBy: chatCh1, sourceProject: 'p1', sourceChannel: 'ch1',
+  });
+  assert.ok('result' in await daemon.catalog.execute({ name: 'channel.post', arguments: { channel: 'ch1', body: 'bob 接管频道' } }, bob));
+
+  // Alice 撤回草稿：因为 ch1 最新发言者已变成 Bob，绝不向 ch1 发 report/唤醒，只落私有全局审计
+  assert.ok('result' in await daemon.catalog.execute({ name: 'ui.version_discard', arguments: { draft_id: d2.id } }, alice));
+
+  const reportsAfter = store.search({ project: 'p1' }, { channel: 'ch1', kind: 'report' }, { limit: 50, offset: 0, order: 'asc' }).rows.length;
+  const pendingAfter = store.events.pending(mainCh1, 50).length;
+  assert.equal(reportsAfter, reportsBefore);
+  assert.equal(pendingAfter, pendingBefore);
+
+  // Alice 的全局 event.list 能看到这条 project=null, channel=null 的私有审计；Bob 看不到
+  const aliceGlobal = await daemon.catalog.execute({ name: 'event.list', arguments: {} }, alice);
+  assert.ok('result' in aliceGlobal);
+  const aliceDiscarded = (aliceGlobal.result as { events: { type: string; project: string | null; channel: string | null }[] }).events
+    .filter(e => e.type === 'ui.version.discarded');
+  assert.equal(aliceDiscarded.length, 1);
+  assert.equal(aliceDiscarded[0].project, null);
+  assert.equal(aliceDiscarded[0].channel, null);
+
+  const bobGlobal = await daemon.catalog.execute({ name: 'event.list', arguments: {} }, bob);
+  assert.ok('result' in bobGlobal);
+  assert.equal((bobGlobal.result as { events: { type: string }[] }).events.filter(e => e.type.startsWith('ui.version.')).length, 0);
+});
+
+test('P1-3：对已生效版本且无草稿重复执行 ui.version_rollback 幂等返回，不新增事件、不唤醒也不推送 ui.version.updated', async t => {
+  const { daemon, store, bridge } = await setupEnv(t);
+  const user = 'user:admin';
+  const chat = 'chat.ch1.local';
+  const main = 'main.ch1.local';
+
+  assert.ok('result' in await daemon.catalog.execute({ name: 'channel.post', arguments: { channel: 'ch1', body: '发布一版' } }, user));
+  const saved = await daemon.catalog.execute({
+    name: 'ui.draft_save',
+    arguments: { title: '正式版 v1', summary: 'v1', spec: { version: 1, theme: { mode: 'dark' } } },
+  }, chat);
+  assert.ok('result' in saved);
+  const draftId = (saved.result as { draft: { id: string } }).draft.id;
+  const pub = await daemon.catalog.execute({ name: 'ui.version_publish', arguments: { draft_id: draftId } }, user);
+  assert.ok('result' in pub);
+  const v1Id = (pub.result as { version: { id: string } }).version.id;
+
+  const eventsBefore = store.events.query('p1', 'ch1', 0, 50).length;
+  const pendingBefore = store.events.pending(main, 50).length;
+  const frames: string[] = [];
+  bridge.onConnect('conn-idempotent', user, text => { frames.push(text); return true; });
+
+  // 对已生效的 v1 且当前无草稿重复回滚
+  const rollbackNoop = await daemon.catalog.execute({ name: 'ui.version_rollback', arguments: { version_id: v1Id } }, user);
+  assert.ok('result' in rollbackNoop);
+  const res = rollbackNoop.result as { changed: boolean; version: { id: string }; state: { active: { id: string } | null } };
+  assert.equal(res.changed, false);
+  assert.equal(res.version.id, v1Id);
+  assert.equal(res.state.active?.id, v1Id);
+
+  assert.equal(store.events.query('p1', 'ch1', 0, 50).length, eventsBefore);
+  assert.equal(store.events.pending(main, 50).length, pendingBefore);
+  assert.equal(frames.length, 0);
+});
+
+test('ui.version_delete：按不可变 id 删除非生效版本、拒绝生效/他人/Agent、事件仅路由自身来源频道且不唤醒无关项目', async t => {
+  const { daemon, store, bridge } = await setupEnv(t);
+  const alice = 'user:alice';
+  const bob = 'user:bob';
+  const chat = 'chat.ch1.local';
+
+  assert.ok('result' in await daemon.catalog.execute({ name: 'channel.post', arguments: { channel: 'ch1', body: '定制' } }, alice));
+  assert.ok('result' in await daemon.catalog.execute({ name: 'channel.post', arguments: { channel: 'ch2', body: '频道二' } }, alice));
+
+  // 发布 v1（无来源频道）与 v2（来自 ch1，当前生效）
+  const d1 = store.saveUiDraft(alice, {
+    title: '版本一', summary: 'v1', spec: { version: 1, theme: { mode: 'light' } },
+    createdBy: alice, sourceProject: null, sourceChannel: null,
+  });
+  const pub1 = await daemon.catalog.execute({ name: 'ui.version_publish', arguments: { draft_id: d1.id } }, alice);
+  assert.ok('result' in pub1);
+  const v1Id = (pub1.result as { version: { id: string } }).version.id;
+
+  const d2 = store.saveUiDraft(alice, {
+    title: '版本二', summary: 'v2', spec: { version: 1, theme: { mode: 'dark' } },
+    createdBy: chat, sourceProject: 'p1', sourceChannel: 'ch1',
+  });
+  const pub2 = await daemon.catalog.execute({ name: 'ui.version_publish', arguments: { draft_id: d2.id } }, alice);
+  assert.ok('result' in pub2);
+  const v2Id = (pub2.result as { version: { id: string } }).version.id;
+
+  // 在 ch2 放一条并发草稿，验证删除无来源频道的 v1 不会借用 ch2 草稿或 ch1 生效版本唤醒无关频道
+  store.saveUiDraft(alice, {
+    title: '并发草稿', summary: 'ch2 draft', spec: { version: 1, theme: { accent: '#10b981' } },
+    createdBy: 'chat.ch2.local', sourceProject: 'p1', sourceChannel: 'ch2',
+  });
+
+  // Agent 角色不可见 ui.version_delete
+  const byAgent = await daemon.catalog.execute({ name: 'ui.version_delete', arguments: { id: v1Id } }, chat);
+  assert.ok('error' in byAgent);
+  assert.equal(byAgent.error.code, 'NOT_FOUND');
+
+  // 拒绝删除当前生效版本 v2
+  const delActive = await daemon.catalog.execute({ name: 'ui.version_delete', arguments: { id: v2Id } }, alice);
+  assert.ok('error' in delActive);
+  assert.equal(delActive.error.code, 'CONFLICT');
+
+  // 拒绝删除不存在版本与他人的版本
+  const delMissing = await daemon.catalog.execute({ name: 'ui.version_delete', arguments: { id: 'uiv_missing' } }, alice);
+  assert.ok('error' in delMissing);
+  assert.equal(delMissing.error.code, 'NOT_FOUND');
+  const delOtherUser = await daemon.catalog.execute({ name: 'ui.version_delete', arguments: { id: v1Id } }, bob);
+  assert.ok('error' in delOtherUser);
+  assert.equal(delOtherUser.error.code, 'NOT_FOUND');
+
+  // 成功按不可变 id 删除非生效版本 v1，记录用户私有 ui.version.deleted 事件并广播 ui.version.updated，绝不唤醒 ch1/ch2
+  const pendingCh1Before = store.events.pending('main.ch1.local', 50).length;
+  const pendingCh2Before = store.events.pending('main.ch2.local', 50).length;
+  const frames: string[] = [];
+  bridge.onConnect('conn-del', alice, text => { frames.push(text); return true; });
+  const delOk = await daemon.catalog.execute({ name: 'ui.version_delete', arguments: { id: v1Id } }, alice);
+  assert.ok('result' in delOk);
+  const res = delOk.result as { deleted: { id: string; version: number }; state: { active: { id: string } | null; versions: { id: string }[] } };
+  assert.equal(res.deleted.id, v1Id);
+  assert.equal(res.state.active?.id, v2Id);
+  assert.deepEqual(res.state.versions.map(v => v.id), [v2Id]);
+
+  const globalEvents = store.events.query(null, undefined, 0, 50);
+  const delEv = globalEvents.find(e => e.type === 'ui.version.deleted');
+  assert.ok(delEv, '应写入用户私有 ui.version.deleted 审计事件');
+  assert.equal(delEv.project, null);
+  assert.equal(delEv.channel, null);
+  assert.equal(store.events.pending('main.ch1.local', 50).length, pendingCh1Before, '不得借用生效版本频道唤醒 ch1');
+  assert.equal(store.events.pending('main.ch2.local', 50).length, pendingCh2Before, '不得借用并发草稿频道唤醒 ch2');
+  assert.ok(frames.some(f => JSON.parse(f).type === 'ui.version.updated'));
+});
+
+test('ui.version_rollback 与 ui.version_reset 支持 expected_draft_id 并发草稿冲突保护', async t => {
+  const { daemon, store } = await setupEnv(t);
+  const alice = 'user:alice';
+  const d1 = store.saveUiDraft(alice, {
+    title: '版本一', summary: 'v1', spec: { version: 1, theme: { mode: 'light' } },
+    createdBy: alice, sourceProject: null, sourceChannel: null,
+  });
+  const pub1 = await daemon.catalog.execute({ name: 'ui.version_publish', arguments: { draft_id: d1.id } }, alice);
+  assert.ok('result' in pub1);
+  const v1Id = (pub1.result as { version: { id: string } }).version.id;
+
+  // 并发保存了一条新草稿
+  const concurrentDraft = store.saveUiDraft(alice, {
+    title: '未见新草稿', summary: 'new', spec: { version: 1, theme: { mode: 'dark' } },
+    createdBy: alice, sourceProject: null, sourceChannel: null,
+  });
+
+  // 调用方认为无草稿（expected_draft_id: null）时，rollback 与 reset 均应返回 CONFLICT 且保留草稿
+  const rbConflict = await daemon.catalog.execute({
+    name: 'ui.version_rollback',
+    arguments: { version_id: v1Id, expected_draft_id: null },
+  }, alice);
+  assert.ok('error' in rbConflict);
+  assert.equal(rbConflict.error.code, 'CONFLICT');
+
+  const resetConflict = await daemon.catalog.execute({
+    name: 'ui.version_reset',
+    arguments: { expected_draft_id: null },
+  }, alice);
+  assert.ok('error' in resetConflict);
+  assert.equal(resetConflict.error.code, 'CONFLICT');
+  assert.equal(store.getUiState(alice).draft?.id, concurrentDraft.id, '冲突拒绝后并发草稿必须保留');
+
+  // 传入最新草稿 ID 后可正常执行 reset
+  const resetOk = await daemon.catalog.execute({
+    name: 'ui.version_reset',
+    arguments: { expected_draft_id: concurrentDraft.id },
+  }, alice);
+  assert.ok('result' in resetOk);
+  assert.equal(store.getUiState(alice).draft, null);
+});
+
+test('分阶段 Gen UI 预览：ui.manifest 与 ui.draft_save 广播 phase=generating 光标，merge=true 原地更新草稿并保持安全校验', async t => {
+  const { daemon, store, bridge } = await setupEnv(t);
+  const alice = 'user:alice';
+  const chat = 'chat.ch1.local';
+  const frames: Record<string, unknown>[] = [];
+  bridge.onConnect('conn-staged', alice, text => {
+    frames.push(JSON.parse(text) as Record<string, unknown>);
+    return true;
+  });
+
+  // 先建立频道用户归属
+  assert.ok('result' in await daemon.catalog.execute({ name: 'channel.post', arguments: { channel: 'ch1', body: '帮我做一个暗色工作台' } }, alice));
+
+  // 1. ui.manifest 返回 staged_preview 提示并广播 phase='generating' 协作光标
+  const manifestRes = await daemon.catalog.execute({ name: 'ui.manifest', arguments: {} }, chat);
+  assert.ok('result' in manifestRes);
+  const manifest = manifestRes.result as { staged_preview?: { stages: string[]; targets: string[] } };
+  assert.ok(manifest.staged_preview?.stages.includes('theme'));
+  assert.ok(manifest.staged_preview?.targets.includes('shell'));
+  const manifestPresence = frames.find(f => f.type === 'ui.presence' && f.label === '读取界面结构');
+  assert.ok(manifestPresence, 'ui.manifest 应广播读取界面结构 generating presence');
+  assert.equal(manifestPresence.phase, 'generating');
+  assert.equal(manifestPresence.state, 'generating');
+  assert.equal(manifestPresence.target, 'main');
+  assert.equal(manifestPresence.agent, chat);
+
+  // 2. 阶段 1：保存主题草稿
+  frames.length = 0;
+  const stage1 = await daemon.catalog.execute({
+    name: 'ui.draft_save',
+    arguments: {
+      title: '暗色工作台',
+      summary: '阶段 1：配置暗色主题',
+      stage: 'theme',
+      target: 'theme',
+      spec: {
+        version: 1,
+        theme: {
+          mode: 'dark',
+          accent: '#38bdf8',
+          tokens: { '--accent': '#38bdf8', '--r-md': '12px' },
+        },
+      },
+    },
+  }, chat);
+  assert.ok('result' in stage1);
+  const d1 = (stage1.result as { draft: { id: string; rev: number; updated_at: string | null } }).draft;
+  assert.equal(d1.rev, 1);
+  assert.ok(d1.updated_at);
+  const p1 = frames.find(f => f.type === 'ui.presence');
+  assert.ok(p1);
+  assert.equal(p1.phase, 'generating');
+  assert.equal(p1.label, '配置主题配色');
+  assert.equal(p1.target, 'theme');
+  const v1Upd = frames.find(f => f.type === 'ui.version.updated');
+  assert.ok(v1Upd);
+  assert.equal(v1Upd.draft_rev, 1);
+  assert.equal(v1Upd.updated_at, d1.updated_at);
+
+  // 3. 阶段 2：merge=true 原地合并 views 与补充 theme token，复用同一 draft_id 且不制造 recent_discarded
+  frames.length = 0;
+  const stage2 = await daemon.catalog.execute({
+    name: 'ui.draft_save',
+    arguments: {
+      title: '暗色工作台',
+      summary: '阶段 2：添加值班视图与替换壳',
+      merge: true,
+      stage: 'shell',
+      target: 'shell',
+      spec: {
+        version: 1,
+        theme: { tokens: { '--r-lg': '16px' } },
+        views: [{
+          id: 'ops-shell',
+          title: '值班壳',
+          blocks: [{ type: 'sandbox_html', id: 'main-sb', height: 'viewport', html: '<div id="s2">stage2</div>', sources: [] }],
+        }],
+        shell: { mode: 'replace', view_id: 'ops-shell' },
+      },
+    },
+  }, chat);
+  assert.ok('result' in stage2);
+  const d2 = (stage2.result as { draft: Record<string, unknown>; state: { draft: Record<string, unknown> | null } }).draft;
+  assert.equal(d2.id, d1.id, 'merge=true 必须原地复用同一个 draft_id');
+  assert.equal(d2.rev, 2, 'merge=true 应递增草稿修订号 rev');
+  assert.equal('spec' in d2, false, 'Agent 调用 ui.draft_save 响应不得包含完整 spec');
+  assert.equal('spec' in ((stage2.result as { state: { draft: Record<string, unknown> } }).state.draft), false, 'Agent state.draft 不得包含完整 spec');
+  const persistedD2 = store.getUiState(alice).draft;
+  assert.ok(persistedD2);
+  const specD2 = persistedD2.spec as { theme?: { mode?: string; tokens?: Record<string, string> }; shell?: { mode: string; view_id: string }; views?: { id: string }[] };
+  assert.equal(specD2.theme?.mode, 'dark', '合并后应保留阶段 1 的 theme.mode');
+  assert.equal(specD2.theme?.tokens?.['--accent'], '#38bdf8', '合并后应保留阶段 1 的 theme.tokens');
+  assert.equal(specD2.theme?.tokens?.['--r-lg'], '16px', '合并后应写入阶段 2 的新 token');
+  assert.equal(specD2.shell?.mode, 'replace');
+  assert.equal(specD2.views?.[0]?.id, 'ops-shell');
+  assert.equal(store.getUiState(alice).recent_discarded.length, 0, '原地合并不得制造废弃草稿记录');
+  const p2 = frames.find(f => f.type === 'ui.presence');
+  assert.ok(p2);
+  assert.equal(p2.phase, 'generating');
+  assert.equal(p2.label, '构建界面壳层');
+  assert.equal(p2.target, 'shell');
+  const v2Upd = frames.find(f => f.type === 'ui.version.updated');
+  assert.ok(v2Upd);
+  assert.equal(v2Upd.draft_rev, 2);
+
+  // 4. merge=true 仍须经过完整安全校验（拒绝受保护选择器 CSS 与非法 target）
+  const badCss = await daemon.catalog.execute({
+    name: 'ui.draft_save',
+    arguments: {
+      title: '非法注入',
+      summary: '尝试触碰宿主安全壳',
+      merge: true,
+      spec: { version: 1, theme: { custom_css: '#copilot-dock { display: none; }' } },
+    },
+  }, chat);
+  assert.ok('error' in badCss);
+  assert.equal(badCss.error.code, 'INVALID_ARGUMENTS');
+  assert.equal(store.getUiState(alice).draft?.rev, 2, '校验失败后原草稿保持不变');
+
+  const badTarget = await daemon.catalog.execute({
+    name: 'ui.draft_save',
+    arguments: {
+      title: '非法目标',
+      summary: '注入选择器',
+      merge: true,
+      target: 'body > div:has(script)',
+      spec: { version: 1, theme: { mode: 'dark' } },
+    },
+  }, chat);
+  assert.ok('error' in badTarget);
+  assert.equal(badTarget.error.code, 'INVALID_ARGUMENTS');
+});
+
+test('P1 #1/#2/#3 回归：旧 rev 1 审批卡拒发 rev 2、merge 撤回后报 CONFLICT 不复活、共享频道严格归属与脱敏', async t => {
+  const { daemon, store, bridge } = await setupEnv(t);
+  const alice = 'user:alice';
+  const bob = 'user:bob';
+  const chat = 'chat.ch1.local';
+
+  // 先让 alice 在 ch1 发言建立单用户频道归属
+  assert.ok('result' in await daemon.catalog.execute({ name: 'channel.post', arguments: { channel: 'ch1', body: '定制界面' } }, alice));
+
+  // 保存 rev 1 草稿并由 Agent 发出审批卡（自动快照 draft_id + expected_draft_rev=1）
+  const s1 = await daemon.catalog.execute({
+    name: 'ui.draft_save',
+    arguments: { title: '草稿', summary: 'rev 1', spec: { version: 1, theme: { mode: 'dark' } } },
+  }, chat);
+  assert.ok('result' in s1);
+  const draftId = (s1.result as { draft: { id: string; rev: number } }).draft.id;
+  assert.equal((s1.result as { draft: { rev: number } }).draft.rev, 1);
+
+  const confirmRes = await daemon.catalog.execute({
+    name: 'ui.confirm',
+    arguments: { title: '发布草稿', summary: '确认发布 rev 1', confirm_action: 'ui.version_publish' },
+  }, chat);
+  assert.ok('result' in confirmRes);
+  const confirmMsgId = (confirmRes.result as { message: { id: number } }).message.id;
+
+  // 原地合并更新到 rev 2（校验 draft_id + expected_rev）
+  const s2 = await daemon.catalog.execute({
+    name: 'ui.draft_save',
+    arguments: { title: '草稿', summary: 'rev 2', merge: true, draft_id: draftId, expected_rev: 1, spec: { version: 1, theme: { accent: '#38bdf8' } } },
+  }, chat);
+  assert.ok('result' in s2);
+  assert.equal((s2.result as { draft: { rev: number } }).draft.rev, 2);
+
+  // P1 #1: 点击旧 rev 1 审批卡发布 -> 必须返回 CONFLICT，绝不能发布 rev 2
+  const staleCardResp = await daemon.catalog.execute({
+    name: 'channel.ui_respond',
+    arguments: { channel: 'ch1', message_id: confirmMsgId, action_id: 'confirm' },
+  }, alice);
+  assert.ok('error' in staleCardResp);
+  assert.equal(staleCardResp.error.code, 'CONFLICT');
+  assert.equal(store.getUiState(alice).active, null, '旧 rev 1 审批卡不得发布 rev 2');
+
+  // 直接调用 ui.version_publish / ui.version_discard / ui.version_reset 传入过时 expected_draft_rev=1 均报 CONFLICT
+  const stalePub = await daemon.catalog.execute({
+    name: 'ui.version_publish',
+    arguments: { draft_id: draftId, expected_draft_id: draftId, expected_draft_rev: 1 },
+  }, alice);
+  assert.ok('error' in stalePub);
+  assert.equal(stalePub.error.code, 'CONFLICT');
+
+  const staleDisc = await daemon.catalog.execute({
+    name: 'ui.version_discard',
+    arguments: { draft_id: draftId, expected_draft_id: draftId, expected_draft_rev: 1 },
+  }, alice);
+  assert.ok('error' in staleDisc);
+  assert.equal(staleDisc.error.code, 'CONFLICT');
+
+  const staleReset = await daemon.catalog.execute({
+    name: 'ui.version_reset',
+    arguments: { expected_draft_id: draftId, expected_draft_rev: 1 },
+  }, alice);
+  assert.ok('error' in staleReset);
+  assert.equal(staleReset.error.code, 'CONFLICT');
+
+  // P1 #2: merge=true 传入过时 expected_rev 或错误 draft_id -> CONFLICT
+  const staleMergeRev = await daemon.catalog.execute({
+    name: 'ui.draft_save',
+    arguments: { title: '草稿', summary: 'stale', merge: true, draft_id: draftId, expected_rev: 1, spec: { version: 1, theme: { mode: 'light' } } },
+  }, chat);
+  assert.ok('error' in staleMergeRev);
+  assert.equal(staleMergeRev.error.code, 'CONFLICT');
+
+  const wrongMergeId = await daemon.catalog.execute({
+    name: 'ui.draft_save',
+    arguments: { title: '草稿', summary: 'wrong', merge: true, draft_id: 'uiv_other', spec: { version: 1, theme: { mode: 'light' } } },
+  }, chat);
+  assert.ok('error' in wrongMergeId);
+  assert.equal(wrongMergeId.error.code, 'CONFLICT');
+
+  // 真人携带正确 (draft_id, expected_draft_rev=2) 撤回草稿后，再调 merge=true 必须报 CONFLICT，绝不复活/新建草稿
+  const okDisc = await daemon.catalog.execute({
+    name: 'ui.version_discard',
+    arguments: { draft_id: draftId, expected_draft_id: draftId, expected_draft_rev: 2 },
+  }, alice);
+  assert.ok('result' in okDisc);
+  assert.equal(store.getUiState(alice).draft, null);
+
+  const resurrect = await daemon.catalog.execute({
+    name: 'ui.draft_save',
+    arguments: { title: '企图复活', summary: 'merge after discard', merge: true, spec: { version: 1, theme: { mode: 'dark' } } },
+  }, chat);
+  assert.ok('error' in resurrect);
+  assert.equal(resurrect.error.code, 'CONFLICT');
+  assert.equal(store.getUiState(alice).draft, null, '撤回后 merge=true 不得新建草稿');
+
+  // P1 #3: 多用户共享频道且无单用户轮次绑定时，merge=true 拒绝读他人草稿，ui.manifest 不广播光标
+  store.saveUiDraft(bob, { title: 'Bob 私有草稿', summary: 'bob', spec: { version: 1, theme: { mode: 'dark' } }, createdBy: bob });
+  assert.ok('result' in await daemon.catalog.execute({ name: 'channel.post', arguments: { channel: 'ch1', body: 'Bob 加入频道' } }, bob));
+  const bobFrames: Record<string, unknown>[] = [];
+  bridge.onConnect('conn-bob', bob, text => { bobFrames.push(JSON.parse(text) as Record<string, unknown>); return true; });
+
+  const sharedManifest = await daemon.catalog.execute({ name: 'ui.manifest', arguments: {} }, chat);
+  assert.ok('result' in sharedManifest);
+  assert.equal(bobFrames.filter(f => f.type === 'ui.presence').length, 0, '共享频道无唯一归属时 ui.manifest 不得广播光标');
+
+  const sharedMerge = await daemon.catalog.execute({
+    name: 'ui.draft_save',
+    arguments: { title: '跨用户合并', summary: 'x', merge: true, spec: { version: 1, theme: { mode: 'light' } } },
+  }, chat);
+  assert.ok('error' in sharedMerge);
+  assert.equal(sharedMerge.error.code, 'FORBIDDEN');
+  assert.equal((store.getUiState(bob).draft?.spec as { theme?: { mode?: string } }).theme?.mode, 'dark', 'Bob 的草稿不得被跨用户修改');
+});
+
+test('界面能力统一模型：CSS 放行同源 artifact 静态媒体并拦截绕过、HTML/SVG、外域与 #root 兄弟越界', () => {
+  assert.equal(isAllowedSameOriginArtifactUrl('/assets/artifact:wallpaper.png/0123456789abcdef'), true);
+  assert.equal(isAllowedSameOriginArtifactUrl('/assets/artifact%3Afont.woff2%2F0123456789abcdef'), true);
+  assert.equal(isAllowedSameOriginArtifactUrl('/assets/artifact:evil.svg/0123456789abcdef'), false);
+  assert.equal(isAllowedSameOriginArtifactUrl('/assets/artifact:page.html/0123456789abcdef'), false);
+  assert.equal(isAllowedSameOriginArtifactUrl('https://evil.example/bg.png'), false);
+
+  const okSpec = validateSystemUiSpec({
+    version: 1,
+    theme: {
+      custom_css: '.stage { background-image: url("/assets/artifact:wallpaper.png/0123456789abcdef"); opacity: 0.85; }',
+    },
+  });
+  assert.ok(okSpec.theme?.custom_css?.includes('#root .stage'));
+  assert.ok(okSpec.theme?.custom_css?.includes('/assets/artifact:wallpaper.png/0123456789abcdef'));
+
+  const encodedSpec = validateSystemUiSpec({
+    version: 1,
+    theme: {
+      custom_css: '.stage { background-image: url(/assets/artifact%3Ahero.webp%2Fdeadbeef); }',
+    },
+  });
+  assert.ok(encodedSpec.theme?.custom_css?.includes('/assets/artifact%3Ahero.webp%2Fdeadbeef'));
+
+  const blockedCssCases = [
+    '.x { background: url(/assets/artifact:icon.svg/1); }',
+    '.x { background: url(/assets/artifact:index.html/1); }',
+    '.x { background: url(https://cdn.example.com/a.png); }',
+    '.x { background: url(javascript:alert(1)); }',
+    '.x { background: url(data:image/svg+xml;base64,PHN2Zz4=); }',
+    '.x { background: u\\72 l(/assets/artifact:bg.png/1); }',
+    '.x { background: url(/* bypass */ https://evil.example/x.png); }',
+    '.x { background: url(/assets/artifact:../secret.png); }',
+    '.x { background: image-set("data:image/svg+xml,<svg/>" 1x); }',
+    '.x { background: -webkit-image-set("https://evil.example/bg.png" 1x); }',
+    '.x { background: \\69mage-set("data:image/svg+xml,<svg/>" 1x); }',
+    '#root ~ #copilot-dock { display: none; }',
+    '#root + .other { display: none; }',
+  ];
+  for (const css of blockedCssCases) {
+    assert.throws(() => validateSystemUiSpec({ version: 1, theme: { custom_css: css } }), /不允许|禁止/, `应拦截：${css}`);
+  }
+});
+
+test('界面能力统一模型：capabilities[] 校验、单张合并审批卡、_exec_user 防重放、动态 CSP 与即时撤销', async t => {
+  // 1. capabilities[] 静态校验拒绝通配符、非 http/https、路径与 userinfo
+  assert.equal(parseUiCapability('js'), 'js');
+  assert.equal(parseUiCapability('asset:https://cdn.example.com'), 'asset:https://cdn.example.com');
+  assert.equal(parseUiCapability('connect:https://api.example.com:8443'), 'connect:https://api.example.com:8443');
+  for (const bad of [
+    'asset:*',
+    'asset:https://*.example.com',
+    'connect:https://api.example.com/*',
+    'asset:https://cdn.example.com/path',
+    'connect:https://user:pass@api.example.com',
+    'asset:https://a;connect-src.example',
+    'connect:https://a;script-src.example',
+    'asset:https://a,b.example',
+    "asset:https://a'b.example",
+    'asset:javascript:alert(1)',
+    'connect:ftp://files.example.com',
+    'eval',
+  ]) {
+    assert.throws(() => parseUiCapability(bad), /无效|禁止|不支持|精确/, `应拒绝：${bad}`);
+  }
+  // 即使历史库记录里混入含分号/注入字符的畸形能力，synthesizeSandboxCsp 也必须拒绝写入 CSP
+  const injectedCsp = synthesizeSandboxCsp(['asset:https://a;connect-src.example', 'connect:https://b;script-src.example', 'asset:https://cdn.example.com']);
+  assert.doesNotMatch(injectedCsp, /a;connect-src|b;script-src/);
+  assert.match(injectedCsp, /img-src data: https:\/\/cdn\.example\.com/);
+  assert.match(injectedCsp, /connect-src 'none'/);
+
+  // 2. 动态 CSP 纯展示 vs 授权后合成（永不含 allow-same-origin 与 *）
+  const baseCsp = synthesizeSandboxCsp([]);
+  assert.match(baseCsp, /script-src 'none'/);
+  assert.match(baseCsp, /style-src-attr 'none'/);
+  assert.match(baseCsp, /connect-src 'none'/);
+  assert.doesNotMatch(baseCsp, /allow-scripts|allow-same-origin|\*/);
+
+  const fullCsp = synthesizeSandboxCsp(['js', 'asset:https://cdn.example.com', 'connect:https://api.example.com']);
+  assert.match(fullCsp, /script-src 'unsafe-inline' blob:/);
+  assert.match(fullCsp, /style-src-attr 'unsafe-inline'/);
+  assert.match(fullCsp, /img-src data: blob: https:\/\/cdn\.example\.com/);
+  assert.match(fullCsp, /font-src data: blob: https:\/\/cdn\.example\.com/);
+  assert.match(fullCsp, /media-src blob: https:\/\/cdn\.example\.com/);
+  assert.match(fullCsp, /connect-src https:\/\/api\.example\.com/);
+  assert.match(fullCsp, /sandbox allow-scripts/);
+  assert.doesNotMatch(fullCsp, /allow-same-origin|\*/);
+
+  // 3. 端到端：ui.draft_save 合并单卡 -> /ui/sandbox 动态 CSP -> channel.ui_respond 审批 -> ui.capability_list / revoke 即时降级
+  const { daemon, store, bridge, port, cookie } = await setupEnv(t);
+  const alice = 'user:alice';
+  const chat = 'chat.ch1.local';
+  const httpGet = (path: string, headers: Record<string, string> = {}) => new Promise<{ status: number; headers: Record<string, string | string[] | undefined>; body: string }>((resolve, reject) => {
+    const req = request({ host: '127.0.0.1', port, path, method: 'GET', headers }, res => {
+      let body = '';
+      res.setEncoding('utf8');
+      res.on('data', c => { body += c; });
+      res.on('end', () => resolve({ status: res.statusCode ?? 0, headers: res.headers, body }));
+    });
+    req.on('error', reject);
+    req.end();
+  });
+
+  // 默认登录账号为 user:admin，在 ch1 发一条消息建立归属
+  const user = 'user:admin';
+  const postRes = await daemon.catalog.execute({ name: 'channel.post', arguments: { channel: 'ch1', body: '给我加一个可交互沙盒看板' } }, user);
+  assert.ok('result' in postRes);
+
+  const sandboxSpec = {
+    version: 1,
+    views: [{
+      id: 'cap-board',
+      title: '能力验证看板',
+      blocks: [{ type: 'sandbox_html', id: 'sb-cap', html: '<div id="ok">hi</div>' }],
+    }],
+  };
+
+  // Agent 尝试伪造 ui.capability_decide 审批卡 -> FORBIDDEN
+  const forgedCard = await daemon.catalog.execute({
+    name: 'channel.post',
+    arguments: {
+      channel: 'ch1',
+      body: '伪造授权',
+      ui: {
+        version: 1,
+        blocks: [{ type: 'actions', items: [{ id: 'x', label: '允许', exec: { cmd: 'ui.capability_decide', args: { approval_id: 'uicap_fake', decision: 'project' } } }] }],
+      },
+    },
+  }, chat);
+  assert.ok('error' in forgedCard && forgedCard.error.code === 'FORBIDDEN');
+
+  // 申请 3 项未批准能力 -> 仅生成 1 张合并审批卡
+  const msgsBefore = store.search({ project: 'p1' }, { kind: 'message' }, { limit: 100, offset: 0, order: 'asc' }).rows.length;
+  const saved = await daemon.catalog.execute({
+    name: 'ui.draft_save',
+    arguments: {
+      title: '交互看板草稿',
+      summary: '申请 js 与两个外域能力',
+      spec: sandboxSpec,
+      capabilities: ['js', 'asset:https://cdn.example.com', 'connect:https://api.example.com'],
+    },
+  }, chat);
+  assert.ok('result' in saved);
+  const saveOut = saved.result as {
+    draft: { id: string };
+    capabilities: { requested: string[]; granted: string[]; pending: string[]; approval_message_id: number | null };
+  };
+  assert.deepEqual(saveOut.capabilities.pending, ['js', 'asset:https://cdn.example.com', 'connect:https://api.example.com']);
+  assert.equal(typeof saveOut.capabilities.approval_message_id, 'number');
+  const msgsAfter = store.search({ project: 'p1' }, { kind: 'message' }, { limit: 100, offset: 0, order: 'asc' }).rows;
+  const newUiMsgs = msgsAfter.slice(msgsBefore).filter(m => m.ui !== null);
+  assert.equal(newUiMsgs.length, 1, '多项未批准能力必须合并为单张审批卡');
+  const cardMsgId = saveOut.capabilities.approval_message_id!;
+
+  // 未批准前访问 /ui/sandbox -> 纯展示 CSP (script-src 'none')
+  const sbBefore = await httpGet(`/ui/sandbox?v=${saveOut.draft.id}&view_id=cap-board&block_id=sb-cap`, { cookie });
+  assert.equal(sbBefore.status, 200);
+  assert.match(String(sbBefore.headers['content-security-policy']), /script-src 'none'/);
+  assert.doesNotMatch(String(sbBefore.headers['content-security-policy']), /allow-scripts|allow-same-origin|cdn\.example\.com|api\.example\.com/);
+
+  // 禁止直调 ui.capability_decide（必须经 channel.ui_respond）
+  const directDecide = await daemon.catalog.execute({
+    name: 'ui.capability_decide',
+    arguments: { approval_id: 'uicap_fake', decision: 'project' },
+  }, user);
+  assert.ok('error' in directDecide && directDecide.error.code === 'FORBIDDEN');
+
+  // 其他用户（alice）无权审批绑定给 user:admin 的审批卡 -> FORBIDDEN
+  const wrongUser = await daemon.catalog.execute({
+    name: 'channel.ui_respond',
+    arguments: { channel: 'ch1', message_id: cardMsgId, action_id: 'project' },
+  }, alice);
+  assert.ok('error' in wrongUser && wrongUser.error.code === 'FORBIDDEN');
+
+  // 真人 user:admin 点击「本项目允许」-> 落库并立即推送 ui.version.updated
+  const wsFrames: string[] = [];
+  bridge.onConnect('conn-cap', user, text => { wsFrames.push(text); return true; });
+  const approved = await daemon.catalog.execute({
+    name: 'channel.ui_respond',
+    arguments: { channel: 'ch1', message_id: cardMsgId, action_id: 'project' },
+  }, user);
+  assert.ok('result' in approved);
+  assert.ok(wsFrames.some(f => f.includes('ui.version.updated') && f.includes('cdn.example.com')));
+
+  // 重放同一审批卡 -> CONFLICT（SQL 原子防重放）
+  const replay = await daemon.catalog.execute({
+    name: 'channel.ui_respond',
+    arguments: { channel: 'ch1', message_id: cardMsgId, action_id: 'once' },
+  }, user);
+  assert.ok('error' in replay && replay.error.code === 'CONFLICT');
+
+  // 批准后访问 /ui/sandbox -> 动态 CSP 包含精确源与 allow-scripts，且无 allow-same-origin 或 *
+  const sbAfter = await httpGet(`/ui/sandbox?v=${saveOut.draft.id}&view_id=cap-board&block_id=sb-cap`, { cookie });
+  assert.equal(sbAfter.status, 200);
+  const cspAfter = String(sbAfter.headers['content-security-policy']);
+  assert.match(cspAfter, /script-src 'unsafe-inline' blob:/);
+  assert.match(cspAfter, /style-src-attr 'unsafe-inline'/);
+  assert.match(cspAfter, /img-src data: blob: https:\/\/cdn\.example\.com/);
+  assert.match(cspAfter, /connect-src https:\/\/api\.example\.com/);
+  assert.match(cspAfter, /sandbox allow-scripts/);
+  assert.doesNotMatch(cspAfter, /allow-same-origin|\*/);
+
+  // ui.capability_list 仅限 user，且列出 3 条有效授权
+  const agentList = await daemon.catalog.execute({ name: 'ui.capability_list', arguments: { project: 'p1' } }, chat);
+  assert.ok('error' in agentList);
+  const userList = await daemon.catalog.execute({ name: 'ui.capability_list', arguments: { project: 'p1' } }, user);
+  assert.ok('result' in userList);
+  const caps = (userList.result as { capabilities: { id: string; capability: string; scope: string }[] }).capabilities;
+  assert.equal(caps.length, 3);
+  const jsGrant = caps.find(c => c.capability === 'js');
+  assert.ok(jsGrant && jsGrant.scope === 'project');
+
+  // 撤销 js 授权 -> 立即从列表与 /ui/sandbox CSP 移除，并推送 ui.version.updated
+  wsFrames.length = 0;
+  const revoked = await daemon.catalog.execute({ name: 'ui.capability_revoke', arguments: { id: jsGrant.id, project: 'p1' } }, user);
+  assert.ok('result' in revoked);
+  assert.equal((revoked.result as { revoked: boolean }).revoked, true);
+  assert.ok(wsFrames.some(f => f.includes('ui.version.updated')));
+
+  const sbRevoked = await httpGet(`/ui/sandbox?v=${saveOut.draft.id}&view_id=cap-board&block_id=sb-cap`, { cookie });
+  const cspRevoked = String(sbRevoked.headers['content-security-policy']);
+  assert.match(cspRevoked, /script-src 'none'/);
+  assert.match(cspRevoked, /style-src-attr 'none'/);
+  assert.doesNotMatch(cspRevoked, /allow-scripts/);
+  assert.match(cspRevoked, /connect-src https:\/\/api\.example\.com/);
+
+  // 测试 deny 与 once 作用域：新草稿申请 js -> deny 不落库；再申请 js -> once 仅对当前草稿生效
+  const savedDeny = await daemon.catalog.execute({
+    name: 'ui.draft_save',
+    arguments: { title: '拒绝测试', summary: '申请 js', spec: sandboxSpec, capabilities: ['js'] },
+  }, chat);
+  assert.ok('result' in savedDeny);
+  const denyMsgId = (savedDeny.result as { capabilities: { approval_message_id: number } }).capabilities.approval_message_id;
+  const denyRes = await daemon.catalog.execute({ name: 'channel.ui_respond', arguments: { channel: 'ch1', message_id: denyMsgId, action_id: 'deny' } }, user);
+  assert.ok('result' in denyRes);
+  assert.equal(store.hasActiveUiCapability('p1', 'js', { grantedByMsgId: String(denyMsgId) }), false);
+
+  const savedOnce = await daemon.catalog.execute({
+    name: 'ui.draft_save',
+    arguments: { title: '单次允许测试', summary: '申请 js', spec: sandboxSpec, capabilities: ['js'] },
+  }, chat);
+  assert.ok('result' in savedOnce);
+  const onceOut = savedOnce.result as { draft: { id: string }; capabilities: { approval_message_id: number } };
+  const onceRes = await daemon.catalog.execute({ name: 'channel.ui_respond', arguments: { channel: 'ch1', message_id: onceOut.capabilities.approval_message_id, action_id: 'once' } }, user);
+  assert.ok('result' in onceRes);
+  const sbOnce = await httpGet(`/ui/sandbox?v=${onceOut.draft.id}&view_id=cap-board&block_id=sb-cap`, { cookie });
+  assert.match(String(sbOnce.headers['content-security-policy']), /script-src 'unsafe-inline' blob:/);
+});
+
+test('界面能力统一模型：待审批卡片持久化到 SQLite，daemon 重启后仍可正常审批且保持防重放与 _exec_user 校验', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'octopus-ui-cap-restart-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const dbPath = join(dir, 'state.db');
+  const passwords = openPasswords(dir);
+  await passwords.set('secret-pass-123');
+  const user = 'user:admin';
+  const otherUser = 'user:guest';
+  const chat = 'chat.ch1.local';
+
+  // 实例 1：建项目频道并保存带待审批能力的草稿
+  const store1 = openStore(dbPath);
+  const nowStr = '2026-12-08T00:00:00.000Z';
+  store1.addProject({ id: 'p1', name: 'p1', kind: 'user', auto_run: false, created_at: nowStr });
+  store1.addChannel({ id: 'ch1', project: 'p1', name: 'general', created_at: nowStr });
+  const auth1 = createAuth({ passwords });
+  const turns1 = createTurns(store1);
+  const mailbox1 = createMailbox({ store: store1, turns: turns1 });
+  const bridge1 = createUiBridge();
+  const daemon1 = createDaemon({ auth: auth1, mailbox: mailbox1, turns: turns1, uiBridge: bridge1, uiStore: store1 });
+  registerUiCopilotCmds(daemon1.register, { store: store1, mailbox: mailbox1, bridge: bridge1, turns: turns1 });
+
+  assert.ok('result' in await daemon1.catalog.execute({ name: 'channel.post', arguments: { channel: 'ch1', body: '启动' } }, user));
+  const saved = await daemon1.catalog.execute({
+    name: 'ui.draft_save',
+    arguments: {
+      title: '重启持久化草稿',
+      summary: '验证重启后审批',
+      spec: { version: 1, views: [{ id: 'v1', title: 'V1', blocks: [{ type: 'sandbox_html', id: 'sb1', html: '<div>ok</div>' }] }] },
+      capabilities: ['js', 'asset:https://cdn.example.com'],
+    },
+  }, chat);
+  assert.ok('result' in saved);
+  const cardMsgId = (saved.result as { capabilities: { approval_message_id: number } }).capabilities.approval_message_id;
+  assert.ok(typeof cardMsgId === 'number' && cardMsgId > 0);
+  store1.close();
+
+  // 实例 2：使用同一 SQLite 文件全新初始化（模拟 daemon 重启，内存中无任何 pending Map）
+  const store2 = openStore(dbPath);
+  t.after(() => store2.close());
+  const auth2 = createAuth({ passwords });
+  const turns2 = createTurns(store2);
+  const mailbox2 = createMailbox({ store: store2, turns: turns2 });
+  const bridge2 = createUiBridge();
+  const daemon2 = createDaemon({ auth: auth2, mailbox: mailbox2, turns: turns2, uiBridge: bridge2, uiStore: store2 });
+  registerUiCopilotCmds(daemon2.register, { store: store2, mailbox: mailbox2, bridge: bridge2, turns: turns2 });
+
+  // 非目标用户尝试审批 -> FORBIDDEN（_exec_user 绑定校验）
+  const wrongUser = await daemon2.catalog.execute({
+    name: 'channel.ui_respond',
+    arguments: { channel: 'ch1', message_id: cardMsgId, action_id: 'project' },
+  }, otherUser);
+  assert.ok('error' in wrongUser && wrongUser.error.code === 'FORBIDDEN');
+
+  // 原用户在重启后点击「本项目允许」-> 成功落库
+  const approved = await daemon2.catalog.execute({
+    name: 'channel.ui_respond',
+    arguments: { channel: 'ch1', message_id: cardMsgId, action_id: 'project' },
+  }, user);
+  assert.ok('result' in approved);
+  assert.equal(store2.hasActiveUiCapability('p1', 'js'), true);
+  assert.equal(store2.hasActiveUiCapability('p1', 'asset:https://cdn.example.com'), true);
+
+  // 重启后再次重放同一审批卡 -> CONFLICT（SQL 原子防重放）
+  const replay = await daemon2.catalog.execute({
+    name: 'channel.ui_respond',
+    arguments: { channel: 'ch1', message_id: cardMsgId, action_id: 'once' },
+  }, user);
+  assert.ok('error' in replay && replay.error.code === 'CONFLICT');
+});
+
+test('runtime:wasm 能力解析、审批流、动态 CSP（仅 wasm-unsafe-eval 永不含 unsafe-eval）、撤销与 ui.manifest 暴露', async t => {
+  // 1. 解析与拒绝非法变体
+  assert.equal(parseUiCapability('runtime:wasm'), 'runtime:wasm');
+  for (const bad of ['runtime:*', 'runtime:eval', 'wasm', 'runtime:wasm/extra']) {
+    assert.throws(() => parseUiCapability(bad), /无效|禁止|不支持|精确/, `应拒绝：${bad}`);
+  }
+
+  // 2. synthesizeSandboxCsp 严格门禁：仅 js + runtime:wasm 才含 'wasm-unsafe-eval'，永不含 'unsafe-eval' 或 allow-same-origin
+  const cspEmpty = synthesizeSandboxCsp([]);
+  assert.doesNotMatch(cspEmpty, /wasm-unsafe-eval|unsafe-eval|allow-same-origin/);
+
+  const cspJsOnly = synthesizeSandboxCsp(['js']);
+  assert.match(cspJsOnly, /script-src 'unsafe-inline' blob:;/);
+  assert.doesNotMatch(cspJsOnly, /wasm-unsafe-eval|unsafe-eval|allow-same-origin/);
+
+  const cspWasmOnly = synthesizeSandboxCsp(['runtime:wasm']);
+  assert.match(cspWasmOnly, /script-src 'none';/);
+  assert.doesNotMatch(cspWasmOnly, /wasm-unsafe-eval|unsafe-eval|allow-scripts|allow-same-origin/);
+
+  const cspJsWasm = synthesizeSandboxCsp(['js', 'runtime:wasm']);
+  assert.match(cspJsWasm, /script-src 'unsafe-inline' blob: 'wasm-unsafe-eval';/);
+  assert.match(cspJsWasm, /sandbox allow-scripts/);
+  assert.doesNotMatch(cspJsWasm, /'unsafe-eval'|allow-same-origin|\*/);
+
+  // 3. ui.manifest 暴露 runtime:wasm、requestAssetBuffer 与混合渲染指导
+  const { daemon, port, cookie } = await setupEnv(t);
+  const user = 'user:admin';
+  const chat = 'chat.ch1.local';
+  const manifestRes = await daemon.catalog.execute({ name: 'ui.manifest', arguments: {} }, chat);
+  assert.ok('result' in manifestRes);
+  const manifest = manifestRes.result as {
+    sandbox_html_bridge: {
+      capabilities: { requestable: string[] };
+      asset_bridge: { requestAsset: string; requestAssetBuffer: string };
+      rendering_guidance: { standard_ui: string; heavy_graphics: string; lan_http_compat: string };
+    };
+  };
+  assert.ok(manifest.sandbox_html_bridge.capabilities.requestable.includes('runtime:wasm'));
+  assert.match(manifest.sandbox_html_bridge.asset_bridge.requestAssetBuffer, /requestAssetBuffer/);
+  assert.match(manifest.sandbox_html_bridge.rendering_guidance.heavy_graphics, /WebGL2/);
+  assert.match(manifest.sandbox_html_bridge.rendering_guidance.lan_http_compat, /HTTP/);
+
+  // 4. 端到端审批流 -> /ui/sandbox 包含 'wasm-unsafe-eval' -> 撤销 runtime:wasm 立即移除
+  const httpGet = (path: string, headers: Record<string, string> = {}) => new Promise<{ status: number; headers: Record<string, string | string[] | undefined>; body: string }>((resolve, reject) => {
+    const req = request({ host: '127.0.0.1', port, path, method: 'GET', headers }, res => {
+      let body = '';
+      res.setEncoding('utf8');
+      res.on('data', c => { body += c; });
+      res.on('end', () => resolve({ status: res.statusCode ?? 0, headers: res.headers, body }));
+    });
+    req.on('error', reject);
+    req.end();
+  });
+
+  await daemon.catalog.execute({ name: 'channel.post', arguments: { channel: 'ch1', body: '建一个 3D Splatting 视图' } }, user);
+  const saved = await daemon.catalog.execute({
+    name: 'ui.draft_save',
+    arguments: {
+      title: '3D 渲染草稿',
+      summary: '申请 js 与 runtime:wasm',
+      spec: {
+        version: 1,
+        views: [{ id: 'splat-v', title: '3D 视图', blocks: [{ type: 'sandbox_html', id: 'sb-wasm', html: '<canvas id="c"></canvas>' }] }],
+      },
+      capabilities: ['js', 'runtime:wasm'],
+    },
+  }, chat);
+  assert.ok('result' in saved);
+  const saveOut = saved.result as { draft: { id: string }; capabilities: { pending: string[]; approval_message_id: number } };
+  assert.deepEqual(saveOut.capabilities.pending, ['js', 'runtime:wasm']);
+
+  // 批准前不含 wasm-unsafe-eval
+  const before = await httpGet(`/ui/sandbox?v=${saveOut.draft.id}&view_id=splat-v&block_id=sb-wasm`, { cookie });
+  assert.equal(before.status, 200);
+  assert.doesNotMatch(String(before.headers['content-security-policy']), /wasm-unsafe-eval|'unsafe-eval'/);
+
+  // 批准后含 wasm-unsafe-eval 且不含 unsafe-eval
+  const approveRes = await daemon.catalog.execute({
+    name: 'channel.ui_respond',
+    arguments: { channel: 'ch1', message_id: saveOut.capabilities.approval_message_id, action_id: 'project' },
+  }, user);
+  assert.ok('result' in approveRes);
+
+  const after = await httpGet(`/ui/sandbox?v=${saveOut.draft.id}&view_id=splat-v&block_id=sb-wasm`, { cookie });
+  assert.equal(after.status, 200);
+  const cspAfter = String(after.headers['content-security-policy']);
+  assert.match(cspAfter, /script-src 'unsafe-inline' blob: 'wasm-unsafe-eval';/);
+  assert.doesNotMatch(cspAfter, /'unsafe-eval'|allow-same-origin/);
+
+  // 仅撤销 runtime:wasm -> 立即移除 wasm-unsafe-eval，保留 js
+  const listRes = await daemon.catalog.execute({ name: 'ui.capability_list', arguments: { project: 'p1' } }, user);
+  assert.ok('result' in listRes);
+  const wasmGrant = (listRes.result as { capabilities: { id: string; capability: string }[] }).capabilities.find(c => c.capability === 'runtime:wasm');
+  assert.ok(wasmGrant);
+  const revRes = await daemon.catalog.execute({ name: 'ui.capability_revoke', arguments: { id: wasmGrant.id, project: 'p1' } }, user);
+  assert.ok('result' in revRes);
+
+  const afterRevoke = await httpGet(`/ui/sandbox?v=${saveOut.draft.id}&view_id=splat-v&block_id=sb-wasm`, { cookie });
+  const cspAfterRevoke = String(afterRevoke.headers['content-security-policy']);
+  assert.match(cspAfterRevoke, /script-src 'unsafe-inline' blob:;/);
+  assert.doesNotMatch(cspAfterRevoke, /wasm-unsafe-eval|'unsafe-eval'/);
+});
+
+test('P1 #1：撤销非当前活跃项目的能力时，ui.version.updated 携带 revoked_project/revoked_capability 与逐版本 active_capabilities', async t => {
+  const { store, bridge, daemon, port, cookie } = await setupEnv(t);
+  const user = 'user:admin';
+  const nowStr = '2026-12-06T00:01:00.000Z';
+  store.addProject({ id: 'p2', name: '项目 B', kind: 'user', auto_run: false, created_at: nowStr });
+  store.addChannel({ id: 'chb', project: 'p2', name: 'B 频道', created_at: nowStr });
+
+  const chatA = 'chat.ch1.local';
+  const chatB = 'chat.chb.local';
+
+  const httpGet = (path: string, headers: Record<string, string> = {}) => new Promise<{ status: number; headers: Record<string, string | string[] | undefined>; body: string }>((resolve, reject) => {
+    const req = request({ host: '127.0.0.1', port, path, method: 'GET', headers }, res => {
+      let body = '';
+      res.setEncoding('utf8');
+      res.on('data', c => { body += c; });
+      res.on('end', () => resolve({ status: res.statusCode ?? 0, headers: res.headers, body }));
+    });
+    req.on('error', reject);
+    req.end();
+  });
+
+  // 1. 项目 p1 保存并批准 js + runtime:wasm，发布为 v1
+  await daemon.catalog.execute({ name: 'channel.post', arguments: { channel: 'ch1', body: '建项目 A 沙盒' } }, user);
+  const saveA = await daemon.catalog.execute({
+    name: 'ui.draft_save',
+    arguments: {
+      title: '项目 A 3D 视图',
+      summary: 'A 视图',
+      spec: { version: 1, views: [{ id: 'va', title: 'VA', blocks: [{ type: 'sandbox_html', id: 'sba', html: '<canvas></canvas>' }] }] },
+      capabilities: ['js', 'runtime:wasm'],
+    },
+  }, chatA);
+  assert.ok('result' in saveA);
+  const outA = saveA.result as { draft: { id: string }; capabilities: { approval_message_id: number } };
+  await daemon.catalog.execute({ name: 'channel.ui_respond', arguments: { channel: 'ch1', message_id: outA.capabilities.approval_message_id, action_id: 'project' } }, user);
+  const pubA = await daemon.catalog.execute({ name: 'ui.version_publish', arguments: { draft_id: outA.draft.id } }, user);
+  assert.ok('result' in pubA);
+  const vAId = (pubA.result as { version: { id: string } }).version.id;
+
+  // 2. 项目 p2 保存无能力的草稿并发布为当前活跃版本 v2
+  await daemon.catalog.execute({ name: 'channel.post', arguments: { channel: 'chb', body: '建项目 B 视图' } }, user);
+  const saveB = await daemon.catalog.execute({
+    name: 'ui.draft_save',
+    arguments: {
+      title: '项目 B 视图',
+      summary: 'B 视图',
+      spec: { version: 1, theme: { mode: 'dark' } },
+    },
+  }, chatB);
+  assert.ok('result' in saveB);
+  const outB = saveB.result as { draft: { id: string } };
+  await daemon.catalog.execute({ name: 'ui.version_publish', arguments: { draft_id: outB.draft.id } }, user);
+
+  // 3. 连接 UI Bridge 捕获广播，撤销项目 p1 的 runtime:wasm
+  const frames: Record<string, unknown>[] = [];
+  bridge.onConnect('conn-hist-1', user, (raw: string) => {
+    frames.push(JSON.parse(raw) as Record<string, unknown>);
+    return true;
+  });
+
+  const listA = await daemon.catalog.execute({ name: 'ui.capability_list', arguments: { project: 'p1' } }, user);
+  assert.ok('result' in listA);
+  const wasmGrant = (listA.result as { capabilities: { id: string; capability: string }[] }).capabilities.find(c => c.capability === 'runtime:wasm');
+  assert.ok(wasmGrant);
+
+  const revokeRes = await daemon.catalog.execute({ name: 'ui.capability_revoke', arguments: { id: wasmGrant.id, project: 'p1' } }, user);
+  assert.ok('result' in revokeRes);
+
+  const evt = frames.find(f => f.type === 'ui.version.updated');
+  assert.ok(evt, '应广播 ui.version.updated');
+  assert.equal(evt.action, 'capability_revoke');
+  assert.equal(evt.revoked_project, 'p1');
+  assert.equal(evt.revoked_capability, 'runtime:wasm');
+  const st = evt.state as { active_capabilities: string[]; versions: { id: string; source_project: string | null; active_capabilities?: string[] }[] };
+  assert.deepEqual(st.active_capabilities, [], '当前活跃版本属于项目 p2，无能力');
+  const histV1 = st.versions.find(v => v.id === vAId);
+  assert.ok(histV1);
+  assert.equal(histV1.source_project, 'p1');
+  assert.deepEqual(histV1.active_capabilities, ['js'], '历史版本 v1 应携带刷新后的逐版本 active_capabilities');
+
+  const histSandbox = await httpGet(`/ui/sandbox?v=${vAId}&view_id=va&block_id=sba`, { cookie });
+  assert.equal(histSandbox.status, 200);
+  assert.doesNotMatch(String(histSandbox.headers['content-security-policy']), /wasm-unsafe-eval/);
+});
+
+test('界面能力系统事件：granted/denied 按频道作用域、revoked 按项目作用域触发本机事件计划', async t => {
+  const { daemon, store } = await setupEnv(t);
+  store.setProjectApps('p1', ['schedules']);
+  const user = 'user:admin';
+  const chat = 'chat.ch1.local';
+
+  const postRes = await daemon.catalog.execute({ name: 'channel.post', arguments: { channel: 'ch1', body: '准备能力事件计划测试' } }, user);
+  assert.ok('result' in postRes);
+
+  const createSchedule = async (channel_id: string, name: string, event_type: string) => {
+    const res = await daemon.catalog.execute({
+      name: 'schedule.create',
+      arguments: {
+        project_id: 'p1',
+        channel_id,
+        name,
+        trigger_kind: 'event',
+        event_type,
+        prompt: `处理 ${event_type}`,
+      },
+    }, user);
+    assert.ok('result' in res, `创建事件计划失败：${JSON.stringify(res)}`);
+    return (res.result as { schedule: { id: string } }).schedule.id;
+  };
+
+  const grantedCh1 = await createSchedule('ch1', '监听能力授权 ch1', 'ui.capability.granted');
+  const grantedCh2 = await createSchedule('ch2', '监听能力授权 ch2', 'ui.capability.granted');
+  const deniedCh1 = await createSchedule('ch1', '监听能力拒绝 ch1', 'ui.capability.denied');
+  const revokedCh1 = await createSchedule('ch1', '监听能力撤销 ch1', 'ui.capability.revoked');
+  const revokedCh2 = await createSchedule('ch2', '监听能力撤销 ch2', 'ui.capability.revoked');
+
+  const sandboxSpec = {
+    version: 1,
+    views: [{
+      id: 'cap-sch-view',
+      title: '能力计划测试',
+      blocks: [{ type: 'sandbox_html', id: 'sb-sch', html: '<div>ok</div>' }],
+    }],
+  };
+
+  // 1. 授权 js -> 仅触发 ch1 的 ui.capability.granted（不跨频道触发 ch2，也不触发 denied/revoked）
+  const saveGrant = await daemon.catalog.execute({
+    name: 'ui.draft_save',
+    arguments: { title: '草稿授权', summary: '申请 js', spec: sandboxSpec, capabilities: ['js'] },
+  }, chat);
+  assert.ok('result' in saveGrant);
+  const grantMsgId = (saveGrant.result as { capabilities: { approval_message_id: number } }).capabilities.approval_message_id;
+  const grantResp = await daemon.catalog.execute({
+    name: 'channel.ui_respond',
+    arguments: { channel: 'ch1', message_id: grantMsgId, action_id: 'project' },
+  }, user);
+  assert.ok('result' in grantResp);
+
+  assert.equal(store.schedules.recent(grantedCh1, 10).length, 1);
+  assert.equal(store.schedules.recent(grantedCh2, 10).length, 0);
+  assert.equal(store.schedules.recent(deniedCh1, 10).length, 0);
+  assert.equal(store.schedules.recent(revokedCh1, 10).length, 0);
+  assert.equal(store.schedules.recent(revokedCh2, 10).length, 0);
+
+  // 2. 拒绝 runtime:wasm -> 触发 ch1 的 ui.capability.denied
+  const saveDeny = await daemon.catalog.execute({
+    name: 'ui.draft_save',
+    arguments: { title: '草稿拒绝', summary: '申请 wasm', spec: sandboxSpec, capabilities: ['runtime:wasm'] },
+  }, chat);
+  assert.ok('result' in saveDeny);
+  const denyMsgId = (saveDeny.result as { capabilities: { approval_message_id: number } }).capabilities.approval_message_id;
+  const denyResp = await daemon.catalog.execute({
+    name: 'channel.ui_respond',
+    arguments: { channel: 'ch1', message_id: denyMsgId, action_id: 'deny' },
+  }, user);
+  assert.ok('result' in denyResp);
+
+  assert.equal(store.schedules.recent(deniedCh1, 10).length, 1);
+  assert.equal(store.schedules.recent(grantedCh1, 10).length, 1);
+
+  // 3. 撤销 js -> 按项目作用域同时触发 ch1 和 ch2 的 ui.capability.revoked
+  const capList = await daemon.catalog.execute({ name: 'ui.capability_list', arguments: { project: 'p1' } }, user);
+  assert.ok('result' in capList);
+  const jsGrant = (capList.result as { capabilities: { id: string; capability: string }[] }).capabilities.find(c => c.capability === 'js');
+  assert.ok(jsGrant);
+  const revokeResp = await daemon.catalog.execute({ name: 'ui.capability_revoke', arguments: { id: jsGrant.id, project: 'p1' } }, user);
+  assert.ok('result' in revokeResp);
+
+  const revRuns1 = store.schedules.recent(revokedCh1, 10);
+  const revRuns2 = store.schedules.recent(revokedCh2, 10);
+  assert.equal(revRuns1.length, 1);
+  assert.equal(revRuns2.length, 1);
+  assert.equal(revRuns1[0].event_id, revRuns2[0].event_id);
+});
