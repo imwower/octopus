@@ -51,7 +51,7 @@ function freshPage() {
     apprSel: null, apprIdx: 0, apprDetail: false, scope: {}, deny: {}, busy: {}, apprErr: {}, sheet: null, confirm: null, ruleErr: null,
     calls: new Map(), mdCache: new Map(), modal: null, offline: false, socket: null, attempts: 0, reconnectTimer: null, syncTimer: null, retryTimer: null, retryAt: null, navOpen: false,
     data: {}, visibleData: new Set(), st: {}, psProject: null, back: 'channel',
-    uiState: null, uiPreview: null, uiRev: 0, uiSessionId: `uis_${Math.random().toString(36).slice(2, 10)}`, uiEscape: C?.isEscapeMode?.(location.search) ?? false, uiDegraded: false,
+    uiState: null, uiPreview: null, uiRev: 0, uiSessionId: `uis_${Math.random().toString(36).slice(2, 10)}`, uiEscape: C?.isEscapeMode?.(location.search) ?? false, uiDegraded: false, uiActionErr: '',
     copilotActive: false, dockChannelId: null, dockProjectId: '', dockResettingTheme: false, dockResetErr: '', viewId: null, viewSourcesByOwner: {}, cviewState: { tabs: {}, search: {}, formValues: {}, formErr: {} },
     canvasesByChannel: {}, pinnedCanvasesByProject: {}, canvasStage: null, canvasMenuOpen: false,
   };
@@ -79,6 +79,8 @@ const validChannel = id => {
 };
 const visibleApproval = a => (!a.project || projectOf(a.project)) && (!a.channel || validChannel(a.channel));
 const isArchivedChannel = c => c?.archived_at != null;
+const isPeerChannel = c => c?.source?.kind === 'peer';
+const isDockEligibleChannel = c => Boolean(c && !isArchivedChannel(c) && !isPeerChannel(c));
 const isPinnedChannel = c => c?.pinned_at != null && !isArchivedChannel(c);
 const isDefaultChannel = c => Boolean(c && (c.is_default || (!P.channels.some(x => x.project === c.project && x.is_default) && c.name === 'default')));
 const sortChannels = list => {
@@ -88,6 +90,11 @@ const sortChannels = list => {
 };
 const channelsOf = project => P.channels.filter(c => c.project === project);
 const activeChannelsOf = project => sortChannels(channelsOf(project).filter(c => !isArchivedChannel(c)));
+const defaultNonPeerChannelOf = project => {
+  if (!project) return null;
+  const eligible = activeChannelsOf(project).filter(isDockEligibleChannel);
+  return eligible.find(c => isDefaultChannel(c)) ?? null;
+};
 const defaultChannelOf = project => {
   const active = activeChannelsOf(project);
   return active.find(c => isDefaultChannel(c)) ?? active[0] ?? null;
@@ -397,11 +404,29 @@ const cursorLayer = C?.createCursorLayer?.({ doc: document, win: window }) ?? nu
 
 function dockChannel() {
   const c = P.dockChannelId && channelOf(P.dockChannelId);
-  return c && !isArchivedChannel(c) ? P.dockChannelId : null;
+  if (isDockEligibleChannel(c)) return P.dockChannelId;
+  if (P.dockChannelId) P.dockChannelId = null;
+  return null;
+}
+
+function resolveUiActionTarget(target) {
+  if (C?.resolveActionTarget) {
+    return C.resolveActionTarget(target, {
+      dockChannelId: dockChannel(),
+      projectId: P.projectId,
+      activeChannelId: P.active,
+      channels: P.channels.filter(c => projectOf(c.project)),
+      isArchivedChannel,
+      isDefaultChannel,
+    });
+  }
+  const ch = dockChannel();
+  return ch ? { ok: true, channelId: ch, channel: channelOf(ch), mode: 'ui_copilot' } : { ok: false, error_code: 'NO_COPILOT_CHANNEL', error: '没有可用的普通对话频道，请先在对话小窗中选择或创建一个普通频道。' };
 }
 
 function defaultSourceChannel() {
-  return dockChannel() || (P.active && channelOf(P.active) ? P.active : null) || P.channels[0]?.id || null;
+  const resolved = resolveUiActionTarget('ui_copilot');
+  return resolved.ok ? resolved.channelId : null;
 }
 
 function bumpUiRev() {
@@ -414,6 +439,22 @@ function urlUiDefault() {
   return Boolean(C?.isEscapeMode?.(location.search));
 }
 
+function currentBaseSpec() {
+  if (P.uiDegraded) return null;
+  if (P.uiPreview) return P.uiPreview.kind === 'default' ? null : (P.uiPreview.spec ?? null);
+  if (P.uiEscape || urlUiDefault()) return null;
+  return (P.uiState?.draft?.spec ?? P.uiState?.active?.spec) ?? null;
+}
+
+function activePresetId() {
+  const base = currentBaseSpec();
+  const id = P.uiPreview
+    ? (P.uiPreview.kind === 'version' ? (P.uiPreview.presetId ?? null) : null)
+    : (P.uiState?.active_preset_id ?? null);
+  if (!id || !Array.isArray(base?.presets)) return null;
+  return base.presets.some(p => p && p.id === id) ? id : null;
+}
+
 function currentSpecKey() {
   if (P.uiDegraded) return 'escape';
   if (P.uiPreview) return P.uiPreview.kind === 'default' ? 'preview:default' : `preview:${P.uiPreview.id}`;
@@ -423,9 +464,18 @@ function currentSpecKey() {
 
 function currentSpec() {
   if (P.uiDegraded) return null;
-  if (P.uiPreview) return P.uiPreview.kind === 'default' ? null : (P.uiPreview.spec ?? null);
+  if (P.uiPreview) {
+    if (P.uiPreview.kind === 'default') return null;
+    const base = P.uiPreview.spec ?? null;
+    return base ? (C?.resolveEffectiveSpec?.(base, activePresetId()) ?? base) : null;
+  }
   if (P.uiEscape || urlUiDefault()) return null;
   return C?.effectiveSpec?.(P.uiState, false) ?? null;
+}
+
+function visibleCustomViews(spec = currentSpec(), projectId = P.projectId) {
+  if (P.uiEscape || P.uiDegraded || !Array.isArray(spec?.views)) return [];
+  return spec.views.filter(v => (C?.matchesViewScope ? C.matchesViewScope(v, { projectId }) : true));
 }
 
 function isHidden(sectionId) {
@@ -456,7 +506,9 @@ function customCssUrl() {
     ? (P.uiPreview.kind === 'default' ? '0' : P.uiPreview.id)
     : (P.uiState?.draft?.id || P.uiState?.active?.id || '0');
   const rev = currentDraftRev();
-  return `/ui/custom.css?v=${encodeURIComponent(ver)}${rev ? `&rev=${encodeURIComponent(rev)}` : ''}`;
+  const preset = activePresetId();
+  const presetQuery = preset ? `&preset=${encodeURIComponent(preset)}` : (P.uiPreview ? '&preset=' : '');
+  return `/ui/custom.css?v=${encodeURIComponent(ver)}${rev ? `&rev=${encodeURIComponent(rev)}` : ''}${presetQuery}`;
 }
 
 function activeUiCapabilities(state = P.uiState, preview = P.uiPreview) {
@@ -544,7 +596,7 @@ function capabilities(allowed, disabled_reason = 'READ_ONLY') {
 function projectDataSource(kind, items) {
   const list = Array.isArray(items) ? items : [];
   if (kind === 'projects') return list.map(p => ({ id: p.id, name: p.name, kind: p.kind, auto_run: Boolean(p.auto_run), created_at: p.created_at, capabilities: capabilities(canDeleteProject(p), 'PROTECTED_PROJECT') }));
-  if (kind === 'channels') return list.map(c => ({ id: c.id, name: c.name, project: c.project, unread: c.unread ?? 0, archived_at: c.archived_at ?? null, pinned_at: c.pinned_at ?? null, capabilities: capabilities(false) }));
+  if (kind === 'channels') return list.map(c => ({ id: c.id, name: c.name, project: c.project, unread: c.unread ?? 0, source_kind: isPeerChannel(c) ? 'peer' : 'normal', archived_at: c.archived_at ?? null, pinned_at: c.pinned_at ?? null, capabilities: capabilities(false) }));
   if (kind === 'schedules') return list.map(s => ({ id: s.id, name: s.name, trigger_kind: s.trigger_kind, enabled: Boolean(s.enabled), last_status: s.last_status, next_run_at: s.next_run_at ?? null, channel_id: s.channel_id, capabilities: capabilities(false) }));
   if (kind === 'approvals') return list.map(a => ({
     id: a.id, project: a.project, channel: a.channel, cmd: a.cmd, created_at: a.created_at,
@@ -652,11 +704,19 @@ function ownerSourcesMap() {
   return out;
 }
 
-function slotWidgets(slotName) {
+function slotWidgets(slotName, context = {}) {
   const spec = currentSpec();
   if (!spec || shellView() || P.uiEscape || P.uiDegraded) return '';
+  const channel = context.channel !== undefined
+    ? context.channel
+    : (slotName === 'channel.top' ? (channelOf(P.active) ?? null) : null);
+  const projectId = context.projectId !== undefined
+    ? context.projectId
+    : (slotName === 'project.top' ? (P.psProject ?? P.projectId ?? null) : (channel?.project ?? P.projectId ?? null));
   for (const w of spec.widgets ?? []) {
-    if (w.slot === slotName && Array.isArray(w.data_sources) && w.data_sources.length) {
+    if (w.slot !== slotName) continue;
+    if (C?.matchesWidgetScope && !C.matchesWidgetScope(w, slotName, { projectId, channel })) continue;
+    if (Array.isArray(w.data_sources) && w.data_sources.length) {
       ensureOwnerSources(`widget:${w.id}`, w.data_sources);
     }
   }
@@ -665,6 +725,9 @@ function slotWidgets(slotName) {
     state: P.cviewState,
     sandboxUrl: buildSandboxUrl,
     onError: handleUiDegrade,
+    projectId,
+    channel,
+    activePresetId: activePresetId(),
   }) ?? '';
 }
 
@@ -784,7 +847,7 @@ const copilotDock = C?.createCopilotDock?.({
     }
     if (act === 'copilot-channel') {
       const ch = payload?.channel;
-      if (!ch || !channelOf(ch)) return;
+      if (!ch || !isDockEligibleChannel(channelOf(ch))) return;
       P.dockChannelId = ch;
       P.copilotActive = true;
       ensureTab(ch);
@@ -864,7 +927,7 @@ const copilotDock = C?.createCopilotDock?.({
     }
   },
   onSend: async (text, targetCh) => {
-    const ch = targetCh && channelOf(targetCh) ? targetCh : dockChannel();
+    const ch = targetCh && isDockEligibleChannel(channelOf(targetCh)) ? targetCh : dockChannel();
     if (!ch) return false;
     return sendMessage(ch, text, { includeDraftAttachments: true });
   },
@@ -964,7 +1027,7 @@ function teardownSandboxesImmediately() {
   }
 }
 
-function applyUiState(nextState, { initial = false, rollback = false, revokedProject = null } = {}) {
+function applyUiState(nextState, { initial = false, rollback = false, revokedProject = null, preset = false } = {}) {
   const renderedProjectOf = (state, preview) => {
     if (P.uiDegraded) return null;
     if (preview) {
@@ -981,9 +1044,11 @@ function applyUiState(nextState, { initial = false, rollback = false, revokedPro
   const prevDraft = P.uiState?.draft ?? null;
   const prevRev = prevDraft?.rev ?? prevDraft?.updated_at ?? null;
   const previousId = prevDraft?.id ?? P.uiState?.active?.id;
+  const prevPreset = P.uiState?.active_preset_id ?? null;
   const nextDraft = nextState?.draft ?? null;
   const nextRev = nextDraft?.rev ?? nextDraft?.updated_at ?? null;
   const nextId = nextDraft?.id ?? nextState?.active?.id;
+  const nextPreset = nextState?.active_preset_id ?? null;
   P.uiState = nextState ?? null;
   const urlEscape = urlUiDefault();
   if (rollback || previousId !== nextId || prevRev !== nextRev) {
@@ -1009,13 +1074,23 @@ function applyUiState(nextState, { initial = false, rollback = false, revokedPro
   const capsShrunk = !initial && (capabilitiesShrunk(prevCaps, nextCaps) || revokedRenderedProject);
   if (previousId !== nextId || prevRev !== nextRev) P.uiDegraded = false;
   if (prevDraft && !nextDraft) cursorLayer?.clearGenerating?.();
-  if (nextState?.active?.spec) C?.writeLoginTheme?.(nextState.active.spec);
-  else C?.clearLoginTheme?.();
+  if (nextState?.active?.spec) {
+    const loginSpec = C?.resolveEffectiveSpec?.(nextState.active.spec, nextState.active_preset_id ?? null) ?? nextState.active.spec;
+    C?.writeLoginTheme?.(loginSpec);
+  } else {
+    C?.clearLoginTheme?.();
+  }
   const nextKey = currentSpecKey();
   if (prevKey !== nextKey) P.viewSourcesByOwner = {};
   if (capsShrunk) teardownSandboxesImmediately();
   syncTheme();
-  if (P.uiState?.draft && !P.uiEscape) {
+  if (!initial && (preset || prevPreset !== nextPreset)) {
+    const mergedSpec = currentSpec();
+    if (typeof mergedSpec?.layout?.sidebar_collapsed === 'boolean') {
+      P.sideCollapsed = mergedSpec.layout.sidebar_collapsed;
+    }
+  }
+  if (P.uiState?.draft && !P.uiEscape && !preset) {
     P.copilotActive = true;
     copilotDock?.setMode('dock');
   }
@@ -1072,7 +1147,7 @@ function syncCopilotDock() {
     };
   }) : [];
   const status = runbarStatus(ch, { withElapsedId: false });
-  const activeDockChannels = sortChannels(P.channels.filter(c => !isArchivedChannel(c)));
+  const activeDockChannels = sortChannels(P.channels.filter(isDockEligibleChannel));
   const totalUnread = activeDockChannels.reduce((n, c) => n + (c.unread || 0), 0);
   copilotDock.update({
     channelId: ch ?? '',
@@ -1100,18 +1175,86 @@ function syncCopilotDock() {
   });
 }
 
+async function applyUiPreset(presetId) {
+  const page = P;
+  const normalized = presetId === null || presetId === undefined || presetId === '' ? null : String(presetId);
+  if (P.uiPreview) {
+    if (P.uiPreview.kind !== 'version') {
+      if (normalized === null) return { ok: true, active_preset_id: null };
+      const error = '当前界面未定义该预设。';
+      P.uiActionErr = error;
+      render();
+      return { ok: false, error_code: 'INVALID_ARGUMENTS', error };
+    }
+    const presets = Array.isArray(P.uiPreview.spec?.presets) ? P.uiPreview.spec.presets : [];
+    if (normalized !== null && !presets.some(p => p && p.id === normalized)) {
+      const error = '当前界面未定义该预设。';
+      P.uiActionErr = error;
+      render();
+      return { ok: false, error_code: 'INVALID_ARGUMENTS', error };
+    }
+    P.uiActionErr = '';
+    P.uiPreview = { ...P.uiPreview, presetId: normalized };
+    syncTheme();
+    const mergedSpec = currentSpec();
+    if (typeof mergedSpec?.layout?.sidebar_collapsed === 'boolean') {
+      P.sideCollapsed = mergedSpec.layout.sidebar_collapsed;
+    }
+    render();
+    return { ok: true, active_preset_id: normalized };
+  }
+  if (P.offline || !P.loaded) {
+    const error = '当前离线，无法切换界面预设。';
+    P.uiActionErr = error;
+    queueRender();
+    return { ok: false, error_code: 'UNAVAILABLE', error };
+  }
+  P.uiActionErr = '';
+  try {
+    const res = await write('ui-preset', 'ui.preset_apply', { preset_id: normalized });
+    if (page !== P) return { ok: false, error_code: 'SESSION_ENDED' };
+    if (res?.state) {
+      applyUiState(res.state, { preset: true });
+      render();
+    }
+    return { ok: true, active_preset_id: res?.active_preset_id ?? normalized };
+  } catch (error) {
+    if (gone(error, page)) return { ok: false, error_code: 'SESSION_ENDED' };
+    const code = error?.code || 'EXECUTION_FAILED';
+    const message = code === 'INVALID_ARGUMENTS' ? '当前界面未定义该预设。' : '无法切换界面预设，请重试。';
+    P.uiActionErr = message;
+    render();
+    return { ok: false, error_code: code, error: message };
+  }
+}
+
 function handleSandboxIntent(intent) {
-  if (!intent) return;
-  const ch = defaultSourceChannel();
-  if (!ch) return;
-  if (!P.dockChannelId) P.dockChannelId = ch;
-  if (intent.kind === 'confirm') {
+  if (!intent) return { ok: false, error_code: 'INVALID_INTENT' };
+  if (intent.type === 'apply_preset' || intent.kind === 'apply_preset') {
+    return applyUiPreset(intent.preset_id ?? null);
+  }
+  const resolved = resolveUiActionTarget(intent.target);
+  if (!resolved.ok) {
+    P.uiActionErr = resolved.error || '无法确定操作目标频道。';
+    if (P.copilotActive) {
+      P.dockResetErr = P.uiActionErr;
+      syncCopilotDock();
+    }
+    queueRender();
+    return { ok: false, error_code: resolved.error_code, error: P.uiActionErr };
+  }
+  P.uiActionErr = '';
+  const ch = resolved.channelId;
+  if (!P.dockChannelId && isDockEligibleChannel(resolved.channel)) P.dockChannelId = ch;
+  if (intent.kind === 'confirm' && isDockEligibleChannel(resolved.channel)) {
     P.copilotActive = true;
     copilotDock?.setMode('dock');
     syncCopilotDock();
   }
   const text = intent.text || (intent.label ? `[视图操作] ${intent.label}${intent.value ? ` (${intent.value})` : ''}` : '');
-  if (text) void sendMessage(ch, text);
+  if (!text) return { ok: false, error_code: 'INVALID_INTENT' };
+  void sendMessage(ch, text);
+  return { ok: true, channel: ch };
 }
 
 // 与 ui.manifest 的意图白名单对应，不把通用 hash 兼容路由暴露给沙盒。
@@ -1124,14 +1267,30 @@ function resolveGenRoute(raw) {
   if (!m || (m[3] && m[1] !== '#project-settings')) return 'INVALID_ROUTE';
   const id = hashPart(m[2]);
   if (!id || /[/\\?#\s]/.test(id)) return 'INVALID_ROUTE';
-  if (m[1] === '#view') return currentSpec()?.views?.some(v => v.id === id) ? null : 'NOT_VISIBLE';
+  if (m[1] === '#view') return visibleCustomViews().some(v => v.id === id) ? null : 'NOT_VISIBLE';
   if (m[1] === '#channel') return validChannel(id) ? null : 'NOT_VISIBLE';
   return projectOf(id) ? null : 'NOT_VISIBLE';
 }
 
 function dispatchGenIntent(msg) {
-  const fail = error_code => ({ ok: false, error_code });
+  const fail = (error_code, error) => ({ ok: false, error_code, ...(error ? { error } : {}) });
   if (P.offline || !P.loaded) return fail('UNAVAILABLE');
+  if (msg.kind === 'apply_preset' || msg.action?.type === 'apply_preset') {
+    if (msg.route !== undefined || msg.modal !== undefined) return fail('INVALID_INTENT');
+    const presetId = msg.preset_id !== undefined
+      ? msg.preset_id
+      : (msg.action?.preset_id !== undefined ? msg.action.preset_id : msg.params?.preset_id);
+    if (presetId !== null && typeof presetId !== 'string') return fail('INVALID_INTENT');
+    return applyUiPreset(presetId);
+  }
+  if (msg.kind === 'chat' || msg.kind === 'confirm') {
+    if (msg.route !== undefined || msg.modal !== undefined || msg.params !== undefined) return fail('INVALID_INTENT');
+    const text = typeof msg.text === 'string' ? msg.text.slice(0, 1000) : '';
+    const label = typeof msg.label === 'string' ? msg.label.slice(0, 80) : '';
+    const value = typeof msg.value === 'string' ? msg.value.slice(0, 400) : '';
+    if (!text && !label) return fail('INVALID_INTENT');
+    return handleSandboxIntent({ kind: msg.kind, text, label, value, target: msg.target });
+  }
   if (P.modal || P.sheet || P.preview || P.confirm || activeComposing()) return fail('HOST_BUSY');
   if (msg.kind === 'navigate') {
     if (msg.modal !== undefined || msg.params !== undefined) return fail('INVALID_INTENT');
@@ -1211,7 +1370,7 @@ function syncGenShell() {
   if (!viewSpec) { hideGenShell(); return; }
   const specKey = currentSpecKey();
   const entry = ensureOwnerSources(`view:${viewSpec.id}`, viewSpec.data_sources);
-  const html = C.renderViewPage(viewSpec, { sources: entry.data, state: P.cviewState, sandboxUrl: buildSandboxUrl, shell: true, onError: handleUiDegrade });
+  const html = C.renderViewPage(viewSpec, { sources: entry.data, state: P.cviewState, sandboxUrl: buildSandboxUrl, shell: true, onError: handleUiDegrade, activePresetId: activePresetId() });
   if (P.uiDegraded) return;
   const mounting = !genShell;
   if (mounting) {
@@ -1406,7 +1565,7 @@ function buildCanvasSnapshot(canvasId, allowedSources) {
   const list = Array.isArray(allowedSources) ? allowedSources : [];
   for (const key of list) {
     if (key === 'projects') out.projects = P.projects.map(p => ({ id: p.id, name: p.name, kind: p.kind }));
-    else if (key === 'channels') out.channels = P.channels.map(c => ({ id: c.id, name: c.name, project: c.project, unread: c.unread }));
+    else if (key === 'channels') out.channels = P.channels.map(c => ({ id: c.id, name: c.name, project: c.project, unread: c.unread, source_kind: isPeerChannel(c) ? 'peer' : 'normal' }));
     else if (key === 'approvals') out.approvals = pendingList().map(a => ({ id: a.id, cmd: a.cmd, target: a.target, from: a.from, channel: a.channel }));
     else if (key === 'schedules') out.schedules = P.data[`schedules:${P.projectId}`]?.value ?? [];
     else if (key === 'overview') out.overview = { projects: P.projects.length, channels: P.channels.length, pending_approvals: pendingList().length };
@@ -1471,7 +1630,8 @@ function openCanvasStage(canvasId, version = null) {
   };
   if (openDock) {
     P.copilotActive = true;
-    P.dockChannelId = P.active;
+    if (isDockEligibleChannel(channelOf(P.active))) P.dockChannelId = P.active;
+    else dockChannel();
     copilotDock?.setMode?.('dock');
     syncCopilotDock();
     sendUiState();
@@ -2293,7 +2453,7 @@ function connect(startupReads) {
       if (engine.status !== 'installing') invalidateData('engines', 'browsers', 'apps');
     } else if (data.type === 'ui.presence') {
       const ch = data.channel_id || data.channel;
-      if (ch && channelOf(ch)) P.dockChannelId = ch;
+      if (ch && isDockEligibleChannel(channelOf(ch))) P.dockChannelId = ch;
       cursorLayer?.updatePresence?.(data);
       if (['navigating', 'acting', 'confirming'].includes(data.state)) {
         P.copilotActive = true;
@@ -2303,6 +2463,7 @@ function connect(startupReads) {
     } else if (data.type === 'ui.version.updated' && data.state) {
       applyUiState(data.state, {
         rollback: data.action === 'rollback',
+        preset: data.action === 'preset',
         revokedProject: typeof data.revoked_project === 'string' ? data.revoked_project : null,
       });
       changed = true;
@@ -2637,7 +2798,7 @@ function sidebar(entering = false, projPanelEntering = false) {
   const p = curProject();
   const n = pendingList().length;
   const spec = currentSpec();
-  const views = !P.uiEscape && Array.isArray(spec?.views) ? spec.views : [];
+  const views = visibleCustomViews(spec, p?.id ?? P.projectId);
   const navMap = {
     approvals: !isHidden('sidebar.approvals') ? `<button class="nav-item" data-act="go" data-view="approvals" data-ai-id="nav.approvals" aria-current="${P.view === 'approvals' ? 'page' : 'false'}">${I.check}审批${n ? `<span class="count warn" aria-label="${n} 个待审批">${n}</span>` : ''}</button>` : '',
     schedules: p && !isHidden('sidebar.schedules') ? `<button class="nav-item" data-act="go" data-view="schedules" data-ai-id="nav.schedules" aria-current="${P.view === 'schedules' ? 'page' : 'false'}">${I.listLeft}计划</button>` : '',
@@ -2741,8 +2902,8 @@ function timelineContent(ch) {
 
 function channelView(timeline) {
   if (!P.active) return '<div class="empty"><h2>没有打开的频道</h2><p>从侧栏选一个频道打开。</p></div>';
-  const ch = P.active, t = tabOf(ch), archived = isArchivedChannel(channelOf(ch));
-  return `${slotWidgets('channel.top')}<div class="scroll" id="tl-scroll" data-ch="${esc(ch)}">${timeline}</div>
+  const ch = P.active, chObj = channelOf(ch), t = tabOf(ch), archived = isArchivedChannel(chObj);
+  return `${slotWidgets('channel.top', { projectId: chObj?.project ?? P.projectId, channel: chObj ?? null })}<div class="scroll" id="tl-scroll" data-ch="${esc(ch)}">${timeline}</div>
     <div class="composer">
       ${archived ? `<div class="composer-archived"><span class="muted small">此频道已归档，仅可只读查看。</span><button type="button" class="btn sm" data-act="ch-unarchive" data-id="${esc(ch)}"${P.busy[`ch-arch:${ch}`] ? ' disabled' : ''}>恢复频道</button></div>` : `
       ${attachmentList(t.attachments, true)}
@@ -3485,7 +3646,7 @@ function go({ dataset: d }) {
   if (nextSet) P.set = nextSet;
   if (d.view === 'custom-view') {
     P.viewId = d.viewId || d.id || null;
-    const vSpec = currentSpec()?.views?.find(v => v.id === P.viewId);
+    const vSpec = visibleCustomViews().find(v => v.id === P.viewId);
     if (vSpec?.data_sources?.length) ensureOwnerSources(`view:${vSpec.id}`, vSpec.data_sources);
   }
   const keys = KEYS[d.view === 'settings' ? P.set : d.view] ?? [];
@@ -3551,12 +3712,29 @@ const ACT = {
     if (el.dataset.tabKey && el.dataset.tabId) P.cviewState.tabs[el.dataset.tabKey] = el.dataset.tabId;
   },
   'cview-retry': () => {
-    const vSpec = currentSpec()?.views?.find(v => v.id === P.viewId);
+    const vSpec = visibleCustomViews().find(v => v.id === P.viewId);
     if (vSpec?.data_sources?.length) ensureOwnerSources(`view:${vSpec.id}`, vSpec.data_sources, { force: true });
   },
   'cview-action': el => {
-    handleSandboxIntent({ kind: 'confirm', label: el.dataset.actionLabel, value: el.dataset.actionValue, action_id: el.dataset.actionId });
+    if (el.dataset.actionType === 'apply_preset') {
+      const presetId = el.dataset.presetReset === 'true' ? null : (el.dataset.presetId || null);
+      void applyUiPreset(presetId);
+      return false;
+    }
+    const target = el.dataset.actionTargetChannel
+      ? { channel: el.dataset.actionTargetChannel }
+      : (el.dataset.actionTarget || undefined);
+    void handleSandboxIntent({
+      kind: 'confirm',
+      label: el.dataset.actionLabel,
+      value: el.dataset.actionValue,
+      action_id: el.dataset.actionId,
+      ...(target !== undefined ? { target } : {}),
+    });
     return false;
+  },
+  'ui-action-err-dismiss': () => {
+    P.uiActionErr = '';
   },
   'run-pause': () => { controlAgents('chat'); return false; },
   'run-resume': () => { controlAgents(); return false; },
@@ -3651,7 +3829,8 @@ const ACT = {
   },
   theme: el => { S.theme = el.dataset.v; prefs.set('theme', S.theme); syncTheme(); },
   'chat-compact': () => {
-    const channel = P.active || dockChannel();
+    const activeEligible = isDockEligibleChannel(channelOf(P.active)) ? P.active : null;
+    const channel = activeEligible || dockChannel();
     P.copilotActive = true;
     P.dockChannelId = channel || null;
     copilotDock?.setMode?.('dock');
@@ -3750,7 +3929,7 @@ function view(timeline, { canvasStageEntering = false } = {}) {
   used = new Set();
   let html;
   if (P.view === 'custom-view') {
-    const vSpec = currentSpec()?.views?.find(v => v.id === P.viewId) ?? null;
+    const vSpec = visibleCustomViews().find(v => v.id === P.viewId) ?? null;
     const ownerKey = vSpec ? `view:${vSpec.id}` : '';
     const entry = vSpec ? ensureOwnerSources(ownerKey, vSpec.data_sources ?? []) : null;
     html = C.renderViewPage(vSpec, {
@@ -3760,6 +3939,7 @@ function view(timeline, { canvasStageEntering = false } = {}) {
       error: Boolean(entry?.error),
       sandboxUrl: buildSandboxUrl,
       onError: handleUiDegrade,
+      activePresetId: activePresetId(),
     });
   } else if (P.view === 'channel' && P.canvasStage && CV) {
     const st = P.canvasStage;
@@ -3787,7 +3967,8 @@ function view(timeline, { canvasStageEntering = false } = {}) {
   used = null;
   const banner = P.offline ? '<div class="offline" role="status">连接已断开，正在重连</div>'
     : stale ? '<div class="offline" role="alert">暂时无法读取最新数据 <button class="btn sm" data-act="data-retry">重试</button></div>'
-    : P.uiDegraded ? '<div class="offline" role="alert">已恢复默认界面 <button class="btn sm" data-act="ui-degrade-retry" data-ai-human-only="true">重试</button></div>' : '';
+    : P.uiDegraded ? '<div class="offline" role="alert">已恢复默认界面 <button class="btn sm" data-act="ui-degrade-retry" data-ai-human-only="true">重试</button></div>'
+    : P.uiActionErr ? `<div class="offline" role="alert"><span>${esc(P.uiActionErr)}</span> <button type="button" class="btn sm" data-act="ui-action-err-dismiss">关闭</button></div>` : '';
   const alertBar = alertBanner();
   return banner + alertBar + html;
 }

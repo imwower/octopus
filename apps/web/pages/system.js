@@ -28,7 +28,7 @@ export function systemPages(ctx, accounts) {
   }
 
   function generalView() {
-    return page('常规', `${ctx.slotWidgets?.('system.top') ?? ''}${ctx.prefsCard()}${accounts.accountCard()}${systemAboutCard()}${accounts.uiVersionsCard()}`);
+    return page('常规', `${ctx.slotWidgets?.('system.top', { projectId: ctx.P.projectId }) ?? ''}${ctx.prefsCard()}${accounts.accountCard()}${systemAboutCard()}${accounts.uiVersionsCard()}`);
   }
 
   // 项目列表：点名称切入它的频道，“设置”打开项目设置。

@@ -78,7 +78,7 @@ export function schedulesPages(ctx, scheduleApprovals) {
     const item = selected();
     const detail = item && state().deleting !== item.id && ctx.data(detailKey(pid, item.id)).value;
     return schedulePage({ schedules: result.values[0].schedules, selected: item, runs: detail?.runs ?? item?.recent_runs ?? [],
-      channels: ctx.channelsOf(pid), time: ctx.time, error: state().error, approvals, expandedRuns: state().expandedRuns, slotHtml: ctx.slotWidgets?.('schedules.top') ?? '' });
+      channels: ctx.channelsOf(pid), time: ctx.time, error: state().error, approvals, expandedRuns: state().expandedRuns, slotHtml: ctx.slotWidgets?.('schedules.top', { projectId: pid }) ?? '' });
   }
   async function action(name, id, args = {}, pid = project()) {
     const page = ctx.P;

@@ -31,14 +31,14 @@ const executedSummary = (execution: Extract<UiExecution, { mode: 'executed' }>) 
 
 export interface MailboxOptions {
   store: Store;
-  outboxRoute?: (from: string, to: string, channel: string) => ((row: Row) => void) | undefined;
-  approvalRoute?: (channel: string) => 'local' | 'delegate' | 'auto' | undefined;
+  outboxRoute?: (from: string, to: string, channel: string, peerRunId?: string | null) => ((row: Row) => void) | undefined;
+  approvalRoute?: (channel: string, peerRunId?: string | null) => 'local' | 'delegate' | 'auto' | undefined;
   scheduleError?: (message: string, project: string) => void;
   peerSummary?: PeerSummary;
   peerDiscover?: PeerDiscover;
   peerSeedEventCursor?: PeerSeedEventCursor;
   // 运行器记着每一轮消息的链路，轮内的 outbox.send 按它取 chain_id（第 8.2 节）。不经运行器的测试不传。
-  turns?: Pick<Turns, 'chains' | 'messageIds' | 'trigger'> & Partial<Pick<Turns, 'markRead' | 'absorb' | 'settle' | 'lockOutboxSettlement' | 'markProgressed' | 'channelPosted'>>;
+  turns?: Pick<Turns, 'chains' | 'messageIds' | 'trigger'> & Partial<Pick<Turns, 'markRead' | 'absorb' | 'settle' | 'lockOutboxSettlement' | 'markProgressed' | 'channelPosted' | 'peerRunForChain' | 'unambiguousPeerRun' | 'recordWorkerDispatch'>>;
   maxWorkers?: number;
   claimTimeoutMs?: number;
   now?: () => Date;
@@ -332,6 +332,12 @@ const digests: Partial<Record<string, (result: unknown) => unknown>> = {
       hadDraft: z.boolean().optional(),
     }).parse(r);
     return { hadActive: Boolean(x.hadActive), hadDraft: Boolean(x.hadDraft) };
+  },
+  'ui.preset_apply': r => {
+    const x = z.object({
+      active_preset_id: z.string().nullable().optional(),
+    }).parse(r);
+    return { active_preset_id: x.active_preset_id ?? null };
   },
   'canvas.create': r => {
     const x = z.object({ canvas: z.object({ id: z.string(), version: z.number(), title: z.string(), kind: z.string() }) }).parse(r);
@@ -918,7 +924,7 @@ export function createMailbox({ store, turns, maxWorkers = 5, claimTimeoutMs = 1
     // 同一来源事件可能触发多个计划；分别派发才能准确关联 main 的结单。
     const scheduleDelivery = trigger && schedules.isDelivery(trigger.subscription_id);
     const chain = scheduleDelivery ? randomUUID() : chain_id ?? randomUUID();
-    const forward = outboxRoute?.(caller, to, from.channel);
+    const turnPeerRun = scheduleDelivery ? null : turns?.peerRunForChain?.(caller, chain_id);
     const { sent, fresh, receiptRow, receiptFresh, delivered } = store.transaction(() => {
       const prior = triggerAction(trigger, from.project, from.channel, 'dispatched');
       if (prior) return { sent: prior, fresh: false, receiptRow: undefined as Row | undefined, receiptFresh: false, delivered: undefined as Row | undefined };
@@ -940,12 +946,20 @@ export function createMailbox({ store, turns, maxWorkers = 5, claimTimeoutMs = 1
       if (workers.size > maxWorkers) throw new CmdError('FORBIDDEN', `链路 ${chain} 参与的 worker 超出上限 ${maxWorkers}`);
       const original = from.role === 'chat' && !scheduleDelivery ? rows.find(r => r.kind === 'message' && r.hops === 0 &&
         r.channel === from.channel && r.project === from.project && r.origin === 'user') : undefined;
+      const peerRunId = scheduleDelivery
+        ? null
+        : turnPeerRun !== undefined
+          ? turnPeerRun
+          : chain_id !== undefined
+            ? ([...rows].reverse().find(r => r.kind === 'message' && r.peer_run_id !== null)?.peer_run_id ?? null)
+            : null;
+      const forward = outboxRoute?.(caller, to, from.channel, peerRunId);
       const report = !schedule_result || schedules.report(recipient.channel, chain, schedule_result.run_id, schedule_result.status, body);
       const at = now().toISOString();
       const shouldQueue = report && !passthrough && !forward;
       const sent = store.insert({
         project: from.project, channel: recipient.channel, from: from.address, to, kind: 'message', body: forward && passthrough ? sanitized : body, status: shouldQueue ? 'queued' : 'done',
-        request_id: request_id ?? null, chain_id: chain, hops, created_at: at,
+        request_id: request_id ?? null, chain_id: chain, peer_run_id: peerRunId, hops, created_at: at,
         origin: from.role, reply_to: replied,
         attachments: passthrough ? (refs.length ? refs : null) : original?.attachments,
       });
@@ -984,6 +998,9 @@ export function createMailbox({ store, turns, maxWorkers = 5, claimTimeoutMs = 1
       return { sent, fresh: shouldQueue, receiptRow, receiptFresh, delivered };
     });
     turns?.lockOutboxSettlement?.(caller, sent.id, reply_to ?? null);
+    if (from.role === 'main' && recipient.role === 'worker') {
+      turns?.recordWorkerDispatch?.(caller, sent.chain_id, sent.peer_run_id);
+    }
     if (receiptRow) turns?.channelPosted?.(caller);
     const notify = () => {
       if (fresh) queued(sent);
@@ -999,6 +1016,7 @@ export function createMailbox({ store, turns, maxWorkers = 5, claimTimeoutMs = 1
         ...(receiptRow ? { receipt_id: receiptRow.id } : {}),
         ...(delivered ? { delivered_id: delivered.id } : {}),
       },
+      peer_run_id: sent.peer_run_id,
       notify,
     };
   }
@@ -1268,7 +1286,8 @@ export function createMailbox({ store, turns, maxWorkers = 5, claimTimeoutMs = 1
             }
           }
           const judged = agent?.project;
-          const externalApproval = agent && approvalRoute?.(agent.channel);
+          const turnPeerRun = agent ? turns?.unambiguousPeerRun?.(caller) : undefined;
+          const externalApproval = agent && approvalRoute?.(agent.channel, turnPeerRun);
           const localDecision = judged !== undefined && !refused ? verdict(store, risk, judged, name, resolved?.target_id ?? host, { allowAuto }) : { authorization: 'direct' as const };
           const decided = externalApproval === 'auto' && localDecision === 'ask' && risk === 'external' && allowAuto ? { authorization: 'auto' as const } : localDecision;
           const resolvedChannel = name === 'conn.close'
@@ -1286,10 +1305,15 @@ export function createMailbox({ store, turns, maxWorkers = 5, claimTimeoutMs = 1
           const approval = decided === 'ask' && (risk === 'external' || risk === 'interrupt') ? approvals.meta(caller, risk, reason) : undefined;
           const chains = approval && agent ? turns?.chains(caller) : undefined;
           const chain = chains?.length === 1 ? chains[0] : null;
+          const callPeerRunId = turnPeerRun !== undefined
+            ? turnPeerRun
+            : agent && externalApproval !== undefined
+              ? store.peerRuns.forChannel(agent.channel)?.delegation_id ?? null
+              : null;
           const row = store.insert({
             project: privateRole ? roleProject : canvasOrigin?.project ?? agent?.project ?? target?.project ?? project?.id ?? null, channel: canvasOrigin?.channel ?? agent?.channel ?? target?.id ?? null, from: caller, to: 'daemon', kind: 'call',
             body: JSON.stringify({ arguments: publicArgs, ...scheduleFields(), ...(approval ? { approval: { ...approval, ...(externalApproval === 'delegate' ? { routed: true } : {}) } } : {}) }), replay: privateRole && request_id !== undefined ? JSON.stringify({ arguments: args }) : null,
-            status: 'done', request_id: request_id ?? null, chain_id: chain, hops: 0, target: host,
+            status: 'done', request_id: request_id ?? null, chain_id: chain, peer_run_id: callPeerRunId, hops: 0, target: host,
             credential_id: resolved?.target_id ?? null, credential_version: resolved?.credential?.version ?? null,
             created_at: now().toISOString(), cmd: name, state: decided === 'ask' ? 'waiting' : 'executing',
             authorization: decided === 'ask' ? null : decided.authorization, origin: originOf(caller) ?? null,

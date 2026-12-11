@@ -222,7 +222,7 @@ function world(t: TestContext, { roles = ['chat', 'main', 'worker'] }: { roles?:
   async function boot({ scanMs = 10, coalesceMs = 0, userCoalesceMs, internalCoalesceMs, turnTimeoutMs, runtimes, beforeStarted }: { scanMs?: number; coalesceMs?: number; userCoalesceMs?: number; internalCoalesceMs?: number; turnTimeoutMs?: number; runtimes?: Partial<Record<Runtime, RunnerContainers>>; beforeStarted?: (daemon: ReturnType<typeof createDaemon>) => Promise<void> } = {}) {
     const store = openStore(db);
     const turns = createTurns(store, now);
-    const mailbox = createMailbox({ store, turns, now, approvalRoute: channel => peer.approvalRoute(channel), outboxRoute: (...args) => peer.outboxRoute(...args) });
+    const mailbox = createMailbox({ store, turns, now, approvalRoute: (...args) => peer.approvalRoute(...args), outboxRoute: (...args) => peer.outboxRoute(...args) });
     const peer = createPeer({ store, mailbox, artifacts: dir, readSecret: () => undefined, cancelWork: channel => runner.cancelChannelWork(channel), report: () => assert.fail('Peer 处理失败') });
     const daemon = createDaemon({ peer, auth: createAuth({ passwords: openPasswords(dir) }), mailbox, turns, modelProxy: createModelProxy({ repository: providers.repository, keys: providers.keys, providerOf: turns.provider, failureFor: turns.proxyFailure }), onAgentTool: (address, summary) => runner.tool(address, summary) });
     const pushes: { text: string; user: boolean }[] = [];
@@ -1827,7 +1827,7 @@ test('sleep 到期（没有消息）唤醒 main，提示说明到期；没到期
   assert.equal(newestTurn(d.store, MAIN).outcome, 'completed');
 });
 
-for (const wake of ['approval.resolved', 'sleep'] as const) test(`Peer 协作频道从 ${wake} 唤醒，保留审批策略并返回结果，不启动 chat`, async t => {
+for (const wake of ['approval.resolved', 'sleep'] as const) test(`Peer 协作频道从 ${wake} 唤醒，按持久化 peer_run_id 恢复原链路与审批策略并返回结果，不启动 chat`, async t => {
   const w = world(t);
   const d = await w.boot();
   d.store.updateProject('p1', { auto_run: false });
@@ -1837,25 +1837,22 @@ for (const wake of ['approval.resolved', 'sleep'] as const) test(`Peer 协作频
   d.daemon.register({ name: 'test.peer_interrupt', description: '测试中断审批', schema: z.object({}), roles: ['main'], risk: 'interrupt', execute: () => ({ changed: true }) });
   const delegation_id = randomUUID();
   const chain_id = randomUUID();
-  const accepted = await fetch(new URL('/node/v1/delegate', d.url), { method: 'POST', headers: { authorization: `Bearer ${grant.key}`, 'content-type': 'application/json' },
-    body: JSON.stringify({ delegation_id, project: 'p1', chain_id, from: 'main.source.local', request_id: 'wake', body: '开始协作', hops: 1 }) });
-  assert.equal(accepted.status, 200);
-  await accepted.json();
-  const peerRun = d.store.peerRuns.get(delegation_id);
-  assert.ok(peerRun);
-  const { channel } = peerRun;
+  const peerHost = grant.token.id.replaceAll('_', '-');
+  const channel = `p1-collab-${createHash('sha256').update(JSON.stringify([peerHost, 'source'])).digest('hex').slice(0, 24)}`;
   const address = agentAddress('main', channel);
   const name = `main.${channel}`;
-  // 保证分别通过审批事件与到期计时器开启新轮，而不是复用原信件轮。
-  await until(() => w.startsOf(name).length === 1 && idle0(d.store, address)(), '委派来信已处理');
   let usedChains: string[] | undefined;
+  let usedPeerRun: string | null | undefined;
   let sentResult = false;
+  let sentChain: string | undefined;
   const finish: Script = async run => {
-    usedChains = d.turns.chains(address);
+    usedChains = [...(d.turns.chains(address) ?? [])];
+    usedPeerRun = d.turns.unambiguousPeerRun(address);
     const approved = await run.call('test.peer_change', {}, 'once-awake');
     if (approved.isError) return CRASHED;
-    const sent = await run.call('outbox.send', { to: agentAddress('chat', channel), body: '完成协作' });
-    sentResult = !sent.isError;
+    const sentMsg = await run.call('outbox.send', { to: agentAddress('chat', channel), body: '完成协作' });
+    sentResult = !sentMsg.isError;
+    if (!sentMsg.isError) sentChain = sent.parse(resultOf(sent, sentMsg.body)).chain_id;
     return COMPLETED;
   };
   if (wake === 'approval.resolved') {
@@ -1866,23 +1863,36 @@ for (const wake of ['approval.resolved', 'sleep'] as const) test(`Peer 协作频
       assert.equal(resultOf(z.object({ state: z.string() }), approval.body).state, 'waiting');
       return COMPLETED;
     }, finish);
-    const trigger = sent.parse(ok(await d.as(agentAddress('chat', channel))('outbox.send', { to: address, body: '触发审批' })));
-    await until(() => d.store.findCall(address, 'test.peer_interrupt', 'trigger-approval')?.state === 'waiting' && idle0(d.store, address)(), '本轮返回并留下待审批操作');
-    const [{ id }] = z.object({ approvals: z.array(z.object({ id: z.number() })) }).parse(ok(await d.user('approval.list', {}))).approvals;
-    assert.equal(d.store.get(id)?.chain_id, trigger.chain_id);
-    assert.notEqual(trigger.chain_id, chain_id);
-    ok(await d.user('approval.decide', { id, decision: 'once' }));
   } else {
     w.script(name, sleeping(5), finish);
-    ok(await d.as(agentAddress('chat', channel))('outbox.send', { to: address, body: '等待后继续' }));
+  }
+  const accepted = await fetch(new URL('/node/v1/delegate', d.url), { method: 'POST', headers: { authorization: `Bearer ${grant.key}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ delegation_id, project: 'p1', chain_id, from: 'main.source.local', request_id: 'wake', body: '开始协作', hops: 1 }) });
+  assert.equal(accepted.status, 200);
+  await accepted.json();
+  const peerRun = d.store.peerRuns.get(delegation_id);
+  assert.ok(peerRun);
+  assert.equal(peerRun.channel, channel);
+  if (wake === 'approval.resolved') {
+    await until(() => d.store.findCall(address, 'test.peer_interrupt', 'trigger-approval')?.state === 'waiting' && idle0(d.store, address)(), '本轮返回并留下待审批操作');
+    const [{ id }] = z.object({ approvals: z.array(z.object({ id: z.number() })) }).parse(ok(await d.user('approval.list', {}))).approvals;
+    assert.equal(d.store.get(id)?.chain_id, chain_id);
+    assert.equal(d.store.get(id)?.peer_run_id, delegation_id);
+    ok(await d.user('approval.decide', { id, decision: 'once' }));
+  } else {
     await until(() => d.store.sleepOf(address) !== undefined && idle0(d.store, address)(), '协作 main 进入休眠');
+    assert.deepEqual(d.store.sleepContext(address), { chain_id, peer_run_id: delegation_id });
     w.advance(6 * 60_000);
   }
   await until(() => d.store.peerRuns.get(delegation_id)?.state === 'completed' && idle0(d.store, address)(), '唤醒轮回传协作结果');
-  assert.deepEqual(usedChains, wake === 'sleep' ? [] : [chain_id]);
+  assert.deepEqual(usedChains, [chain_id]);
+  assert.equal(usedPeerRun, delegation_id);
   assert.equal(sentResult, true);
+  assert.equal(sentChain, chain_id);
   assert.equal(d.store.findCall(address, 'test.peer_change', 'once-awake')?.authorization, 'auto');
+  assert.equal(d.store.findCall(address, 'test.peer_change', 'once-awake')?.peer_run_id, delegation_id);
   assert.equal(d.store.peerRuns.get(delegation_id)?.result, '完成协作');
+  assert.equal(d.store.sleepOf(address), undefined);
   assert.deepEqual(d.store.inbox(agentAddress('chat', channel)), []);
   assert.deepEqual(w.startsOf(`chat.${channel}`), []);
 });
@@ -4334,4 +4344,506 @@ test('daemon 启动（runner.start）自动清除解析模型已恢复可用的�
   assert.ok(frames.some(f => f.type === 'agent' && f.address === 'main.ch1.local' && f.paused_report === null));
   assert.ok(frames.some(f => f.type === 'agent' && f.address === wRecovered && f.paused_report === null));
   assert.ok(frames.some(f => f.type === 'system.alert'));
+});
+
+test('Peer 因果归因：协作频道本地消息不劫持活动委派，worker 往返透传 peer_run_id 正常结单', async t => {
+  const w = world(t);
+  const d = await w.boot();
+  d.store.nodeTokens.setInboundEnabled(true);
+  const grant = d.store.transaction(() => d.store.nodeTokens.issue('协作令牌', { projects: ['p1'], connectors: [], apps: [] }, 'local'));
+  const delegation_id = randomUUID();
+  const peerChain = randomUUID();
+  const peerHost = grant.token.id.replaceAll('_', '-');
+  const channel = `p1-collab-${createHash('sha256').update(JSON.stringify([peerHost, 'source-rt'])).digest('hex').slice(0, 24)}`;
+  const mainAddr = agentAddress('main', channel);
+  const chatAddr = agentAddress('chat', channel);
+  const mainName = `main.${channel}`;
+  const chatName = `chat.${channel}`;
+  const workerGate = gate();
+  let workerAddr = '';
+  let workerTaskId = 0;
+  let workerReplyId = 0;
+  let localReplyId = 0;
+  let peerReplyId = 0;
+
+  // Turn 1: 收到委派，派生 worker 并派单后入睡
+  // Turn 2: 收到本地 [视图操作] 消息，回复 chat（不应完成 peer_run）
+  // Turn 3: 收到 worker 回传结果，发回 chat 完成 peer_run
+  w.script(mainName,
+    async run => {
+      await run.list();
+      const spawned = resultOf(
+        z.object({ address: z.string(), message_id: z.number(), chain_id: z.string() }),
+        (await run.call('worker.spawn', { grants: ['shell'], task: { body: '执行远端任务' }, sleep_minutes: 5 })).body,
+      );
+      workerAddr = spawned.address;
+      workerTaskId = spawned.message_id;
+      return COMPLETED;
+    },
+    async run => {
+      await run.list();
+      const res = sent.parse(resultOf(sent, (await run.call('outbox.send', { to: chatAddr, body: '本地视图已处理' })).body));
+      localReplyId = res.id;
+      return COMPLETED;
+    },
+    async run => {
+      await run.list();
+      const res = sent.parse(resultOf(sent, (await run.call('outbox.send', { to: chatAddr, body: 'worker 委派结论' })).body));
+      peerReplyId = res.id;
+      return COMPLETED;
+    },
+  );
+  w.script(`w1.${channel}`, async run => {
+    await run.list();
+    await workerGate.opened;
+    const res = sent.parse(resultOf(sent, (await run.call('outbox.send', { to: mainAddr, body: 'worker 已完成' })).body));
+    workerReplyId = res.id;
+    return COMPLETED;
+  });
+  w.script(chatName, async run => {
+    await idle(run);
+    return COMPLETED;
+  });
+
+  const accepted = await fetch(new URL('/node/v1/delegate', d.url), {
+    method: 'POST',
+    headers: { authorization: `Bearer ${grant.key}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ delegation_id, project: 'p1', chain_id: peerChain, from: 'main.source-rt.local', request_id: 'rt-1', body: '请处理委派', hops: 1 }),
+  });
+  assert.equal(accepted.status, 200);
+  await until(() => workerAddr !== '' && d.store.sleepOf(mainAddr) !== undefined && idle0(d.store, mainAddr)(), 'main 派生 worker 并入睡');
+  assert.equal(d.store.get(workerTaskId)?.chain_id, peerChain);
+  assert.equal(d.store.get(workerTaskId)?.peer_run_id, delegation_id);
+  assert.deepEqual(d.store.sleepContext(mainAddr), { chain_id: peerChain, peer_run_id: delegation_id });
+
+  // 在 worker 执行期间，插入一条本地 [视图操作] 链路消息
+  const localMsg = sent.parse(ok(await d.as(chatAddr)('outbox.send', { to: mainAddr, body: '[视图操作] 展开详情' })));
+  assert.equal(d.store.get(localMsg.id)?.peer_run_id, null);
+  await until(() => localReplyId > 0 && idle0(d.store, mainAddr)(), 'main 回复本地消息');
+  assert.equal(d.store.get(localReplyId)?.chain_id, localMsg.chain_id);
+  assert.equal(d.store.get(localReplyId)?.peer_run_id, null);
+  assert.equal(d.store.peerRuns.get(delegation_id)?.state, 'running', '本地回复绝不能完成活动委派');
+  await until(() => w.startsOf(chatName).length === 1 && idle0(d.store, chatAddr)(), '本地回复正常投递并唤醒本频道 chat');
+
+  // 放行 worker 回传结果，验证 peer_run_id 完整透传并最终完成委派
+  workerGate.open();
+  await until(() => d.store.peerRuns.get(delegation_id)?.state === 'completed' && idle0(d.store, mainAddr)(), 'worker 往返完成委派');
+  assert.equal(d.store.get(workerReplyId)?.chain_id, peerChain);
+  assert.equal(d.store.get(workerReplyId)?.peer_run_id, delegation_id);
+  assert.equal(d.store.get(peerReplyId)?.chain_id, peerChain);
+  assert.equal(d.store.get(peerReplyId)?.peer_run_id, delegation_id);
+  assert.equal(d.store.peerRuns.get(delegation_id)?.result, 'worker 委派结论');
+  assert.equal(w.startsOf(chatName).length, 1, '真正的委派回传不再唤醒本机 chat');
+});
+
+test('Peer 因果归因：协作频道内无关本地审批不继承 peer_run_id 或自动放行策略，也不劫持活动委派', async t => {
+  const w = world(t);
+  const d = await w.boot();
+  d.store.updateProject('p1', { auto_run: false });
+  d.store.nodeTokens.setInboundEnabled(true);
+  const grant = d.store.transaction(() => d.store.nodeTokens.issue('协作令牌', { projects: ['p1'], connectors: [], apps: [] }, 'auto'));
+  d.daemon.register({ name: 'test.peer_change', description: '测试外部变更', schema: z.object({}), roles: ['main'], risk: 'external', execute: () => ({ changed: true }) });
+  const delegation_id = randomUUID();
+  const peerChain = randomUUID();
+  const peerHost = grant.token.id.replaceAll('_', '-');
+  const channel = `p1-collab-${createHash('sha256').update(JSON.stringify([peerHost, 'source-app'])).digest('hex').slice(0, 24)}`;
+  const mainAddr = agentAddress('main', channel);
+  const chatAddr = agentAddress('chat', channel);
+  const mainName = `main.${channel}`;
+  let resumedChains: string[] | undefined;
+  let resumedPeerRun: string | null | undefined;
+  let localReplyId = 0;
+
+  w.script(mainName,
+    // Turn 1: 接收委派，先挂起不结束委派
+    sleeping(60),
+    // Turn 2: 收到无关本地消息，调用需外部审批的 cmd（不能命中 peer 的 auto 策略！）
+    async run => {
+      await idle(run);
+      const res = await run.call('test.peer_change', {}, 'local-change-1');
+      assert.equal(res.isError, false);
+      assert.equal(resultOf(z.object({ state: z.string() }), res.body).state, 'waiting');
+      return COMPLETED;
+    },
+    // Turn 3: approval.resolved 唤醒后，不得猜测 peer_run.chain_id 或 peer_run_id
+    async run => {
+      await run.list();
+      resumedChains = [...(d.turns.chains(mainAddr) ?? [])];
+      resumedPeerRun = d.turns.unambiguousPeerRun(mainAddr);
+      const res = sent.parse(resultOf(sent, (await run.call('outbox.send', { to: chatAddr, body: '本地审批完成回复' })).body));
+      localReplyId = res.id;
+      return COMPLETED;
+    },
+  );
+  w.script(`chat.${channel}`, idle);
+
+  const accepted = await fetch(new URL('/node/v1/delegate', d.url), {
+    method: 'POST',
+    headers: { authorization: `Bearer ${grant.key}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ delegation_id, project: 'p1', chain_id: peerChain, from: 'main.source-app.local', request_id: 'app-1', body: '委派中', hops: 1 }),
+  });
+  assert.equal(accepted.status, 200);
+  await until(() => d.store.sleepOf(mainAddr) !== undefined && idle0(d.store, mainAddr)(), '委派进入休眠');
+
+  const localMsg = sent.parse(ok(await d.as(chatAddr)('outbox.send', { to: mainAddr, body: '本地外部操作请求' })));
+  await until(() => d.store.findCall(mainAddr, 'test.peer_change', 'local-change-1')?.state === 'waiting' && idle0(d.store, mainAddr)(), '本地调用应进入本地审批而非 peer auto 放行');
+  const waitCall = d.store.findCall(mainAddr, 'test.peer_change', 'local-change-1')!;
+  assert.equal(waitCall.chain_id, localMsg.chain_id);
+  assert.equal(waitCall.peer_run_id, null);
+
+  // 远端 status 不得暴露本地待审批
+  const remoteStatus = await fetch(new URL('/node/v1/status', d.url), {
+    method: 'POST',
+    headers: { authorization: `Bearer ${grant.key}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ project: 'p1', delegation_id }),
+  });
+  assert.equal(remoteStatus.status, 200);
+  assert.equal((await remoteStatus.json() as { state: string }).state, 'running');
+
+  ok(await d.user('approval.decide', { id: waitCall.id, decision: 'once' }));
+  await until(() => localReplyId > 0 && idle0(d.store, mainAddr)(), '本地审批回调唤醒并回复');
+  assert.deepEqual(resumedChains, [localMsg.chain_id]);
+  assert.equal(resumedPeerRun, null);
+  assert.equal(d.store.get(localReplyId)?.peer_run_id, null);
+  assert.equal(d.store.peerRuns.get(delegation_id)?.state, 'running', '本地审批回调不得完成活动委派');
+});
+
+test('Peer 因果归因：纯定时器 sleep 唤醒跨重启恢复持久化 sleep_chain_id 与 sleep_peer_run_id 并完成委派', async t => {
+  const w = world(t);
+  const d1 = await w.boot();
+  d1.store.nodeTokens.setInboundEnabled(true);
+  const grant = d1.store.transaction(() => d1.store.nodeTokens.issue('协作令牌', { projects: ['p1'], connectors: [], apps: [] }, 'local'));
+  const delegation_id = randomUUID();
+  const peerChain = randomUUID();
+  const peerHost = grant.token.id.replaceAll('_', '-');
+  const channel = `p1-collab-${createHash('sha256').update(JSON.stringify([peerHost, 'source-restart'])).digest('hex').slice(0, 24)}`;
+  const mainAddr = agentAddress('main', channel);
+  const chatAddr = agentAddress('chat', channel);
+  const mainName = `main.${channel}`;
+
+  w.script(mainName, sleeping(5));
+  const accepted = await fetch(new URL('/node/v1/delegate', d1.url), {
+    method: 'POST',
+    headers: { authorization: `Bearer ${grant.key}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ delegation_id, project: 'p1', chain_id: peerChain, from: 'main.source-restart.local', request_id: 'sleep-restart-1', body: '睡一会儿再回报', hops: 1 }),
+  });
+  assert.equal(accepted.status, 200);
+  await until(() => d1.store.sleepOf(mainAddr) !== undefined && idle0(d1.store, mainAddr)(), '重启前 main 进入休眠');
+  assert.deepEqual(d1.store.sleepContext(mainAddr), { chain_id: peerChain, peer_run_id: delegation_id });
+  await d1.exit();
+
+  // 模拟重启 / 重新打开 SQLite 存储，纯定时器唤醒（无新消息）
+  const d2 = await w.boot();
+  assert.deepEqual(d2.store.sleepContext(mainAddr), { chain_id: peerChain, peer_run_id: delegation_id });
+  let wokeChains: string[] | undefined;
+  let wokePeerRun: string | null | undefined;
+  let sentChain: string | undefined;
+  let sentId = 0;
+  w.script(mainName, async run => {
+    await run.list();
+    wokeChains = [...(d2.turns.chains(mainAddr) ?? [])];
+    wokePeerRun = d2.turns.unambiguousPeerRun(mainAddr);
+    const res = sent.parse(resultOf(sent, (await run.call('outbox.send', { to: chatAddr, body: '重启后到期回报' })).body));
+    sentChain = res.chain_id;
+    sentId = res.id;
+    return COMPLETED;
+  });
+
+  w.advance(6 * 60_000);
+  await until(() => d2.store.peerRuns.get(delegation_id)?.state === 'completed' && idle0(d2.store, mainAddr)(), '重启后到期唤醒并完成委派');
+  assert.deepEqual(wokeChains, [peerChain]);
+  assert.equal(wokePeerRun, delegation_id);
+  assert.equal(sentChain, peerChain);
+  assert.equal(d2.store.get(sentId)?.peer_run_id, delegation_id);
+  assert.equal(d2.store.peerRuns.get(delegation_id)?.result, '重启后到期回报');
+  assert.equal(d2.store.sleepOf(mainAddr), undefined);
+  assert.equal(d2.store.sleepContext(mainAddr), undefined);
+  assert.deepEqual(w.startsOf(`chat.${channel}`), []);
+});
+
+test('Peer 因果归因：混合批次轮次按 chain_id 严格区分 peer_run_id，本地链回复不完成委派、委派链回复才完成', async t => {
+  const w = world(t);
+  const d = await w.boot({ coalesceMs: 120 });
+  d.store.nodeTokens.setInboundEnabled(true);
+  const grant = d.store.transaction(() => d.store.nodeTokens.issue('协作令牌', { projects: ['p1'], connectors: [], apps: [] }, 'local'));
+  const delegation_id = randomUUID();
+  const peerChain = randomUUID();
+  const peerHost = grant.token.id.replaceAll('_', '-');
+  const channel = `p1-collab-${createHash('sha256').update(JSON.stringify([peerHost, 'source-mix'])).digest('hex').slice(0, 24)}`;
+  const mainAddr = agentAddress('main', channel);
+  const chatAddr = agentAddress('chat', channel);
+  const mainName = `main.${channel}`;
+  let missingChainRejected = false;
+  let localReplyId = 0;
+  let peerReplyId = 0;
+  let stateAfterLocalReply: string | undefined;
+
+  let localChain = '';
+  w.script(mainName, async run => {
+    await run.list();
+    // 混合批次未指定 chain_id 必须报错
+    const bad = await run.call('outbox.send', { to: chatAddr, body: '未指定链路' });
+    missingChainRejected = bad.isError === true;
+    // 先回复本地链：peer_run_id 必须为 null，且不能完成 peer_run
+    const localSent = sent.parse(resultOf(sent, (await run.call('outbox.send', { to: chatAddr, body: '本地链回复', chain_id: localChain })).body));
+    localReplyId = localSent.id;
+    stateAfterLocalReply = d.store.peerRuns.get(delegation_id)?.state;
+    // 再回复委派链：peer_run_id 为 delegation_id，正常完成 peer_run
+    const peerSent = sent.parse(resultOf(sent, (await run.call('outbox.send', { to: chatAddr, body: '委派链回复', chain_id: peerChain })).body));
+    peerReplyId = peerSent.id;
+    return COMPLETED;
+  });
+  w.script(`chat.${channel}`, idle);
+
+  const accepted = await fetch(new URL('/node/v1/delegate', d.url), {
+    method: 'POST',
+    headers: { authorization: `Bearer ${grant.key}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ delegation_id, project: 'p1', chain_id: peerChain, from: 'main.source-mix.local', request_id: 'mix-1', body: '委派消息', hops: 1 }),
+  });
+  assert.equal(accepted.status, 200);
+  // 在 coalesce 窗口内追加一条无关本地链消息，使两者进入同一批次轮次
+  localChain = sent.parse(ok(await d.as(chatAddr)('outbox.send', { to: mainAddr, body: '本地混批消息' }))).chain_id;
+
+  await until(() => d.store.peerRuns.get(delegation_id)?.state === 'completed' && idle0(d.store, mainAddr)(), '混合批次轮次完成');
+  assert.equal(w.startsOf(mainName).length, 1, '委派消息与本地消息应在同一轮处理');
+  assert.equal(missingChainRejected, true);
+  assert.equal(stateAfterLocalReply, 'running');
+  assert.equal(d.store.get(localReplyId)?.peer_run_id, null);
+  assert.equal(d.store.get(peerReplyId)?.peer_run_id, delegation_id);
+  assert.equal(d.store.peerRuns.get(delegation_id)?.result, '委派链回复');
+});
+
+test('Peer 因果归因：取消委派清理 sleep，且旧委派迟到消息（即使复用同一 chain_id）绝不劫持新委派', async t => {
+  const w = world(t);
+  const d = await w.boot();
+  d.store.nodeTokens.setInboundEnabled(true);
+  const grant = d.store.transaction(() => d.store.nodeTokens.issue('协作令牌', { projects: ['p1'], connectors: [], apps: [] }, 'local'));
+  const firstId = randomUUID();
+  const secondId = randomUUID();
+  const sharedChain = randomUUID();
+  const peerHost = grant.token.id.replaceAll('_', '-');
+  const channel = `p1-collab-${createHash('sha256').update(JSON.stringify([peerHost, 'source-stale'])).digest('hex').slice(0, 24)}`;
+  const mainAddr = agentAddress('main', channel);
+  const chatAddr = agentAddress('chat', channel);
+  const mainName = `main.${channel}`;
+  let staleReplyId = 0;
+  let realReplyId = 0;
+
+  w.script(mainName,
+    // Turn 1 (firstId): 入睡，随后被取消
+    sleeping(10),
+    // Turn 2 (secondId): 入睡，等待后续测试迟到消息
+    sleeping(10),
+    // Turn 3 (迟到的 firstId 消息): 回复 chat，必须带 firstId 且绝不完成 secondId
+    async run => {
+      await run.list();
+      const res = sent.parse(resultOf(sent, (await run.call('outbox.send', { to: chatAddr, body: '旧委派迟到结果' })).body));
+      staleReplyId = res.id;
+      return COMPLETED;
+    },
+    // Turn 4 (真正的 secondId 消息): 回复 chat，正常完成 secondId
+    async run => {
+      await run.list();
+      const res = sent.parse(resultOf(sent, (await run.call('outbox.send', { to: chatAddr, body: '新委派真实结果' })).body));
+      realReplyId = res.id;
+      return COMPLETED;
+    },
+  );
+  w.script(`chat.${channel}`, idle);
+
+  const r1 = await fetch(new URL('/node/v1/delegate', d.url), {
+    method: 'POST',
+    headers: { authorization: `Bearer ${grant.key}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ delegation_id: firstId, project: 'p1', chain_id: sharedChain, from: 'main.source-stale.local', request_id: 'stale-1', body: '旧委派', hops: 1 }),
+  });
+  assert.equal(r1.status, 200);
+  await until(() => d.store.sleepOf(mainAddr) !== undefined && idle0(d.store, mainAddr)(), '旧委派入睡');
+
+  // 取消旧委派，确认清理了旧的 sleep 记录
+  const cancelled = await fetch(new URL('/node/v1/cancel', d.url), {
+    method: 'POST',
+    headers: { authorization: `Bearer ${grant.key}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ project: 'p1', delegation_id: firstId }),
+  });
+  assert.equal(cancelled.status, 200);
+  await until(() => d.store.sleepOf(mainAddr) === undefined, '取消委派时应清理残留 sleep 状态');
+
+  // 在同一协作频道以相同 chain_id 开启新委派
+  const r2 = await fetch(new URL('/node/v1/delegate', d.url), {
+    method: 'POST',
+    headers: { authorization: `Bearer ${grant.key}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ delegation_id: secondId, project: 'p1', chain_id: sharedChain, from: 'main.source-stale.local', request_id: 'stale-2', body: '新委派', hops: 1 }),
+  });
+  assert.equal(r2.status, 200);
+  await until(() => d.store.sleepOf(mainAddr) !== undefined && idle0(d.store, mainAddr)(), '新委派入睡');
+  assert.deepEqual(d.store.sleepContext(mainAddr), { chain_id: sharedChain, peer_run_id: secondId });
+
+  // 投递一条携带旧 peer_run_id (firstId) 但同 chain_id 的迟到消息
+  const staleMsg = d.store.insert({
+    project: 'p1', channel, from: agentAddress('w99', channel), to: mainAddr,
+    kind: 'message', body: '旧 worker 迟到回报', status: 'queued',
+    request_id: null, chain_id: sharedChain, peer_run_id: firstId, hops: 2,
+    created_at: new Date().toISOString(), origin: 'worker',
+  });
+  d.mailbox.publish(staleMsg);
+  await until(() => staleReplyId > 0 && idle0(d.store, mainAddr)(), 'main 处理迟到消息');
+  assert.equal(d.store.get(staleReplyId)?.peer_run_id, firstId);
+  assert.equal(d.store.peerRuns.get(secondId)?.state, 'running', '已取消旧委派的迟到消息绝不能完成新委派');
+
+  // 投递真正属于 secondId 的消息，新委派正常完成
+  const realMsg = d.store.insert({
+    project: 'p1', channel, from: agentAddress('w100', channel), to: mainAddr,
+    kind: 'message', body: '新 worker 真实回报', status: 'queued',
+    request_id: null, chain_id: sharedChain, peer_run_id: secondId, hops: 2,
+    created_at: new Date().toISOString(), origin: 'worker',
+  });
+  d.mailbox.publish(realMsg);
+  await until(() => d.store.peerRuns.get(secondId)?.state === 'completed' && idle0(d.store, mainAddr)(), '新委派正常完成');
+  assert.equal(d.store.get(realReplyId)?.peer_run_id, secondId);
+  assert.equal(d.store.peerRuns.get(secondId)?.result, '新委派真实结果');
+});
+
+test('Peer 因果归因：混合批次轮次回复本地链后未派 worker 直接 sleep，跨重启纯定时器唤醒保留委派归因且吸收新本地链仍隔离', async t => {
+  const w = world(t);
+  const d1 = await w.boot({ coalesceMs: 120 });
+  d1.store.nodeTokens.setInboundEnabled(true);
+  const grant = d1.store.transaction(() => d1.store.nodeTokens.issue('协作令牌', { projects: ['p1'], connectors: [], apps: [] }, 'local'));
+  const delegation_id = randomUUID();
+  const peerChain = randomUUID();
+  const peerHost = grant.token.id.replaceAll('_', '-');
+  const channel = `p1-collab-${createHash('sha256').update(JSON.stringify([peerHost, 'source-mix-sleep'])).digest('hex').slice(0, 24)}`;
+  const mainAddr = agentAddress('main', channel);
+  const chatAddr = agentAddress('chat', channel);
+  const mainName = `main.${channel}`;
+
+  let localChain = '';
+  let localReplyId = 0;
+  let stateBeforeSleep: string | undefined;
+
+  w.script(mainName, async run => {
+    await run.list();
+    // 混合批次中先回复本地链（不完成 peer_run），不派 worker 直接入睡
+    const localSent = sent.parse(resultOf(sent, (await run.call('outbox.send', { to: chatAddr, body: '先回复本地消息', chain_id: localChain })).body));
+    localReplyId = localSent.id;
+    stateBeforeSleep = d1.store.peerRuns.get(delegation_id)?.state;
+    await run.call('agent.sleep', { minutes: 5 });
+    return COMPLETED;
+  });
+  w.script(`chat.${channel}`, idle);
+
+  const accepted = await fetch(new URL('/node/v1/delegate', d1.url), {
+    method: 'POST',
+    headers: { authorization: `Bearer ${grant.key}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ delegation_id, project: 'p1', chain_id: peerChain, from: 'main.source-mix-sleep.local', request_id: 'mix-sleep-1', body: '委派稍后完成', hops: 1 }),
+  });
+  assert.equal(accepted.status, 200);
+  // 在 coalesce 窗口内追加本地链消息，形成 (peerChain, delegation_id) + (localChain, null) 混合批次
+  localChain = sent.parse(ok(await d1.as(chatAddr)('outbox.send', { to: mainAddr, body: '本地并发消息' }))).chain_id;
+
+  await until(() => d1.store.sleepOf(mainAddr) !== undefined && idle0(d1.store, mainAddr)(), '混合批次回复本地链后进入休眠');
+  assert.equal(w.startsOf(mainName).length, 1, '委派消息与本地消息应在同一混合批次处理');
+  assert.equal(d1.store.get(localReplyId)?.peer_run_id, null);
+  assert.equal(stateBeforeSleep, 'running');
+  assert.equal(d1.store.peerRuns.get(delegation_id)?.state, 'running');
+  assert.deepEqual(d1.store.sleepContext(mainAddr), { chain_id: peerChain, peer_run_id: delegation_id });
+  await d1.exit();
+
+  // 模拟重启 / 重新打开 SQLite 存储，纯定时器唤醒后在轮内吸收一条新本地消息，再分别回复两链
+  const d2 = await w.boot({ coalesceMs: 120 });
+  assert.deepEqual(d2.store.sleepContext(mainAddr), { chain_id: peerChain, peer_run_id: delegation_id });
+  let wokeChains: string[] | undefined;
+  let wokePeerRun: string | null | undefined;
+  let secondLocalChain = '';
+  let secondLocalReplyId = 0;
+  let stateAfterSecondLocal: string | undefined;
+  let peerReplyId = 0;
+  let sleepContextAfterComplete: { chain_id: string | null; peer_run_id: string | null } | undefined;
+
+  w.script(mainName, async run => {
+    await run.list();
+    wokeChains = [...(d2.turns.chains(mainAddr) ?? [])];
+    wokePeerRun = d2.turns.unambiguousPeerRun(mainAddr);
+    // 轮内新到本地消息并经 inbox.read 吸收，再次形成混合批次
+    secondLocalChain = sent.parse(ok(await d2.as(chatAddr)('outbox.send', { to: mainAddr, body: '唤醒期新本地消息' }))).chain_id;
+    await run.call('inbox.read', {});
+    const localSent = sent.parse(resultOf(sent, (await run.call('outbox.send', { to: chatAddr, body: '回复新本地消息', chain_id: secondLocalChain })).body));
+    secondLocalReplyId = localSent.id;
+    stateAfterSecondLocal = d2.store.peerRuns.get(delegation_id)?.state;
+    // 回复委派链：正常完成 delegation_id
+    const peerSent = sent.parse(resultOf(sent, (await run.call('outbox.send', { to: chatAddr, body: '混合批次休眠后委派结论', chain_id: peerChain })).body));
+    peerReplyId = peerSent.id;
+    // 委派已完成（终态）后，同一混合批次的 sleepContext 不得继续携带已完成的 peer_run_id
+    sleepContextAfterComplete = d2.turns.sleepContext(mainAddr);
+    return COMPLETED;
+  });
+  w.script(`chat.${channel}`, idle);
+
+  w.advance(6 * 60_000);
+  await until(() => d2.store.peerRuns.get(delegation_id)?.state === 'completed' && idle0(d2.store, mainAddr)(), '重启后纯定时器唤醒恢复归因并完成委派');
+  assert.deepEqual(wokeChains, [peerChain]);
+  assert.equal(wokePeerRun, delegation_id);
+  assert.equal(d2.store.get(secondLocalReplyId)?.peer_run_id, null);
+  assert.equal(stateAfterSecondLocal, 'running');
+  assert.equal(d2.store.get(peerReplyId)?.chain_id, peerChain);
+  assert.equal(d2.store.get(peerReplyId)?.peer_run_id, delegation_id);
+  assert.equal(d2.store.peerRuns.get(delegation_id)?.result, '混合批次休眠后委派结论');
+  assert.deepEqual(sleepContextAfterComplete, { chain_id: null, peer_run_id: null });
+});
+
+test('Peer 因果归因：频道内存在活动委派时，仅含本地消息的轮次调用 agent.sleep 唤醒后仍为 null 且绝不劫持委派', async t => {
+  const w = world(t);
+  const d = await w.boot();
+  d.store.nodeTokens.setInboundEnabled(true);
+  const grant = d.store.transaction(() => d.store.nodeTokens.issue('协作令牌', { projects: ['p1'], connectors: [], apps: [] }, 'local'));
+  const delegation_id = randomUUID();
+  const peerChain = randomUUID();
+  const peerHost = grant.token.id.replaceAll('_', '-');
+  const channel = `p1-collab-${createHash('sha256').update(JSON.stringify([peerHost, 'source-local-sleep'])).digest('hex').slice(0, 24)}`;
+  const mainAddr = agentAddress('main', channel);
+  const chatAddr = agentAddress('chat', channel);
+  const mainName = `main.${channel}`;
+
+  let wokeChains: string[] | undefined;
+  let wokePeerRun: string | null | undefined;
+  let localWakeReplyId = 0;
+
+  w.script(mainName,
+    // Turn 1: 收到远端委派后入睡（保持 delegation_id 处于 running）
+    sleeping(60),
+    // Turn 2: 收到纯本地消息唤醒，直接调用 agent.sleep（本轮没有任何 peer_run 输入）
+    sleeping(5),
+    // Turn 3: 纯本地 sleep 定时器到期唤醒并回复 chat（绝不能劫持 delegation_id）
+    async run => {
+      await run.list();
+      wokeChains = [...(d.turns.chains(mainAddr) ?? [])];
+      wokePeerRun = d.turns.unambiguousPeerRun(mainAddr);
+      const res = sent.parse(resultOf(sent, (await run.call('outbox.send', { to: chatAddr, body: '本地休眠到期回复' })).body));
+      localWakeReplyId = res.id;
+      return COMPLETED;
+    },
+  );
+  w.script(`chat.${channel}`, idle);
+
+  const accepted = await fetch(new URL('/node/v1/delegate', d.url), {
+    method: 'POST',
+    headers: { authorization: `Bearer ${grant.key}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ delegation_id, project: 'p1', chain_id: peerChain, from: 'main.source-local-sleep.local', request_id: 'local-sleep-1', body: '活动委派等待中', hops: 1 }),
+  });
+  assert.equal(accepted.status, 200);
+  await until(() => d.store.sleepOf(mainAddr) !== undefined && idle0(d.store, mainAddr)(), '委派入睡');
+  assert.deepEqual(d.store.sleepContext(mainAddr), { chain_id: peerChain, peer_run_id: delegation_id });
+
+  // 发送纯本地消息，提前唤醒 main；main 仅收到 (localChain, null) 并再次 sleep
+  const localMsg = sent.parse(ok(await d.as(chatAddr)('outbox.send', { to: mainAddr, body: '无关本地消息' })));
+  await until(() => w.startsOf(mainName).length === 2 && d.store.sleepOf(mainAddr) !== undefined && idle0(d.store, mainAddr)(), '纯本地轮次入睡');
+  assert.deepEqual(d.store.sleepContext(mainAddr), { chain_id: localMsg.chain_id, peer_run_id: null });
+
+  // 推进时钟触发纯本地 sleep 到期唤醒
+  w.advance(6 * 60_000);
+  await until(() => localWakeReplyId > 0 && idle0(d.store, mainAddr)(), '纯本地 sleep 到期唤醒并回复');
+  assert.deepEqual(wokeChains, [localMsg.chain_id]);
+  assert.equal(wokePeerRun, null);
+  assert.equal(d.store.get(localWakeReplyId)?.chain_id, localMsg.chain_id);
+  assert.equal(d.store.get(localWakeReplyId)?.peer_run_id, null);
+  assert.equal(d.store.peerRuns.get(delegation_id)?.state, 'running', '纯本地 sleep 唤醒回复绝不能完成活动委派');
 });

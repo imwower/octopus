@@ -1407,7 +1407,7 @@ button.conn:active:not(:disabled) { transform: scale(0.99); }
 .genui-legend-label { flex: 1; min-width: 0; color: var(--ink); overflow-wrap: anywhere; }
 .genui-legend-val { flex: none; color: var(--muted); font-variant-numeric: tabular-nums; }
 .genui-actions { display: flex; flex-wrap: wrap; gap: 8px; }
-.genui-actions .btn.is-picked { border-color: var(--accent); background: var(--accent-soft); color: var(--accent-text); opacity: 1; }
+.genui-actions .btn.is-picked, .genui-actions .btn.is-active, .genui-actions .btn[aria-pressed="true"] { border-color: var(--accent); background: var(--accent-soft); color: var(--accent-text); opacity: 1; }
 .genui-form { display: grid; gap: 10px; }
 .genui-textarea { min-height: 60px; }
 .genui-radios { border: 0; margin: 0; padding: 0; }

@@ -158,3 +158,72 @@ test('性能索引、EXPLAIN QUERY PLAN、去冗余索引与 replay 列表投影
     /agent_turns_address_started/,
   );
 });
+
+test('ui_user_prefs：active_preset_id 跨重启持久化、按 user_id 隔离，并在发布/回滚/草稿切换/重置时自动对齐', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'octo-store-preset-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, 'octopus.sqlite');
+
+  const alice = 'user:alice';
+  const bob = 'user:bob';
+  const specWithPresets = {
+    version: 1,
+    theme: { mode: 'light', accent: '#111111' },
+    presets: [
+      { id: 'night', label: '夜间', theme: { mode: 'dark', accent: '#38bdf8' } },
+      { id: 'compact', label: '紧凑', layout: { sidebar_collapsed: true } },
+    ],
+  };
+  const specOnlyNight = {
+    version: 1,
+    theme: { mode: 'light' },
+    presets: [{ id: 'night', label: '夜间', theme: { mode: 'dark' } }],
+  };
+  const specNoPresets = { version: 1, theme: { mode: 'light' } };
+
+  const store1 = openStore(file);
+  // 无 spec 时不能设置非空 preset_id
+  assert.equal(store1.setActiveUiPreset(alice, 'night'), null);
+  assert.equal(store1.getUiState(alice).active_preset_id, null);
+
+  // 草稿定义 presets -> 启用 night 并验证持久化与用户隔离
+  const d1 = store1.saveUiDraft(alice, { title: 'v1', summary: '含预设', spec: specWithPresets, createdBy: alice });
+  const applied = store1.setActiveUiPreset(alice, 'night');
+  assert.ok(applied);
+  assert.equal(applied.active_preset_id, 'night');
+  assert.equal(store1.getUiState(bob).active_preset_id, null, '不同用户的预设状态严格隔离');
+
+  // 发布后新 active 仍含 night -> 保持激活；关闭并重开 SQLite 后依然存在
+  const v1 = store1.publishUiDraft(alice, d1.id);
+  assert.ok(v1);
+  assert.equal(store1.getUiState(alice).active_preset_id, 'night');
+  store1.close();
+
+  const store2 = openStore(file);
+  t.after(() => store2.close());
+  assert.equal(store2.getUiState(alice).active_preset_id, 'night', '重开 SQLite 后 active_preset_id 持久化保留');
+
+  // 切换到 compact，再保存仅含 night 的草稿 -> compact 自动清空为 null
+  assert.equal(store2.setActiveUiPreset(alice, 'compact')?.active_preset_id, 'compact');
+  const d2 = store2.saveUiDraft(alice, { title: 'v2', summary: '移除 compact', spec: specOnlyNight, createdBy: alice });
+  assert.equal(store2.getUiState(alice).active_preset_id, null, '新草稿不再定义 compact 时自动清空');
+
+  // 在 d2 上启用 night -> 发布为 v2 -> 保存无预设的 d3 -> 发布为 v3 -> 回滚回 v2 / 重置默认
+  assert.equal(store2.setActiveUiPreset(alice, 'night')?.active_preset_id, 'night');
+  const v2 = store2.publishUiDraft(alice, d2.id)!;
+  assert.equal(store2.getUiState(alice).active_preset_id, 'night');
+
+  const d3 = store2.saveUiDraft(alice, { title: 'v3', summary: '无预设', spec: specNoPresets, createdBy: alice });
+  assert.equal(store2.getUiState(alice).active_preset_id, null);
+  store2.publishUiDraft(alice, d3.id);
+
+  // 回滚到 v2 后可再次激活 night；再回滚到 v3（无预设）自动清空
+  assert.ok(store2.rollbackUiVersion(alice, v2.id)?.changed);
+  assert.equal(store2.setActiveUiPreset(alice, 'night')?.active_preset_id, 'night');
+  assert.equal(store2.setActiveUiPreset(alice, null)?.active_preset_id, null, '传 null 恢复基础配置');
+  assert.equal(store2.setActiveUiPreset(alice, 'night')?.active_preset_id, 'night');
+
+  // resetUiDefault 清空 active_preset_id
+  store2.resetUiDefault(alice);
+  assert.equal(store2.getUiState(alice).active_preset_id, null);
+});

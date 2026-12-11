@@ -89,7 +89,7 @@ export function projectPages(ctx) {
     const tabs = `<div class="seg-tabs pg-tabs ps-tabs" role="tablist">${[['ch', '频道'], ['app', '应用'], ['res', '资源'], ['role', '角色'], ['rec', '动态']].map(([v, l]) => `<button role="tab" aria-selected="${S.tab === v}" data-act="ps-tab" data-v="${v}">${l}</button>`).join('')}</div>`;
     const body = S.tab === 'ch' ? channelsCard(p) : S.tab === 'app' ? `${svcCard(p)}${uiCapsCard(p)}` : S.tab === 'res' ? resourcesCard(p) : S.tab === 'role' ? rolesCard(p) : recordsCard(p);
     return `<div class="head"><h1><span translate="no">${esc(p.name)}</span>${internal(p)} · 管理</h1><button class="btn sm" data-act="ps-back">返回</button></div>
-      <div class="scroll"><div class="pad">${ctx.slotWidgets?.('project.top') ?? ''}${autoCard}${tabs}${body}${canDeleteProject(p) ? `<div class="scope-delete"><button class="btn danger" id="project-delete" data-act="scope-delete" data-scope="project" data-id="${esc(p.id)}" data-ai-human-only="true">删除项目</button></div>` : ''}</div></div>`;
+      <div class="scroll"><div class="pad">${ctx.slotWidgets?.('project.top', { projectId: p.id }) ?? ''}${autoCard}${tabs}${body}${canDeleteProject(p) ? `<div class="scope-delete"><button class="btn danger" id="project-delete" data-act="scope-delete" data-scope="project" data-id="${esc(p.id)}" data-ai-human-only="true">删除项目</button></div>` : ''}</div></div>`;
   }
   function uiCapsCard(p) {
     const S = st();

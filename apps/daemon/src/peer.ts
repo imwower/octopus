@@ -258,7 +258,7 @@ export function createPeer({ store, mailbox, artifacts, readSecret, cancelWork, 
         }
       }
       const row = store.insert({ project: input.project, channel, from: agentAddress('main', sender.channel, host), to: agentAddress('main', channel),
-        kind: 'message', body: input.body, status: 'queued', request_id: null, chain_id: input.chain_id, hops: input.hops, created_at, origin: 'node' });
+        kind: 'message', body: input.body, status: 'queued', request_id: null, chain_id: input.chain_id, peer_run_id: input.delegation_id, hops: input.hops, created_at, origin: 'node' });
       runs.save({ ...runData, run_id: randomUUID(), channel, host, message_id: row.id, token_id: token.id, state: 'running' });
       return { message: row, renamedChannel };
     });
@@ -274,13 +274,13 @@ export function createPeer({ store, mailbox, artifacts, readSecret, cancelWork, 
       if (run.message_id !== null && run.token_id) store.update(run.message_id, { status: 'done' });
     });
     if (run.token_id) {
-      store.transaction(() => mailbox.expireWhere(row => row.channel === run.channel ? '节点协作已终止' : undefined)).after();
+      store.transaction(() => mailbox.expireWhere(row => row.channel === run.channel && row.peer_run_id === run.delegation_id ? '节点协作已终止' : undefined)).after();
       const stopping = Promise.resolve(cancelWork(run.channel)).catch(report).finally(() => cancelling.delete(run.channel));
       cancelling.set(run.channel, stopping);
     }
   }
   function approvalStatus(run: PeerRun, token: NodeAccessToken) {
-    const rows = activePeerRun(run) ? store.waitingCalls().filter(row => row.channel === run.channel && row.authorization === null) : [];
+    const rows = activePeerRun(run) ? store.waitingCalls().filter(row => row.channel === run.channel && row.authorization === null && row.peer_run_id === run.delegation_id) : [];
     return { ...publicState(run), ...(rows.length ? { state: 'waiting_approval', ...(token.approval_policy === 'delegate' ? {
       approvals: rows.map(row => ({ id: row.id, cmd: row.cmd ?? 'approval', reason: '远端节点请求确认' })),
     } : {}) } : {}) };
@@ -336,7 +336,7 @@ export function createPeer({ store, mailbox, artifacts, readSecret, cancelWork, 
         const run = findRun(token, input);
         if (!activePeerRun(run) || token.approval_policy !== 'delegate' || !timingSafeEqual(Buffer.from(input.signature, 'hex'), Buffer.from(sign(auth.proof, input), 'hex'))) throw denied();
         const row = store.get(input.id);
-        if (!row || row.channel !== run.channel || row.created_at < (store.get(run.message_id ?? 0)?.created_at ?? '') || !mailbox.resolveExternalApproval(row.id, input.decision)) throw missing();
+        if (!row || row.channel !== run.channel || row.peer_run_id !== run.delegation_id || !mailbox.resolveExternalApproval(row.id, input.decision)) throw missing();
         return { decided: true };
       }
       case 'events': {
@@ -732,7 +732,7 @@ export function createPeer({ store, mailbox, artifacts, readSecret, cancelWork, 
   mailbox.onApproval(change => {
     if (closed || !change.channel) return;
     const run = runs.forChannel(change.channel);
-    if (run) notifyRun(run);
+    if (run && store.get(change.id)?.peer_run_id === run.delegation_id) notifyRun(run);
   });
   store.events.onPublish(() => {
     if (closed) return;
@@ -769,13 +769,16 @@ export function createPeer({ store, mailbox, artifacts, readSecret, cancelWork, 
         throw new CmdError('EXECUTION_FAILED', error.message);
       }
     },
-    outboxRoute(from: string, to: string, channel: string) {
+    outboxRoute(from: string, to: string, channel: string, peerRunId?: string | null) {
       if (from !== agentAddress('main', channel) || to !== agentAddress('chat', channel)) return;
+      if (!peerRunId) return;
       const run = runs.forChannel(channel);
-      if (!run) return;
+      if (!run || !activePeerRun(run) || run.delegation_id !== peerRunId) return;
       return (row: import('./store.ts').Row) => {
-        runs.save({ ...run, state: 'completed', result: row.body.slice(0, 64_000), artifacts: row.attachments ?? [] });
-        queueMicrotask(() => { if (!closed) notifyRun(run); });
+        const current = runs.forChannel(channel);
+        if (!current || !activePeerRun(current) || current.delegation_id !== row.peer_run_id) return;
+        runs.save({ ...current, state: 'completed', result: row.body.slice(0, 64_000), artifacts: row.attachments ?? [] });
+        queueMicrotask(() => { if (!closed) notifyRun(current); });
       };
     },
     summary: (host: string) => discovered.get(host) ?? null,
@@ -794,10 +797,12 @@ export function createPeer({ store, mailbox, artifacts, readSecret, cancelWork, 
       for (const link of links) link.rpc.ws.terminate();
       sockets.close();
     },
-    approvalRoute(channel: string) {
+    approvalRoute(channel: string, peerRunId?: string | null) {
       const run = runs.forChannel(channel);
-      const token = run?.token_id ? activeToken(run.token_id) : undefined;
-      if (run && token && hasProject(token, run.project)) return token.approval_policy;
+      if (!run || !activePeerRun(run)) return;
+      if (peerRunId !== undefined && run.delegation_id !== peerRunId) return;
+      const token = run.token_id ? activeToken(run.token_id) : undefined;
+      if (token && hasProject(token, run.project)) return token.approval_policy;
     },
     authorized: (header: string | undefined) => { try { identity(header); return true; } catch { return false; } },
     async http(method: string, authorization: string | undefined, params: unknown, response: ServerResponse) {

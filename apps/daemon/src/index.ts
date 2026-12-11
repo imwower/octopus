@@ -17,7 +17,7 @@ import type { Mailbox } from './mailbox.ts';
 import type { Log } from './log.ts';
 import { MODEL_PROXY_PREFIX, type ModelProxy } from './model-proxy.ts';
 import { READ_ONLY, type Turns } from './runner.ts';
-import { findSandboxBlock, renderSandboxDocument, scopeCustomCss, synthesizeSandboxCsp, type SystemUiSpec, type UiBridge } from './ui-copilot.ts';
+import { findSandboxBlock, renderSandboxDocument, resolveEffectiveSystemUiSpec, scopeCustomCss, synthesizeSandboxCsp, type SystemUiSpec, type UiBridge } from './ui-copilot.ts';
 import { CANVAS_BATCH_MAX, CANVAS_SANDBOX_CSP, canvasDownloadDisposition, createCanvasDirect, renderCanvasSandboxDocument, type CanvasUpdatedEvent } from './canvas.ts';
 import { serveWebFile } from './web.ts';
 import { createSockets, refuseUpgrade, type BinarySocket } from './ws.ts';
@@ -1042,7 +1042,14 @@ export function createDaemon({ auth, mailbox, web, pingMs, turns, onMcpCall, onA
         const spec = (targetRecord?.spec ?? null) as SystemUiSpec | null;
         if (url.pathname === '/ui/custom.css') {
           let css = '';
-          const rawCss = spec?.theme?.custom_css;
+          const requestedPreset = url.searchParams.get('preset');
+          const currentRecord = uiState.draft ?? uiState.active ?? null;
+          const isCurrentVersion = Boolean(targetRecord && currentRecord && targetRecord.id === currentRecord.id);
+          const effectivePresetId = requestedPreset !== null
+            ? (requestedPreset || null)
+            : (isCurrentVersion ? uiState.active_preset_id : null);
+          const effectiveSpec = resolveEffectiveSystemUiSpec(spec, effectivePresetId);
+          const rawCss = effectiveSpec?.theme?.custom_css;
           if (typeof rawCss === 'string' && rawCss.trim()) {
             try {
               css = scopeCustomCss(rawCss);

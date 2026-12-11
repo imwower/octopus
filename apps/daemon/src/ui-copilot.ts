@@ -6,7 +6,7 @@ import { callerOf, parseAgent, roleOf } from './address.ts';
 import { distributeEvent } from './events.ts';
 import {
   assertNoPrototypePollution, checkBlockTreeLimits, parseWithCmdError, UI_EXEC_ALLOWLIST, UI_MAX_LONG,
-  uiActionItemSchema, uiChartItemSchema, uiConfirmExec, uiFormFieldsSchema, uiKvItemSchema, uiMetricsItemSchema,
+  uiActionStyle, uiChartItemSchema, uiConfirmExec, uiFormFieldsSchema, uiKvItemSchema, uiMetricsItemSchema,
   uiMetricTone, uiString, uiTextBlockSchema, validateUiSpec,
   type UiActionItem, type UiActionStyle, type UiChartTone, type UiExec, type UiFormField, type UiMetricTone, type UiSpec, type UiTextTone,
 } from './gen-ui.ts';
@@ -21,6 +21,8 @@ export const SYSTEM_UI_SANDBOX_HTML_MAX_BYTES = 32 * 1024;
 export const SYSTEM_UI_MAX_TOKENS = 64;
 export const SYSTEM_UI_MAX_VIEWS = 8;
 export const SYSTEM_UI_MAX_WIDGETS = 6;
+export const SYSTEM_UI_MAX_PRESETS = 20;
+export const SYSTEM_UI_MAX_SCOPE_ITEMS = 32;
 export const SYSTEM_UI_MAX_DATA_SOURCES = 8;
 export const SYSTEM_UI_MAX_VIEW_BLOCKS = 120;
 export const SYSTEM_UI_MAX_VIEW_DEPTH = 6;
@@ -119,6 +121,8 @@ export const ALLOWED_VIEW_ICONS = [
   'spark', 'grid', 'chart', 'bolt', 'layers', 'compass', 'inbox', 'calendar', 'terminal', 'star',
 ] as const;
 
+export const ALLOWED_CHANNEL_SCOPE_KINDS = ['normal', 'peer'] as const;
+
 const SYSTEM_ROUTE_SET = new Set<string>(ALLOWED_SYSTEM_ROUTES);
 const SYSTEM_VIEW_RESERVED_IDS = new Set(ALLOWED_SYSTEM_ROUTES.map(r => r.slice(1)));
 const HIDDEN_SECTION_SET = new Set<string>(ALLOWED_HIDDEN_SECTIONS);
@@ -127,6 +131,29 @@ const NAV_ITEM_SET = new Set<string>(ALLOWED_NAV_ITEMS);
 export type DataSourceKind = typeof ALLOWED_DATA_SOURCE_KINDS[number];
 export type WidgetSlot = typeof ALLOWED_WIDGET_SLOTS[number];
 export type ViewIcon = typeof ALLOWED_VIEW_ICONS[number];
+export type ChannelScopeKind = typeof ALLOWED_CHANNEL_SCOPE_KINDS[number];
+
+export function channelSourceKind(channel: { source?: { kind?: string } | null } | null | undefined): ChannelScopeKind {
+  return channel?.source?.kind === 'peer' ? 'peer' : 'normal';
+}
+
+export interface SystemUiViewScope {
+  projects?: string[];
+}
+
+export interface SystemUiWidgetScope {
+  projects?: string[];
+  channels?: string[];
+  channel_kinds?: ChannelScopeKind[];
+}
+
+export type SystemUiActionTarget = 'ui_copilot' | 'current_channel' | { channel: string };
+
+export interface SystemUiActionItem extends UiActionItem {
+  target?: SystemUiActionTarget;
+  action_type?: 'chat' | 'apply_preset';
+  preset_id?: string | null;
+}
 
 export interface SystemUiTheme {
   mode?: 'auto' | 'light' | 'dark';
@@ -147,6 +174,14 @@ export interface SystemUiLayout {
   default_route?: string;
 }
 
+export interface SystemUiPreset {
+  id: string;
+  label: string;
+  description?: string;
+  theme?: SystemUiTheme;
+  layout?: SystemUiLayout;
+}
+
 export interface SystemUiDataSource {
   id: string;
   kind: DataSourceKind;
@@ -161,7 +196,7 @@ export type SystemUiViewBlock =
   | { type: 'grid'; columns?: 1 | 2 | 3 | 4; gap?: 'sm' | 'md' | 'lg'; blocks: SystemUiViewBlock[] }
   | { type: 'split'; ratio?: '1:1' | '1:2' | '2:1' | '1:3' | '3:1'; left: SystemUiViewBlock[]; right: SystemUiViewBlock[] }
   | { type: 'tabs'; items: { id: string; label: string; blocks: SystemUiViewBlock[] }[] }
-  | { type: 'hero'; title: string; subtitle?: string; badge?: string; tone?: 'default' | 'accent' | 'muted'; actions?: UiActionItem[] }
+  | { type: 'hero'; title: string; subtitle?: string; badge?: string; tone?: 'default' | 'accent' | 'muted'; actions?: SystemUiActionItem[] }
   | { type: 'text'; content: string; tone?: UiTextTone }
   | { type: 'kv'; items: { label: string; value: string }[] }
   | { type: 'metrics'; items: { label: string; value: string; delta?: string; tone?: UiMetricTone }[] }
@@ -169,7 +204,7 @@ export type SystemUiViewBlock =
   | { type: 'table'; title?: string; source?: string; columns: { key: string; label: string; align?: 'left' | 'right' }[]; rows?: Record<string, string | number | boolean>[]; empty_text?: string }
   | { type: 'list'; title?: string; source?: string; items?: { title: string; subtitle?: string; badge?: string; meta?: string; tone?: UiMetricTone }[]; empty_text?: string }
   | { type: 'steps'; title?: string; items: { title: string; description?: string; status: 'done' | 'active' | 'pending' | 'error' }[] }
-  | { type: 'actions'; items: UiActionItem[] }
+  | { type: 'actions'; items: SystemUiActionItem[] }
   | { type: 'form'; id?: string; fields: UiFormField[]; submit_label?: string }
   | { type: 'sandbox_html'; id: string; title?: string; html: string; height?: number | 'viewport'; sources?: string[] };
 
@@ -178,6 +213,7 @@ export interface SystemUiView {
   title: string;
   icon?: ViewIcon;
   description?: string;
+  scope?: SystemUiViewScope;
   data_sources?: SystemUiDataSource[];
   blocks: SystemUiViewBlock[];
 }
@@ -186,6 +222,7 @@ export interface SystemUiWidget {
   id: string;
   slot: WidgetSlot;
   title?: string;
+  scope?: SystemUiWidgetScope;
   data_sources?: SystemUiDataSource[];
   ui?: UiSpec;
   blocks?: SystemUiViewBlock[];
@@ -196,8 +233,36 @@ export interface SystemUiSpec {
   theme?: SystemUiTheme;
   layout?: SystemUiLayout;
   shell?: { mode: 'default' | 'replace'; view_id?: string };
+  presets?: SystemUiPreset[];
   views?: SystemUiView[];
   widgets?: SystemUiWidget[];
+}
+
+export function resolveEffectiveSystemUiSpec(
+  spec: SystemUiSpec | null | undefined,
+  activePresetId: string | null | undefined,
+): SystemUiSpec | null {
+  if (!spec) return null;
+  if (!activePresetId || !Array.isArray(spec.presets)) return spec;
+  const preset = spec.presets.find(p => p.id === activePresetId);
+  if (!preset) return spec;
+  let nextTheme = spec.theme;
+  if (preset.theme) {
+    const baseTheme = spec.theme ?? {};
+    const merged: SystemUiTheme = { ...baseTheme, ...preset.theme };
+    if (baseTheme.tokens || preset.theme.tokens) {
+      merged.tokens = { ...(baseTheme.tokens ?? {}), ...(preset.theme.tokens ?? {}) };
+    }
+    const cssParts = [baseTheme.custom_css, preset.theme.custom_css].filter((s): s is string => typeof s === 'string' && s.trim().length > 0);
+    if (cssParts.length > 0) merged.custom_css = cssParts.join('\n');
+    nextTheme = merged;
+  }
+  const nextLayout = preset.layout ? { ...(spec.layout ?? {}), ...preset.layout } : spec.layout;
+  return {
+    ...spec,
+    ...(nextTheme !== undefined ? { theme: nextTheme } : {}),
+    ...(nextLayout !== undefined ? { layout: nextLayout } : {}),
+  };
 }
 
 function fail(message: string): never {
@@ -844,7 +909,63 @@ const systemUiDataSourcesSchema = z.array(z.strictObject({
   limit: z.number().int().min(1).max(100).optional(),
 })).max(SYSTEM_UI_MAX_DATA_SOURCES, `最多绑定 ${SYSTEM_UI_MAX_DATA_SOURCES} 个数据源`).superRefine(uniqueBy(d => d.id, 'id'));
 
-const systemActionItemsSchema = z.array(uiActionItemSchema(false)).min(1).max(8);
+const systemActionTargetSchema = z.union([
+  z.enum(['ui_copilot', 'current_channel']),
+  z.strictObject({ channel: uiString({ id: true, max: 80 }) }),
+]);
+
+const systemActionItemSchema: z.ZodType<SystemUiActionItem> = z.strictObject({
+  id: uiString({ id: true }),
+  label: uiString(),
+  value: uiString({ max: MAX_LONG }).optional(),
+  style: uiActionStyle.optional(),
+  target: systemActionTargetSchema.optional(),
+  action_type: z.enum(['chat', 'apply_preset']).optional(),
+  preset_id: identString.nullable().optional(),
+}).superRefine((item, ctx) => {
+  if (item.action_type === 'apply_preset') {
+    if (item.preset_id === undefined) {
+      ctx.addIssue({ code: 'custom', path: ['preset_id'], message: 'apply_preset 必须指定 preset_id（预设 ID 或 null）' });
+    }
+  } else if (item.preset_id !== undefined) {
+    ctx.addIssue({ code: 'custom', path: ['preset_id'], message: '仅适用于 action_type 为 apply_preset 的按钮' });
+  }
+});
+
+const systemActionItemsSchema = z.array(systemActionItemSchema).min(1).max(8);
+
+const scopeIdListSchema = (field: string) => z.array(uiString({ id: true, max: 80 }))
+  .max(SYSTEM_UI_MAX_SCOPE_ITEMS, `${field} 最多 ${SYSTEM_UI_MAX_SCOPE_ITEMS} 项`)
+  .superRefine(uniqueBy(s => s, field));
+
+const systemUiViewScopeSchema = z.strictObject({
+  projects: scopeIdListSchema('projects').optional(),
+});
+
+const systemUiWidgetScopeSchema = z.strictObject({
+  projects: scopeIdListSchema('projects').optional(),
+  channels: scopeIdListSchema('channels').optional(),
+  channel_kinds: z.array(z.enum(ALLOWED_CHANNEL_SCOPE_KINDS))
+    .min(1, 'channel_kinds 不能为空')
+    .max(ALLOWED_CHANNEL_SCOPE_KINDS.length)
+    .superRefine(uniqueBy(k => k, 'channel_kinds'))
+    .optional(),
+});
+
+const systemUiLayoutSchema = z.strictObject({
+  hidden_sections: z.array(uiString({ id: true }).refine(id => HIDDEN_SECTION_SET.has(id), '包含不允许隐藏的区域')).superRefine(uniqueBy(s => s, 'hidden_sections')).optional(),
+  nav_order: z.array(uiString({ id: true })).max(20).superRefine(uniqueBy(s => s, 'nav_order')).optional(),
+  sidebar_collapsed: z.boolean().optional(),
+  default_route: uiString({ id: true }).optional(),
+});
+
+const systemUiPresetSchema = z.strictObject({
+  id: identString,
+  label: uiString({ max: 80 }),
+  description: uiString({ max: 240 }).optional(),
+  theme: systemUiThemeSchema.optional(),
+  layout: systemUiLayoutSchema.optional(),
+}).refine(p => p.theme !== undefined || p.layout !== undefined, '预设须至少包含 theme 或 layout 之一');
 
 const systemUiViewBlockSchema: z.ZodType<SystemUiViewBlock> = z.lazy(() => z.discriminatedUnion('type', [
   z.strictObject({ type: z.literal('card'), title: uiString().optional(), badge: uiString().optional(), blocks: z.array(systemUiViewBlockSchema).min(1) }),
@@ -897,6 +1018,7 @@ const systemUiViewSchema = z.strictObject({
   title: uiString({ max: 80 }),
   icon: z.enum(ALLOWED_VIEW_ICONS).optional(),
   description: uiString({ max: 240 }).optional(),
+  scope: systemUiViewScopeSchema.optional(),
   data_sources: systemUiDataSourcesSchema.optional(),
   blocks: z.array(systemUiViewBlockSchema).min(1),
 });
@@ -905,6 +1027,7 @@ const systemUiWidgetSchema = z.strictObject({
   id: identString,
   slot: z.enum(ALLOWED_WIDGET_SLOTS),
   title: uiString({ max: 80 }).optional(),
+  scope: systemUiWidgetScopeSchema.optional(),
   data_sources: systemUiDataSourcesSchema.optional(),
   ui: z.unknown().transform(v => validateUiSpec(v)).optional(),
   blocks: z.array(systemUiViewBlockSchema).min(1).optional(),
@@ -917,20 +1040,59 @@ const systemUiSpecSchema = z.strictObject({
     z.strictObject({ mode: z.literal('default'), view_id: identString.optional() }),
     z.strictObject({ mode: z.literal('replace'), view_id: identString }),
   ]).optional(),
-  layout: z.strictObject({
-    hidden_sections: z.array(uiString({ id: true }).refine(id => HIDDEN_SECTION_SET.has(id), '包含不允许隐藏的区域')).superRefine(uniqueBy(s => s, 'hidden_sections')).optional(),
-    nav_order: z.array(uiString({ id: true })).max(20).superRefine(uniqueBy(s => s, 'nav_order')).optional(),
-    sidebar_collapsed: z.boolean().optional(),
-    default_route: uiString({ id: true }).optional(),
-  }).optional(),
+  layout: systemUiLayoutSchema.optional(),
+  presets: z.array(systemUiPresetSchema).max(SYSTEM_UI_MAX_PRESETS, `最多定义 ${SYSTEM_UI_MAX_PRESETS} 个预设`).superRefine(uniqueBy(p => p.id, 'id')).optional(),
   views: z.array(systemUiViewSchema).max(SYSTEM_UI_MAX_VIEWS).superRefine(uniqueBy(v => v.id, 'id')).optional(),
   widgets: z.array(systemUiWidgetSchema).max(SYSTEM_UI_MAX_WIDGETS).superRefine(uniqueBy(w => w.id, 'id')).optional(),
 });
+
+function validateLayoutReferences(layout: SystemUiLayout | undefined, viewIds: ReadonlySet<string>, prefix: string): void {
+  if (layout?.nav_order) {
+    for (const id of layout.nav_order) {
+      if (!NAV_ITEM_SET.has(id) && !(id.startsWith('view:') && viewIds.has(id.slice(5)))) {
+        fail(`${prefix}.nav_order 包含无效导航项：${id}`);
+      }
+    }
+  }
+  if (layout?.default_route) {
+    const route = layout.default_route;
+    if (!SYSTEM_ROUTE_SET.has(route) && !(route.startsWith('#view/') && viewIds.has(route.slice(6)))) {
+      fail(`${prefix}.default_route 不在允许的路由白名单中：${route}`);
+    }
+  }
+}
+
+function validateBlockPresetReferences(blocks: readonly SystemUiViewBlock[], presetIds: ReadonlySet<string>, pathPrefix: string): void {
+  const walk = (list: readonly SystemUiViewBlock[], prefix: string) => {
+    for (let i = 0; i < list.length; i++) {
+      const b = list[i];
+      const p = `${prefix}[${i}]`;
+      if (b.type === 'actions' || (b.type === 'hero' && Array.isArray(b.actions))) {
+        const items = b.type === 'actions' ? b.items : b.actions!;
+        for (let j = 0; j < items.length; j++) {
+          const item = items[j];
+          if (item.action_type === 'apply_preset' && item.preset_id !== null && item.preset_id !== undefined && !presetIds.has(item.preset_id)) {
+            fail(`${p}.${b.type === 'actions' ? 'items' : 'actions'}[${j}].preset_id 未在 presets 中声明：${item.preset_id}`);
+          }
+        }
+      } else if ('blocks' in b && Array.isArray(b.blocks)) {
+        walk(b.blocks, `${p}.blocks`);
+      } else if (b.type === 'split') {
+        walk(b.left, `${p}.left`);
+        walk(b.right, `${p}.right`);
+      } else if (b.type === 'tabs') {
+        b.items.forEach((tab, idx) => walk(tab.blocks, `${p}.items[${idx}].blocks`));
+      }
+    }
+  };
+  walk(blocks, `${pathPrefix}.blocks`);
+}
 
 export function validateSystemUiSpec(raw: unknown): SystemUiSpec {
   assertNoPrototypePollution(raw, 'spec');
   const spec = parseWithCmdError(systemUiSpecSchema, raw, 'spec') as SystemUiSpec;
   const viewIds = new Set((spec.views ?? []).map(v => v.id));
+  const presetIds = new Set((spec.presets ?? []).map(p => p.id));
 
   const shellId = spec.shell?.mode === 'replace' ? spec.shell.view_id : undefined;
   if (shellId && !viewIds.has(shellId)) fail('shell.view_id 必须引用当前 spec 中已声明的视图');
@@ -943,6 +1105,7 @@ export function validateSystemUiSpec(raw: unknown): SystemUiSpec {
       maxNodes: SYSTEM_UI_MAX_VIEW_BLOCKS,
       sourceIds: new Set((v.data_sources ?? []).map(d => d.id)),
     });
+    validateBlockPresetReferences(v.blocks, presetIds, `views[${i}]`);
   });
   spec.widgets?.forEach((w, i) => {
     if (!w.blocks) return;
@@ -952,20 +1115,12 @@ export function validateSystemUiSpec(raw: unknown): SystemUiSpec {
       maxNodes: SYSTEM_UI_MAX_VIEW_BLOCKS,
       sourceIds: new Set((w.data_sources ?? []).map(d => d.id)),
     });
+    validateBlockPresetReferences(w.blocks, presetIds, `widgets[${i}]`);
   });
-  if (spec.layout?.nav_order) {
-    for (const id of spec.layout.nav_order) {
-      if (!NAV_ITEM_SET.has(id) && !(id.startsWith('view:') && viewIds.has(id.slice(5)))) {
-        fail(`layout.nav_order 包含无效导航项：${id}`);
-      }
-    }
-  }
-  if (spec.layout?.default_route) {
-    const route = spec.layout.default_route;
-    if (!SYSTEM_ROUTE_SET.has(route) && !(route.startsWith('#view/') && viewIds.has(route.slice(6)))) {
-      fail(`layout.default_route 不在允许的路由白名单中：${route}`);
-    }
-  }
+  validateLayoutReferences(spec.layout, viewIds, 'layout');
+  spec.presets?.forEach((p, i) => {
+    validateLayoutReferences(p.layout, viewIds, `presets[${i}].layout`);
+  });
   const bytes = Buffer.byteLength(JSON.stringify(spec), 'utf8');
   if (bytes > SYSTEM_UI_MAX_BYTES) {
     fail(`SystemUiSpec 序列化体积 ${bytes} 字节超过上限 ${SYSTEM_UI_MAX_BYTES} 字节`);
@@ -1195,7 +1350,7 @@ export function createUiBridge({ now = () => Date.now() }: { now?: () => number 
     emitVersionUpdated(
       userId: string,
       state: UiVersionState,
-      action?: 'rollback' | 'capability_revoke',
+      action?: 'rollback' | 'capability_revoke' | 'preset',
       meta?: { revoked_project?: string; revoked_capability?: string },
     ): number {
       return sendToUser(userId, {
@@ -1207,6 +1362,7 @@ export function createUiBridge({ now = () => Date.now() }: { now?: () => number 
         ...(meta?.revoked_capability ? { revoked_capability: meta.revoked_capability } : {}),
         draft_rev: state.draft?.rev ?? null,
         updated_at: state.draft?.updated_at ?? state.draft?.created_at ?? null,
+        active_preset_id: state.active_preset_id,
       });
     },
 
@@ -1240,6 +1396,8 @@ export function buildUiManifest() {
       max_tokens: SYSTEM_UI_MAX_TOKENS,
       max_views: SYSTEM_UI_MAX_VIEWS,
       max_widgets: SYSTEM_UI_MAX_WIDGETS,
+      max_presets: SYSTEM_UI_MAX_PRESETS,
+      max_scope_items: SYSTEM_UI_MAX_SCOPE_ITEMS,
       max_data_sources_per_view: SYSTEM_UI_MAX_DATA_SOURCES,
       max_view_blocks: SYSTEM_UI_MAX_VIEW_BLOCKS,
       max_view_depth: SYSTEM_UI_MAX_VIEW_DEPTH,
@@ -1264,13 +1422,29 @@ export function buildUiManifest() {
     },
     data_sources: {
       projects: { fields: ['id', 'name', 'kind', 'auto_run', 'created_at'] },
-      channels: { fields: ['id', 'project', 'name', 'unread'] },
+      channels: { fields: ['id', 'project', 'name', 'unread', 'source_kind', 'archived_at', 'pinned_at'] },
       schedules: { fields: ['id', 'name', 'trigger_kind', 'enabled', 'next_run_at', 'last_status', 'channel_id'] },
       approvals: { fields: ['id', 'project', 'channel', 'cmd', 'status', 'state', 'target', 'created_at'] },
       apps: { fields: ['id', 'name', 'kind', 'builtin', 'enabled'] },
       peers: { fields: ['id', 'name', 'kind', 'builtin', 'enabled'] },
       records: { fields: ['id', 'channel', 'kind', 'outcome', 'created_at'] },
       messages: { fields: ['id', 'channel', 'from', 'origin', 'body', 'created_at'] },
+    },
+    scope: {
+      view: '{ projects?: string[] }（省略时在所有项目侧栏可见）',
+      widget: '{ projects?: string[], channels?: string[], channel_kinds?: ("normal" | "peer")[] }',
+      channel_top_default: 'channel.top 插槽省略 scope.channel_kinds 时默认仅挂载于普通频道（["normal"]），自动排除跨节点协作频道（source_kind === "peer"）；如需挂载到协作频道须显式声明 channel_kinds 含 "peer"。',
+    },
+    presets: {
+      schema: 'presets?: [{ id, label, description?, theme?, layout? }]（最多 20 项，沿用与 theme/layout 相同的严格 CSS、token 与同源静态媒体校验）',
+      cmd: 'ui.preset_apply({ preset_id: string | null })（确定性切换并持久化当前用户激活预设，传 null 恢复基础配置；零 LLM 调用、不向任何频道发消息）',
+      declarative_action: '{ id, label, action_type: "apply_preset", preset_id: string | null }（按钮自动反映激活态）',
+      guidance: '壁纸、主题、密度、布局等确定性外观切换优先用 presets + apply_preset（ui.preset_apply），不要通过聊天发 [视图操作] 让 Agent 改草稿。',
+    },
+    action_targets: {
+      default: 'ui_copilot',
+      values: ['ui_copilot', 'current_channel', '{ channel: "<channel_id>" }'],
+      rules: 'ui_copilot 仅路由到当前有效且非协作频道（source_kind !== "peer"）的小窗频道 -> 当前项目默认普通频道 -> 当前活跃普通频道，绝不静默回退到协作频道或任意首频道；无法解析时明确报错。',
     },
     capabilities: { can_act: 'boolean', requires_human_confirm: 'boolean', disabled_reason: 'optional string code' },
     sandbox_html_bridge: {
@@ -1295,10 +1469,11 @@ export function buildUiManifest() {
       },
       sandbox_to_host: {
         type: 'ui.intent',
-        payload: '{ owner, spec_version, request_id, kind: "navigate" | "open_modal", route?, modal?, params? }',
+        payload: '{ owner, spec_version, request_id, kind: "navigate" | "open_modal" | "apply_preset" | "chat" | "confirm", route?, modal?, params?, preset_id?, text?, label?, value?, target? }',
         routes: [...ALLOWED_SYSTEM_ROUTES, '#view/<view_id>', '#channel/<channel_id>', '#schedules/<project_id>', '#project-settings/<project_id>[/app|role|rec]'],
-        modals: { approval: '{ id: number }', delete_project: '{ id: string }', delete_channel: '{ id: string }', delete_app: '{ id: string }' },
-        result: '{ type: "ui.intent_result", request_id, ok, route?, error_code?, error? }',
+        modals: { approval: '{ id: number }', delete_project: '{ id: string }', delete_app: '{ id: string }' },
+        apply_preset: '{ kind: "apply_preset", preset_id: string | null }（亦兼容旧 octopus:intent 的 { type: "apply_preset", preset_id }，直调 ui.preset_apply 不发聊天）',
+        result: '{ type: "ui.intent_result", request_id, ok, route?, active_preset_id?, channel?, error_code?, error? }',
       },
     },
     confirmation: {
@@ -1401,7 +1576,7 @@ export function mergeSystemUiSpec(base: unknown, incoming: unknown): unknown {
       merged.theme = mergedTheme;
     } else if (key === 'layout' && isPlainRecord(val) && isPlainRecord(base.layout)) {
       merged.layout = { ...base.layout, ...val };
-    } else if ((key === 'views' || key === 'widgets') && Array.isArray(val) && Array.isArray(base[key])) {
+    } else if ((key === 'views' || key === 'widgets' || key === 'presets') && Array.isArray(val) && Array.isArray(base[key])) {
       merged[key] = mergeById(base[key] as unknown[], val);
     } else if (key === 'shell' && (val === null || val === undefined)) {
       delete merged.shell;
@@ -1475,7 +1650,7 @@ export function registerUiCopilotCmds(
     state: UiVersionState,
     afterCommit?: (notify: () => void) => void,
     report?: Row | null,
-    action?: 'rollback' | 'capability_revoke',
+    action?: 'rollback' | 'capability_revoke' | 'preset',
     meta?: { revoked_project?: string; revoked_capability?: string },
   ) => {
     const notify = () => {
@@ -1611,6 +1786,7 @@ export function registerUiCopilotCmds(
         draft: state.draft ? toUiVersionMeta(state.draft) : null,
         versions: state.versions.map(toUiVersionMeta),
         recent_discarded: state.recent_discarded,
+        active_preset_id: state.active_preset_id,
       };
     },
   });
@@ -1834,6 +2010,7 @@ export function registerUiCopilotCmds(
             versions: state.versions.map(toUiVersionMeta),
             recent_discarded: state.recent_discarded,
             active_capabilities: state.active_capabilities,
+            active_preset_id: state.active_preset_id,
           },
           capabilities: capSummary,
         };
@@ -2217,6 +2394,25 @@ export function registerUiCopilotCmds(
       });
       notifyVersion(caller, state, afterCommit, report);
       return { deleted, state };
+    },
+  });
+
+  register({
+    name: 'ui.preset_apply',
+    transactional: true,
+    description: '确定性切换并持久化当前登录用户生效/预览界面中的命名预设（传 preset_id: null 恢复基础配置），立即向该用户全部在线会话广播最新 UI 状态，不触发 LLM 且不向任何频道发消息。仅限登录用户执行。',
+    schema: z.strictObject({
+      preset_id: z.string().regex(IDENT_RE, '预设 ID 格式无效').nullable(),
+    }),
+    roles: ['user'],
+    risk: 'internal',
+    execute({ preset_id }, { caller, afterCommit }) {
+      const state = store.setActiveUiPreset(caller, preset_id, now().toISOString());
+      if (!state) {
+        throw new CmdError('INVALID_ARGUMENTS', `当前界面未定义预设：${preset_id}`);
+      }
+      notifyVersion(caller, state, afterCommit, null, 'preset');
+      return { active_preset_id: state.active_preset_id, state };
     },
   });
 

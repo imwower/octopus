@@ -210,7 +210,7 @@ export function approvalPages(ctx) {
       body = `<div class="appr-split${sel ? ' has-detail' : ''}${sel && ctx.P.apprDetail ? ' show-detail' : ''}"><div class="appr-lists">${lists}</div>${detail}</div>`;
     }
     return `<div class="head"><h1>审批</h1>${autoHint}</div>
-      <div class="scroll${ctx.P.apprTab === 'pending' ? ' appr-scroll' : ''}"><div class="pad">${ctx.slotWidgets?.('approvals.top') ?? ''}${tabs}${body}</div></div>`;
+      <div class="scroll${ctx.P.apprTab === 'pending' ? ' appr-scroll' : ''}"><div class="pad">${ctx.slotWidgets?.('approvals.top', { projectId: ctx.P.projectId }) ?? ''}${tabs}${body}</div></div>`;
   }
   // 处理完一条：选中原位置上的下一条，窄屏回到列表。
   function advance() {

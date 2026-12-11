@@ -6076,3 +6076,274 @@ test('分阶段 Gen UI 实时预览：主题原地更新零 iframe 重载，壳�
   b.push({ type: 'ui.version.updated', user_id: 'user:admin', state: pub.state });
   assert.deepEqual(b.problems, []);
 });
+
+test('Stage 2 端到端：peer 频道小窗隔离、作用域过滤、source_kind 投影、统一目标路由与 ui.preset_apply 零发消息切换', { timeout: 30000 }, async t => {
+  const { base, other, dir } = await startDaemon(t, { seedApprovals: false });
+  const { channels: initChannels } = await other('channel.list');
+  const acmeNormal = initChannels.find(c => c.project === 'acme-web');
+  assert.ok(acmeNormal);
+
+  // 在 acme-web 下注入一个跨节点协作频道（source.kind = 'peer'），并新建只含协作频道的隔离项目 p-peer-only
+  const peerChId = 'ch-peer-collab';
+  const peerOnlyChId = 'ch-peer-isolated';
+  const db = openStore(join(dir, 'octopus.sqlite'));
+  db.addChannel({
+    id: peerChId,
+    project: 'acme-web',
+    name: 'ops(mini)',
+    created_at: '2026-12-11T01:00:00.000Z',
+    is_default: false,
+    source: { kind: 'peer', peer: 'mini', channel: 'remote-ops' },
+  });
+  db.addProject({ id: 'p-peer-only', name: 'p-peer-only', kind: 'user', created_at: '2026-12-11T01:00:00.000Z' });
+  db.addChannel({
+    id: peerOnlyChId,
+    project: 'p-peer-only',
+    name: 'remote(mini)',
+    created_at: '2026-12-11T01:00:00.000Z',
+    is_default: false,
+    source: { kind: 'peer', peer: 'mini', channel: 'remote-2' },
+  });
+  db.close();
+
+  const draft = await other('ui.draft_save', {
+    title: 'Stage 2 完整 spec',
+    summary: '作用域、预设与动作路由',
+    spec: {
+      version: 1,
+      theme: { mode: 'light', accent: '#1d4ed8', tokens: { '--surface': '#ffffff' } },
+      presets: [
+        {
+          id: 'night',
+          label: '夜间模式',
+          theme: { mode: 'dark', accent: '#38bdf8', tokens: { '--surface': '#0f172a' } },
+          layout: { sidebar_collapsed: true },
+        },
+      ],
+      views: [
+        {
+          id: 'acme-board',
+          title: 'Acme 看板',
+          scope: { projects: ['acme-web'] },
+          data_sources: [{ id: 'chs', kind: 'channels' }],
+          blocks: [
+            {
+              type: 'actions',
+              items: [
+                { id: 'act-night', label: '切换夜间', action_type: 'apply_preset', preset_id: 'night' },
+                { id: 'act-base', label: '恢复基础', action_type: 'apply_preset', preset_id: null },
+                { id: 'act-copilot', label: '发往小窗助手', target: 'ui_copilot' },
+              ],
+            },
+            { type: 'sandbox_html', id: 'sb-board', html: '<div>board</div>', height: 220, sources: ['chs'] },
+          ],
+        },
+        {
+          id: 'global-board',
+          title: '全局看板',
+          blocks: [{
+            type: 'actions',
+            items: [{ id: 'act-global-copilot', label: '全局提问', target: 'ui_copilot' }],
+          }],
+        },
+      ],
+      widgets: [
+        { id: 'w-legacy-top', slot: 'channel.top', blocks: [{ type: 'text', content: 'LEGACY_CHANNEL_WIDGET' }] },
+        { id: 'w-peer-top', slot: 'channel.top', scope: { channel_kinds: ['peer'] }, blocks: [{ type: 'text', content: 'PEER_ONLY_WIDGET' }] },
+      ],
+    },
+  });
+  await other('ui.version_publish', { draft_id: draft.draft.id });
+
+  const postedMessages = [];
+  const presetCalls = [];
+  const head = { innerHTML: '', contains: () => false, querySelector: () => null, querySelectorAll: () => [] };
+  const draftBox = { innerHTML: '', querySelector: () => null, querySelectorAll: () => [] };
+  const bodyBox = { innerHTML: '', scrollTop: 0, scrollHeight: 0, clientHeight: 200, children: [], addEventListener() {}, querySelector: () => null, querySelectorAll: () => [] };
+  const attBox = { innerHTML: '', querySelector: () => null, querySelectorAll: () => [] };
+  const runbarBox = { innerHTML: '', querySelector: () => null, querySelectorAll: () => [] };
+  const footBox = { hidden: false, inert: false, querySelector: () => null, querySelectorAll: () => [] };
+  const collapsible = { inert: false, setAttribute() {}, removeAttribute() {}, contains: () => false };
+  const fabBadgeCls = new Set(['is-hidden']);
+  const fabBadge = { textContent: '', classList: { add: c => fabBadgeCls.add(c), remove: c => fabBadgeCls.delete(c), contains: c => fabBadgeCls.has(c) } };
+  const fabBtn = { hidden: false, tabIndex: 0, setAttribute() {}, removeAttribute() {}, focus() {}, querySelector: s => (s === '.copilot-fab-badge' ? fabBadge : null) };
+  let dockEl = null;
+  const dom = sandboxSmokeDom();
+
+  const b = boot(base, {
+    hash: `#channel/${acmeNormal.id}`,
+    width: 1280,
+    ...dom,
+    makeElement(tag) {
+      if (tag === 'aside') {
+        const listeners = {};
+        return {
+          id: '', className: '', innerHTML: '', isConnected: true, dataset: {}, _listeners: listeners,
+          style: { setProperty() {}, removeProperty() {}, getPropertyValue: () => '' },
+          setAttribute() {}, removeAttribute() {},
+          addEventListener(type, fn) { listeners[type] = fn; },
+          getBoundingClientRect: () => ({ left: 1000, top: 600, width: 360, height: 460 }),
+          querySelector: s => ({
+            '.copilot-dock-head': head,
+            '.copilot-dock-draft': draftBox,
+            '.copilot-dock-body': bodyBox,
+            '.copilot-dock-attachments': attBox,
+            '.copilot-dock-runbar': runbarBox,
+            '.copilot-dock-foot': footBox,
+            '.copilot-dock-collapsible': collapsible,
+            '.copilot-fab': fabBtn,
+          })[s] || null,
+        };
+      }
+      return dom.makeElement?.(tag) ?? null;
+    },
+    bodyAppendChild(el) {
+      if (el.id === 'copilot-dock') dockEl = el;
+      dom.bodyAppendChild?.(el);
+    },
+    intercept(name, response, args) {
+      if (name === 'channel.post') postedMessages.push(args);
+      if (name === 'ui.preset_apply') presetCalls.push(args);
+      return response;
+    },
+  });
+
+  await b.until(/id="login-user"/, '登录页');
+  b.fields['#login-pass'] = PASSWORD;
+  b.act('login');
+  await b.until(/LEGACY_CHANNEL_WIDGET/, '普通频道挂载默认 channel.top 挂件');
+  assert.doesNotMatch(b.html(), /PEER_ONLY_WIDGET/, '普通频道不挂载 peer 专用挂件');
+  assert.match(b.html(), /Acme 看板/, 'acme-web 侧栏可见 scope.projects=["acme-web"] 的视图');
+  assert.match(b.html(), /全局看板/, '无 scope 视图始终可见');
+
+  // 1. 切到 peer 协作频道：默认挂件被排除，仅 peer 专用挂件挂载
+  b.act('open', { id: peerChId });
+  await b.until(/PEER_ONLY_WIDGET/, 'peer 协作频道挂载显式声明 channel_kinds:["peer"] 的挂件');
+  assert.doesNotMatch(b.html(), /LEGACY_CHANNEL_WIDGET/, 'peer 协作频道默认排除无 channel_kinds 的 channel.top 挂件');
+
+  // 2. 小窗隔离：ui.presence 与 chat-compact 绝不将 dockChannelId 绑定到 peer 频道，小窗频道选择器也不含 peer 频道
+  b.push({ type: 'ui.presence', agent: `chat.${peerChId}.local`, role: 'chat', channel_id: peerChId, state: 'navigating', label: '测试' });
+  b.act('chat-compact');
+  await b.until(() => Boolean(dockEl) && bodyBox.innerHTML.includes(acmeNormal.id), '小窗打开频道选择器并列出普通频道');
+  assert.doesNotMatch(bodyBox.innerHTML, new RegExp(`data-channel="${peerChId}"`), '小窗频道选择器不得列出 peer 协作频道');
+  assert.doesNotMatch(head.innerHTML, /ops\(mini\)/, '小窗标题不得绑定 peer 协作频道');
+
+  // 3. 切换到自定义视图 #view/acme-board：点击声明式 apply_preset 按钮直接调用 ui.preset_apply，零发消息且立即生效
+  b.hash('#view/acme-board');
+  await b.until(/data-action-id="act-night"/, '进入 Acme 看板视图');
+  const msgsBeforePreset = postedMessages.length;
+  b.act('cview-action', { actionId: 'act-night', actionType: 'apply_preset', presetId: 'night', actionLabel: '切换夜间', actionValue: 'act-night' });
+  await b.until(() => presetCalls.length === 1 && b.win.document.documentElement.dataset.theme === 'dark', '声明式预设按钮立即切换到夜间主题');
+  assert.equal(presetCalls[0].preset_id, 'night');
+  assert.equal(postedMessages.length, msgsBeforePreset, '应用预设绝不向任何频道发聊天消息');
+  assert.equal(b.win.document.documentElement.style.getPropertyValue('--accent'), '#38bdf8');
+  assert.match(b.html(), /data-action-id="act-night"[^>]*aria-pressed="true"/, '激活预设按钮反映 aria-pressed="true"');
+
+  // 恢复基础预设 (preset_id: null)
+  b.act('cview-action', { actionId: 'act-base', actionType: 'apply_preset', presetReset: 'true', actionLabel: '恢复基础', actionValue: 'act-base' });
+  await b.until(() => presetCalls.length === 2 && b.win.document.documentElement.dataset.theme === 'light', '传 null 恢复基础主题');
+  assert.equal(presetCalls[1].preset_id, null);
+  assert.equal(postedMessages.length, msgsBeforePreset, '恢复基础预设仍零发消息');
+
+  // 4. 在 peer 频道激活状态下触发 target: 'ui_copilot' -> 路由到当前项目默认普通频道，绝不发往 peer 频道
+  b.act('cview-action', { actionId: 'act-copilot', actionTarget: 'ui_copilot', actionLabel: '发往小窗助手', actionValue: 'hello' });
+  await b.until(() => postedMessages.length === 1, 'ui_copilot 动作发送到项目默认普通频道');
+  assert.equal(postedMessages[0].channel, acmeNormal.id);
+  assert.notEqual(postedMessages[0].channel, peerChId);
+
+  // 5. 切到仅含 peer 频道的项目 p-peer-only：
+  //    (a) scope.projects=['acme-web'] 的视图从侧栏消失；
+  //    (b) 清空小窗已选频道后触发 target: 'ui_copilot' 显式提示错误，绝不回退到 peer 频道或其它项目的频道！
+  b.act('proj', { id: 'p-peer-only' });
+  await b.until(() => !b.html().includes('Acme 看板'), '切到 p-peer-only 后 acme-web 专属视图从侧栏隐藏');
+  assert.match(b.html(), /全局看板/, '无 scope 视图在 p-peer-only 仍可见');
+  b.hash('#view/global-board');
+  await b.until(/data-action-id="act-global-copilot"/, '进入全局看板');
+  const backTarget = { dataset: { dockAct: 'channels' }, closest: s => (s.includes('data-dock-act') ? backTarget : null) };
+  dockEl._listeners.click?.({ isTrusted: true, target: backTarget });
+  const countBeforeFail = postedMessages.length;
+  b.act('cview-action', { actionId: 'act-global-copilot', actionTarget: 'ui_copilot', actionLabel: '全局提问', actionValue: 'q' });
+  await b.until(/没有可用的普通对话频道/, '无可用普通频道时显式提示用户错误');
+  assert.equal(postedMessages.length, countBeforeFail, '无可用普通频道时绝不回退到 peer 频道或任意首频道');
+
+  // 6. 回到 acme-web 验证沙盒内 channels 数据源含 source_kind、ui.intent v2 apply_preset、legacy octopus:intent apply_preset 与 delete_channel 拒绝
+  b.act('proj', { id: 'acme-web' });
+  b.hash('#view/acme-board');
+  await b.until(() => Boolean(dom.root.frame?.url), '回到 acme-board 挂载沙盒');
+  const frame = dom.root.frame;
+  const token = frame.url.split('#')[1];
+  b.frameMessage(frame.contentWindow, { type: 'ui.ready', token });
+  await b.until(() => frame.posted.some(m => Array.isArray(m.sources?.chs) && m.sources.chs.length > 0), '收到 channels 数据源快照');
+  const chRows = frame.posted.find(m => Array.isArray(m.sources?.chs) && m.sources.chs.length > 0).sources.chs;
+  assert.equal(chRows.find(c => c.id === acmeNormal.id)?.source_kind, 'normal');
+  assert.equal(chRows.find(c => c.id === peerChId)?.source_kind, 'peer');
+
+  // 通过 ui.intent v2 触发 apply_preset（零发消息）
+  const postsBeforeIntent = postedMessages.length;
+  b.frameMessage(frame.contentWindow, {
+    type: 'ui.intent',
+    owner: 'view:acme-board',
+    spec_version: draft.draft.id,
+    request_id: 'preset-v2-1',
+    kind: 'apply_preset',
+    preset_id: 'night',
+  });
+  await b.until(() => frame.posted.some(m => m.type === 'ui.intent_result' && m.request_id === 'preset-v2-1' && m.ok === true), 'ui.intent v2 apply_preset 成功');
+  assert.equal(postedMessages.length, postsBeforeIntent, 'ui.intent v2 apply_preset 绝不发消息');
+  assert.equal(b.win.document.documentElement.dataset.theme, 'dark');
+
+  // 通过 legacy octopus:intent 触发 apply_preset（恢复基础）
+  b.frameMessage(frame.contentWindow, { type: 'octopus:intent', kind: 'apply_preset', preset_id: null });
+  await b.until(() => presetCalls.length === 4 && presetCalls[3].preset_id === null, 'legacy octopus:intent apply_preset 成功');
+  assert.equal(postedMessages.length, postsBeforeIntent, 'legacy octopus:intent apply_preset 绝不发消息');
+  assert.equal(b.win.document.documentElement.dataset.theme, 'light');
+
+  // delete_channel 与 ui.manifest 一致，返回 INVALID_MODAL
+  b.frameMessage(frame.contentWindow, {
+    type: 'ui.intent',
+    owner: 'view:acme-board',
+    spec_version: draft.draft.id,
+    request_id: 'del-ch-denied',
+    kind: 'open_modal',
+    modal: 'delete_channel',
+    params: { id: acmeNormal.id },
+  });
+  assert.equal(frame.posted.find(m => m.request_id === 'del-ch-denied')?.error_code, 'INVALID_MODAL');
+
+  // 7. 历史版本只读预览不误套当前版本 active_preset_id，且在历史预览内切换预设只本地生效不调 ui.preset_apply
+  const v2Draft = await other('ui.draft_save', {
+    title: 'v2 新草稿',
+    summary: '新版本主题',
+    spec: {
+      version: 1,
+      theme: { mode: 'light', accent: '#10b981' },
+      presets: [
+        { id: 'night', label: 'v2 夜间', theme: { mode: 'dark', accent: '#f43f5e' } },
+      ],
+      views: [
+        {
+          id: 'acme-board',
+          title: 'Acme 看板 v2',
+          scope: { projects: ['acme-web'] },
+          blocks: [{ type: 'actions', items: [{ id: 'act-v2-night', label: 'v2 夜间', action_type: 'apply_preset', preset_id: 'night' }] }],
+        },
+      ],
+    },
+  });
+  const afterV2 = await other('ui.preset_apply', { preset_id: 'night' });
+  b.push({ type: 'ui.version.updated', action: 'draft', state: afterV2.state, active_preset_id: 'night' });
+  await b.until(() => b.win.document.documentElement.style.getPropertyValue('--accent') === '#f43f5e', '当前草稿已应用 v2 夜间预设');
+
+  const presetCallsBeforePreview = presetCalls.length;
+  b.act('ui-version-preview', { versionId: draft.draft.id });
+  await b.until(() => b.win.document.documentElement.dataset.theme === 'light' && b.win.document.documentElement.style.getPropertyValue('--accent') === '#1d4ed8', '进入 v1 历史预览时不误套 v2 的同名 active_preset_id');
+
+  b.act('cview-action', { actionId: 'act-night', actionType: 'apply_preset', presetId: 'night', actionLabel: '切换夜间', actionValue: 'act-night' });
+  await b.until(() => b.win.document.documentElement.dataset.theme === 'dark' && b.win.document.documentElement.style.getPropertyValue('--accent') === '#38bdf8', '历史预览内点击预设按钮仅本地切换 v1 预设');
+  assert.equal(presetCalls.length, presetCallsBeforePreview, '历史预览内切换预设绝不调用后端 ui.preset_apply 修改持久化状态');
+
+  b.act('ui-version-preview-exit');
+  await b.until(() => b.win.document.documentElement.style.getPropertyValue('--accent') === '#f43f5e', '退出历史预览后完整恢复当前草稿的持久化预设');
+  assert.equal(v2Draft.draft.id !== draft.draft.id, true);
+  assert.deepEqual(b.problems, []);
+});

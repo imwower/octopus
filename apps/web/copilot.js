@@ -194,11 +194,122 @@ window.OCTO_COPILOT = (() => {
     }
   }
 
+  function channelSourceKind(channel) {
+    return channel?.source?.kind === 'peer' ? 'peer' : 'normal';
+  }
+
+  function matchesViewScope(view, { projectId = null } = {}) {
+    const projects = view?.scope?.projects;
+    if (Array.isArray(projects) && projects.length > 0) {
+      return Boolean(projectId && projects.includes(projectId));
+    }
+    return true;
+  }
+
+  function matchesWidgetScope(widget, slotName, { projectId = null, channel = null } = {}) {
+    const scope = widget?.scope;
+    const effectiveProjectId = projectId ?? channel?.project ?? null;
+    if (Array.isArray(scope?.projects) && scope.projects.length > 0) {
+      if (!effectiveProjectId || !scope.projects.includes(effectiveProjectId)) return false;
+    }
+    if (Array.isArray(scope?.channels) && scope.channels.length > 0) {
+      if (!channel?.id || !scope.channels.includes(channel.id)) return false;
+    }
+    if (slotName === 'channel.top') {
+      const kinds = Array.isArray(scope?.channel_kinds) && scope.channel_kinds.length > 0
+        ? scope.channel_kinds
+        : ['normal'];
+      if (!kinds.includes(channelSourceKind(channel))) return false;
+    } else if (Array.isArray(scope?.channel_kinds) && scope.channel_kinds.length > 0 && channel) {
+      if (!scope.channel_kinds.includes(channelSourceKind(channel))) return false;
+    }
+    return true;
+  }
+
+  function resolveEffectiveSpec(spec, activePresetId = null) {
+    if (!spec || typeof spec !== 'object') return spec ?? null;
+    if (!activePresetId || !Array.isArray(spec.presets)) return spec;
+    const preset = spec.presets.find(p => p && typeof p === 'object' && p.id === activePresetId);
+    if (!preset) return spec;
+    let nextTheme = spec.theme;
+    if (preset.theme && typeof preset.theme === 'object') {
+      const baseTheme = spec.theme && typeof spec.theme === 'object' ? spec.theme : {};
+      const merged = { ...baseTheme, ...preset.theme };
+      if (baseTheme.tokens || preset.theme.tokens) {
+        merged.tokens = { ...(baseTheme.tokens || {}), ...(preset.theme.tokens || {}) };
+      }
+      const cssParts = [baseTheme.custom_css, preset.theme.custom_css].filter(s => typeof s === 'string' && s.trim());
+      if (cssParts.length) merged.custom_css = cssParts.join('\n');
+      nextTheme = merged;
+    }
+    const nextLayout = preset.layout && typeof preset.layout === 'object'
+      ? { ...(spec.layout && typeof spec.layout === 'object' ? spec.layout : {}), ...preset.layout }
+      : spec.layout;
+    return {
+      ...spec,
+      ...(nextTheme !== undefined ? { theme: nextTheme } : {}),
+      ...(nextLayout !== undefined ? { layout: nextLayout } : {}),
+    };
+  }
+
+  function resolveActionTarget(target, {
+    dockChannelId = null,
+    projectId = null,
+    activeChannelId = null,
+    channels = [],
+    isArchivedChannel = c => c?.archived_at != null,
+    isDefaultChannel = null,
+  } = {}) {
+    const list = Array.isArray(channels) ? channels : [];
+    const findChannel = id => (id ? list.find(c => c && c.id === id) ?? null : null);
+    const isPeer = c => channelSourceKind(c) === 'peer';
+    const isEligibleCopilot = c => Boolean(c && !isArchivedChannel(c) && !isPeer(c));
+    const checkDefault = typeof isDefaultChannel === 'function'
+      ? isDefaultChannel
+      : (c => Boolean(c && (c.is_default || (!list.some(x => x && x.project === c.project && x.is_default) && c.name === 'default'))));
+
+    const effective = (target === undefined || target === null || target === '') ? 'ui_copilot' : target;
+    if (effective === 'ui_copilot') {
+      const dockCh = findChannel(dockChannelId);
+      if (isEligibleCopilot(dockCh)) return { ok: true, channelId: dockCh.id, channel: dockCh, mode: 'ui_copilot' };
+      const projectDefault = projectId
+        ? list.find(c => c && c.project === projectId && isEligibleCopilot(c) && checkDefault(c)) ?? null
+        : null;
+      if (projectDefault) return { ok: true, channelId: projectDefault.id, channel: projectDefault, mode: 'ui_copilot' };
+      const activeCh = findChannel(activeChannelId);
+      if (isEligibleCopilot(activeCh)) return { ok: true, channelId: activeCh.id, channel: activeCh, mode: 'ui_copilot' };
+      return {
+        ok: false,
+        error_code: 'NO_COPILOT_CHANNEL',
+        error: '没有可用的普通对话频道，请先在对话小窗中选择或创建一个普通频道。',
+      };
+    }
+    if (effective === 'current_channel') {
+      const activeCh = findChannel(activeChannelId);
+      if (!activeCh) return { ok: false, error_code: 'NO_ACTIVE_CHANNEL', error: '当前没有打开的频道。' };
+      if (isArchivedChannel(activeCh)) return { ok: false, error_code: 'CHANNEL_ARCHIVED', error: '当前频道已归档，无法发送操作。' };
+      return { ok: true, channelId: activeCh.id, channel: activeCh, mode: 'current_channel' };
+    }
+    if (effective && typeof effective === 'object' && !Array.isArray(effective)) {
+      const keys = Object.keys(effective);
+      if (keys.length === 1 && keys[0] === 'channel' && typeof effective.channel === 'string' && effective.channel.trim()) {
+        const ch = findChannel(effective.channel.trim());
+        if (!ch) return { ok: false, error_code: 'CHANNEL_NOT_VISIBLE', error: '指定的目标频道不存在或不可见。' };
+        if (isArchivedChannel(ch)) return { ok: false, error_code: 'CHANNEL_ARCHIVED', error: '指定的目标频道已归档，无法发送操作。' };
+        return { ok: true, channelId: ch.id, channel: ch, mode: 'explicit_channel' };
+      }
+    }
+    return { ok: false, error_code: 'INVALID_TARGET', error: '无效的操作目标频道配置。' };
+  }
+
   function effectiveSpec(uiState, escapeMode = false) {
     if (escapeMode || !uiState || typeof uiState !== 'object') return null;
-    if (uiState.draft && uiState.draft.spec) return uiState.draft.spec;
-    if (uiState.active && uiState.active.spec) return uiState.active.spec;
-    return null;
+    const base = (uiState.draft && uiState.draft.spec)
+      ? uiState.draft.spec
+      : (uiState.active && uiState.active.spec)
+        ? uiState.active.spec
+        : null;
+    return base ? resolveEffectiveSpec(base, uiState.active_preset_id ?? null) : null;
   }
 
   function isSectionHidden(spec, sectionId, escapeMode = false) {
@@ -313,11 +424,12 @@ window.OCTO_COPILOT = (() => {
     }
   }
 
-  function applySystemTheme(spec, { escapeMode = false, userTheme = 'auto', doc = document, customCssUrl = null, skipCustomCss = false } = {}) {
+  function applySystemTheme(spec, { escapeMode = false, userTheme = 'auto', doc = document, customCssUrl = null, skipCustomCss = false, activePresetId = null } = {}) {
     clearSystemTheme(doc, userTheme);
     const root = doc?.documentElement;
-    if (!root || escapeMode || !spec?.theme) return;
-    const t = spec.theme;
+    const effective = activePresetId ? resolveEffectiveSpec(spec, activePresetId) : spec;
+    if (!root || escapeMode || !effective?.theme) return;
+    const t = effective.theme;
     const applied = new Set();
     const setVar = (k, v) => {
       if (!TOKEN_KEY_RE.test(k) || TOKEN_VAL_BAD.test(String(v))) return;
@@ -455,6 +567,31 @@ window.OCTO_COPILOT = (() => {
     return Array.isArray(block.items) ? block.items : [];
   }
 
+  function renderSystemActionButton(item, ctx) {
+    const isPreset = item.action_type === 'apply_preset';
+    const currentPreset = ctx?.activePresetId ?? null;
+    const itemPreset = item.preset_id ?? null;
+    const isActivePreset = isPreset && itemPreset === currentPreset;
+    const activeCls = isActivePreset ? ' is-active' : '';
+    const extraAttrs = [];
+    if (isPreset) {
+      extraAttrs.push('data-action-type="apply_preset"');
+      if (item.preset_id === null || item.preset_id === undefined) {
+        extraAttrs.push('data-preset-reset="true"');
+      } else {
+        extraAttrs.push(`data-preset-id="${esc(item.preset_id)}"`);
+      }
+      extraAttrs.push(`aria-pressed="${isActivePreset}"`);
+    }
+    if (item.target === 'ui_copilot' || item.target === 'current_channel') {
+      extraAttrs.push(`data-action-target="${esc(item.target)}"`);
+    } else if (item.target && typeof item.target === 'object' && typeof item.target.channel === 'string') {
+      extraAttrs.push(`data-action-target-channel="${esc(item.target.channel)}"`);
+    }
+    const attrStr = extraAttrs.length ? ` ${extraAttrs.join(' ')}` : '';
+    return `<button type="button" class="btn sm${ACTION_STYLES[item.style] ?? ''}${activeCls}" data-act="cview-action" data-action-id="${esc(item.id)}" data-action-label="${esc(item.label)}" data-action-value="${esc(item.value ?? item.id)}"${attrStr}><span translate="no">${esc(item.label)}</span></button>`;
+  }
+
   function renderViewBlock(block, ctx, path = '0') {
     if (!block || typeof block !== 'object') return '';
     switch (block.type) {
@@ -499,7 +636,7 @@ window.OCTO_COPILOT = (() => {
         const badge = block.badge ? `<span class="tag" translate="no">${esc(block.badge)}</span>` : '';
         const sub = block.subtitle ? `<p class="cview-hero-sub" translate="no">${esc(block.subtitle)}</p>` : '';
         const acts = block.actions?.length
-          ? `<div class="genui-actions">${block.actions.map(item => `<button type="button" class="btn sm${ACTION_STYLES[item.style] ?? ''}" data-act="cview-action" data-action-id="${esc(item.id)}" data-action-label="${esc(item.label)}" data-action-value="${esc(item.value ?? item.id)}"><span translate="no">${esc(item.label)}</span></button>`).join('')}</div>`
+          ? `<div class="genui-actions">${block.actions.map(item => renderSystemActionButton(item, ctx)).join('')}</div>`
           : '';
         return `<section class="cview-hero cview-hero-${tone}"><div class="cview-hero-head"><h2 translate="no">${esc(block.title)}</h2>${badge}</div>${sub}${acts}</section>`;
       }
@@ -556,7 +693,7 @@ window.OCTO_COPILOT = (() => {
         return `<div class="cview-steps-wrap">${title}<ol class="cview-steps">${items}</ol></div>`;
       }
       case 'actions': {
-        const buttons = (block.items ?? []).map(item => `<button type="button" class="btn sm${ACTION_STYLES[item.style] ?? ''}" data-act="cview-action" data-action-id="${esc(item.id)}" data-action-label="${esc(item.label)}" data-action-value="${esc(item.value ?? item.id)}"><span translate="no">${esc(item.label)}</span></button>`).join('');
+        const buttons = (block.items ?? []).map(item => renderSystemActionButton(item, ctx)).join('');
         return `<div class="genui-actions">${buttons}</div>`;
       }
       case 'form': {
@@ -584,7 +721,7 @@ window.OCTO_COPILOT = (() => {
     }
   }
 
-  function renderViewPage(viewSpec, { sources = {}, state = {}, loading = false, error = false, sandboxUrl = null, onError = null, shell = false } = {}) {
+  function renderViewPage(viewSpec, { sources = {}, state = {}, loading = false, error = false, sandboxUrl = null, onError = null, shell = false, activePresetId = null } = {}) {
     if (!viewSpec) {
       return '<div class="empty"><h2>视图不存在</h2><p>该个人视图已移除或尚未配置。</p></div>';
     }
@@ -602,6 +739,7 @@ window.OCTO_COPILOT = (() => {
         ownerKey: `view:${viewSpec.id}`,
         sources,
         state,
+        activePresetId,
         sandboxUrl: typeof sandboxUrl === 'function' ? (blockId, html) => sandboxUrl({ viewId: viewSpec.id, blockId, html }) : null,
       };
       return (viewSpec.blocks ?? []).map((b, i) => renderViewBlock(b, ctx, String(i))).join('');
@@ -611,9 +749,9 @@ window.OCTO_COPILOT = (() => {
     return `${header}<div class="scroll"><div class="pad cview-pad" data-cview-id="${esc(viewSpec.id)}">${res.html}</div></div>`;
   }
 
-  function renderSlotWidgets(spec, slotName, { sources = {}, sourcesByOwner = null, state = {}, sandboxUrl = null, onError = null } = {}) {
+  function renderSlotWidgets(spec, slotName, { sources = {}, sourcesByOwner = null, state = {}, sandboxUrl = null, onError = null, projectId = null, channel = null, activePresetId = null } = {}) {
     if (!spec?.widgets?.length) return '';
-    const list = spec.widgets.filter(w => w.slot === slotName);
+    const list = spec.widgets.filter(w => w.slot === slotName && matchesWidgetScope(w, slotName, { projectId, channel }));
     if (!list.length) return '';
     const res = safeRender(() => list.map((w, idx) => {
       const head = w.title ? `<div class="card-head"><h2 translate="no">${esc(w.title)}</h2></div>` : '';
@@ -627,6 +765,7 @@ window.OCTO_COPILOT = (() => {
           ownerKey,
           sources: sourcesByOwner?.[ownerKey] ?? sources,
           state,
+          activePresetId,
           sandboxUrl: typeof sandboxUrl === 'function' ? (blockId, html) => sandboxUrl({ widgetId: w.id, blockId, html }) : null,
         };
         inner = w.blocks.map((b, i) => renderViewBlock(b, ctx, `${idx}.${i}`)).join('');
@@ -990,13 +1129,46 @@ window.OCTO_COPILOT = (() => {
           if (sandboxRequests.has(key)) return reply({ ok: false, error_code: 'DUPLICATE_REQUEST' });
           if (sandboxRequests.size >= 256) sandboxRequests.delete(sandboxRequests.values().next().value);
           sandboxRequests.add(key);
-          reply(opts.onNavigate(msg));
-        } else if (msg.type === 'octopus:intent' && active && !entry.shell) {
+          const res = opts.onNavigate(msg);
+          if (res && typeof res.then === 'function') {
+            res.then(reply, err => reply({ ok: false, error_code: 'EXECUTION_FAILED', error: err?.message || '操作失败' }));
+          } else {
+            reply(res);
+          }
+        } else if (msg.type === 'apply_preset' && active) {
+          const presetId = msg.preset_id;
+          if (presetId !== null && typeof presetId !== 'string') return;
+          const res = opts.onIntent({ type: 'apply_preset', kind: 'apply_preset', preset_id: presetId });
+          if (typeof msg.request_id === 'string' && /^[a-z0-9_.:-]{1,96}$/i.test(msg.request_id)) {
+            const reply = result => frame.contentWindow.postMessage({ type: 'ui.intent_result', request_id: msg.request_id, ...result }, '*');
+            if (res && typeof res.then === 'function') {
+              res.then(reply, err => reply({ ok: false, error_code: 'EXECUTION_FAILED', error: err?.message || '操作失败' }));
+            } else if (res) {
+              reply(res);
+            }
+          }
+        } else if (msg.type === 'octopus:intent' && active) {
+          const isApplyPreset = msg.kind === 'apply_preset'
+            || msg.action === 'apply_preset'
+            || msg.intent === 'apply_preset'
+            || msg.action?.type === 'apply_preset'
+            || msg.payload?.type === 'apply_preset';
+          if (isApplyPreset) {
+            const rawPreset = msg.preset_id !== undefined
+              ? msg.preset_id
+              : (msg.action?.preset_id !== undefined ? msg.action.preset_id : msg.payload?.preset_id);
+            if (rawPreset === null || typeof rawPreset === 'string') {
+              opts.onIntent({ type: 'apply_preset', kind: 'apply_preset', preset_id: rawPreset });
+            }
+            return;
+          }
+          if (entry.shell) return;
           opts.onIntent({
             kind: msg.kind === 'confirm' ? 'confirm' : 'message',
             text: typeof msg.text === 'string' ? msg.text.slice(0, 1000) : '',
             label: typeof msg.label === 'string' ? msg.label.slice(0, 80) : '',
             value: typeof msg.value === 'string' ? msg.value.slice(0, 400) : '',
+            ...(msg.target !== undefined ? { target: msg.target } : {}),
           });
         }
       };
@@ -2655,6 +2827,11 @@ window.OCTO_COPILOT = (() => {
   return {
     viewIcon,
     isEscapeMode,
+    channelSourceKind,
+    matchesViewScope,
+    matchesWidgetScope,
+    resolveEffectiveSpec,
+    resolveActionTarget,
     effectiveSpec,
     isSectionHidden,
     orderedNavItems,

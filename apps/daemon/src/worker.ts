@@ -197,7 +197,14 @@ export function registerWorkerCmds(add: Register, { store, mailbox, models, prov
           sleep = turns.sleep(caller, sleep_minutes);
         } else {
           const until = new Date(now().getTime() + sleep_minutes * 60_000).toISOString();
-          store.setSleep(caller, until);
+          store.setSleep(
+            caller,
+            until,
+            null,
+            spawned.dispatched
+              ? { chain_id: spawned.dispatched.result.chain_id, peer_run_id: spawned.dispatched.peer_run_id }
+              : undefined,
+          );
           sleep = { until };
         }
       }

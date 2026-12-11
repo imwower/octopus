@@ -43,6 +43,7 @@ const rowSchema = z.object({
   status: z.enum(['queued', 'claimed', 'done']),
   request_id: z.string().nullable(),
   chain_id: z.string().nullable(),
+  peer_run_id: z.string().nullable(),
   hops: z.number(),
   created_at: z.string(),
   claimed_at: z.string().nullable(),
@@ -261,6 +262,7 @@ export interface UiVersionState {
   versions: UiVersion[];
   recent_discarded: UiDiscardedSummary[];
   active_capabilities: string[];
+  active_preset_id: string | null;
 }
 export interface SaveUiDraftInput {
   title: string;
@@ -442,6 +444,7 @@ export type AppCmd = z.output<typeof appCmdSchema>;
 export type AgentRecord = z.output<typeof agentSchema>;
 export type AgentChange = Partial<Pick<AgentRecord, 'session_id' | 'model' | 'grants' | 'targets' | 'pause_code' | 'pause_message' | 'failures' | 'retries' | 'unhandled_count' | 'paused_report' | 'stopped_at' | 'sweep_failed_at' | 'emergency_locked'>>;
 export type Sleep = { address: string; until: string };
+export type SleepContext = { chain_id: string | null; peer_run_id: string | null };
 export type Turn = z.output<typeof turnSchema>;
 export type TurnEnd = Pick<Turn, 'finished_at' | 'outcome' | 'usage' | 'error'>;
 export interface ChainAgentStats {
@@ -463,7 +466,7 @@ export interface ChainStats {
 }
 export type Artifact = z.output<typeof artifactSchema>;
 type CallFields = 'cmd' | 'target' | 'state' | 'authorization' | 'credential_id' | 'credential_version' | 'outcome' | 'finished_at' | 'replay';
-type OptionalFields = 'attachments' | CallFields | 'origin' | 'reply_to' | 'event_type' | 'event_object' | 'ui' | 'ui_answer' | 'ui_response' | 'canvas';
+type OptionalFields = 'attachments' | CallFields | 'origin' | 'reply_to' | 'event_type' | 'event_object' | 'ui' | 'ui_answer' | 'ui_response' | 'canvas' | 'peer_run_id';
 export type NewRow = Omit<Row, 'id' | 'claimed_at' | 'pause' | OptionalFields> & Partial<Pick<Row, OptionalFields>> & { pause?: PauseNotice };
 export type Change = Partial<Pick<Row, 'status' | 'claimed_at' | 'body' | 'state' | 'authorization' | 'credential_version' | 'outcome' | 'finished_at' | 'replay'>>;
 // project 为调用者所在项目，user 查不属于项目的全局记录时为 null；带 self 时为 worker、chat 的范围：本频道的时间线（hops 为 0 的消息和系统通知，第 5 节），calls 为 true 时加上本频道的执行记录，再加上自己收发的信箱消息（第 5.1 节）。
@@ -494,6 +497,9 @@ const COLUMN_MIGRATIONS: readonly [string, string, string][] = [
   ['channels', 'is_default', 'INTEGER NOT NULL DEFAULT 0'],
   ['agents', 'emergency_locked', 'INTEGER NOT NULL DEFAULT 0'],
   ['agent_sleep', 'settled_ids', 'TEXT'],
+  ['agent_sleep', 'chain_id', 'TEXT'],
+  ['agent_sleep', 'peer_run_id', 'TEXT'],
+  ['messages', 'peer_run_id', 'TEXT'],
   ['messages', 'ui', 'TEXT'],
   ['messages', 'ui_answer', 'TEXT'],
   ['messages', 'ui_response', 'TEXT'],
@@ -566,6 +572,7 @@ CREATE TABLE IF NOT EXISTS messages (
   status TEXT NOT NULL,
   request_id TEXT,
   chain_id TEXT,
+  peer_run_id TEXT,
   hops INTEGER NOT NULL,
   created_at TEXT NOT NULL,
   claimed_at TEXT,
@@ -639,7 +646,9 @@ CREATE TABLE IF NOT EXISTS agent_sleep (
   address TEXT PRIMARY KEY,
   wake_at TEXT NOT NULL,
   woken_by INTEGER,
-  settled_ids TEXT
+  settled_ids TEXT,
+  chain_id TEXT,
+  peer_run_id TEXT
 );
 CREATE TABLE IF NOT EXISTS agent_turns (
   id INTEGER PRIMARY KEY,
@@ -719,6 +728,11 @@ CREATE TABLE IF NOT EXISTS ui_versions (
 );
 CREATE INDEX IF NOT EXISTS ui_versions_user_status ON ui_versions (user_id, status, version DESC);
 CREATE INDEX IF NOT EXISTS ui_versions_user_active ON ui_versions (user_id, active);
+CREATE TABLE IF NOT EXISTS ui_user_prefs (
+  user_id TEXT PRIMARY KEY,
+  active_preset_id TEXT,
+  updated_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS ui_capabilities (
   id TEXT PRIMARY KEY,
   project TEXT NOT NULL,
@@ -836,6 +850,7 @@ function mapRow(raw: unknown): Row {
     status: r.status as Row['status'],
     request_id: r.request_id as string | null,
     chain_id: r.chain_id as string | null,
+    peer_run_id: (r.peer_run_id as string | null) ?? null,
     hops: r.hops as number,
     created_at: r.created_at as string,
     claimed_at: r.claimed_at as string | null,
@@ -1026,10 +1041,11 @@ export function openStore(path: string) {
     findCall: db.prepare(`SELECT * FROM messages WHERE kind = 'call' AND "from" = ? AND cmd = ? AND request_id = ?`),
     waitingCalls: db.prepare(`SELECT ${MESSAGE_LIST_COLUMNS} FROM messages WHERE kind = 'call' AND state = 'waiting' ORDER BY id`),
     uncertainCalls: db.prepare(`SELECT ${MESSAGE_LIST_COLUMNS} FROM messages WHERE kind = 'call' AND "from" = ? AND outcome = 'uncertain' AND created_at > ? ORDER BY id`),
-    setSleep: db.prepare('INSERT INTO agent_sleep (address, wake_at, settled_ids) VALUES (?, ?, ?) ON CONFLICT (address) DO UPDATE SET wake_at = excluded.wake_at, woken_by = NULL, settled_ids = excluded.settled_ids'),
+    setSleep: db.prepare('INSERT INTO agent_sleep (address, wake_at, settled_ids, chain_id, peer_run_id) VALUES (?, ?, ?, ?, ?) ON CONFLICT (address) DO UPDATE SET wake_at = excluded.wake_at, woken_by = NULL, settled_ids = excluded.settled_ids, chain_id = excluded.chain_id, peer_run_id = excluded.peer_run_id'),
     clearSleep: db.prepare('DELETE FROM agent_sleep WHERE address = ?'),
     sleepOf: db.prepare('SELECT wake_at AS until FROM agent_sleep WHERE address = ?'),
     sleepSettledIds: db.prepare('SELECT settled_ids FROM agent_sleep WHERE address = ?'),
+    sleepContext: db.prepare('SELECT chain_id, peer_run_id FROM agent_sleep WHERE address = ?'),
     sleepWokenBy: db.prepare('SELECT woken_by FROM agent_sleep WHERE address = ?'),
     markSleepWoken: db.prepare('UPDATE agent_sleep SET woken_by = ? WHERE address = ?'),
     markRead: db.prepare(`INSERT INTO channel_reads (reader, channel, last_read) VALUES (?, ?, ?)
@@ -1134,10 +1150,28 @@ export function openStore(path: string) {
   const uiPublishDraftStmt = db.prepare("UPDATE ui_versions SET status = 'published', version = ?, active = 1, published_at = ? WHERE user_id = ? AND id = ? AND status = 'draft'");
   const uiActivateVersion = db.prepare("UPDATE ui_versions SET active = 1 WHERE user_id = ? AND id = ? AND status = 'published'");
   const uiDeleteVersionById = db.prepare("DELETE FROM ui_versions WHERE user_id = ? AND id = ? AND status = 'published' AND active = 0");
+  const uiUserPrefOf = db.prepare('SELECT active_preset_id FROM ui_user_prefs WHERE user_id = ?');
+  const uiUserPrefSet = db.prepare('INSERT INTO ui_user_prefs (user_id, active_preset_id, updated_at) VALUES (?, ?, ?) ON CONFLICT(user_id) DO UPDATE SET active_preset_id = excluded.active_preset_id, updated_at = excluded.updated_at');
+  const specHasPreset = (spec: unknown, presetId: string | null | undefined): boolean => {
+    if (!presetId || !spec || typeof spec !== 'object' || Array.isArray(spec)) return false;
+    const presets = (spec as { presets?: unknown }).presets;
+    if (!Array.isArray(presets)) return false;
+    return presets.some(p => Boolean(p && typeof p === 'object' && !Array.isArray(p) && (p as { id?: unknown }).id === presetId));
+  };
   const parseUiVersion = (raw: unknown): UiVersion => {
     const parsed = uiVersionSchema.parse(raw);
     const { spec_json, ...rest } = parsed;
     return { ...rest, spec: JSON.parse(spec_json) as unknown };
+  };
+  const reconcileActivePreset = (userId: string, now: string) => {
+    const pref = uiUserPrefOf.get(userId) as { active_preset_id: string | null } | undefined;
+    const stored = pref?.active_preset_id ?? null;
+    if (!stored) return;
+    const currentRaw = uiDraftOf.get(userId) ?? uiActiveOf.get(userId);
+    const currentSpec = currentRaw ? parseUiVersion(currentRaw).spec : null;
+    if (!specHasPreset(currentSpec, stored)) {
+      uiUserPrefSet.run(userId, null, now);
+    }
   };
   const parseUiCapabilityApproval = (raw: unknown): UiCapabilityApproval => {
     const parsed = uiCapabilityApprovalRowSchema.parse(raw);
@@ -1644,8 +1678,14 @@ export function openStore(path: string) {
         && (scope?.project === undefined || getChannel(a.channel)?.project === scope.project));
       for (const a of found) updateByKey('agents', 'address', a.address, { targets: a.targets.filter(t => t !== target_id) });
     },
-    setSleep(address: string, until: string, settledIds: readonly number[] | null = null) {
-      statements.setSleep.run(address, until, settledIds === null ? null : JSON.stringify(settledIds));
+    setSleep(address: string, until: string, settledIds: readonly number[] | null = null, context?: SleepContext) {
+      statements.setSleep.run(
+        address,
+        until,
+        settledIds === null ? null : JSON.stringify(settledIds),
+        context?.chain_id ?? null,
+        context?.peer_run_id ?? null,
+      );
     },
     clearSleep(address: string) {
       statements.clearSleep.run(address);
@@ -1659,6 +1699,11 @@ export function openStore(path: string) {
       if (!r) return undefined;
       const raw = z.object({ settled_ids: z.string().nullable() }).parse(r).settled_ids;
       return raw === null ? null : z.array(z.number()).parse(JSON.parse(raw));
+    },
+    sleepContext(address: string): SleepContext | undefined {
+      const r = statements.sleepContext.get(address);
+      if (!r) return undefined;
+      return z.object({ chain_id: z.string().nullable(), peer_run_id: z.string().nullable() }).parse(r);
     },
     sleepWokenBy(address: string): number | null | undefined {
       const r = statements.sleepWokenBy.get(address);
@@ -2001,13 +2046,47 @@ export function openStore(path: string) {
       const draft = draftRaw ? withCapabilities(parseUiVersion(draftRaw)) : null;
       const current = draft ?? active;
       const active_capabilities = current?.active_capabilities ?? [];
+      const pref = uiUserPrefOf.get(userId) as { active_preset_id: string | null } | undefined;
+      const storedPreset = pref?.active_preset_id ?? null;
+      const active_preset_id = specHasPreset(current?.spec, storedPreset) ? storedPreset : null;
       return {
         active,
         draft,
         versions,
         recent_discarded,
         active_capabilities,
+        active_preset_id,
       };
+    },
+    setActiveUiPreset(userId: string, presetId: string | null, now = new Date().toISOString()): UiVersionState | null {
+      return transaction(() => {
+        if (presetId !== null) {
+          const currentRaw = uiDraftOf.get(userId) ?? uiActiveOf.get(userId);
+          const currentSpec = currentRaw ? parseUiVersion(currentRaw).spec : null;
+          if (!specHasPreset(currentSpec, presetId)) return null;
+        }
+        uiUserPrefSet.run(userId, presetId, now);
+        const activeRaw = uiActiveOf.get(userId);
+        const draftRaw = uiDraftOf.get(userId);
+        const withCapabilities = (v: UiVersion): UiVersion => ({
+          ...v,
+          active_capabilities: resolveActiveUiCapabilities(v),
+        });
+        const versions = uiPublishedOf.all(userId).map(raw => withCapabilities(parseUiVersion(raw)));
+        const recent_discarded = uiRecentDiscardedOf.all(userId).map(raw => uiDiscardedSchema.parse(raw));
+        const active = activeRaw ? withCapabilities(parseUiVersion(activeRaw)) : null;
+        const draft = draftRaw ? withCapabilities(parseUiVersion(draftRaw)) : null;
+        const current = draft ?? active;
+        const active_capabilities = current?.active_capabilities ?? [];
+        return {
+          active,
+          draft,
+          versions,
+          recent_discarded,
+          active_capabilities,
+          active_preset_id: presetId,
+        };
+      });
     },
     resolveActiveUiCapabilities(version: Pick<UiVersion, 'source_project' | 'capability_msg_id'> | null | undefined): string[] {
       return resolveActiveUiCapabilities(version);
@@ -2094,6 +2173,7 @@ export function openStore(path: string) {
         uiDiscardDraft.run(now, userId);
         const id = `uiv_${randomBytes(8).toString('hex')}`;
         uiInsertDraft.run(id, userId, title, summary, specJson, createdBy, now, now, sourceProject, sourceChannel);
+        reconcileActivePreset(userId, now);
         return parseUiVersion(uiVersionById.get(userId, id));
       });
     },
@@ -2102,20 +2182,25 @@ export function openStore(path: string) {
         const specJson = JSON.stringify(spec);
         const res = uiUpdateDraftInPlace.run(title, summary, specJson, createdBy, now, sourceProject, sourceChannel, userId, draftId, expectedRev);
         if (res.changes === 0) return null;
+        reconcileActivePreset(userId, now);
         return parseUiVersion(uiVersionById.get(userId, draftId));
       });
     },
     discardUiDraft(userId: string, draftId?: string, now = new Date().toISOString(), expectedDraftRev?: number): boolean {
       return transaction(() => {
+        let discarded: boolean;
         if (draftId !== undefined || expectedDraftRev !== undefined) {
           const raw = uiDraftOf.get(userId);
           if (!raw) return false;
           const draft = uiVersionSchema.parse(raw);
           if (draftId !== undefined && draft.id !== draftId) return false;
           if (expectedDraftRev !== undefined && draft.rev !== expectedDraftRev) return false;
-          return uiDiscardDraftById.run(now, userId, draft.id).changes > 0;
+          discarded = uiDiscardDraftById.run(now, userId, draft.id).changes > 0;
+        } else {
+          discarded = uiDiscardDraft.run(now, userId).changes > 0;
         }
-        return uiDiscardDraft.run(now, userId).changes > 0;
+        if (discarded) reconcileActivePreset(userId, now);
+        return discarded;
       });
     },
     publishUiDraft(userId: string, draftId: string, now = new Date().toISOString(), expectedDraftRev?: number): UiVersion | null {
@@ -2129,6 +2214,7 @@ export function openStore(path: string) {
         const nextVersion = z.object({ n: z.number() }).parse(uiMaxVersionOf.get(userId)).n + 1;
         uiDeactivateAll.run(userId);
         uiPublishDraftStmt.run(nextVersion, now, userId, draft.id);
+        reconcileActivePreset(userId, now);
         return parseUiVersion(uiVersionById.get(userId, draft.id));
       });
     },
@@ -2147,6 +2233,7 @@ export function openStore(path: string) {
           uiDeactivateAll.run(userId);
           uiActivateVersion.run(userId, target.id);
         }
+        reconcileActivePreset(userId, now);
         return { version: parseUiVersion(uiVersionById.get(userId, target.id)), changed: true };
       });
     },
@@ -2154,6 +2241,7 @@ export function openStore(path: string) {
       return transaction(() => {
         const hadActive = uiDeactivateAll.run(userId).changes > 0;
         const hadDraft = uiDiscardDraft.run(now, userId).changes > 0;
+        uiUserPrefSet.run(userId, null, now);
         return { hadActive, hadDraft };
       });
     },

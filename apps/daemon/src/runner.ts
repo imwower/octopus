@@ -17,7 +17,8 @@ import type { Log } from './log.ts';
 import type { Mailbox } from './mailbox.ts';
 import type { Shell } from './shell.ts';
 import type { Runtime, RunnerContainers, TurnExit } from './runtime.ts';
-import type { AgentRecord, Row, Store, Turn, TurnEnd } from './store.ts';
+import { activePeerRun } from './peer-store.ts';
+import type { AgentRecord, Row, SleepContext, Store, Turn, TurnEnd } from './store.ts';
 import { enlistAgent } from './worker.ts';
 
 // 第 7 节决策表的只读行里 daemon 自己的 cmd；程序的固定 cmd 和扩展程序的命令由 apps 的 readOnly 判断。
@@ -48,11 +49,16 @@ export function computeRetryAt(store: Store, record: AgentRecord | undefined, ba
   return at > nowMs ? new Date(at).toISOString() : null;
 }
 
+export type CausalInput = { chain_id: string | null; peer_run_id: string | null };
+
 // 正在跑的各轮：令牌只在轮内有效，每个地址一个，所以按地址记。/mcp 和 outbox.send 经它知道调用者在不在轮内。
 export function createTurns(store: Store, now = () => new Date()) {
   const active = new Map<string, {
     id: number;
     chains: string[];
+    chainPeerRuns: Map<string, Set<string | null>>;
+    unchainedPeerRuns: Set<string | null>;
+    workerDispatches: CausalInput[];
     provider?: string;
     listed: boolean;
     called: boolean;
@@ -71,6 +77,34 @@ export function createTurns(store: Store, now = () => new Date()) {
     failure?: ProxyFailure;
     users: Set<string>;
   }>();
+  function recordCausalInput(
+    turn: { chains: string[]; chainPeerRuns: Map<string, Set<string | null>>; unchainedPeerRuns: Set<string | null> },
+    chain_id: string | null,
+    peer_run_id: string | null,
+  ) {
+    if (chain_id !== null) {
+      if (!turn.chains.includes(chain_id)) turn.chains.push(chain_id);
+      let set = turn.chainPeerRuns.get(chain_id);
+      if (!set) {
+        set = new Set();
+        turn.chainPeerRuns.set(chain_id, set);
+      }
+      set.add(peer_run_id);
+    } else {
+      turn.unchainedPeerRuns.add(peer_run_id);
+    }
+  }
+  function resolvePeerRunSet(ids: ReadonlySet<string | null> | undefined): string | null {
+    if (!ids || ids.size === 0) return null;
+    if (ids.size === 1) return [...ids][0] ?? null;
+    if (ids.has(null)) return null;
+    const activeIds = [...ids].filter((id): id is string => {
+      if (id === null) return false;
+      const run = store.peerRuns.get(id);
+      return run !== undefined && activePeerRun(run);
+    });
+    return activeIds.length === 1 ? activeIds[0] : null;
+  }
   function settle(caller: string, ids?: readonly number[]) {
     const turn = active.get(caller);
     if (!turn) return;
@@ -86,7 +120,7 @@ export function createTurns(store: Store, now = () => new Date()) {
     }
   }
   return {
-    begin(address: string, id: number, chains: string[], provider?: string, trigger?: PendingEvent, onChannelPost?: () => void, messageIds: readonly number[] = [], users: readonly string[] = []) {
+    begin(address: string, id: number, chains: string[], provider?: string, trigger?: PendingEvent, onChannelPost?: () => void, messageIds: readonly number[] = [], users: readonly string[] = [], causalInputs?: readonly CausalInput[]) {
       const userSet = new Set<string>(users.filter(u => u.startsWith('user:')));
       if (userSet.size === 0) {
         for (const mid of messageIds) {
@@ -94,11 +128,23 @@ export function createTurns(store: Store, now = () => new Date()) {
           if (row && row.origin === 'user' && row.from.startsWith('user:')) userSet.add(row.from);
         }
       }
-      active.set(address, {
-        id, chains, provider, listed: false, called: false, sleeping: false, handled: false, progressed: false, posted: false,
-        unsettledIds: new Set(messageIds), readMessageIds: new Set(), absorbedIds: new Set(), notifiedQueuedIds: new Set(messageIds),
-        outboxSettlements: new Map(), waitingApprovalIds: new Set(), onChannelPost, trigger, users: userSet,
-      });
+      const turn = {
+        id,
+        chains: [] as string[],
+        chainPeerRuns: new Map<string, Set<string | null>>(),
+        unchainedPeerRuns: new Set<string | null>(),
+        workerDispatches: [] as CausalInput[],
+        provider, listed: false, called: false, sleeping: false, handled: false, progressed: false, posted: false,
+        unsettledIds: new Set(messageIds), readMessageIds: new Set<number>(), absorbedIds: new Set<number>(), notifiedQueuedIds: new Set(messageIds),
+        outboxSettlements: new Map<number, number[]>(), waitingApprovalIds: new Set<number>(), onChannelPost, trigger, users: userSet,
+      };
+      if (causalInputs) {
+        for (const input of causalInputs) recordCausalInput(turn, input.chain_id, input.peer_run_id);
+        for (const c of chains) if (!turn.chains.includes(c)) recordCausalInput(turn, c, null);
+      } else {
+        for (const c of chains) recordCausalInput(turn, c, null);
+      }
+      active.set(address, turn);
     },
     end(address: string) {
       const turn = active.get(address);
@@ -171,7 +217,7 @@ export function createTurns(store: Store, now = () => new Date()) {
       const turn = active.get(caller);
       if (turn) turn.waitingApprovalIds.add(callId);
     },
-    absorb(caller: string, rows: readonly { id: number; chain_id: string | null }[]) {
+    absorb(caller: string, rows: readonly { id: number; chain_id: string | null; peer_run_id?: string | null }[]) {
       const turn = active.get(caller);
       if (!turn || !rows.length) return;
       const open = store.openTurn(caller);
@@ -181,7 +227,7 @@ export function createTurns(store: Store, now = () => new Date()) {
         turn.unsettledIds.add(row.id);
         turn.absorbedIds.add(row.id);
         turn.notifiedQueuedIds.add(row.id);
-        if (row.chain_id !== null && !turn.chains.includes(row.chain_id)) turn.chains.push(row.chain_id);
+        recordCausalInput(turn, row.chain_id, row.peer_run_id ?? null);
         const full = store.get(row.id);
         if (full && full.origin === 'user' && full.from.startsWith('user:')) turn.users.add(full.from);
       }
@@ -210,6 +256,70 @@ export function createTurns(store: Store, now = () => new Date()) {
       return active.has(caller) ? store.openTurn(caller)?.message_ids : undefined;
     },
     chains: (caller: string) => active.get(caller)?.chains,
+    peerRunForChain(caller: string, chain_id?: string): string | null | undefined {
+      const turn = active.get(caller);
+      if (!turn) return undefined;
+      if (chain_id !== undefined) return resolvePeerRunSet(turn.chainPeerRuns.get(chain_id));
+      return resolvePeerRunSet(turn.unchainedPeerRuns);
+    },
+    unambiguousPeerRun(caller: string): string | null | undefined {
+      const turn = active.get(caller);
+      if (!turn) return undefined;
+      const all = new Set<string | null>(turn.unchainedPeerRuns);
+      for (const ids of turn.chainPeerRuns.values()) {
+        for (const id of ids) all.add(id);
+      }
+      return all.size === 1 ? ([...all][0] ?? null) : null;
+    },
+    recordWorkerDispatch(caller: string, chain_id: string | null, peer_run_id: string | null) {
+      const turn = active.get(caller);
+      if (turn) turn.workerDispatches.push({ chain_id, peer_run_id });
+    },
+    sleepContext(caller: string): SleepContext {
+      const turn = active.get(caller);
+      if (!turn) return { chain_id: null, peer_run_id: null };
+      if (turn.chains.length === 1) {
+        const chain_id = turn.chains[0];
+        return { chain_id, peer_run_id: resolvePeerRunSet(turn.chainPeerRuns.get(chain_id)) };
+      }
+      if (turn.chains.length === 0) {
+        return { chain_id: null, peer_run_id: resolvePeerRunSet(turn.unchainedPeerRuns) };
+      }
+      if (turn.workerDispatches.length > 0) {
+        const unique = new Map(turn.workerDispatches.map(d => [`${d.chain_id ?? ''}\0${d.peer_run_id ?? ''}`, d]));
+        if (unique.size === 1) return [...unique.values()][0];
+      }
+      const activePeerChains = new Map<string, Set<string | null>>();
+      const recordActivePeer = (peerRunId: string, chainId: string | null) => {
+        const run = store.peerRuns.get(peerRunId);
+        if (!run || !activePeerRun(run)) return;
+        let chainSet = activePeerChains.get(peerRunId);
+        if (!chainSet) {
+          chainSet = new Set();
+          activePeerChains.set(peerRunId, chainSet);
+        }
+        chainSet.add(chainId);
+      };
+      for (const [chain_id, ids] of turn.chainPeerRuns) {
+        for (const id of ids) {
+          if (id !== null) recordActivePeer(id, chain_id);
+        }
+      }
+      for (const id of turn.unchainedPeerRuns) {
+        if (id !== null) recordActivePeer(id, null);
+      }
+      if (activePeerChains.size === 1) {
+        const [[peer_run_id, chainSet]] = activePeerChains;
+        if (chainSet.size === 1) {
+          const chain_id = [...chainSet][0] ?? null;
+          const resolved = chain_id !== null
+            ? resolvePeerRunSet(turn.chainPeerRuns.get(chain_id))
+            : resolvePeerRunSet(turn.unchainedPeerRuns);
+          if (resolved === peer_run_id) return { chain_id, peer_run_id };
+        }
+      }
+      return { chain_id: null, peer_run_id: null };
+    },
     users(caller: string) {
       const turn = active.get(caller);
       return turn ? [...turn.users] : undefined;
@@ -347,7 +457,7 @@ export function systemPrompt(agent: Agent, duties = BUILTIN_DUTIES[agent.role].j
         : []
     : [];
   return [duties.split('\n').filter(line => line !== LEGACY_INBOX_DUTY).join('\n'), ...RUNTIME_ROLE_HINTS[agent.role], ...autoRunLines, ...PUBLIC_RULES, ...RUNTIME_PUBLIC_RULES,
-    '需要定制当前用户系统界面或页面协助操作时，先调用 ui.manifest 获取前端变量、沙盒能力（js / runtime:wasm）与数据源契约，再用 ui.snapshot/ui.navigate/ui.act/ui.draft_save 预览，并经 ui.confirm 交由真人审批拍板；常规界面优先 HTML/CSS，3D/粒子等重型图形用单线程 WebGL2 <canvas> 搭轻量 HTML HUD 浮层并保持局域网 HTTP 兼容。',
+    '需要定制当前用户系统界面或页面协助操作时，先调用 ui.manifest 获取前端变量、沙盒能力（js / runtime:wasm）与数据源契约，再用 ui.snapshot/ui.navigate/ui.act/ui.draft_save 预览，并经 ui.confirm 交由真人审批拍板；自定义视图与挂件优先显式声明 scope（channel.top 默认排除跨节点协作频道，除非显式包含 channel_kinds: ["peer"]）；壁纸、主题与布局切换优先用 presets + apply_preset（ui.preset_apply）确定性执行，不要发聊天 [视图操作]；常规界面优先 HTML/CSS，3D/粒子等重型图形用单线程 WebGL2 <canvas> 搭轻量 HTML HUD 浮层并保持局域网 HTTP 兼容。',
     agent.role === 'chat' ? '宿主机 CLI 内置工具已关闭，只使用 Octopus MCP。' : 'CLI 自带工具在宿主机上以当前用户权限运行。',
     `你是 Octopus 里的 Agent，地址 ${agent.address}，在频道 ${agent.channel}。本频道的 chat 是 ${chat}，main 是 ${main}。`,
     ...(appContext ? [appContext] : []),
@@ -524,7 +634,8 @@ export function createRunner({ store, mailbox, daemon, turns, models, providers,
     if (!store.openTurn(caller)) throw new CmdError('FORBIDDEN', '只能在运行中的一轮里 sleep');
     const until = new Date(now().getTime() + minutes * 60_000).toISOString();
     const settledIds = turns.settledForSleep(caller);
-    store.setSleep(caller, until, settledIds);
+    const sleepContext = turns.sleepContext(caller);
+    store.setSleep(caller, until, settledIds, sleepContext);
     turns.sleep(caller);
     scheduleSleepWake(caller, until);
     // CLI 无法自行收尾，原生轮则须等同批工具结果写入历史后自行结束。
@@ -604,6 +715,7 @@ export function createRunner({ store, mailbox, daemon, turns, models, providers,
       const wakeAt = store.sleepOf(address);
       const expired = wakeAt !== undefined && Date.parse(wakeAt) <= now().getTime();
       if (!rows.length && !events.length && !expired) return undefined;
+      const sleepContext = !rows.length && !events.length && expired ? store.sleepContext(address) : undefined;
       const record = existing ?? enlistAgent(store, address, { now: now() });
       const at = now().toISOString();
       for (const row of rows) if (row.status === 'queued') store.update(row.id, { status: 'claimed', claimed_at: at });
@@ -615,13 +727,13 @@ export function createRunner({ store, mailbox, daemon, turns, models, providers,
         if (rows.length || events.length) store.clearSleep(address);
         else store.markSleepWoken(address, opened.id);
       }
-      return { record, rows, events, expired, turn: opened };
+      return { record, rows, events, expired, sleepContext, turn: opened };
     });
     if (!opened) return false;
     push(agent, opened.turn.started_at);
     const streamId = agent.role === 'chat' ? `turn_${opened.turn.id}` : undefined;
     try {
-      const exit = await attempt(agent, opened.record, opened.rows, opened.turn, opened.expired, opened.events);
+      const exit = await attempt(agent, opened.record, opened.rows, opened.turn, opened.expired, opened.events, opened.sleepContext);
       // 正常退出时被结束的一轮留给下次启动按 restart 收尾（第 8.2 节“daemon 退出和启动”）：没开始输出的不算一次尝试。
       if (stopping && typeof exit !== 'string' && !completed(exit, lastResult(exit.stdout))) {
         finishStream(agent.channel, agent.project, exit.streamId, exit.streamActive, null);
@@ -647,7 +759,7 @@ export function createRunner({ store, mailbox, daemon, turns, models, providers,
     return exit.code === 0 && exit.listed && result && !result.is_error && result.terminal_reason === 'completed' ? result : undefined;
   }
 
-  async function attempt(agent: Agent, record: AgentRecord, rows: Row[], turn: Turn, expired: boolean, events: PendingEvent[]): Promise<Attempt | MissingModel | Withdrawn> {
+  async function attempt(agent: Agent, record: AgentRecord, rows: Row[], turn: Turn, expired: boolean, events: PendingEvent[], sleepContext?: SleepContext): Promise<Attempt | MissingModel | Withdrawn> {
     // chat、main 每一轮读配置；worker 派生时定下来。
     let issued = false;
     let revoked = false;
@@ -697,12 +809,28 @@ export function createRunner({ store, mailbox, daemon, turns, models, providers,
         }, heartbeatMs).unref();
       }
       activity.set(agent.address, live);
-      const approvals = agent.role === 'main' ? approvalCalls(events) : [];
-      const peerRun = approvals.length ? store.peerRuns.forChannel(agent.channel) : undefined;
-      const chains = peerRun ? [peerRun.chain_id]
-        : approvals.length && mailbox.schedules.activeForMessages(agent.channel, approvals).length
-          ? approvals.flatMap(call => store.get(call)?.chain_id ?? [])
-          : [];
+      const causalInputs: CausalInput[] = [];
+      for (const row of rows) {
+        causalInputs.push({ chain_id: row.chain_id, peer_run_id: row.peer_run_id });
+      }
+      for (const event of events) {
+        if (event.type === 'approval.resolved' && typeof event.payload.call_id === 'number') {
+          const call = store.get(event.payload.call_id);
+          if (call?.peer_run_id) {
+            causalInputs.push({ chain_id: call.chain_id, peer_run_id: call.peer_run_id });
+          } else if (call?.chain_id) {
+            causalInputs.push({ chain_id: call.chain_id, peer_run_id: null });
+          } else {
+            causalInputs.push({ chain_id: event.chain_id, peer_run_id: null });
+          }
+        } else {
+          causalInputs.push({ chain_id: event.chain_id, peer_run_id: null });
+        }
+      }
+      if (!rows.length && !events.length && expired && sleepContext && (sleepContext.chain_id !== null || sleepContext.peer_run_id !== null)) {
+        causalInputs.push(sleepContext);
+      }
+      const turnChains = [...new Set(causalInputs.flatMap(input => input.chain_id === null ? [] : [input.chain_id]))];
       const triggerUsers = [...new Set([
         ...rows.filter(r => r.origin === 'user' && r.from.startsWith('user:')).map(r => r.from),
         ...events.flatMap(e => e.type.startsWith('ui.version.') && typeof e.payload.user_id === 'string' && e.payload.user_id.startsWith('user:') ? [e.payload.user_id] : []),
@@ -710,7 +838,7 @@ export function createRunner({ store, mailbox, daemon, turns, models, providers,
       turns.begin(
         agent.address,
         turn.id,
-        [...new Set([...chains, ...(chains.length ? rows : [...rows, ...events]).flatMap(r => r.chain_id === null ? [] : [r.chain_id])])],
+        turnChains,
         resolved.provider.id,
         agent.role === 'chat' ? events[0] : undefined,
         stream ? () => {
@@ -719,6 +847,7 @@ export function createRunner({ store, mailbox, daemon, turns, models, providers,
         } : undefined,
         rows.map(r => r.id),
         triggerUsers,
+        causalInputs,
       );
       if (inlinedIds.length) turns.markRead(agent.address, inlinedIds);
       // 停止意图可能在上面的 await 期间提交了：这时不启动 CLI。
@@ -1362,15 +1491,18 @@ export function createRunner({ store, mailbox, daemon, turns, models, providers,
     // worker.stop 用：结束正在跑的一轮，终态由 judge 写。
     kill,
     async cancelChannelWork(channel: string) {
+      const mainAddress = agentAddress('main', channel);
       const workers = store.listAgents(channel).filter(agent => agent.role === 'worker' && !agent.stopped_at);
       const at = now().toISOString();
       store.transaction(() => {
+        clearSleepTimer(mainAddress);
+        store.clearSleep(mainAddress);
         for (const worker of workers) {
           store.updateAgent(worker.address, { stopped_at: at });
           for (const row of store.inbox(worker.address)) store.update(row.id, { status: 'done' });
         }
       });
-      await Promise.all([kill(agentAddress('main', channel)), ...workers.flatMap(worker => [kill(worker.address), shell.killRunning(worker.address)])]);
+      await Promise.all([kill(mainAddress), ...workers.flatMap(worker => [kill(worker.address), shell.killRunning(worker.address)])]);
     },
     removeVolume(address: string) {
       const existing = removing.get(address);

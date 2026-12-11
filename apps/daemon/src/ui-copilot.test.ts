@@ -16,12 +16,14 @@ import { createTurns } from './runner.ts';
 import { openStore } from './store.ts';
 import {
   buildUiManifest,
+  channelSourceKind,
   createUiBridge,
   HOST_PROTECTED_SELECTORS,
   HOST_THEME_TOKENS,
   isAllowedSameOriginArtifactUrl,
   parseUiCapability,
   registerUiCopilotCmds,
+  resolveEffectiveSystemUiSpec,
   scopeCustomCss,
   synthesizeSandboxCsp,
   SYSTEM_UI_CUSTOM_CSS_MAX_BYTES,
@@ -349,7 +351,7 @@ test('ui_versions 存储完整生命周期与 A/B 两用户严格千人千面隔
   const bob = 'user:bob';
 
   // 初始为空
-  assert.deepEqual(store.getUiState(alice), { active: null, draft: null, versions: [], recent_discarded: [], active_capabilities: [] });
+  assert.deepEqual(store.getUiState(alice), { active: null, draft: null, versions: [], recent_discarded: [], active_capabilities: [], active_preset_id: null });
 
   // Alice 保存草稿并覆盖，始终只有 1 条 draft
   const d1 = store.saveUiDraft(alice, { title: '初版草稿', summary: '调暗主题', spec: { version: 1, theme: { mode: 'dark' } }, createdBy: 'chat.ch1.local' });
@@ -2437,4 +2439,270 @@ test('界面能力系统事件：granted/denied 按频道作用域、revoked 按
   assert.equal(revRuns1.length, 1);
   assert.equal(revRuns2.length, 1);
   assert.equal(revRuns1[0].event_id, revRuns2[0].event_id);
+});
+
+test('Stage 2：scope、source_kind、presets 校验与安全拦截，及 legacy spec 向后兼容', () => {
+  // 1. 合法 scope、presets、apply_preset 与 target 按钮通过校验
+  const valid = validateSystemUiSpec({
+    version: 1,
+    theme: { mode: 'light', accent: '#2563eb', tokens: { '--surface': '#ffffff' } },
+    presets: [
+      {
+        id: 'midnight',
+        label: '午夜蓝',
+        description: '深色护眼预设',
+        theme: {
+          mode: 'dark',
+          accent: '#38bdf8',
+          tokens: { '--surface': '#0f172a' },
+          custom_css: '.card { background-image: url("/assets/artifact:bg-night.png"); }',
+        },
+        layout: { sidebar_collapsed: true, default_route: '#view/scoped-board' },
+      },
+      {
+        id: 'compact',
+        label: '紧凑布局',
+        layout: { hidden_sections: ['system.recent_logs'], nav_order: ['view:scoped-board', 'approvals'] },
+      },
+    ],
+    views: [{
+      id: 'scoped-board',
+      title: '项目看板',
+      scope: { projects: ['p1', 'p2'] },
+      blocks: [{
+        type: 'actions',
+        items: [
+          { id: 'preset-night', label: '切到午夜蓝', action_type: 'apply_preset', preset_id: 'midnight' },
+          { id: 'preset-base', label: '恢复基础', action_type: 'apply_preset', preset_id: null },
+          { id: 'ask-copilot', label: '问助手', target: 'ui_copilot' },
+          { id: 'ask-current', label: '发本频道', target: 'current_channel' },
+          { id: 'ask-explicit', label: '发指定频道', target: { channel: 'ch1' } },
+        ],
+      }],
+    }],
+    widgets: [
+      {
+        id: 'w-legacy',
+        slot: 'channel.top',
+        blocks: [{ type: 'text', content: '无 scope 历史挂件仍完全兼容' }],
+      },
+      {
+        id: 'w-peer',
+        slot: 'channel.top',
+        scope: { projects: ['p1'], channels: ['ch-peer'], channel_kinds: ['peer'] },
+        blocks: [{ type: 'text', content: '协作频道专用挂件' }],
+      },
+    ],
+  });
+  assert.equal(valid.presets?.length, 2);
+  assert.deepEqual(valid.views?.[0].scope, { projects: ['p1', 'p2'] });
+  assert.deepEqual(valid.widgets?.[1].scope, { projects: ['p1'], channels: ['ch-peer'], channel_kinds: ['peer'] });
+
+  // 合并预设效果校验
+  const merged = resolveEffectiveSystemUiSpec(valid, 'midnight');
+  assert.equal(merged?.theme?.mode, 'dark');
+  assert.equal(merged?.theme?.accent, '#38bdf8');
+  assert.equal(merged?.theme?.tokens?.['--surface'], '#0f172a');
+  assert.match(merged?.theme?.custom_css ?? '', /bg-night\.png/);
+  assert.equal(merged?.layout?.sidebar_collapsed, true);
+
+  // channelSourceKind 对普通与 peer 频道分类准确
+  assert.equal(channelSourceKind({}), 'normal');
+  assert.equal(channelSourceKind({ source: null }), 'normal');
+  assert.equal(channelSourceKind({ source: { kind: 'peer' } }), 'peer');
+
+  // 2. 非法 scope 拒绝
+  assert.throws(() => validateSystemUiSpec({
+    version: 1,
+    views: [{ id: 'v1', title: 'V', scope: { channels: ['ch1'] }, blocks: [{ type: 'text', content: 'x' }] }],
+  }), /不支持的字段/);
+  assert.throws(() => validateSystemUiSpec({
+    version: 1,
+    widgets: [{ id: 'w1', slot: 'channel.top', scope: { channel_kinds: ['invalid'] }, blocks: [{ type: 'text', content: 'x' }] }],
+  }), /channel_kinds/);
+  assert.throws(() => validateSystemUiSpec({
+    version: 1,
+    widgets: [{ id: 'w1', slot: 'channel.top', scope: { channel_kinds: [] }, blocks: [{ type: 'text', content: 'x' }] }],
+  }), /channel_kinds/);
+  assert.throws(() => validateSystemUiSpec({
+    version: 1,
+    widgets: [{ id: 'w1', slot: 'channel.top', scope: { projects: ['p1', 'p1'] }, blocks: [{ type: 'text', content: 'x' }] }],
+  }), /重复/);
+
+  // 3. 非法 presets 安全拦截（外域 URL、@import、保护选择器、重复 ID、空预设、无效路由、未声明 preset_id 引用）
+  assert.throws(() => validateSystemUiSpec({
+    version: 1,
+    presets: [{ id: 'evil-url', label: '外域', theme: { custom_css: 'body { background: url(https://evil.example/a.png); }' } }],
+  }), /不允许的 url/);
+  assert.throws(() => validateSystemUiSpec({
+    version: 1,
+    presets: [{ id: 'evil-import', label: '导入', theme: { custom_css: '@import "https://evil.example/x.css";' } }],
+  }), /不允许的 CSS 指令/);
+  assert.throws(() => validateSystemUiSpec({
+    version: 1,
+    presets: [{ id: 'evil-dock', label: '改小窗', theme: { custom_css: '#copilot-dock { display: none; }' } }],
+  }), /宿主安全壳选择器/);
+  assert.throws(() => validateSystemUiSpec({
+    version: 1,
+    presets: [
+      { id: 'dup', label: 'A', theme: { mode: 'dark' } },
+      { id: 'dup', label: 'B', theme: { mode: 'light' } },
+    ],
+  }), /重复/);
+  assert.throws(() => validateSystemUiSpec({
+    version: 1,
+    presets: [{ id: 'empty', label: '空预设' }],
+  }), /至少包含 theme 或 layout 之一/);
+  assert.throws(() => validateSystemUiSpec({
+    version: 1,
+    presets: [{ id: 'bad-route', label: '坏路由', layout: { default_route: '#view/missing' } }],
+  }), /default_route/);
+  assert.throws(() => validateSystemUiSpec({
+    version: 1,
+    presets: [{ id: 'night', label: '夜间', theme: { mode: 'dark' } }],
+    views: [{
+      id: 'v-bad-ref',
+      title: '坏预设引用',
+      blocks: [{ type: 'actions', items: [{ id: 'b1', label: '不存在', action_type: 'apply_preset', preset_id: 'nope' }] }],
+    }],
+  }), /未在 presets 中声明/);
+});
+
+test('Stage 2：ui.manifest 一致性（含 source_kind、scope、presets、移除 delete_channel）与 ui.preset_apply 端到端确定性切换', async t => {
+  const manifest = buildUiManifest();
+  assert.ok(manifest.data_sources.channels.fields.includes('source_kind'), 'channels 数据源契约应声明 source_kind');
+  assert.deepEqual(Object.keys(manifest.sandbox_html_bridge.sandbox_to_host.modals).sort(), ['approval', 'delete_app', 'delete_project'], 'modals 列表须与前端分发器完全一致，不再包含 delete_channel');
+  assert.equal(manifest.limits.max_presets, 20);
+  assert.match(manifest.scope.channel_top_default, /normal/);
+  assert.match(manifest.presets.cmd, /ui\.preset_apply/);
+  assert.match(manifest.sandbox_html_bridge.sandbox_to_host.payload, /apply_preset/);
+
+  const { store, bridge, daemon, port, cookie } = await setupEnv(t);
+  store.addChannel({ id: 'ch-peer', project: 'p1', name: 'ops(mini)', created_at: '2026-12-11T00:00:00.000Z', source: { kind: 'peer', peer: 'mini', channel: 'ch-remote' } });
+
+  const user = 'user:admin';
+  const chat = 'chat.ch1.local';
+  const aliceFrames1: Record<string, unknown>[] = [];
+  const aliceFrames2: Record<string, unknown>[] = [];
+  const bobFrames: Record<string, unknown>[] = [];
+  bridge.onConnect('conn-a1', user, text => { aliceFrames1.push(JSON.parse(text)); return true; });
+  bridge.onConnect('conn-a2', user, text => { aliceFrames2.push(JSON.parse(text)); return true; });
+  bridge.onConnect('conn-b1', 'user:bob', text => { bobFrames.push(JSON.parse(text)); return true; });
+
+  // 初始保存含预设的草稿并发布
+  const saveRes = await daemon.catalog.execute({
+    name: 'ui.draft_save',
+    arguments: {
+      title: '双壁纸主题',
+      summary: '含白天和夜间预设',
+      spec: {
+        version: 1,
+        theme: { mode: 'light', accent: '#111111', custom_css: '.card { opacity: 0.98; }' },
+        presets: [
+          {
+            id: 'night',
+            label: '夜间壁纸',
+            theme: { mode: 'dark', accent: '#38bdf8', custom_css: 'body { background-image: url("/assets/artifact:night.png"); }' },
+            layout: { sidebar_collapsed: true },
+          },
+        ],
+      },
+    },
+  }, user);
+  assert.ok('result' in saveRes);
+  const draftId = (saveRes.result as { draft: { id: string } }).draft.id;
+  const pubRes = await daemon.catalog.execute({ name: 'ui.version_publish', arguments: { draft_id: draftId } }, user);
+  assert.ok('result' in pubRes);
+
+  // Agent 不可调用 ui.preset_apply
+  const agentDenied = await daemon.catalog.execute({ name: 'ui.preset_apply', arguments: { preset_id: 'night' } }, chat);
+  assert.ok('error' in agentDenied);
+
+  // 无效 preset_id 被拒绝
+  const invalidPreset = await daemon.catalog.execute({ name: 'ui.preset_apply', arguments: { preset_id: 'missing' } }, user);
+  assert.ok('error' in invalidPreset);
+  assert.equal(invalidPreset.error.code, 'INVALID_ARGUMENTS');
+
+  aliceFrames1.length = 0;
+  aliceFrames2.length = 0;
+  bobFrames.length = 0;
+  const msgCountBefore = store.dialogue('p1', 'ch1', { limit: 50 }).rows.length;
+  const peerMsgCountBefore = store.dialogue('p1', 'ch-peer', { limit: 50 }).rows.length;
+
+  // 确定性应用 preset_id: 'night'
+  const applyRes = await daemon.catalog.execute({ name: 'ui.preset_apply', arguments: { preset_id: 'night' } }, user);
+  assert.ok('result' in applyRes);
+  assert.equal((applyRes.result as { active_preset_id: string | null }).active_preset_id, 'night');
+  assert.equal((applyRes.result as { state: { active_preset_id: string | null } }).state.active_preset_id, 'night');
+
+  // 广播到该用户全部在线会话，且不跨用户广播，不向任何频道发消息
+  assert.equal(aliceFrames1.length, 1);
+  assert.equal(aliceFrames2.length, 1);
+  assert.equal(bobFrames.length, 0);
+  assert.equal(aliceFrames1[0].type, 'ui.version.updated');
+  assert.equal(aliceFrames1[0].action, 'preset');
+  assert.equal(aliceFrames1[0].active_preset_id, 'night');
+  assert.equal((aliceFrames1[0].state as { active_preset_id: string | null }).active_preset_id, 'night');
+  assert.equal(store.dialogue('p1', 'ch1', { limit: 50 }).rows.length, msgCountBefore, 'ui.preset_apply 绝不向普通频道发消息');
+  assert.equal(store.dialogue('p1', 'ch-peer', { limit: 50 }).rows.length, peerMsgCountBefore, 'ui.preset_apply 绝不向协作频道发消息');
+
+  // /ui/custom.css 自动合并激活预设的 custom_css
+  const getCss = (path: string) => new Promise<{ status: number; body: string }>((resolve, reject) => {
+    const req = request({ hostname: '127.0.0.1', port, path, method: 'GET', headers: { cookie } }, res => {
+      let body = '';
+      res.setEncoding('utf8');
+      res.on('data', chunk => { body += chunk; });
+      res.on('end', () => resolve({ status: res.statusCode ?? 0, body }));
+    });
+    req.on('error', reject);
+    req.end();
+  });
+  const cssRes = await getCss(`/ui/custom.css?v=${encodeURIComponent(draftId)}&preset=night`);
+  assert.equal(cssRes.status, 200);
+  assert.match(cssRes.body, /opacity:\s*0\.98/, '保留基础 custom_css');
+  assert.match(cssRes.body, /artifact:night\.png/, '合并激活预设的 custom_css');
+
+  // 已有已发布版本 v1 (draftId)，新建带同名预设 night 的 v2 草稿：验证历史版本 /ui/custom.css 预览不误继承当前草稿的 active_preset_id
+  const v1Id = draftId;
+  const v2Draft = await daemon.catalog.execute({
+    name: 'ui.draft_save',
+    arguments: {
+      title: 'v2 新草稿',
+      summary: '新版配色',
+      spec: {
+        version: 1,
+        theme: { mode: 'light', custom_css: '.v2-base { opacity: 0.95; }' },
+        presets: [
+          { id: 'night', label: 'v2 夜间', theme: { mode: 'dark', custom_css: '.v2-night { background-image: url("/assets/artifact:v2-night.png"); }' } },
+        ],
+      },
+    },
+  }, user);
+  assert.ok('result' in v2Draft);
+  const v2Id = (v2Draft.result as { draft: { id: string } }).draft.id;
+  assert.equal(store.getUiState(user).active_preset_id, 'night', '同名预设在草稿覆盖后保持激活');
+
+  const v1BaseCss = await getCss(`/ui/custom.css?v=${encodeURIComponent(v1Id)}`);
+  assert.equal(v1BaseCss.status, 200);
+  assert.match(v1BaseCss.body, /opacity:\s*0\.98/, '历史版本默认返回自身基础 custom_css');
+  assert.doesNotMatch(v1BaseCss.body, /artifact:night\.png/, '历史版本未显式传 preset 时不误继承当前草稿的 active_preset_id');
+
+  const v1ExplicitPresetCss = await getCss(`/ui/custom.css?v=${encodeURIComponent(v1Id)}&preset=night`);
+  assert.equal(v1ExplicitPresetCss.status, 200);
+  assert.match(v1ExplicitPresetCss.body, /artifact:night\.png/, '历史版本显式传自身 preset 时返回对应预设 CSS');
+
+  const v1MissingPresetCss = await getCss(`/ui/custom.css?v=${encodeURIComponent(v1Id)}&preset=unknown`);
+  assert.equal(v1MissingPresetCss.status, 200);
+  assert.match(v1MissingPresetCss.body, /opacity:\s*0\.98/, '历史版本传入不兼容 preset 时安全回退基础 CSS');
+  assert.doesNotMatch(v1MissingPresetCss.body, /artifact:night\.png/);
+
+  const v2DefaultCss = await getCss(`/ui/custom.css?v=${encodeURIComponent(v2Id)}`);
+  assert.equal(v2DefaultCss.status, 200);
+  assert.match(v2DefaultCss.body, /artifact:v2-night\.png/, '当前草稿省略 preset 时照常使用已激活预设');
+
+  // 传 null 重置回基础配置
+  const resetRes = await daemon.catalog.execute({ name: 'ui.preset_apply', arguments: { preset_id: null } }, user);
+  assert.ok('result' in resetRes);
+  assert.equal((resetRes.result as { active_preset_id: string | null }).active_preset_id, null);
+  assert.equal(store.getUiState(user).active_preset_id, null);
 });

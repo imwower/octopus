@@ -4576,3 +4576,160 @@ test('Peer 连接器与节点应用事件页：统一动态发现提示、标签
   const customClosed = renderAppCmds(customApp);
   assert.match(customClosed, /<span class="pg-item-sum muted small" translate="no">自定义订单接口<\/span>/);
 });
+
+test('Stage 2：copilot.js 作用域过滤（channel.top 默认排除 peer）、统一动作目标解析与预设确定性合并', () => {
+  const ctx = vm.createContext({ window: {}, console, URLSearchParams, setTimeout, clearTimeout });
+  vm.runInContext(read('copilot.js').toString(), ctx);
+  const C = ctx.window.OCTO_COPILOT;
+
+  // 1. channel.top 默认排除 peer 协作频道（含历史无 scope 挂件），显式 channel_kinds: ['peer'] 才挂载
+  const normalCh = { id: 'ch-norm', project: 'p1', name: 'default', is_default: true, archived_at: null };
+  const peerCh = { id: 'ch-peer', project: 'p1', name: 'ops(mini)', is_default: false, archived_at: null, source: { kind: 'peer', peer: 'mini', channel: 'r1' } };
+  const otherProjCh = { id: 'ch-p2', project: 'p2', name: 'default', is_default: true, archived_at: null };
+
+  const spec = {
+    version: 1,
+    theme: { mode: 'light', accent: '#111111', tokens: { '--surface': '#ffffff', '--bg': '#f8fafc' } },
+    layout: { sidebar_collapsed: false },
+    presets: [
+      { id: 'night', label: '夜间', theme: { mode: 'dark', accent: '#38bdf8', tokens: { '--surface': '#0f172a' } }, layout: { sidebar_collapsed: true } },
+    ],
+    views: [
+      { id: 'v-global', title: '全局看板', blocks: [{ type: 'text', content: 'all' }] },
+      { id: 'v-p1', title: 'P1 专属', scope: { projects: ['p1'] }, blocks: [{ type: 'text', content: 'p1' }] },
+    ],
+    widgets: [
+      { id: 'w-legacy', slot: 'channel.top', blocks: [{ type: 'text', content: 'legacy-top' }] },
+      { id: 'w-p1-norm', slot: 'channel.top', scope: { projects: ['p1'] }, blocks: [{ type: 'text', content: 'p1-norm-top' }] },
+      { id: 'w-ch-only', slot: 'channel.top', scope: { channels: ['ch-norm'] }, blocks: [{ type: 'text', content: 'ch-only-top' }] },
+      { id: 'w-peer-only', slot: 'channel.top', scope: { projects: ['p1'], channel_kinds: ['peer'] }, blocks: [{ type: 'text', content: 'peer-only-top' }] },
+    ],
+  };
+
+  const normHtml = C.renderSlotWidgets(spec, 'channel.top', { projectId: 'p1', channel: normalCh });
+  assert.match(normHtml, /legacy-top/);
+  assert.match(normHtml, /p1-norm-top/);
+  assert.match(normHtml, /ch-only-top/);
+  assert.doesNotMatch(normHtml, /peer-only-top/);
+
+  const peerHtml = C.renderSlotWidgets(spec, 'channel.top', { projectId: 'p1', channel: peerCh });
+  assert.doesNotMatch(peerHtml, /legacy-top/, '历史无 scope 挂件默认不得挂载在 peer 协作频道');
+  assert.doesNotMatch(peerHtml, /p1-norm-top/, '未声明 channel_kinds 的新挂件默认不得挂载在 peer 协作频道');
+  assert.doesNotMatch(peerHtml, /ch-only-top/);
+  assert.match(peerHtml, /peer-only-top/, '显式声明 channel_kinds 含 peer 时才在协作频道挂载');
+
+  const p2Html = C.renderSlotWidgets(spec, 'channel.top', { projectId: 'p2', channel: otherProjCh });
+  assert.match(p2Html, /legacy-top/);
+  assert.doesNotMatch(p2Html, /p1-norm-top/, 'scope.projects 不匹配时不挂载');
+  assert.doesNotMatch(p2Html, /ch-only-top/, 'scope.channels 不匹配时不挂载');
+
+  // 2. 侧栏视图 scope.projects 过滤
+  assert.equal(C.matchesViewScope(spec.views[0], { projectId: 'p1' }), true);
+  assert.equal(C.matchesViewScope(spec.views[0], { projectId: 'p2' }), true);
+  assert.equal(C.matchesViewScope(spec.views[1], { projectId: 'p1' }), true);
+  assert.equal(C.matchesViewScope(spec.views[1], { projectId: 'p2' }), false);
+
+  // 3. 统一动作目标解析：严禁静默回退到 peer 频道或任意 channels[0]
+  const archivedNormal = { id: 'ch-arch', project: 'p1', name: 'old', is_default: false, archived_at: 1700000000000 };
+  const p2OnlyPeer = [peerCh, archivedNormal, { id: 'ch-other-p2', project: 'p2', name: 'other', is_default: false, archived_at: null }];
+
+  // ui_copilot：优先级 dock -> 项目默认普通 -> 当前活跃普通；当前项目无普通频道且活跃频道为 peer 时明确报错（绝不回退 peer 或 channels[0]）
+  const rNoCopilot = C.resolveActionTarget('ui_copilot', {
+    dockChannelId: peerCh.id,
+    projectId: 'p1',
+    activeChannelId: peerCh.id,
+    channels: p2OnlyPeer,
+  });
+  assert.equal(rNoCopilot.ok, false);
+  assert.equal(rNoCopilot.error_code, 'NO_COPILOT_CHANNEL');
+
+  // ui_copilot：有项目默认普通频道时，即使当前在 peer 频道也正确路由到项目默认普通频道
+  const rProjectDefault = C.resolveActionTarget(undefined, {
+    dockChannelId: null,
+    projectId: 'p1',
+    activeChannelId: peerCh.id,
+    channels: [peerCh, normalCh],
+  });
+  assert.equal(rProjectDefault.ok, true);
+  assert.equal(rProjectDefault.channelId, normalCh.id);
+
+  // current_channel：指向当前活跃频道，归档则报错
+  assert.equal(C.resolveActionTarget('current_channel', { activeChannelId: peerCh.id, channels: [peerCh] }).channelId, peerCh.id);
+  assert.equal(C.resolveActionTarget('current_channel', { activeChannelId: archivedNormal.id, channels: [archivedNormal] }).error_code, 'CHANNEL_ARCHIVED');
+  assert.equal(C.resolveActionTarget('current_channel', { activeChannelId: null, channels: [normalCh] }).error_code, 'NO_ACTIVE_CHANNEL');
+
+  // { channel }：严格校验可见且未归档，绝不静默改道
+  assert.equal(C.resolveActionTarget({ channel: normalCh.id }, { channels: [normalCh] }).channelId, normalCh.id);
+  assert.equal(C.resolveActionTarget({ channel: 'missing' }, { channels: [normalCh] }).error_code, 'CHANNEL_NOT_VISIBLE');
+  assert.equal(C.resolveActionTarget({ channel: archivedNormal.id }, { channels: [archivedNormal] }).error_code, 'CHANNEL_ARCHIVED');
+
+  // 4. 预设合并与声明式按钮激活态
+  const merged = C.effectiveSpec({ active: { spec }, draft: null, active_preset_id: 'night' });
+  assert.equal(merged.theme.mode, 'dark');
+  assert.equal(merged.theme.accent, '#38bdf8');
+  assert.equal(merged.theme.tokens['--surface'], '#0f172a');
+  assert.equal(merged.theme.tokens['--bg'], '#f8fafc', '未覆盖的基础 token 保留');
+  assert.equal(merged.layout.sidebar_collapsed, true);
+
+  const presetView = {
+    id: 'preset-ui',
+    title: '外观切换',
+    blocks: [{
+      type: 'actions',
+      items: [
+        { id: 'btn-night', label: '夜间', action_type: 'apply_preset', preset_id: 'night' },
+        { id: 'btn-reset', label: '基础', action_type: 'apply_preset', preset_id: null },
+        { id: 'btn-chat', label: '发消息', target: { channel: 'ch-norm' } },
+      ],
+    }],
+  };
+  const pageHtml = C.renderViewPage(presetView, { activePresetId: 'night' });
+  assert.match(pageHtml, /data-action-id="btn-night"[^>]*data-action-type="apply_preset" data-preset-id="night" aria-pressed="true"/);
+  assert.match(pageHtml, /btn sm is-active" data-act="cview-action" data-action-id="btn-night"/);
+  assert.match(pageHtml, /data-action-id="btn-reset"[^>]*data-action-type="apply_preset" data-preset-reset="true" aria-pressed="false"/);
+  assert.match(pageHtml, /data-action-id="btn-chat"[^>]*data-action-target-channel="ch-norm"/);
+
+  // 5. 沙盒消息桥：apply_preset 通过 ui.intent v2 与旧 octopus:intent 直通，且 octopus:intent 透传 target
+  const handlers = new Map();
+  const win = {
+    addEventListener(type, fn) { handlers.set(type, fn); },
+    removeEventListener(type) { handlers.delete(type); },
+  };
+  const posted = [];
+  const frameWin = { postMessage(msg) { posted.push(msg); } };
+  const frame = {
+    isConnected: true,
+    dataset: { sandboxUrl: '/ui/sandbox?v=v1', sandboxOwner: 'view:preset-ui', sandboxSources: '' },
+    contentWindow: frameWin,
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  const rootEl = { querySelectorAll: () => [frame] };
+  const navCalls = [];
+  const intentCalls = [];
+  C.mountSandboxes(rootEl, {
+    version: 'v1',
+    currentVersion: () => 'v1',
+    snapshot: () => ({ owner: 'view:preset-ui', spec_version: 'v1', context: 'c', route: '#view/preset-ui', sources: {}, theme: {} }),
+    onNavigate: msg => { navCalls.push(msg); return Promise.resolve({ ok: true, active_preset_id: msg.preset_id }); },
+    onIntent: msg => { intentCalls.push(msg); },
+    createToken: () => '0123456789abcdef0123456789abcdef',
+    win,
+    doc: { documentElement: {}, defaultView: {} },
+  });
+  const onMsg = handlers.get('message');
+  onMsg({ origin: 'null', source: frameWin, data: { type: 'ui.ready', token: '0123456789abcdef0123456789abcdef' } });
+  onMsg({ origin: 'null', source: frameWin, data: { type: 'ui.intent', owner: 'view:preset-ui', spec_version: 'v1', request_id: 'p1', kind: 'apply_preset', preset_id: 'night' } });
+  onMsg({ origin: 'null', source: frameWin, data: { type: 'octopus:intent', kind: 'apply_preset', preset_id: null } });
+  onMsg({ origin: 'null', source: frameWin, data: { type: 'apply_preset', preset_id: 'night' } });
+  onMsg({ origin: 'null', source: frameWin, data: { type: 'octopus:intent', kind: 'confirm', label: '发送', target: 'current_channel' } });
+
+  assert.equal(navCalls.length, 1);
+  assert.equal(navCalls[0].kind, 'apply_preset');
+  assert.equal(navCalls[0].preset_id, 'night');
+  assert.equal(intentCalls.length, 3);
+  assert.deepEqual({ ...intentCalls[0] }, { type: 'apply_preset', kind: 'apply_preset', preset_id: null });
+  assert.deepEqual({ ...intentCalls[1] }, { type: 'apply_preset', kind: 'apply_preset', preset_id: 'night' });
+  assert.equal(intentCalls[2].target, 'current_channel');
+  C.unmountSandboxes();
+});
