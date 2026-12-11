@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { CmdError } from '@octopus/catalog';
 import { z } from 'zod';
 import { locateAgent, roleOf } from './address.ts';
@@ -25,13 +26,80 @@ const systemAlertsSchema = z.strictObject({
 
 const systemAlertsDismissSchema = z.strictObject({
   at: z.iso.datetime({ offset: true }).optional(),
-});
+  key: z.string().min(1).optional(),
+  keys: z.array(z.string().min(1)).optional(),
+}).refine(
+  args => !(args.key !== undefined && (args.at !== undefined || args.keys !== undefined)),
+  '不能同时指定 key 与 at 或 keys',
+);
 
 const ALERTS_DISMISSED_AT_KEY = 'alerts_dismissed_at';
+const ALERTS_DISMISSED_PAUSED_KEYS_KEY = 'alerts_dismissed_paused_keys';
 
 function persistedDismissedAt(store: Store): string | null {
   const value = store.getMeta(ALERTS_DISMISSED_AT_KEY);
   return value && Number.isFinite(Date.parse(value)) ? value : null;
+}
+
+function persistedDismissedPausedKeys(store: Store): Set<string> {
+  const raw = store.getMeta(ALERTS_DISMISSED_PAUSED_KEYS_KEY);
+  if (!raw) return new Set();
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return new Set();
+    return new Set(parsed.filter((item): item is string => typeof item === 'string' && item.length > 0));
+  } catch {
+    return new Set();
+  }
+}
+
+function saveDismissedPausedKeys(store: Store, keys: Iterable<string>) {
+  store.setMeta(ALERTS_DISMISSED_PAUSED_KEYS_KEY, JSON.stringify([...new Set(keys)].sort()));
+}
+
+function pausedAlertKey(parts: readonly unknown[]): string {
+  return createHash('sha256').update(JSON.stringify(parts)).digest('hex');
+}
+
+type PausedAgentAlert = {
+  key: string;
+  project: string;
+  channel: string;
+  address: string;
+  role: 'chat' | 'main' | 'worker';
+  reason: string | null;
+  stopped_at?: string;
+  sweep_failed_at?: string;
+};
+
+function rawPausedAgents(store: Store): Array<{ item: PausedAgentAlert; at: string | undefined }> {
+  return store.listChannels().flatMap(channel => store.listAgents(channel.id).flatMap(agent => {
+    if (agent.stopped_at !== null) {
+      if (agent.role !== 'worker' || agent.sweep_failed_at === null) return [];
+      const key = pausedAlertKey([agent.address, 'stopped_sweep_failed', agent.stopped_at, agent.sweep_failed_at]);
+      return [{
+        at: agent.sweep_failed_at,
+        item: {
+          key,
+          project: channel.project, channel: channel.id, address: agent.address, role: agent.role,
+          reason: '工作区清理未完成，请重试清理', stopped_at: agent.stopped_at, sweep_failed_at: agent.sweep_failed_at,
+        },
+      }];
+    }
+    if (agent.paused_report === null) return [];
+    const reportCreatedAt = store.get(agent.paused_report)?.created_at;
+    const reason = agent.pause_message === null ? null : redactLogMessage(agent.pause_message);
+    const key = pausedAlertKey([agent.address, agent.paused_report, reportCreatedAt ?? null, reason, agent.sweep_failed_at ?? null]);
+    return [{
+      at: reportCreatedAt,
+      item: {
+        key,
+        project: channel.project, channel: channel.id, address: agent.address, role: agent.role,
+        reason,
+        ...(agent.sweep_failed_at === null ? {} : { sweep_failed_at: agent.sweep_failed_at }),
+      },
+    }];
+  }));
 }
 
 function internalAlertChannel(store: Store) {
@@ -57,7 +125,13 @@ function foldRecentErrors(entries: { time: string; source: string; message: stri
   return [...byKey.values()];
 }
 
-export function registerLogCmds(add: Register, logs: Pick<Log, 'read'>, store: Store, now = () => new Date()) {
+export function registerLogCmds(
+  add: Register,
+  logs: Pick<Log, 'read'>,
+  store: Store,
+  now = () => new Date(),
+  opts?: { emitAlert?: () => void },
+) {
   add({
     name: 'log.read',
     description: '读系统运行日志，按项目、最低级别、来源、时间和关键字过滤，新的在前。业务项目的 Agent 只能读本项目日志。',
@@ -85,6 +159,7 @@ export function registerLogCmds(add: Register, logs: Pick<Log, 'read'>, store: S
     execute({ since, window_ms = 60 * 60_000 }) {
       const at = now();
       const dismissed_at = persistedDismissedAt(store);
+      const dismissedKeys = persistedDismissedPausedKeys(store);
       const start = Math.max(
         0,
         at.getTime() - window_ms,
@@ -95,24 +170,14 @@ export function registerLogCmds(add: Register, logs: Pick<Log, 'read'>, store: S
         level: 'error', since: new Date(start).toISOString(), until: at.toISOString(), limit: 500,
       }).logs);
       let latest_at = recent_errors[0]?.time ?? null;
-      const paused_agents = store.listChannels().flatMap(channel => store.listAgents(channel.id).flatMap(agent => {
-        if (agent.stopped_at !== null) {
-          if (agent.role !== 'worker' || agent.sweep_failed_at === null) return [];
-          if (latest_at === null || Date.parse(agent.sweep_failed_at) > Date.parse(latest_at)) latest_at = agent.sweep_failed_at;
-          return [{
-            project: channel.project, channel: channel.id, address: agent.address, role: agent.role,
-            reason: '工作区清理未完成，请重试清理', stopped_at: agent.stopped_at, sweep_failed_at: agent.sweep_failed_at,
-          }];
+      const paused_agents: PausedAgentAlert[] = [];
+      for (const entry of rawPausedAgents(store)) {
+        if (dismissedKeys.has(entry.item.key)) continue;
+        if (entry.at !== undefined && (latest_at === null || Date.parse(entry.at) > Date.parse(latest_at))) {
+          latest_at = entry.at;
         }
-        if (agent.paused_report === null) return [];
-        const at = store.get(agent.paused_report)?.created_at;
-        if (at !== undefined && (latest_at === null || Date.parse(at) > Date.parse(latest_at))) latest_at = at;
-        return [{
-          project: channel.project, channel: channel.id, address: agent.address, role: agent.role,
-          reason: agent.pause_message === null ? null : redactLogMessage(agent.pause_message),
-          ...(agent.sweep_failed_at === null ? {} : { sweep_failed_at: agent.sweep_failed_at }),
-        }];
-      }));
+        paused_agents.push(entry.item);
+      }
       return { count: paused_agents.length + recent_errors.length, paused_agents, recent_errors, latest_at,
         dismissed_at, internal_channel: internalAlertChannel(store) };
     },
@@ -120,16 +185,50 @@ export function registerLogCmds(add: Register, logs: Pick<Log, 'read'>, store: S
 
   add({
     name: 'system.alerts_dismiss',
-    description: '持久化记录系统异常的已忽略水位时间（单调不回退，且不超过当前服务端时间）。',
+    description: '忽略单条已暂停 Agent 全局告警（传 key），按可见键集合与水位批量忽略（传 keys 和/或 at），或省略参数忽略当前全部异常与已暂停告警。',
     schema: systemAlertsDismissSchema,
     roles: ['user'], risk: 'internal',
-    execute({ at }) {
-      const serverNow = now();
-      const serverIso = serverNow.toISOString();
-      const target = at !== undefined && Date.parse(at) <= serverNow.getTime() ? at : serverIso;
-      const current = persistedDismissedAt(store);
-      const next = current !== null && Date.parse(current) >= Date.parse(target) ? current : target;
-      if (next !== current) store.setMeta(ALERTS_DISMISSED_AT_KEY, next);
+    execute({ at, key, keys }) {
+      if (key !== undefined) {
+        const dismissed_at = store.transaction(() => {
+          const activeKeys = new Set(rawPausedAgents(store).map(entry => entry.item.key));
+          if (!activeKeys.has(key)) throw new CmdError('INVALID_ARGUMENTS', '暂停告警不存在或已更新');
+          const nextKeys = [...persistedDismissedPausedKeys(store)].filter(k => activeKeys.has(k));
+          nextKeys.push(key);
+          saveDismissedPausedKeys(store, nextKeys);
+          return persistedDismissedAt(store);
+        });
+        opts?.emitAlert?.();
+        return { dismissed_at, dismissed_key: key };
+      }
+      const dismissAll = at === undefined && keys === undefined;
+      const next = store.transaction(() => {
+        const activeKeys = new Set(rawPausedAgents(store).map(entry => entry.item.key));
+        const current = persistedDismissedAt(store);
+        let watermark = current;
+        if (dismissAll || at !== undefined) {
+          const serverNow = now();
+          const serverIso = serverNow.toISOString();
+          const target = at !== undefined && Date.parse(at) <= serverNow.getTime() ? at : serverIso;
+          watermark = current !== null && Date.parse(current) >= Date.parse(target) ? current : target;
+          if (watermark !== current) store.setMeta(ALERTS_DISMISSED_AT_KEY, watermark);
+        }
+        if (dismissAll) {
+          saveDismissedPausedKeys(store, activeKeys);
+        } else if (keys !== undefined) {
+          const nextKeys = [...persistedDismissedPausedKeys(store)].filter(k => activeKeys.has(k));
+          for (const k of keys) {
+            if (activeKeys.has(k)) nextKeys.push(k);
+          }
+          saveDismissedPausedKeys(store, nextKeys);
+        } else {
+          const persisted = persistedDismissedPausedKeys(store);
+          const activePersisted = [...persisted].filter(k => activeKeys.has(k));
+          if (activePersisted.length !== persisted.size) saveDismissedPausedKeys(store, activePersisted);
+        }
+        return watermark;
+      });
+      opts?.emitAlert?.();
       return { dismissed_at: next };
     },
   });

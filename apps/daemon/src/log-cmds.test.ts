@@ -36,9 +36,10 @@ function fixture(t: TestContext) {
   const auth = createAuth({ passwords: openPasswords(dir) });
   const daemon = createDaemon({ auth, mailbox });
   const log = openLog(dir, { bootloader: boot, now });
-  registerLogCmds(daemon.register, log, store, now);
+  let emittedAlerts = 0;
+  registerLogCmds(daemon.register, log, store, now, { emitAlert: () => { emittedAlerts += 1; } });
   const user = callAs(daemon.catalog, 'user:admin');
-  return { dir, boot, store, internal, business, worker, log, mailbox, daemon, user, now, setTime };
+  return { dir, boot, store, internal, business, worker, log, mailbox, daemon, user, now, setTime, emittedAlerts: () => emittedAlerts };
 }
 
 const logResult = z.object({ logs: z.array(z.object({ message: z.string() })), total: z.number(),
@@ -140,9 +141,21 @@ test('system.alerts 返回当前暂停 Agent 与按 (source, message) 折叠后�
   const newest = '2026-12-06T09:55:00.000Z';
   log.write('error', 'schedules', '新错误', business.project);
   setTime('2026-12-06T10:00:00.000Z');
-  const paused_agents = [{ project: business.project, channel: business.id, address, role: 'worker', reason: '暂停 token=[REDACTED]' }];
+  const firstAll = z.object({
+    count: z.number(),
+    paused_agents: z.array(z.object({ key: z.string(), project: z.string(), channel: z.string(), address: z.string(), role: z.string(), reason: z.string().nullable() })),
+    recent_errors: z.array(z.unknown()),
+    latest_at: z.string().nullable(),
+    dismissed_at: z.string().nullable(),
+    internal_channel: z.string().nullable(),
+  }).parse(ok(await user('system.alerts', {})));
+  assert.equal(firstAll.paused_agents.length, 1);
+  const pausedKey = firstAll.paused_agents[0].key;
+  assert.match(pausedKey, /^[a-f0-9]{64}$/);
+  assert.ok(!pausedKey.includes('fakeValue'));
+  const paused_agents = [{ key: pausedKey, project: business.project, channel: business.id, address, role: 'worker', reason: '暂停 token=[REDACTED]' }];
   const newestError = { time: newest, source: 'schedules', message: '新错误', count: 2, project: business.project };
-  assert.deepEqual(ok(await user('system.alerts', {})), {
+  assert.deepEqual(firstAll, {
     count: 4, paused_agents, latest_at: newest, dismissed_at: null, internal_channel: internal.id,
     recent_errors: [newestError, { time: bootAt, source: 'bootloader', message: '启动异常', count: 1 },
       { time: '2026-12-06T09:20:00.000Z', source: 'schedules', message: '已读', count: 1, project: business.project }],
@@ -249,4 +262,230 @@ test('system.alerts 保留已停止但工作区清理失败的 worker，清理�
   const cleared = z.object({ count: z.number(), paused_agents: z.array(z.unknown()) }).parse(ok(await user('system.alerts', {})));
   assert.equal(cleared.count, 0);
   assert.deepEqual(cleared.paused_agents, []);
+});
+
+test('system.alerts_dismiss 支持单条与全部忽略已暂停 Agent：持久化 meta、不改暂停态、自动清理失活键、状态变化重现并推 WS 广播', async t => {
+  const { daemon, store, log, mailbox, internal, business, worker, user, setTime, emittedAlerts } = fixture(t);
+  const w1 = worker(business.id, 'w1');
+  const w2 = worker(business.id, 'w2');
+  const dirty = worker(business.id, 'dirty');
+  setTime('2026-12-06T09:30:00.000Z');
+  const rep1 = store.transaction(() => mailbox.systemEvent(business.id, '额度不足', { type: 'agent.paused', object: `agent:${w1}`, deliver: false }));
+  store.updateAgent(w1, { paused_report: rep1.id, pause_code: 'quota_exceeded', pause_message: '额度不足' });
+  setTime('2026-12-06T09:35:00.000Z');
+  const rep2 = store.transaction(() => mailbox.systemEvent(business.id, '模型不可用', { type: 'agent.paused', object: `agent:${w2}`, deliver: false }));
+  store.updateAgent(w2, { paused_report: rep2.id, pause_code: 'no_model', pause_message: '模型不可用' });
+  store.updateAgent(dirty, { stopped_at: '2026-12-06T09:36:00.000Z', sweep_failed_at: '2026-12-06T09:36:05.000Z' });
+  setTime('2026-12-06T09:40:00.000Z');
+  log.write('error', 'daemon', '运行异常');
+  setTime('2026-12-06T09:45:00.000Z');
+
+  const alertsSchema = z.object({
+    count: z.number(),
+    paused_agents: z.array(z.object({ key: z.string(), address: z.string(), reason: z.string().nullable() })),
+    recent_errors: z.array(z.object({ message: z.string() })),
+    latest_at: z.string().nullable(),
+    dismissed_at: z.string().nullable(),
+  });
+  const initial = alertsSchema.parse(ok(await user('system.alerts', {})));
+  assert.equal(initial.count, 4);
+  const k1 = initial.paused_agents.find(a => a.address === w1)!.key;
+  const k2 = initial.paused_agents.find(a => a.address === w2)!.key;
+  const kDirty = initial.paused_agents.find(a => a.address === dirty)!.key;
+  assert.equal(new Set([k1, k2, kDirty]).size, 3);
+
+  // 1) 非法参数组合与非 user 角色拒绝，且拒绝时不触发 emitAlert
+  assert.equal(failed(await user('system.alerts_dismiss', { key: k1, at: '2026-12-06T09:45:00.000Z' })).code, 'INVALID_ARGUMENTS');
+  assert.equal(failed(await user('system.alerts_dismiss', { key: k1, keys: [k1] })).code, 'INVALID_ARGUMENTS');
+  assert.equal(failed(await user('system.alerts_dismiss', { key: k1, keys: [] })).code, 'INVALID_ARGUMENTS');
+  assert.equal(failed(await user('system.alerts_dismiss', { keys: [''] })).code, 'INVALID_ARGUMENTS');
+  assert.equal(failed(await user('system.alerts_dismiss', { key: '0'.repeat(64) })).code, 'INVALID_ARGUMENTS');
+  assert.equal(failed(await user('system.alerts_dismiss', { extra: 1 })).code, 'INVALID_ARGUMENTS');
+  for (const role of [agentAddress('main', internal.id), agentAddress('chat', internal.id), w1]) {
+    assert.equal(failed(await callAs(daemon.catalog, role)('system.alerts_dismiss', { key: k1 })).code, 'NOT_FOUND');
+  }
+  assert.equal(emittedAlerts(), 0);
+
+  // 2) 单条忽略 w1：不推进 alerts_dismissed_at，不修改 agents.paused_report，触发 emitAlert
+  const singleRes = ok(await user('system.alerts_dismiss', { key: k1 }));
+  assert.deepEqual(singleRes, { dismissed_at: null, dismissed_key: k1 });
+  assert.equal(emittedAlerts(), 1);
+  assert.equal(store.getAgent(w1)?.paused_report, rep1.id);
+  const afterSingle = alertsSchema.parse(ok(await user('system.alerts', {})));
+  assert.equal(afterSingle.count, 3);
+  assert.deepEqual(afterSingle.paused_agents.map(a => a.address).sort(), [dirty, w2].sort());
+  assert.equal(afterSingle.recent_errors.length, 1);
+  assert.equal(afterSingle.dismissed_at, null);
+
+  // 3) 全部忽略（混合告警）：同时忽略剩余暂停 Agent（含清理失败 worker）与近期异常，不修改 agents.paused_report
+  const allRes = ok(await user('system.alerts_dismiss', {}));
+  assert.deepEqual(allRes, { dismissed_at: '2026-12-06T09:45:00.000Z' });
+  assert.equal(emittedAlerts(), 2);
+  assert.equal(store.getAgent(w2)?.paused_report, rep2.id);
+  const afterAll = alertsSchema.parse(ok(await user('system.alerts', {})));
+  assert.equal(afterAll.count, 0);
+  assert.deepEqual(afterAll.paused_agents, []);
+  assert.deepEqual(afterAll.recent_errors, []);
+  assert.equal(afterAll.latest_at, null);
+
+  // 4) 新的暂停事件（恢复后再次暂停）、原因变化（同 paused_report）、sweep_failed_at 变化均生成新 key 并自动重现
+  setTime('2026-12-06T09:50:00.000Z');
+  store.updateAgent(w1, { paused_report: null, pause_code: null, pause_message: null });
+  const rep1New = store.transaction(() => mailbox.systemEvent(business.id, '模型超时', { type: 'agent.paused', object: `agent:${w1}`, deliver: false }));
+  store.updateAgent(w1, { paused_report: rep1New.id, pause_code: 'unhandled_turn', pause_message: '模型超时' });
+  store.updateAgent(dirty, { sweep_failed_at: '2026-12-06T09:50:10.000Z' });
+  // w2 仅变化 pause_message（不换 paused_report）也必须产生新 key 重现
+  store.updateAgent(w2, { pause_message: '提供商已禁用' });
+  const reappeared = alertsSchema.parse(ok(await user('system.alerts', {})));
+  assert.equal(reappeared.count, 3);
+  assert.deepEqual(reappeared.paused_agents.map(a => a.address).sort(), [dirty, w1, w2].sort());
+  const k1New = reappeared.paused_agents.find(a => a.address === w1)!.key;
+  const k2ReasonChanged = reappeared.paused_agents.find(a => a.address === w2)!.key;
+  assert.notEqual(k1New, k1);
+  assert.notEqual(k2ReasonChanged, k2);
+  assert.equal(reappeared.latest_at, '2026-12-06T09:50:10.000Z');
+
+  // 5) 忽略新键 k1New 时自动裁剪失活旧键（k1、旧 k2、旧 kDirty），且旧键不再被接受
+  store.updateAgent(w2, { paused_report: null, pause_code: null, pause_message: null });
+  assert.equal(failed(await user('system.alerts_dismiss', { key: k1 })).code, 'INVALID_ARGUMENTS');
+  ok(await user('system.alerts_dismiss', { key: k1New }));
+  const storedKeys = JSON.parse(store.getMeta('alerts_dismissed_paused_keys') ?? '[]') as string[];
+  assert.deepEqual(storedKeys, [k1New]);
+
+  // 6) 仅暂停 Agent 场景（无近期异常）的全部忽略同样生效并推进水位
+  setTime('2026-12-06T09:55:00.000Z');
+  const pausedOnly = alertsSchema.parse(ok(await user('system.alerts', {})));
+  assert.equal(pausedOnly.recent_errors.length, 0);
+  assert.equal(pausedOnly.paused_agents.length, 1);
+  assert.equal(pausedOnly.paused_agents[0].address, dirty);
+  assert.deepEqual(ok(await user('system.alerts_dismiss', {})), { dismissed_at: '2026-12-06T09:55:00.000Z' });
+  assert.equal(alertsSchema.parse(ok(await user('system.alerts', {}))).count, 0);
+});
+
+test('system.alerts_dismiss 持久化到 SQLite 文件后重启重载保持忽略状态且不改写 paused_report', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'octopus-log-cmds-reload-'));
+  const dbPath = join(dir, 'octopus.sqlite');
+  let at = new Date('2026-12-06T10:00:00.000Z');
+  const now = () => at;
+  const boot = join(dir, 'bootloader.jsonl');
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const bootInstance = () => {
+    const store = openStore(dbPath);
+    const mailbox = createMailbox({ store, now });
+    const auth = createAuth({ passwords: openPasswords(dir) });
+    const daemon = createDaemon({ auth, mailbox });
+    const log = openLog(dir, { bootloader: boot, now });
+    registerLogCmds(daemon.register, log, store, now);
+    return { store, mailbox, user: callAs(daemon.catalog, 'user:admin') };
+  };
+
+  const first = bootInstance();
+  ensureOctopusProject(first.store, dbPath, at);
+  const { channel: business } = createProject(first.store, 'business', { now: at });
+  const w1 = agentAddress('w1', business.id);
+  first.store.addAgent({
+    address: w1, channel: business.id, role: 'worker', session_id: w1, model: null, grants: [], targets: [], failures: 0,
+    retries: 0, paused_report: null, created_at: at.toISOString(), stopped_at: null, sweep_failed_at: null,
+  });
+  const rep = first.store.transaction(() => first.mailbox.systemEvent(business.id, '额度不足', { type: 'agent.paused', object: `agent:${w1}`, deliver: false }));
+  first.store.updateAgent(w1, { paused_report: rep.id, pause_code: 'quota_exceeded', pause_message: '额度不足' });
+  const before = z.object({ paused_agents: z.array(z.object({ key: z.string() })) }).parse(ok(await first.user('system.alerts', {})));
+  assert.equal(before.paused_agents.length, 1);
+  ok(await first.user('system.alerts_dismiss', { key: before.paused_agents[0].key }));
+  first.store.close();
+
+  // 重新打开 SQLite 文件验证持久化与 paused_report 不变
+  const second = bootInstance();
+  t.after(() => second.store.close());
+  const afterReload = z.object({ count: z.number(), paused_agents: z.array(z.unknown()) }).parse(ok(await second.user('system.alerts', {})));
+  assert.equal(afterReload.count, 0);
+  assert.deepEqual(afterReload.paused_agents, []);
+  assert.equal(second.store.getAgent(w1)?.paused_report, rep.id);
+});
+
+test('system.alerts_dismiss 按 keys 与 at 精确批量忽略：不吞掉并发未见暂停告警，单传 at 不吞暂停告警，空对象 {} 仍全部忽略', async t => {
+  const { store, log, mailbox, business, worker, user, setTime, emittedAlerts } = fixture(t);
+  const wA = worker(business.id, 'wA');
+  const wB = worker(business.id, 'wB');
+  const wC = worker(business.id, 'wC');
+
+  setTime('2026-12-06T09:30:00.000Z');
+  const repA = store.transaction(() => mailbox.systemEvent(business.id, 'A 暂停', { type: 'agent.paused', object: `agent:${wA}`, deliver: false }));
+  store.updateAgent(wA, { paused_report: repA.id, pause_code: 'quota_exceeded', pause_message: 'A 暂停' });
+  setTime('2026-12-06T09:35:00.000Z');
+  const repB = store.transaction(() => mailbox.systemEvent(business.id, 'B 暂停', { type: 'agent.paused', object: `agent:${wB}`, deliver: false }));
+  store.updateAgent(wB, { paused_report: repB.id, pause_code: 'no_model', pause_message: 'B 暂停' });
+  setTime('2026-12-06T09:40:00.000Z');
+  log.write('error', 'daemon', '异常 1');
+  setTime('2026-12-06T09:45:00.000Z');
+
+  const alertsSchema = z.object({
+    count: z.number(),
+    paused_agents: z.array(z.object({ key: z.string(), address: z.string() })),
+    recent_errors: z.array(z.object({ message: z.string() })),
+    dismissed_at: z.string().nullable(),
+  });
+  const initial = alertsSchema.parse(ok(await user('system.alerts', {})));
+  assert.equal(initial.count, 3);
+  const kA = initial.paused_agents.find(a => a.address === wA)!.key;
+  const kB = initial.paused_agents.find(a => a.address === wB)!.key;
+
+  // 非法参数组合拒绝，不触发 emitAlert
+  assert.equal(failed(await user('system.alerts_dismiss', { key: kA, keys: [kA] })).code, 'INVALID_ARGUMENTS');
+  assert.equal(failed(await user('system.alerts_dismiss', { key: kA, at: '2026-12-06T09:40:00.000Z' })).code, 'INVALID_ARGUMENTS');
+  assert.equal(failed(await user('system.alerts_dismiss', { keys: [''] })).code, 'INVALID_ARGUMENTS');
+  assert.equal(emittedAlerts(), 0);
+
+  // keys: [] 不吞任何暂停告警，也不推进水位
+  assert.deepEqual(ok(await user('system.alerts_dismiss', { keys: [] })), { dismissed_at: null });
+  assert.equal(alertsSchema.parse(ok(await user('system.alerts', {}))).count, 3);
+
+  // 传 keys + at：仅忽略 A 与 <= at 的异常（忽略已失效键），并发未见的 B 保持可见
+  assert.deepEqual(
+    ok(await user('system.alerts_dismiss', { keys: [kA, 'stale-nonexistent-key'], at: '2026-12-06T09:40:00.000Z' })),
+    { dismissed_at: '2026-12-06T09:40:00.000Z' },
+  );
+  const afterBatch = alertsSchema.parse(ok(await user('system.alerts', {})));
+  assert.equal(afterBatch.count, 1);
+  assert.deepEqual(afterBatch.paused_agents.map(a => a.address), [wB]);
+  assert.deepEqual(afterBatch.recent_errors, []);
+  assert.deepEqual(JSON.parse(store.getMeta('alerts_dismissed_paused_keys') ?? '[]'), [kA]);
+
+  // 仅传 at（不含 keys）：推进水位清理新异常，但不隐式吞掉未列出的暂停告警 B
+  setTime('2026-12-06T09:42:00.000Z');
+  log.write('error', 'daemon', '异常 2');
+  setTime('2026-12-06T09:45:00.000Z');
+  assert.deepEqual(
+    ok(await user('system.alerts_dismiss', { at: '2026-12-06T09:42:00.000Z' })),
+    { dismissed_at: '2026-12-06T09:42:00.000Z' },
+  );
+  const afterAtOnly = alertsSchema.parse(ok(await user('system.alerts', {})));
+  assert.equal(afterAtOnly.count, 1);
+  assert.deepEqual(afterAtOnly.paused_agents.map(a => a.address), [wB]);
+  assert.deepEqual(afterAtOnly.recent_errors, []);
+
+  // 仅传 keys（不含 at）：仅忽略 B，不推进 alerts_dismissed_at，新到达的异常 3 仍可见
+  setTime('2026-12-06T09:43:00.000Z');
+  log.write('error', 'daemon', '异常 3');
+  setTime('2026-12-06T09:45:00.000Z');
+  assert.deepEqual(
+    ok(await user('system.alerts_dismiss', { keys: [kB] })),
+    { dismissed_at: '2026-12-06T09:42:00.000Z' },
+  );
+  const afterKeysOnly = alertsSchema.parse(ok(await user('system.alerts', {})));
+  assert.equal(afterKeysOnly.count, 1);
+  assert.deepEqual(afterKeysOnly.paused_agents, []);
+  assert.deepEqual(afterKeysOnly.recent_errors.map(e => e.message), ['异常 3']);
+
+  // 空对象 {} 仍默认忽略当前全部活跃暂停告警与异常并推进水位
+  setTime('2026-12-06T09:44:00.000Z');
+  const repC = store.transaction(() => mailbox.systemEvent(business.id, 'C 暂停', { type: 'agent.paused', object: `agent:${wC}`, deliver: false }));
+  store.updateAgent(wC, { paused_report: repC.id, pause_code: 'unhandled_turn', pause_message: 'C 暂停' });
+  setTime('2026-12-06T09:45:00.000Z');
+  assert.deepEqual(ok(await user('system.alerts_dismiss', {})), { dismissed_at: '2026-12-06T09:45:00.000Z' });
+  const afterDismissAll = alertsSchema.parse(ok(await user('system.alerts', {})));
+  assert.equal(afterDismissAll.count, 0);
+  assert.deepEqual(afterDismissAll.paused_agents, []);
+  assert.deepEqual(afterDismissAll.recent_errors, []);
 });

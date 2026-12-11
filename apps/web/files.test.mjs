@@ -67,7 +67,34 @@ test('界面文字：静态文案和动态文案在 en、ja 下都有翻译', ()
     ['功能', 'Commands', 'コマンド'], ['选项', 'Options', '選択肢'],
     ['搜索功能', 'Search commands', 'コマンドを検索'], ['没有匹配的功能', 'No matching commands', '一致するコマンドはありません'],
     ['搜索应用、凭证或功能', 'Search apps, credentials or commands', 'アプリ・認証情報・コマンドを検索'],
+    ['添加', 'Add', '追加'], ['检查超时，请重试。', 'Check timed out. Try again.', '確認がタイムアウトしました。再試行してください。'],
+    ['启用 Ollama GLM', 'Enable Ollama GLM', 'Ollama GLM を有効にする'],
   ]) assert.deepEqual(['zh', 'en', 'ja'].map(lang => tr(zh, lang)), [zh, en, ja]);
+  // 表头「启用」在 en/ja 翻译为 Enabled / 有効，按钮「启用」保持 Enable / 有効にする
+  const makeNode = (text, role) => ({
+    nodeValue: text,
+    parentElement: {
+      closest: sel => (sel === '[role="columnheader"]' && role === 'columnheader' ? {} : null),
+    },
+  });
+  for (const [lang, expectedCol, expectedBtn] of [['en', 'Enabled', 'Enable'], ['ja', '有効', '有効にする']]) {
+    const colNode = makeNode('启用', 'columnheader');
+    const btnNode = makeNode('启用', 'button');
+    let idx = 0;
+    const nodes = [colNode, btnNode];
+    const applyCtx = {
+      window: {}, console,
+      NodeFilter: { SHOW_TEXT: 4 },
+      document: {
+        createTreeWalker: () => ({ currentNode: null, nextNode() { this.currentNode = nodes[idx++]; return Boolean(this.currentNode); } }),
+      },
+    };
+    vm.createContext(applyCtx);
+    vm.runInContext(read('i18n.js').toString(), applyCtx);
+    applyCtx.window.OCTO_I18N.apply({ querySelectorAll: () => [] }, lang);
+    assert.equal(colNode.nodeValue, expectedCol);
+    assert.equal(btnNode.nodeValue, expectedBtn);
+  }
   const code = ['app.js', 'model.js', 'ui.js', 'capture.js', ...readdirSync(new URL('pages/', here)).map(f => `pages/${f}`)].map(f => read(f).toString()).join('\n').split('\n').filter(l => !l.trim().startsWith('//')).join('\n');
   const cjk = /[㐀-鿿]/;
   const found = new Set();

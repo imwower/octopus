@@ -297,6 +297,7 @@ body:has(.scrim:not(.is-leaving)) .scroll { overflow: hidden; }
 .offline { padding: 8px 28px; background: var(--warn-soft); color: var(--warn); border-bottom: 1px solid var(--warn-line); font-size: 13px; }
 .sys-alert { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 7px 28px; background: var(--warn-soft); color: var(--warn); border-bottom: 1px solid var(--warn-line); font-size: 13px; }
 .sys-alert-msg { margin-right: auto; font-weight: 500; min-width: 0; }
+.sys-alert-err { color: var(--bad); font-size: 12px; }
 .sys-alert-acts { display: inline-flex; align-items: center; gap: 6px; flex: none; }
 .sys-alert-close { color: var(--warn); }
 .alert-sec { display: grid; gap: 8px; }
@@ -306,7 +307,7 @@ body:has(.scrim:not(.is-leaving)) .scroll { overflow: hidden; }
 .alert-item { display: grid; gap: 6px; padding: 10px 12px; border: 1px solid var(--line); border-radius: var(--r-md); background: var(--bg); }
 .alert-item-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; min-width: 0; }
 .alert-item-meta { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-right: auto; min-width: 0; }
-.alert-item-acts { display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0; }
+.alert-item-acts { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; flex-shrink: 0; max-width: 100%; }
 .alert-time { font-variant-numeric: tabular-nums; flex: none; }
 .alert-msg { font-size: 13px; line-height: 1.5; overflow-wrap: anywhere; }
 .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
@@ -557,7 +558,7 @@ button.stat:hover { border-color: var(--line-strong); background: var(--hover); 
 .prov-pane { display: flex; flex-direction: column; gap: 8px; padding-left: 20px; border-left: 1px solid var(--line); }
 .prov-pane-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; min-height: 28px; }
 .prov-empty { flex: 1; display: grid; place-items: center; min-height: 200px; border: 1px dashed var(--line-strong); border-radius: 12px; color: var(--muted); font-size: 13px; }
-.prov-model-tags { display: flex; flex-wrap: wrap; gap: 4px; }
+.prov-model-tags { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
 @media (max-width: 760px) {
   .prov-split { grid-template-columns: minmax(0, 1fr); gap: 14px; }
   .prov-conn { padding-right: 0; }
@@ -695,20 +696,27 @@ button.stat:hover { border-color: var(--line-strong); background: var(--hover); 
 .settings-content > .scroll:first-child > .pad { padding-top: 16px; }
 /* 提供商表格在窄屏保留表头语义，数据按行堆叠。 */
 .prov-list > li { padding: 10px 16px; }
-.prov-list { --prov-columns: minmax(0, 1fr) minmax(0, .9fr) minmax(0, 2fr) minmax(0, 1fr) 8rem; }
+.prov-list { --prov-columns: minmax(0, 1fr) minmax(0, .9fr) minmax(0, 1.55fr) minmax(0, 1.3fr) 4.5rem 8rem; }
 .prov-row, .prov-head { display: grid; grid-template-columns: var(--prov-columns); align-items: center; gap: 4px 16px; }
 .prov-list > .prov-head { padding-block: 8px; }
 .prov-row > * { min-width: 0; overflow-wrap: anywhere; }
+.prov-row.is-off .item-name { color: var(--muted); }
 .prov-model-tags .tag { max-width: 100%; white-space: normal; }
-.prov-status { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; }
-.prov-status .tag { max-width: 100%; white-space: normal; }
+.prov-status { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; min-width: 0; }
+.prov-status .tag, .prov-status .pill { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+.prov-status .pill::before { flex: none; }
+.prov-enable { display: flex; align-items: center; }
 .prov-acts { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; }
 .prov-head > :last-child { text-align: end; }
 @media (max-width: 760px) {
   .prov-list > .prov-head { position: absolute; width: 1px; height: 1px; padding: 0; overflow: hidden; clip-path: inset(50%); }
   .prov-row { grid-template-columns: minmax(0, 1fr); gap: 8px; }
+  .prov-enable { min-height: 44px; }
+  .prov-enable [role="switch"] { position: relative; }
+  .prov-enable [role="switch"]::before { content: ""; position: absolute; inset: -12px -5px; }
   .prov-acts { justify-content: flex-start; }
-  .prov-acts .btn, .prov-model-tags .link { min-height: 44px; }
+  .prov-acts .btn { min-height: 44px; }
+  .prov-model-tags .link { display: inline-flex; align-items: center; justify-content: center; min-width: 44px; min-height: 44px; padding: 0 8px; }
 }
 /* 侧栏频道：运行中是空心环，未读是实心数字，两者同时出现时数字在最右 */
 .nav-item.ch > .ellip { min-width: 0; flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -769,6 +777,7 @@ button.stat:hover { border-color: var(--line-strong); background: var(--hover); 
   .proto { left: 8px; right: 8px; width: auto; bottom: 8px; }
   .head, .offline, .sys-alert { padding-left: 14px; padding-right: 14px; }
   .sys-alert .btn, .sys-alert .icon { min-height: 44px; }
+  .sys-alert .icon { min-width: 44px; }
   .settings-layout { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
   .settings-nav { position: relative; z-index: 5; overflow: visible; padding: 6px 14px; border-right: 0; border-bottom: 1px solid var(--line); }
   .settings-nav-btn { display: flex; align-items: center; gap: 8px; width: 100%; min-height: 44px; padding: 6px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); color: var(--ink); font-weight: 500; cursor: pointer; }
@@ -2297,7 +2306,8 @@ button.conn:active:not(:disabled) { transform: scale(0.99); }
     border-radius: 999px;
   }
   .composer { grid-template-columns: minmax(0, 1fr); }
-  .composer .runbar { grid-template-columns: minmax(0, 1fr) minmax(0, auto); }
+  .composer .runbar { grid-template-columns: minmax(0, 1fr); gap: 2px 6px; }
+  .composer .runbar-detail { min-width: 0; }
   .composer .runbar-actions { flex-wrap: wrap; justify-content: flex-end; }
   body:not([data-gen-shell]):has(.composer-box) .copilot-dock.is-minimized {
     bottom: calc(var(--composer-mobile-bottom) + var(--composer-box-pad) + var(--composer-send-h) + 8px);

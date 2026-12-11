@@ -8,18 +8,27 @@ import type { Agent } from './address.ts';
 import type { HostRuntime } from './runtime.ts';
 import { ensurePrivateDir, writePrivate } from './state.ts';
 
+export const VERSION_TIMEOUT_MS = 5_000;
+export const PROBE_TIMEOUT_MS = 8_000;
+export const AGY_PROBE_TIMEOUT_MS = 20_000;
+
+export type HostProbeError = 'probe_timeout' | 'probe_failed';
+
 export interface HostCliOptions {
   path?: string;
   home?: string;
   fallbackDirs?: readonly string[];
-  run?: (bin: string, args: string[], timeout: number) => Promise<{ code: number | null; stdout: string; stderr: string }>;
+  run?: (bin: string, args: string[], timeout: number) => Promise<{ code: number | null; stdout: string; stderr: string; timedOut?: boolean }>;
+  trigger?: 'startup' | 'manual';
 }
 
 export interface HostCliProbe {
   cli_path: string | null;
   cli_version: string | null;
-  status: 'not_installed' | 'login_required' | 'available' | 'unavailable';
+  status: 'unchecked' | 'not_installed' | 'login_required' | 'available' | 'unavailable';
   models?: string[];
+  error?: HostProbeError | null;
+  skippedRemote?: boolean;
 }
 
 export function resolveHostBinary(name: HostRuntime, {
@@ -40,7 +49,8 @@ export function resolveHostBinary(name: HostRuntime, {
 
 const runCommand: NonNullable<HostCliOptions['run']> = (bin, args, timeout) => new Promise(resolve => {
   const child = execFile(bin, args, { timeout, killSignal: 'SIGKILL' }, (error, stdout, stderr) => {
-    resolve({ code: error ? typeof error.code === 'number' ? error.code : null : 0, stdout, stderr });
+    const timedOut = Boolean(error?.killed) && error?.code !== 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER';
+    resolve({ code: error ? typeof error.code === 'number' ? error.code : null : 0, stdout, stderr, timedOut });
   });
   child.stdin?.end();
 });
@@ -56,14 +66,19 @@ export async function probeHostCli(runtime: HostRuntime, opts: HostCliOptions = 
   const cli_path = resolveHostBinary(runtime, opts);
   if (!cli_path) return { cli_path, cli_version: null, status: 'not_installed' };
   const run = opts.run ?? runCommand;
-  const invoke = (args: string[], timeout: number) => run(cli_path, args, timeout).catch(() => ({ code: null, stdout: '', stderr: '' }));
-  const version = await invoke(['--version'], 5_000);
+  const invoke = (args: string[], timeout: number) => run(cli_path, args, timeout).catch(() => ({ code: null, stdout: '', stderr: '', timedOut: false }));
+  const version = await invoke(['--version'], VERSION_TIMEOUT_MS);
   const cli_version = version.code === 0
     ? `${version.stdout}\n${version.stderr}`.match(/(?:^|\s)v?(\d{1,6}\.\d{1,6}\.\d{1,6})(?=\s|$|[-+])/m)?.[1] ?? null
     : null;
-  const result = await invoke(authArgs[runtime], 8_000);
   const info = { cli_path, cli_version };
-  if (result.code === null) return { ...info, status: 'unavailable' };
+  if (runtime === 'agy' && opts.trigger === 'startup') {
+    return { ...info, status: 'unchecked', skippedRemote: true };
+  }
+  const result = await invoke(authArgs[runtime], runtime === 'agy' ? AGY_PROBE_TIMEOUT_MS : PROBE_TIMEOUT_MS);
+  if (result.code === null) {
+    return { ...info, status: 'unavailable', error: result.timedOut ? 'probe_timeout' : 'probe_failed' };
+  }
   if (runtime === 'claude') {
     try {
       const auth: unknown = JSON.parse(result.stdout);
@@ -79,7 +94,7 @@ export async function probeHostCli(runtime: HostRuntime, opts: HostCliOptions = 
   }
   const needsLogin = /not logged in|not authenticated|unauthenticated|login required|authentication required|(?:please|must|need to) (?:log[ -]?in|sign[ -]?in|authenticate)|(?:^|\D)401(?:\D|$)/i;
   const status = runtime !== 'agy' || needsLogin.test(`${result.stdout}\n${result.stderr}`) ? 'login_required' : 'unavailable';
-  return { ...info, status };
+  return status === 'unavailable' ? { ...info, status, error: 'probe_failed' } : { ...info, status };
 }
 
 export const isolatedWorkDir = (stateDir: string, key: string) =>

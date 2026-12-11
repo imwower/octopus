@@ -477,3 +477,108 @@ test('窄屏聊天流确认卡片：CSS 不再折叠隐藏 .appr-full，首屏�
   assert.doesNotMatch(css, /\.tl-appr\.has-compact\s+\.appr-full\s*\{\s*display:\s*none/);
   assert.match(css, /\.appr\s+\.kv\s*\{\s*grid-template-columns:\s*minmax\(0,\s*1fr\)/);
 });
+
+test('模型页：简化右上角添加按钮、6 列启用开关、禁用态渲染与超时提示及候选过滤', async t => {
+  const prevCSS = globalThis.CSS;
+  globalThis.CSS = { escape: s => s };
+  t.after(() => { globalThis.CSS = prevCSS; });
+  const { configPages } = await import('./pages/config.js');
+  const { enabledModels, modelOptions, groupedModelOptions, modelChecks, modelDisabled } = await import('./ui.js');
+  const providers = [
+    {
+      id: 'agy', name: 'Antigravity', runtime: 'agy', auth: 'google', api: 'cloud_code',
+      enabled: true, models: ['g-1', 'g-2', 'g-3'], disabled_models: ['g-3'], default_model: 'g-1',
+      status: 'unavailable', cli_version: '1.5.28', error: 'probe_timeout', checked_at: null,
+    },
+    {
+      id: 'deepseek', name: 'DeepSeek', runtime: 'claude', auth: 'api_key', api: 'anthropic',
+      base_url: 'https://api.deepseek.com', enabled: false,
+      models: ['ds-chat', 'ds-reasoner'], disabled_models: ['ds-reasoner'], default_model: 'ds-chat',
+      status: 'unavailable', error: 'bad gateway', quota_reset_at: new Date(Date.now() + 60_000).toISOString(), checked_at: null,
+    },
+    {
+      id: 'claude', name: 'Claude', runtime: 'claude', auth: 'oauth', api: 'anthropic',
+      enabled: true, models: ['sonnet'], disabled_models: [], default_model: 'sonnet',
+      status: 'available', cli_version: '2.1.0', error: null, checked_at: null,
+    },
+  ];
+
+  // ui.js 过滤已禁用提供商但保留 enabledModels 计数，并标出历史引用已禁用
+  assert.deepEqual(enabledModels(providers[1]), ['ds-chat']);
+  assert.deepEqual(modelOptions(providers).map(o => o.ref), ['agy/g-1', 'agy/g-2', 'claude/sonnet']);
+  assert.equal(modelDisabled(providers, 'deepseek/ds-chat'), true);
+  assert.equal(modelDisabled(providers, null), false);
+  const grouped = groupedModelOptions(providers, 'deepseek/ds-chat', null);
+  assert.match(grouped, /value="deepseek\/ds-chat" selected>ds-chat · 已禁用<\/option>/);
+  assert.doesNotMatch(grouped, /<optgroup label="DeepSeek"/);
+  const checks = modelChecks(providers, ['deepseek/ds-chat', 'claude/sonnet'], 'data-pool-pick');
+  assert.match(checks, /data-pool-pick="deepseek\/ds-chat" checked>[^]*<span class="tag">已禁用<\/span>/);
+
+  // configPages 渲染与 prov-toggle 交互（含提交中禁用、成功刷新与失败回滚报错）
+  const state = {};
+  const P = { modal: null, busy: {}, set: 'providers' };
+  const writes = [];
+  let refreshes = 0;
+  let roleRefreshes = 0;
+  let pendingWrite = null;
+  let shouldFail = false;
+  const ctx = {
+    S: { focus: null },
+    P,
+    state: (k, init) => (state[k] ??= init()),
+    need: () => ({ values: [providers] }),
+    data: () => ({ value: providers }),
+    render: () => {},
+    write: (_key, cmd, args) => {
+      writes.push({ cmd, args });
+      return new Promise((resolve, reject) => {
+        pendingWrite = { resolve, reject, args };
+      });
+    },
+    refresh: async () => { refreshes++; },
+    refreshRoles: async () => { roleRefreshes++; },
+    gone: () => false,
+  };
+  const mod = configPages(ctx);
+  const html = mod.views.providers();
+
+  // 1) 右上角按钮简化为“添加”，表头 6 列含“启用”
+  assert.match(html, /id="prov-add" data-act="prov-add">添加<\/button>/);
+  assert.match(html, /role="columnheader">名称<\/span><span role="columnheader">接入方式<\/span><span role="columnheader">模型<\/span><span role="columnheader">状态<\/span><span role="columnheader">启用<\/span><span role="columnheader">操作<\/span>/);
+
+  // 2) agy 超时展示“检查超时，请重试。”
+  assert.match(html, /不可用<\/span><span class="muted small">检查超时，请重试。<\/span>/);
+
+  // 3) 禁用的 deepseek：灰色已禁用状态（无错误/冷却）、保留模型标签与数量、检测按钮禁用、编辑保持可用、开关未勾选
+  const dsRow = html.slice(html.indexOf('DeepSeek'), html.indexOf('</li>', html.indexOf('DeepSeek')));
+  assert.match(dsRow, /<code class="tag" translate="no">ds-chat<\/code><span class="tag">已启用 1 \/ 2<\/span>/);
+  assert.match(dsRow, /<div class="prov-status" role="cell"><span class="pill s-idle">已禁用<\/span><\/div>/);
+  assert.doesNotMatch(dsRow, /额度受限|无法检查|检查超时/);
+  assert.match(dsRow, /id="prov-enable-deepseek" data-act="prov-toggle" data-id="deepseek" aria-label="启用 DeepSeek">/);
+  assert.doesNotMatch(dsRow, /id="prov-enable-deepseek"[^>]*checked/);
+  assert.match(dsRow, /id="prov-check-deepseek"[^>]*disabled>检测<\/button>/);
+  assert.match(dsRow, /id="prov-edit-deepseek" data-act="prov-edit" data-id="deepseek">编辑<\/button>/);
+
+  // 4) 切换开关：提交中禁用 -> 失败时恢复并报错提示 -> 成功时刷新 providers + roles 并保焦点
+  mod.acts['prov-toggle']({ dataset: { id: 'agy' } });
+  assert.deepEqual(writes, [{ cmd: 'account.update', args: { id: 'agy', enabled: false } }]);
+  assert.match(mod.views.providers(), /id="prov-enable-agy"[^>]*checked disabled>/);
+  shouldFail = true;
+  if (shouldFail) pendingWrite.reject(new Error('network down'));
+  await new Promise(resolve => setTimeout(resolve, 0));
+  const afterFail = mod.views.providers();
+  assert.match(afterFail, /role="alert">无法保存，请重试。<\/p>/);
+  assert.match(afterFail, /id="prov-enable-agy"[^>]*checked>/);
+  assert.equal(ctx.S.focus, '#prov-enable-agy');
+
+  mod.acts['prov-toggle']({ dataset: { id: 'agy' } });
+  providers[0].enabled = false;
+  pendingWrite.resolve({ ...providers[0] });
+  await new Promise(resolve => setTimeout(resolve, 0));
+  const afterOk = mod.views.providers();
+  assert.doesNotMatch(afterOk, /无法保存，请重试。/);
+  assert.match(afterOk, /id="prov-discover-agy"[^>]*disabled>刷新<\/button>/);
+  assert.equal(refreshes, 1);
+  assert.equal(roleRefreshes, 1);
+  assert.equal(ctx.S.focus, '#prov-enable-agy');
+});

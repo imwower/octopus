@@ -181,7 +181,7 @@ registerEventCmds(daemon.register, store, {
   onEvent: event => mailbox.schedules.receive(event),
   beforeProjectSubscribe: (project, signal) => peer.seedProjectEventCursors(project, signal),
 });
-registerLogCmds(daemon.register, logs, store);
+registerLogCmds(daemon.register, logs, store, undefined, { emitAlert: () => daemon.emitAlert() });
 registerSystemCmds(daemon.register, { version: process.env.OCTOPUS_VERSION || null, started_at });
 runner.register(daemon.register);
 registerWorkerCmds(daemon.register, { store, mailbox, models, providers: providers.repository, config, desktops, shell, browser, daemon, apps, turns: runner });
@@ -208,7 +208,7 @@ server.listen(port, host, () => {
   void runner.start();
   tickSchedules();
   scheduleTimer = setInterval(tickSchedules, 15_000).unref();
-  void discoverHostProviders(providers).catch(() => logs.write('warn', 'daemon', '宿主机 CLI 发现失败'));
+  void discoverHostProviders(providers, { trigger: 'startup' }).catch(() => logs.write('warn', 'daemon', '宿主机 CLI 发现失败'));
   // 退役旧浏览器服务，Docker 恢复后再回收遗留容器。
   void browser.startup();
   void managed.restoreRunning().catch(error => {

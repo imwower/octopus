@@ -97,3 +97,28 @@ test('模型缓存立即看到外部改写、删除和本进程写入', t => {
   rmSync(w.file);
   assert.equal(models.get('main'), undefined);
 });
+
+test('提供商禁用后从候选排除，已有引用报 MODEL_DISABLED（优先于未知模型），重新启用后恢复且保留单模型禁用', t => {
+  const w = world(t);
+  const fake = w.providers.repository.get('fake')!;
+  w.providers.repository.save({ ...fake, disabled_models: ['org/fake-pro'] });
+  const models = openAgentModels(w.state, w.providers);
+  assert.deepEqual(models.refs().sort(), ['fake/fake-flash', 'other/o1']);
+  models.set('chat', 'fake/fake-flash');
+
+  // 禁用整个提供商
+  w.providers.repository.save({ ...w.providers.repository.get('fake')!, enabled: false });
+  assert.deepEqual(models.refs(), ['other/o1']);
+  assert.equal(models.error('fake/fake-flash'), 'MODEL_DISABLED');
+  assert.equal(models.error('fake/nonexistent'), 'MODEL_DISABLED');
+  assert.equal(models.resolve('fake/fake-flash'), undefined);
+  assert.throws(() => models.set('main', 'fake/fake-flash'), /模型引用不存在/);
+  assert.throws(() => models.setWorkers(['fake/fake-flash']), /模型引用不存在/);
+
+  // 重新启用提供商后恢复可用模型，原单模型禁用保持不变
+  w.providers.repository.save({ ...w.providers.repository.get('fake')!, enabled: true });
+  assert.deepEqual(models.refs().sort(), ['fake/fake-flash', 'other/o1']);
+  assert.equal(models.error('fake/fake-flash'), null);
+  assert.equal(models.error('fake/org/fake-pro'), 'MODEL_DISABLED');
+  assert.ok(models.resolve('fake/fake-flash'));
+});

@@ -2670,8 +2670,19 @@ test('提供商：宿主 CLI 发现、状态、模型折叠和编辑弹窗', { t
 
   b.act('prov-edit', { id: 'claude' });
   assert.match(b.html(), /<div class="prov-top"><div class="field"><span class="field-label">类型<\/span><span><span translate="no">CLI · Claude<\/span><\/span><\/div><\/div>/);
-  assert.doesNotMatch(b.html(), /role="switch"/);
+  const modalHtml = b.html().slice(b.html().indexOf('class="scrim'));
+  assert.doesNotMatch(modalHtml, /role="switch"/);
   b.escape();
+  // 关闭供应商开关：变灰“已禁用”、行内刷新禁用、保留模型列表，且 account.discover 跳过禁用项
+  b.act('prov-toggle', { id: 'codex' });
+  await b.until(/id="prov-discover-codex"[^>]*disabled>刷新/, '禁用 codex 后禁用行内刷新');
+  assert.match(b.html(), /id="prov-enable-codex" data-act="prov-toggle" data-id="codex" aria-label="启用 Codex">/);
+  assert.doesNotMatch(b.html(), /id="prov-enable-codex"[^>]*checked/);
+  const codexRow = b.html().slice(b.html().indexOf('Codex'), b.html().indexOf('id="prov-edit-codex"'));
+  assert.match(codexRow, /class="pill s-idle">已禁用<\/span>/);
+  assert.match(codexRow, /gpt-6-astra<\/code>/);
+  b.act('prov-toggle', { id: 'codex' });
+  await b.until(/id="prov-enable-codex"[^>]*checked/, '重新启用 codex');
   assert.deepEqual(b.problems, []);
 });
 
@@ -2858,7 +2869,7 @@ test('提供商：添加、读取模型、编辑与删除（含引用保护）',
   await b.until(/id="login-user"/, '登录页');
   b.fields['#login-pass'] = PASSWORD;
   b.act('login');
-  await b.until(/id="prov-add" data-act="prov-add">添加提供商/, 'AI 提供商页');
+  await b.until(/id="prov-add" data-act="prov-add">添加<\/button>/, 'AI 提供商页');
 
   // 添加第三方提供商并读取 /v1/models
   b.act('prov-add');
@@ -4337,17 +4348,54 @@ test('条件式顶部告警条：无告警不渲染、有告警展示摘要并�
   const { channels } = await other('channel.list', {});
   const internalCh = channels.find(c => c.project === 'octopus' && c.name === 'default');
   assert.ok(internalCh, '存在内部 octopus #default 频道');
+  const pausedChannelAgent = {
+    address: 'w2.ch.local', channel: channels[0].id, role: 'worker',
+    running_since: null, sleep_until: null, retry_at: null,
+    paused_report: 999, pause_code: 'quota_exceeded', pause_message: '提供商额度不足',
+    stopped_at: null, sweep_failed_at: null,
+  };
 
   let alertReply = { count: 0, paused_agents: [], recent_errors: [], latest_at: null, dismissed_at: null, internal_channel: internalCh.id };
+  const dismissedKeys = new Set();
+  let failNextDismiss = false;
   const dismissCalls = [];
   const stopCalls = [];
+  const visibleReply = () => {
+    const paused_agents = alertReply.paused_agents.filter(a => !a.key || !dismissedKeys.has(a.key));
+    const recent_errors = alertReply.dismissed_at
+      ? alertReply.recent_errors.filter(e => !e.time || Date.parse(e.time) > Date.parse(alertReply.dismissed_at))
+      : alertReply.recent_errors;
+    return { ...alertReply, paused_agents, recent_errors, count: paused_agents.length + recent_errors.length };
+  };
   const b = boot(base, {
     async intercept(name, response, args) {
-      if (name === 'system.alerts') return new Response(JSON.stringify({ ok: true, result: alertReply }), { status: 200, headers: { 'content-type': 'application/json' } });
+      if (name === 'agent.list' && (args?.channel === channels[0].id || args?.project === channels[0].project)) {
+        const body = await response.json();
+        const agents = [...(body?.result?.agents ?? []), pausedChannelAgent];
+        return new Response(JSON.stringify({ ok: true, result: { agents } }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      if (name === 'system.alerts') return new Response(JSON.stringify({ ok: true, result: visibleReply() }), { status: 200, headers: { 'content-type': 'application/json' } });
       if (name === 'system.alerts_dismiss') {
         dismissCalls.push(args ?? {});
-        const at = args?.at ?? '2026-12-06T06:30:00.000Z';
-        return new Response(JSON.stringify({ ok: true, result: { dismissed_at: at } }), { status: 200, headers: { 'content-type': 'application/json' } });
+        if (failNextDismiss) {
+          failNextDismiss = false;
+          return new Response(JSON.stringify({ ok: false, error: { code: 'EXECUTION_FAILED', message: 'disk error' } }), { status: 500, headers: { 'content-type': 'application/json' } });
+        }
+        if (args?.key) {
+          dismissedKeys.add(args.key);
+          return new Response(JSON.stringify({ ok: true, result: { dismissed_at: alertReply.dismissed_at ?? null, dismissed_key: args.key } }), { status: 200, headers: { 'content-type': 'application/json' } });
+        }
+        const activeKeys = new Set(alertReply.paused_agents.map(a => a.key).filter(Boolean));
+        if (Array.isArray(args?.keys)) {
+          for (const k of args.keys) if (activeKeys.has(k)) dismissedKeys.add(k);
+        } else if (args?.at === undefined) {
+          for (const k of activeKeys) dismissedKeys.add(k);
+        }
+        if (args?.at !== undefined || (args?.at === undefined && args?.keys === undefined)) {
+          const at = args?.at ?? '2026-12-06T06:30:00.000Z';
+          alertReply = { ...alertReply, dismissed_at: at };
+        }
+        return new Response(JSON.stringify({ ok: true, result: { dismissed_at: alertReply.dismissed_at ?? null } }), { status: 200, headers: { 'content-type': 'application/json' } });
       }
       if (name === 'worker.stop') {
         stopCalls.push(args?.address);
@@ -4369,23 +4417,26 @@ test('条件式顶部告警条：无告警不渲染、有告警展示摘要并�
   // 2) WS 推送轻量 system.alert 帧后刷新 system.alerts，count > 0 时渲染紧凑告警条（不往聊天记录写消息）
   alertReply = {
     count: 3,
-    paused_agents: [{ project: 'acme-web', channel: channels[0].id, address: 'w1.ch.local', role: 'worker', reason: 'quota_exceeded' }],
+    paused_agents: [{ key: 'key-w1', project: 'acme-web', channel: channels[0].id, address: 'w1.ch.local', role: 'worker', reason: 'quota_exceeded' }],
     recent_errors: [
       { time: '2026-12-06T06:28:00.000Z', source: 'runner', message: 'rate limit', count: 2 },
       { time: '2026-12-06T06:30:00.000Z', source: 'http-connector', message: '应用 shop 执行 shop.get：对方返回 504', count: 1 },
     ],
     latest_at: '2026-12-06T06:30:00.000Z',
+    dismissed_at: null,
     internal_channel: internalCh.id,
   };
   b.push({ type: 'system.alert' });
   await b.until(/id="sys-alert"/, '有告警时渲染顶部告警条');
   assert.match(b.html(), /1 个 Agent 已暂停 · 2 条近期异常/);
   assert.match(b.html(), /id="sys-alert-open"[^>]*>查看详情</);
+  assert.match(b.html(), /id="sys-alert-dismiss"[^>]*aria-label="关闭告警"/);
 
-  // 3) 点击「查看详情」直接打开异常明细弹窗，展示暂停 Agent、折叠次数、worker「停止」按钮与「全部忽略」
+  // 3) 点击「查看详情」直接打开异常明细弹窗，展示暂停 Agent、单条「忽略」、折叠次数、worker「停止」按钮与「全部忽略」
   b.act('alert-open');
   await b.until(/id="m-title">系统异常</, '打开系统异常明细弹窗');
   assert.match(b.html(), /已暂停的 Agent[^]*w1\.ch\.local[^]*前往频道/);
+  assert.match(b.html(), /data-act="alert-dismiss-item" data-key="key-w1">忽略</);
   assert.match(b.html(), /data-act="worker-stop-ask"[^>]*data-addr="w1\.ch\.local"[^>]*>停止</);
   assert.match(b.html(), /近期异常[^]*runner[^]*×2[^]*rate limit/);
   assert.match(b.html(), /应用 shop 执行 shop\.get：对方返回 504/);
@@ -4397,33 +4448,75 @@ test('条件式顶部告警条：无告警不渲染、有告警展示摘要并�
   assert.deepEqual(stopCalls, [], '未确认前不得调用 worker.stop');
   b.act('worker-stop-ok', { addr: 'w1.ch.local', ch: channels[0].id });
   await b.until(() => stopCalls.includes('w1.ch.local') && !/w1\.ch\.local/.test(b.html()), '确认停止后调用 worker.stop 并从告警明细中消失');
-  // 恢复一条暂停 Agent（含部分清理失败态）以便验证「重试清理」「前往频道」与「全部忽略」
+  // 恢复两条暂停 Agent（含部分清理失败态）以便验证「重试清理」「单条忽略」「仅暂停 Agent 关闭按钮与全部忽略」与失败回滚
   alertReply = {
     ...alertReply,
-    paused_agents: [{ project: 'acme-web', channel: channels[0].id, address: 'w2.ch.local', role: 'worker', reason: '工作区清理未完成，请重试清理', stopped_at: '2026-12-06T06:30:00.000Z', sweep_failed_at: '2026-12-06T06:30:05.000Z' }],
-    count: 1 + alertReply.recent_errors.length,
+    paused_agents: [
+      { key: 'key-w2', project: 'acme-web', channel: channels[0].id, address: 'w2.ch.local', role: 'worker', reason: '工作区清理未完成，请重试清理', stopped_at: '2026-12-06T06:30:00.000Z', sweep_failed_at: '2026-12-06T06:30:05.000Z' },
+      { key: 'key-w3', project: 'acme-web', channel: channels[0].id, address: 'w3.ch.local', role: 'worker', reason: 'model_disabled' },
+    ],
+    count: 2 + alertReply.recent_errors.length,
   };
   b.push({ type: 'system.alert' });
   await b.until(/data-act="worker-stop-retry"[^>]*data-addr="w2\.ch\.local"[^>]*>重试清理</, '部分清理失败时展示重试清理按钮');
 
-  // 3b) 暂停的 Agent 可一键跳去对应频道并关闭弹窗
+  // 3b) 单条「忽略」失败时恢复显示并给出错误提示，成功时仅隐藏该项
+  failNextDismiss = true;
+  b.act('alert-dismiss-item', { key: 'key-w3' });
+  await b.until(/无法忽略告警，请重试。[^]*w3\.ch\.local/, '单条忽略失败时恢复条目并提示错误');
+  b.act('alert-dismiss-item', { key: 'key-w3' });
+  await b.until(() => dismissedKeys.has('key-w3') && !/w3\.ch\.local/.test(b.html()) && /w2\.ch\.local/.test(b.html()), '单条忽略成功后仅隐藏 w3，保留 w2 与近期异常');
+
+  // 3c) 暂停的 Agent 可一键跳去对应频道并关闭弹窗，频道内暂停状态栏正常显示
   b.act('alert-go-channel', { ch: channels[0].id });
   await b.until(() => b.location.hash === `#channel/${encodeURIComponent(channels[0].id)}` && !/id="m-title">系统异常</.test(b.html()), '跳转到暂停 Agent 频道并关闭弹窗');
+  await b.until(/data-act="run-status"[^]*已暂停/, '频道内暂停状态栏可见');
 
-  // 4) 在明细弹窗点击「全部忽略」，仅忽略 recent_errors，活跃暂停 Agent 仍保留告警条；清理掉暂停 Agent 后告警条隐藏且同批不再复活
+  // 4) 仅剩暂停 Agent 时：顶栏关闭按钮失败回滚并展示错误，弹窗「全部忽略」成功隐藏全局告警但保留频道内暂停状态栏
+  alertReply = { ...alertReply, recent_errors: [], count: 1 };
+  b.push({ type: 'system.alert' });
+  await b.until(/id="sys-alert"[^]*1 个 Agent 已暂停[^]*id="sys-alert-dismiss"/, '仅暂停 Agent 时顶栏仍显示关闭按钮');
+  failNextDismiss = true;
+  b.act('alert-dismiss');
+  await b.until(/id="sys-alert"[^]*class="sys-alert-err">无法忽略告警，请重试。<\/span>/, '顶栏关闭失败时恢复告警条并展示错误提示');
   b.act('alert-open');
-  await b.until(/id="sys-alert-dismiss-all"/, '再次打开异常明细弹窗');
+  await b.until(/id="sys-alert-dismiss-all"[^>]*>全部忽略</, '仅暂停 Agent 时明细弹窗仍显示全部忽略');
   b.act('alert-dismiss-all');
-  await b.until(() => dismissCalls.length >= 1 && /id="sys-alert"[^]*1 个 Agent 已暂停/.test(b.html()), '全部忽略后仅清近期异常，暂停 Agent 仍保留告警条');
-  b.act('alert-open');
-  await b.until(/data-act="worker-stop-retry"[^>]*data-addr="w2\.ch\.local"/, '再次打开明细弹窗点击重试清理');
-  b.act('worker-stop-retry', { addr: 'w2.ch.local', ch: channels[0].id });
-  await b.until(() => stopCalls.includes('w2.ch.local') && !/id="sys-alert"/.test(b.html()), '重试清理成功后无剩余告警，告警条隐藏');
+  await b.until(() => dismissedKeys.has('key-w2') && !/id="sys-alert"/.test(b.html()) && !/id="m-title">系统异常</.test(b.html()), '全部忽略后同时隐藏暂停 Agent 与弹窗');
+  assert.deepEqual(dismissCalls.at(-1), { keys: ['key-w2'] }, '弹窗「全部忽略」应显式传入当前可见的暂停告警 keys');
+  assert.match(b.html(), /data-act="run-status"[^]*已暂停/, '全局忽略后频道内暂停状态栏仍保留可见');
   b.push({ type: 'system.alert' });
   await new Promise(r => setTimeout(r, 60));
   assert.doesNotMatch(b.html(), /id="sys-alert"/);
 
-  // 5) 新告警到达（latest_at 变新）后重新出现
+  // 4b) 新暂停事件到达后可由顶栏关闭按钮直接忽略，且传可见 keys 不吞掉并发新到达的未见暂停告警
+  alertReply = {
+    ...alertReply,
+    paused_agents: [{ key: 'key-w4', project: 'acme-web', channel: channels[0].id, address: 'w4.ch.local', role: 'worker', reason: 'quota_exceeded' }],
+    recent_errors: [],
+    count: 1,
+    latest_at: '2026-12-06T06:32:00.000Z',
+  };
+  b.push({ type: 'system.alert' });
+  await b.until(/id="sys-alert"[^]*1 个 Agent 已暂停[^]*id="sys-alert-dismiss"/, '新暂停事件到达后顶栏重新显示关闭按钮');
+  // 模拟用户在点击关闭前，服务端并发新增一条未见暂停告警 key-w5（尚未推送给前端）
+  alertReply = {
+    ...alertReply,
+    paused_agents: [
+      ...alertReply.paused_agents,
+      { key: 'key-w5', project: 'acme-web', channel: channels[0].id, address: 'w5.ch.local', role: 'worker', reason: 'model_disabled' },
+    ],
+    count: 2,
+  };
+  b.act('alert-dismiss');
+  await b.until(() => dismissedKeys.has('key-w4') && !dismissedKeys.has('key-w5') && /id="sys-alert"[^]*1 个 Agent 已暂停/.test(b.html()), '顶栏关闭仅忽略可见 key-w4，并发未见的 key-w5 保持可见');
+  assert.deepEqual(dismissCalls.at(-1), { keys: ['key-w4'] }, '顶栏关闭按钮应显式传入当前可见的暂停告警 keys');
+  b.act('alert-dismiss');
+  await b.until(() => dismissedKeys.has('key-w5') && !/id="sys-alert"/.test(b.html()), '再次点击顶栏关闭按钮忽略 key-w5');
+  assert.deepEqual(dismissCalls.at(-1), { keys: ['key-w5'] });
+  assert.match(b.html(), /data-act="run-status"[^]*已暂停/, '顶栏关闭后频道内暂停状态栏仍保留可见');
+
+  // 5) 新告警到达（latest_at 变新）后重新出现；仅异常场景关闭传入 { at, keys: [] }
   alertReply = {
     ...alertReply,
     count: 1,
@@ -4433,6 +4526,9 @@ test('条件式顶部告警条：无告警不渲染、有告警展示摘要并�
   };
   b.push({ type: 'system.alert' });
   await b.until(/id="sys-alert"[^]*1 条近期异常/, '新告警到达后重新显示');
+  b.act('alert-dismiss');
+  await b.until(() => alertReply.dismissed_at === '2026-12-06T06:35:00.000Z' && !/id="sys-alert"/.test(b.html()), '仅异常场景关闭告警条');
+  assert.deepEqual(dismissCalls.at(-1), { at: '2026-12-06T06:35:00.000Z', keys: [] }, '仅异常场景应传 at 和空 keys，避免吞掉并发暂停告警');
 
   // 6) #settings/<tab> 嵌套旧路径回退与目标 tab 路由
   for (const [hash, target] of [
@@ -4449,7 +4545,7 @@ test('条件式顶部告警条：无告警不渲染、有告警展示摘要并�
     b.hash(hash);
     await b.until(new RegExp(`id="setting-tab-${target}"[^>]*aria-current="page"`), `${hash} 应落到 ${target}`);
   }
-  assert.deepEqual(b.problems, []);
+  assert.deepEqual(b.problems, ['system.alerts_dismiss EXECUTION_FAILED', 'system.alerts_dismiss EXECUTION_FAILED']);
 });
 
 test('Batch 3A：固定画布、一键请 Agent 修复、资源画布分类、消息跳转运行记录与 uncertain 展示', { timeout: 30000 }, async t => {
@@ -4938,7 +5034,7 @@ test('线 3B：添加 AI 提供商先探测模型再勾选启用，探测失败�
   await b.until(/id="login-user"/, '登录页');
   b.fields['#login-pass'] = PASSWORD;
   b.act('login');
-  await b.until(/id="prov-add" data-act="prov-add">添加提供商/, 'AI 提供商页');
+  await b.until(/id="prov-add" data-act="prov-add">添加<\/button>/, 'AI 提供商页');
 
   // 1) 探测成功 → 取消勾选 model-z → 保存，确认仅启用 model-a 且无明文密钥
   b.act('prov-add');

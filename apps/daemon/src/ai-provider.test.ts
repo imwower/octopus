@@ -117,7 +117,7 @@ test('重复导入更新同一条记录和密钥，状态回到未检查', async
   const { file, state, providers } = fixture(t);
   const first = importProvider(providers, { id: 'fake', name: 'Fake', file });
   assert.deepEqual(first, {
-    id: 'fake', name: 'Fake', runtime: 'claude', auth: 'api_key', api: 'anthropic', base_url: 'https://fake.example/anthropic', models: ['fake-flash[1m]', 'fake-flash'],
+    id: 'fake', name: 'Fake', enabled: true, runtime: 'claude', auth: 'api_key', api: 'anthropic', base_url: 'https://fake.example/anthropic', models: ['fake-flash[1m]', 'fake-flash'],
     default_model: 'fake-flash[1m]', disabled_models: [], status: 'unchecked', checked_at: null, error: null, key_set: true,
     model_capabilities: { 'fake-flash[1m]': { agent: null }, 'fake-flash': { agent: null } },
   });
@@ -303,7 +303,7 @@ test('发现宿主 CLI 的版本、登录状态与模型，RPC 和持久化均�
       assert.equal(timeout, 5000);
       return { code: 0, stdout: `v1.2.3 (${key})`, stderr: '' };
     }
-    assert.equal(timeout, 8000);
+    assert.equal(timeout, bin.endsWith('/agy') ? 20000 : 8000);
     if (bin.endsWith('/claude')) {
       assert.deepEqual(args, ['auth', 'status']);
       return { code: 0, stdout: JSON.stringify({ loggedIn: true, token: key }), stderr: key };
@@ -1093,4 +1093,154 @@ test('account.update 持久化后触发 onModelsChanged 钩子，校验失败时
   assert.deepEqual(changed, ['p1']);
   assert.throws(() => cmds.get('account.update')!({ id: 'missing', disabled_models: [] }));
   assert.deepEqual(changed, ['p1']);
+});
+
+test('提供商级 enabled：旧记录默认 true，CLI 与第三方切换保留 disabled_models 且触发 onModelsChanged，禁用时 checkProvider 跳过外部调用原样返回', async t => {
+  const { file, state, providers } = fixture(t);
+  // 旧文件不带 enabled 字段，读取时补全为 true
+  writeFileSync(join(state, 'ai-providers.json'), JSON.stringify({
+    providers: [
+      { id: 'legacy', name: 'Legacy', api: 'anthropic', base_url: 'https://legacy.example', models: ['m1', 'm2'], disabled_models: ['m2'], default_model: 'm1', status: 'available', checked_at: null, error: null },
+      { id: 'agy', name: 'Antigravity', runtime: 'agy', api: 'cloud_code', auth: 'google', models: ['g1', 'g2'], disabled_models: ['g2'], default_model: 'g1', status: 'available', checked_at: null, error: null },
+    ],
+  }), { mode: 0o600 });
+  const reopened = openProviders(state);
+  assert.equal(reopened.repository.get('legacy')?.enabled, true);
+  assert.equal(listProviders(reopened).find(p => p.id === 'legacy')?.enabled, true);
+
+  const changed: string[] = [];
+  const cmds = new Map<string, (args: unknown) => unknown>();
+  registerAccountCmds(
+    entry => { cmds.set(entry.name, args => entry.execute(entry.schema.parse(args), {} as never)); },
+    reopened,
+    async () => { throw new Error('should not run check on disabled provider'); },
+    { onModelsChanged: id => changed.push(id) },
+  );
+
+  // 第三方切换 enabled 保留 disabled_models，且不改变列表顺序
+  assert.deepEqual(listProviders(reopened).map(p => p.id), ['legacy', 'agy']);
+  const apiOff = cmds.get('account.update')!({ id: 'legacy', enabled: false }) as { enabled: boolean; disabled_models: string[] };
+  assert.equal(apiOff.enabled, false);
+  assert.deepEqual(apiOff.disabled_models, ['m2']);
+  assert.deepEqual(changed, ['legacy']);
+  assert.deepEqual(listProviders(reopened).map(p => p.id), ['legacy', 'agy']);
+  const apiOnAgain = cmds.get('account.update')!({ id: 'legacy', enabled: true }) as { enabled: boolean };
+  assert.equal(apiOnAgain.enabled, true);
+  assert.deepEqual(listProviders(reopened).map(p => p.id), ['legacy', 'agy']);
+  cmds.get('account.update')!({ id: 'legacy', enabled: false });
+  assert.deepEqual(listProviders(reopened).map(p => p.id), ['legacy', 'agy']);
+  changed.splice(1);
+  // 禁用态跳过 account.check 外部调用并原样返回当前视图
+  let ran = false;
+  const skipped = await checkProvider(reopened, 'legacy', async () => { ran = true; });
+  assert.equal(ran, false);
+  assert.equal(skipped.duration_ms, 0);
+  assert.equal(skipped.provider.id, 'legacy');
+  assert.equal(skipped.provider.enabled, false);
+  assert.equal(skipped.provider.status, 'available');
+
+  // 重复导入保留 enabled: false
+  importProvider(reopened, { id: 'legacy', name: 'Legacy', file });
+  assert.equal(reopened.repository.get('legacy')?.enabled, false);
+
+  // CLI 切换 enabled 保留 disabled_models，改 disabled_models 保留 enabled
+  const cliOff = cmds.get('account.update')!({ id: 'agy', enabled: false }) as { enabled: boolean; disabled_models: string[] };
+  assert.equal(cliOff.enabled, false);
+  assert.deepEqual(cliOff.disabled_models, ['g2']);
+  const cliDisabledEdit = cmds.get('account.update')!({ id: 'agy', disabled_models: ['g1'] }) as { enabled: boolean; disabled_models: string[] };
+  assert.equal(cliDisabledEdit.enabled, false);
+  assert.deepEqual(cliDisabledEdit.disabled_models, ['g1']);
+  const cliOn = cmds.get('account.update')!({ id: 'agy', enabled: true }) as { enabled: boolean; disabled_models: string[] };
+  assert.equal(cliOn.enabled, true);
+  assert.deepEqual(cliOn.disabled_models, ['g1']);
+  assert.deepEqual(changed, ['legacy', 'agy', 'agy', 'agy']);
+});
+
+test('discoverHostProviders：禁用跳过零探测；启动跳过 agy models 保留历史或首次 unchecked；持久化脱敏 error 并在成功时清零', async t => {
+  const { providers } = fixture(t);
+  const host = fakeHost(t, ['claude', 'codex', 'agy']);
+  const invoked: Array<{ bin: string; args: string[] }> = [];
+
+  // 1) 首次启动发现：agy 仅跑 --version，不调用 agy models，记录为 unchecked + 默认清单
+  const firstBoot = await discoverHostProviders(providers, { trigger: 'startup' }, {
+    ...host,
+    run: async (bin, args) => {
+      invoked.push({ bin, args });
+      if (args[0] === '--version') return { code: 0, stdout: '1.5.28', stderr: '' };
+      return { code: 0, stdout: JSON.stringify({ loggedIn: true }), stderr: '' };
+    },
+  });
+  const agyFirst = firstBoot.find(p => p.id === 'agy')!;
+  assert.equal(agyFirst.status, 'unchecked');
+  assert.equal(agyFirst.cli_version, '1.5.28');
+  assert.equal(agyFirst.checked_at, null);
+  assert.equal(agyFirst.error, null);
+  assert.ok(agyFirst.models.length > 0);
+  assert.ok(!invoked.some(c => c.bin.endsWith('/agy') && c.args[0] === 'models'));
+
+  // 2) 手动刷新：agy 超时写入脱敏 error: 'probe_timeout'（不含原始 stderr）
+  const secret = 'ya29-super-secret-token';
+  const [timedOut] = await discoverHostProviders(providers, { id: 'agy', trigger: 'manual' }, {
+    ...host,
+    run: async (_bin, args) => args[0] === '--version'
+      ? { code: 0, stdout: '1.5.28', stderr: '' }
+      : { code: null, stdout: '', stderr: secret, timedOut: true },
+  });
+  assert.equal(timedOut.status, 'unavailable');
+  assert.equal(timedOut.error, 'probe_timeout');
+  assert.ok(!JSON.stringify(timedOut).includes(secret));
+
+  // 3) 再次启动发现：已有 agy 保留原 status/models/default_model/error/checked_at，仅更新 cli_version
+  invoked.length = 0;
+  const savedCheckedAt = timedOut.checked_at;
+  const [secondBootAgy] = await discoverHostProviders(providers, { id: 'agy', trigger: 'startup' }, {
+    ...host,
+    run: async (bin, args) => {
+      invoked.push({ bin, args });
+      return { code: 0, stdout: '1.5.29', stderr: '' };
+    },
+  });
+  assert.equal(secondBootAgy.status, 'unavailable');
+  assert.equal(secondBootAgy.error, 'probe_timeout');
+  assert.equal(secondBootAgy.checked_at, savedCheckedAt);
+  assert.equal(secondBootAgy.cli_version, '1.5.29');
+  assert.deepEqual(invoked.map(c => c.args), [['--version']]);
+
+  // 4) 手动刷新成功：清除 error: null 并更新模型
+  const [recovered] = await discoverHostProviders(providers, { id: 'agy', trigger: 'manual' }, {
+    ...host,
+    run: async (_bin, args) => args[0] === '--version'
+      ? { code: 0, stdout: '1.5.29', stderr: '' }
+      : { code: 0, stdout: 'gemini-fresh-high\n', stderr: '' },
+  });
+  assert.equal(recovered.status, 'available');
+  assert.equal(recovered.error, null);
+  assert.deepEqual(recovered.models, ['gemini-fresh-high']);
+
+  // 5) 禁用 agy 后：全量刷新与单项刷新均零探测，原样返回
+  updateProvider(providers, { id: 'agy', enabled: false });
+  invoked.length = 0;
+  const globalAfterDisable = await discoverHostProviders(providers, {}, {
+    ...host,
+    run: async (bin, args) => {
+      invoked.push({ bin, args });
+      if (bin.endsWith('/agy')) throw new Error('disabled agy must not be probed');
+      return { code: 0, stdout: args[0] === '--version' ? '2.0.0' : JSON.stringify({ loggedIn: true }), stderr: '' };
+    },
+  });
+  assert.ok(!invoked.some(c => c.bin.endsWith('/agy')));
+  assert.equal(globalAfterDisable.find(p => p.id === 'agy')?.enabled, false);
+  assert.deepEqual(globalAfterDisable.find(p => p.id === 'agy')?.models, ['gemini-fresh-high']);
+
+  invoked.length = 0;
+  const [singleAfterDisable] = await discoverHostProviders(providers, { id: 'agy' }, {
+    ...host,
+    run: async (bin, args) => {
+      invoked.push({ bin, args });
+      throw new Error('disabled agy must not be probed');
+    },
+  });
+  assert.deepEqual(invoked, []);
+  assert.equal(singleAfterDisable.enabled, false);
+  assert.equal(singleAfterDisable.status, 'available');
 });

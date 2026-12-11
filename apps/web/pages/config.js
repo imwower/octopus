@@ -13,7 +13,7 @@ const provKind = p => isCli(p) ? `<span translate="no">CLI · ${CLI[p.runtime]}<
 const page = (title, body) => `<div class="head"><h1>${title}</h1></div><div class="scroll"><div class="pad">${body}</div></div>`;
 
 export function configPages(ctx) {
-  const st = () => ctx.state('config', () => ({ open: new Set(), edit: null, draft: '', restore: false, err: {}, saving: {}, expandedModels: new Set(), checking: new Set(), clearingQuota: new Set(), quotaError: false, providerError: null, workerDraft: null }));
+  const st = () => ctx.state('config', () => ({ open: new Set(), edit: null, draft: '', restore: false, err: {}, saving: {}, expandedModels: new Set(), checking: new Set(), toggling: new Set(), clearingQuota: new Set(), quotaError: false, providerError: false, toggleError: false, workerDraft: null }));
 
   // ---------- 角色（系统默认，ui.md 第 7.2 节） ----------
   // chat、main 是一个模型下拉，worker 是“可用模型”多选（design.md 第 8.2 节），改了立即保存。
@@ -80,34 +80,64 @@ export function configPages(ctx) {
   // ---------- AI 提供商（ui.md 第 5.1 节） ----------
   function providersView() {
     const got = ctx.need('providers'), S = st();
-    const refresh = (id = '') => `<button class="btn sm" id="prov-discover${id ? `-${esc(id)}` : ''}" data-act="prov-discover"${id ? ` data-id="${esc(id)}"` : ''}${S.checking.has(id) ? ' disabled' : ''}>刷新</button>`;
+    const refresh = (id = '', disabled = false) => `<button class="btn sm" id="prov-discover${id ? `-${esc(id)}` : ''}" data-act="prov-discover"${id ? ` data-id="${esc(id)}"` : ''}${disabled || S.checking.has(id) ? ' disabled' : ''}>刷新</button>`;
     const head = `<div class="head"><h1>AI 提供商</h1></div>`;
     if (got.block) return `${head}<div class="scroll"><div class="pad">${got.block}</div></div>`;
     const [providers] = got.values;
     const rows = providers.map(p => {
-      const id = esc(p.id), cli = isCli(p), open = S.expandedModels.has(p.id), models = enabledModels(p), extra = models.length - 2;
+      const id = esc(p.id), cli = isCli(p), enabled = p.enabled !== false, toggling = S.toggling.has(p.id);
+      const open = S.expandedModels.has(p.id), models = enabledModels(p), extra = models.length - 2;
       const count = models.length === p.models.length ? '' : `<span class="tag">${models.length ? `已启用 ${models.length} / ${p.models.length}` : '已全部禁用'}</span>`;
       const tags = (open ? models : models.slice(0, 2)).map(model => `<code class="tag" translate="no">${esc(model)}</code>`).join('');
       const toggle = extra > 0 ? `<button type="button" class="link small" id="prov-models-${id}" data-act="prov-models" data-id="${id}" aria-expanded="${open}" aria-label="${open ? '收起模型' : `展开其余 ${extra} 个模型`}">${open ? '收起' : `+${extra}`}</button>` : '';
       const quota = Date.parse(p.quota_reset_at);
-      const cooldown = quota > Date.now() ? `<span class="tag warn">额度受限 · ${new Date(quota).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' })} 恢复</span>` : '';
+      const cooldown = enabled && quota > Date.now() ? `<span class="tag warn">额度受限 · ${new Date(quota).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' })} 恢复</span>` : '';
       const clearQuota = cooldown ? `<button class="btn sm" data-act="prov-clear-quota" data-id="${id}"${S.clearingQuota.has(p.id) ? ' disabled' : ''}>清除冷却</button>` : '';
-      const [cls, label, hint] = PROV[p.status];
-      const check = cli ? refresh(p.id) : `<button class="btn sm" id="prov-check-${id}" data-act="prov-check" data-id="${id}"${S.checking.has(p.id) ? ' disabled' : ''}>检测</button>`;
-      return `<li class="item-row prov-row" role="row">
+      const [cls, label, defaultHint] = PROV[p.status] ?? PROV.unchecked;
+      const hint = p.status === 'unavailable' && p.error === 'probe_timeout' ? '检查超时，请重试。' : defaultHint;
+      const statusHtml = !enabled
+        ? '<span class="pill s-idle">已禁用</span>'
+        : (cooldown || `<span class="pill ${cls}">${label}</span>${cli && hint ? `<span class="muted small">${hint}</span>` : ''}`);
+      const check = cli ? refresh(p.id, !enabled) : `<button class="btn sm" id="prov-check-${id}" data-act="prov-check" data-id="${id}"${!enabled || S.checking.has(p.id) ? ' disabled' : ''}>检测</button>`;
+      const enableSwitch = `<input type="checkbox" class="toggle" role="switch" id="prov-enable-${id}" data-act="prov-toggle" data-id="${id}" aria-label="启用 ${esc(p.name)}"${enabled ? ' checked' : ''}${toggling ? ' disabled' : ''}>`;
+      return `<li class="item-row prov-row${enabled ? '' : ' is-off'}" role="row">
         <div class="item-main" role="rowheader"><span class="item-name" translate="no">${esc(p.name)}</span></div>
         <span class="prov-kind muted" role="cell">${provKind(p)}${cli && p.cli_version ? ` <code translate="no">${esc(p.cli_version)}</code>` : ''}</span>
         <span class="prov-model-tags" role="cell">${tags}${toggle}${count}</span>
-        <div class="prov-status" role="cell">${cooldown || `<span class="pill ${cls}">${label}</span>${cli && hint ? `<span class="muted small">${hint}</span>` : ''}`}</div>
+        <div class="prov-status" role="cell">${statusHtml}</div>
+        <div class="prov-enable" role="cell">${enableSwitch}</div>
         <div class="prov-acts" role="cell">${check}${clearQuota}<button class="btn sm" id="prov-edit-${id}" data-act="prov-edit" data-id="${id}">编辑</button></div></li>`;
     }).join('');
-    const columns = '<li class="prov-head muted small" role="row"><span role="columnheader">名称</span><span role="columnheader">接入方式</span><span role="columnheader">模型</span><span role="columnheader">状态</span><span role="columnheader">操作</span></li>';
+    const columns = '<li class="prov-head muted small" role="row"><span role="columnheader">名称</span><span role="columnheader">接入方式</span><span role="columnheader">模型</span><span role="columnheader">状态</span><span role="columnheader">启用</span><span role="columnheader">操作</span></li>';
     const body = rows ? `<ul class="list prov-list" role="table" aria-label="AI 提供商">${columns}${rows}</ul>` : '<div class="card-empty"><span>还没有 AI 提供商</span><button class="btn sm primary" id="prov-add-empty" data-act="prov-add">添加提供商</button></div>';
-    return `${head}<div class="scroll"><div class="pad">${S.quotaError ? '<p class="field-err" role="alert">无法清除冷却，请重试。</p>' : ''}${S.providerError ? '<p class="field-err" role="alert">无法检查，请重试。</p>' : ''}<section class="card"><div class="card-head prov-card-head">${refresh()}<button class="btn sm" id="prov-add" data-act="prov-add">添加提供商</button></div>${body}</section></div></div>`;
+    return `${head}<div class="scroll"><div class="pad">${S.quotaError ? '<p class="field-err" role="alert">无法清除冷却，请重试。</p>' : ''}${S.providerError ? '<p class="field-err" role="alert">无法检查，请重试。</p>' : ''}${S.toggleError ? '<p class="field-err" role="alert">无法保存，请重试。</p>' : ''}<section class="card"><div class="card-head prov-card-head">${refresh()}<button class="btn sm" id="prov-add" data-act="prov-add">添加</button></div>${body}</section></div></div>`;
   }
   function refreshProviders() {
     st().workerDraft = null;
     return Promise.all([ctx.refresh('providers'), ctx.refreshRoles('roles')]);
+  }
+  async function toggleProvider(id) {
+    const S = st(), page = ctx.P, p = provOf(id);
+    if (!p || S.toggling.has(id)) return;
+    const enabled = p.enabled === false;
+    S.toggleError = false;
+    S.toggling.add(id);
+    ctx.render();
+    try {
+      await ctx.write(`prov-toggle:${id}`, 'account.update', { id, enabled });
+      if (page !== ctx.P) return;
+      await refreshProviders();
+    } catch (error) {
+      if (ctx.gone(error, page)) return;
+      console.error(error);
+      S.toggleError = true;
+    } finally {
+      S.toggling.delete(id);
+      if (page === ctx.P) {
+        if (!page.modal && page.set === 'providers') ctx.S.focus = `#prov-enable-${CSS.escape(id)}`;
+        ctx.render();
+      }
+    }
   }
 
   async function checkProviders(id, discover) {
@@ -429,6 +459,7 @@ export function configPages(ctx) {
       'prov-discover': el => { checkProviders(el.dataset.id ?? '', true); return false; },
       'prov-clear-quota': el => { clearProviderQuota(el.dataset.id); return false; },
       'prov-check': el => { checkProviders(el.dataset.id, false); return false; },
+      'prov-toggle': el => { toggleProvider(el.dataset.id); return false; },
       'prov-models': el => {
         const { id } = el.dataset, open = st().expandedModels;
         if (open.has(id)) open.delete(id); else open.add(id);

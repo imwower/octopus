@@ -4,7 +4,7 @@
 import { createApi, ApiError, SessionEnded } from './api.js';
 import {
   HTML_LANG, uuid, digest, decisionsOf, normName, channelNameError, loginError, timelineKind, countsUnread, agentName,
-  fmtDur, firstUnreadId, tabLabels, approvalTitle, approvalTargetLabel, agentState, groupAlertErrors, alertSummary, alertDismissKey,
+  fmtDur, firstUnreadId, tabLabels, approvalTitle, approvalTargetLabel, agentState, groupAlertErrors, alertSummary,
   isIsoTimestamp, maxIsoTimestamp, visibleAlerts, isAlertBannerDismissed, workerStopErrorText,
 } from './model.js';
 import { esc, I, field, markdown, streamMarkdown, attachmentList, composerSize, syncAttrs, lightbox } from './ui.js';
@@ -45,7 +45,7 @@ function freshPage() {
   return {
     loaded: false, failed: false, host: '', projects: [], channels: [], projectId: null, projPanel: false, drawer: false, sideCollapsed: false,
     view: 'channel', set: 'general', tabs: [], active: null, lastUsed: {}, timelines: {}, streams: new Map(), heldStreams: new Set(), agents: new Map(), agentsFailed: {}, agentReads: new Map(),
-    alerts: null, alertDismissedAt: prefs.get('alerts.dismissed') ?? '', alertsReqSeq: 0, stoppingWorkers: new Set(), workerStopErr: {},
+    alerts: null, alertDismissedAt: prefs.get('alerts.dismissed') ?? '', alertDismissedKeys: new Set(), alertDismissingKeys: new Set(), alertDismissingAll: false, alertErr: '', alertsReqSeq: 0, stoppingWorkers: new Set(), workerStopErr: {},
     agentActivity: new Map(), runMsg: {}, sendErr: {}, uiErr: {}, uiDraft: {}, uiAnswers: new Map(), writes: {},
     approvals: null, apprFailed: false, rules: null, rulesFailed: false, decided: new Map(), recent: [], apprTab: 'pending',
     apprSel: null, apprIdx: 0, apprDetail: false, scope: {}, deny: {}, busy: {}, apprErr: {}, sheet: null, confirm: null, ruleErr: null,
@@ -169,13 +169,17 @@ const refreshAlerts = serial(async () => {
   try {
     const args = isIsoTimestamp(page.alertDismissedAt) ? { since: page.alertDismissedAt } : {};
     const res = await cmd('system.alerts', args);
-    if (page !== P || seq !== page.alertsReqSeq) return false;
+    if (page !== P || seq !== page.alertsReqSeq || page.alertDismissingAll) return false;
     const merged = maxIsoTimestamp(page.alertDismissedAt, res?.dismissed_at);
     if (merged && merged !== page.alertDismissedAt) {
       page.alertDismissedAt = merged;
       prefs.set('alerts.dismissed', merged);
     }
-    page.alerts = visibleAlerts(res, page.alertDismissedAt);
+    const activeKeys = new Set((res?.paused_agents ?? []).map(a => a?.key).filter(Boolean));
+    for (const k of [...page.alertDismissedKeys]) {
+      if (!activeKeys.has(k) && !page.alertDismissingKeys.has(k)) page.alertDismissedKeys.delete(k);
+    }
+    page.alerts = res;
     queueRender({ background: true });
     return true;
   } catch (error) {
@@ -184,35 +188,94 @@ const refreshAlerts = serial(async () => {
   }
 });
 
-function dismissAlerts() {
+function dismissPausedAlert(key) {
   const page = P;
-  const alerts = page.alerts;
-  const watermark = maxIsoTimestamp(page.alertDismissedAt, alerts?.dismissed_at, alerts?.latest_at);
-  const key = watermark || alertDismissKey(alerts);
-  if (!key) return false;
+  if (!key || page.alertDismissingKeys.has(key) || page.alertDismissingAll) return false;
   page.alertsReqSeq += 1;
-  page.alertDismissedAt = key;
-  prefs.set('alerts.dismissed', key);
-  if (alerts) {
-    page.alerts = visibleAlerts({
-      ...alerts,
-      recent_errors: watermark ? alerts.recent_errors : [],
-      dismissed_at: watermark || alerts.dismissed_at || null,
-    }, key);
-  }
-  void cmd('system.alerts_dismiss', watermark ? { at: watermark } : {})
+  page.alertErr = '';
+  page.alertDismissingKeys.add(key);
+  page.alertDismissedKeys.add(key);
+  render();
+  void cmd('system.alerts_dismiss', { key })
     .then(res => {
       if (page !== P) return;
       const next = maxIsoTimestamp(page.alertDismissedAt, res?.dismissed_at);
       if (next && next !== page.alertDismissedAt) {
         page.alertDismissedAt = next;
         prefs.set('alerts.dismissed', next);
-        if (page.alerts) page.alerts = visibleAlerts(page.alerts, next);
-        queueRender({ background: true });
       }
+      page.alertDismissingKeys.delete(key);
+      queueRender({ background: true });
       refreshAlerts();
     })
-    .catch(ignore);
+    .catch(error => {
+      if (page !== P || error instanceof SessionEnded) return;
+      console.error('system.alerts_dismiss', error.code);
+      page.alertDismissingKeys.delete(key);
+      page.alertDismissedKeys.delete(key);
+      page.alertErr = '无法忽略告警，请重试。';
+      render();
+      refreshAlerts();
+    });
+  return true;
+}
+
+function dismissAlerts({ closeOnSuccess = false } = {}) {
+  const page = P;
+  if (page.alertDismissingAll) return false;
+  const current = visibleAlerts(page.alerts, page.alertDismissedAt, page.alertDismissedKeys);
+  if (!current || !current.count) return false;
+  const prevAlerts = page.alerts;
+  const prevDismissedAt = page.alertDismissedAt;
+  const prevDismissedKeys = new Set(page.alertDismissedKeys);
+  const hasErrors = current.recent_errors.length > 0;
+  const latestErrorAt = maxIsoTimestamp(...current.recent_errors.map(e => e?.time)) || maxIsoTimestamp(current.latest_at);
+  const errorWatermark = hasErrors
+    ? (maxIsoTimestamp(page.alertDismissedAt, current.dismissed_at, latestErrorAt) || new Date().toISOString())
+    : '';
+  const keysToDismiss = current.paused_agents.map(a => a?.key).filter(Boolean);
+  const payload = {};
+  if (errorWatermark) payload.at = errorWatermark;
+  if (keysToDismiss.length > 0 || errorWatermark) payload.keys = keysToDismiss;
+  page.alertsReqSeq += 1;
+  page.alertDismissingAll = true;
+  page.alertErr = '';
+  for (const k of keysToDismiss) page.alertDismissedKeys.add(k);
+  if (errorWatermark) page.alertDismissedAt = errorWatermark;
+  page.alerts = {
+    ...current,
+    paused_agents: [],
+    recent_errors: [],
+    count: 0,
+    dismissed_at: errorWatermark || page.alertDismissedAt || current.dismissed_at || null,
+  };
+  render();
+  void cmd('system.alerts_dismiss', payload)
+    .then(res => {
+      if (page !== P) return;
+      const next = maxIsoTimestamp(page.alertDismissedAt, res?.dismissed_at);
+      if (next) {
+        page.alertDismissedAt = next;
+        prefs.set('alerts.dismissed', next);
+      }
+      page.alertDismissingAll = false;
+      if (closeOnSuccess && page.modal?.kind === 'alerts') closeModal();
+      queueRender({ background: true });
+      refreshAlerts();
+    })
+    .catch(error => {
+      if (page !== P || error instanceof SessionEnded) return;
+      console.error('system.alerts_dismiss', error.code);
+      page.alertDismissingAll = false;
+      page.alerts = prevAlerts;
+      page.alertDismissedAt = prevDismissedAt;
+      for (const k of keysToDismiss) {
+        if (!prevDismissedKeys.has(k)) page.alertDismissedKeys.delete(k);
+      }
+      page.alertErr = '无法忽略告警，请重试。';
+      render();
+      refreshAlerts();
+    });
   return true;
 }
 
@@ -2946,7 +3009,7 @@ function alertSection(title, rows, renderRow) {
 }
 
 function alertsModal() {
-  const alerts = visibleAlerts(P.alerts, P.alertDismissedAt);
+  const alerts = visibleAlerts(P.alerts, P.alertDismissedAt, P.alertDismissedKeys);
   const paused = alerts?.paused_agents ?? [];
   const errors = groupAlertErrors(alerts?.recent_errors);
   const pausedHtml = alertSection('已暂停的 Agent', paused, a => {
@@ -2955,6 +3018,9 @@ function alertsModal() {
     const chLabel = ch ? `${proj ? `${proj} / ` : ''}#${ch.name}` : a.channel;
     const reasonText = a.reason ? pauseReasonText(a.reason, S.lang) : '';
     const goBtn = ch ? `<button class="btn sm" data-act="alert-go-channel" data-ch="${esc(a.channel)}">前往频道</button>` : '';
+    const dismissBtn = a.key
+      ? `<button class="btn sm" id="alert-dismiss-${esc(a.address)}" data-act="alert-dismiss-item" data-key="${esc(a.key)}"${P.alertDismissingKeys.has(a.key) || P.alertDismissingAll ? ' disabled' : ''}>忽略</button>`
+      : '';
     const needsRetry = a.role === 'worker' && Boolean(a.stopped_at && a.sweep_failed_at);
     const stopping = P.stoppingWorkers.has(a.address);
     const stopBtn = a.role === 'worker'
@@ -2962,7 +3028,7 @@ function alertsModal() {
         ? `<button class="btn sm danger" id="alert-stop-${esc(a.address)}" data-act="worker-stop-retry" data-addr="${esc(a.address)}" data-ch="${esc(a.channel)}"${stopping ? ' disabled' : ''}>重试清理</button>`
         : `<button class="btn sm danger" id="alert-stop-${esc(a.address)}" data-act="worker-stop-ask" data-scope="alerts" data-addr="${esc(a.address)}" data-ch="${esc(a.channel)}"${stopping ? ' disabled' : ''}>停止</button>`
       : '';
-    const actsHtml = goBtn || stopBtn ? `<div class="alert-item-acts">${goBtn}${stopBtn}</div>` : '';
+    const actsHtml = goBtn || dismissBtn || stopBtn ? `<div class="alert-item-acts">${goBtn}${dismissBtn}${stopBtn}</div>` : '';
     const askHtml = !needsRetry && P.confirm?.kind === 'worker-stop' && P.confirm.addr === a.address && P.confirm.scope === 'alerts'
       ? `<div class="inline-ask">停止后将清理工作区文件且不可恢复。<button type="button" class="btn sm danger-solid" data-act="worker-stop-ok" data-addr="${esc(a.address)}" data-ch="${esc(a.channel)}"${stopping ? ' disabled' : ''}>确认停止</button><button type="button" class="btn sm" data-act="confirm-cancel">取消</button></div>`
       : '';
@@ -2975,8 +3041,9 @@ function alertsModal() {
     const t = e.time ? `<span class="alert-time muted small" translate="no">${esc(fmtTime(e.time))}</span>` : '';
     return `<li class="alert-item"><div class="alert-item-head"><div class="alert-item-meta"><code translate="no">${esc(e.source)}</code>${projTag}${countTag}</div>${t}</div><div class="alert-msg" translate="no">${esc(e.message)}</div></li>`;
   });
-  const body = pausedHtml + errorsHtml || '<div class="card-empty"><span>当前没有异常</span></div>';
-  const actions = `<button class="btn" data-act="modal-close">关闭</button>${errors.length > 0 ? '<button class="btn primary" id="sys-alert-dismiss-all" data-act="alert-dismiss-all">全部忽略</button>' : ''}`;
+  const alertErrHtml = P.alertErr ? `<p class="field-err" role="alert">${esc(P.alertErr)}</p>` : '';
+  const body = alertErrHtml + (pausedHtml + errorsHtml || '<div class="card-empty"><span>当前没有异常</span></div>');
+  const actions = `<button class="btn" data-act="modal-close">关闭</button>${paused.length > 0 || errors.length > 0 ? `<button class="btn primary" id="sys-alert-dismiss-all" data-act="alert-dismiss-all"${P.alertDismissingAll ? ' disabled' : ''}>全部忽略</button>` : ''}`;
   return { title: '系统异常', close: true, cancel: false, modalClass: 'modal-md', fixed: true, body, actions };
 }
 function modal(m, entering = false) {
@@ -3547,14 +3614,13 @@ const ACT = {
   'confirm-cancel': () => { if (P.confirm) S.focus = P.confirm.ret ?? `#rule-revoke-${P.confirm.id}`; P.confirm = null; },
   'set-nav': () => { P.navOpen = !P.navOpen; S.focus = P.navOpen ? '#settings-nav-list [aria-current="page"]' : '#settings-nav-btn'; },
   'alert-open': el => {
+    P.alertErr = '';
     openModal({ kind: 'alerts' }, el);
     refreshAlerts();
   },
-  'alert-dismiss': () => dismissAlerts(),
-  'alert-dismiss-all': () => {
-    dismissAlerts();
-    closeModal();
-  },
+  'alert-dismiss': () => { dismissAlerts(); return false; },
+  'alert-dismiss-item': el => { dismissPausedAlert(el.dataset.key); return false; },
+  'alert-dismiss-all': () => { dismissAlerts({ closeOnSuccess: true }); return false; },
   'alert-go-channel': el => {
     const ch = el.dataset.ch;
     closeModal();
@@ -3753,15 +3819,14 @@ function stopWorker(addr, ch) {
 }
 
 function alertBanner() {
-  const current = visibleAlerts(P.alerts, P.alertDismissedAt);
+  const current = visibleAlerts(P.alerts, P.alertDismissedAt, P.alertDismissedKeys);
   if (!current || !current.count) return '';
-  if (isAlertBannerDismissed(current, P.alertDismissedAt)) return '';
+  if (isAlertBannerDismissed(current, P.alertDismissedAt, P.alertDismissedKeys)) return '';
   const summary = alertSummary(current);
   if (!summary) return '';
-  const dismissBtn = current.recent_errors.length > 0
-    ? `<button class="icon sys-alert-close" id="sys-alert-dismiss" data-act="alert-dismiss" aria-label="关闭告警">${I.x}</button>`
-    : '';
-  return `<div class="sys-alert" id="sys-alert" role="alert"><span class="sys-alert-msg">${esc(summary)}</span><div class="sys-alert-acts"><button class="btn sm" id="sys-alert-open" data-act="alert-open">查看详情</button>${dismissBtn}</div></div>`;
+  const errHtml = P.alertErr ? `<span class="sys-alert-err">${esc(P.alertErr)}</span>` : '';
+  const dismissBtn = `<button class="icon sys-alert-close" id="sys-alert-dismiss" data-act="alert-dismiss" aria-label="关闭告警"${P.alertDismissingAll ? ' disabled' : ''}>${I.x}</button>`;
+  return `<div class="sys-alert" id="sys-alert" role="alert"><span class="sys-alert-msg">${esc(summary)}</span>${errHtml}<div class="sys-alert-acts"><button class="btn sm" id="sys-alert-open" data-act="alert-open">查看详情</button>${dismissBtn}</div></div>`;
 }
 
 function withSideOpen(html) {

@@ -20,6 +20,7 @@ export const QUOTA_COOLDOWN_MS = 30 * 60 * 1000;
 export interface ProviderCommon {
   id: string;
   name: string;
+  enabled?: boolean;
   models: string[];
   disabled_models?: string[];
   model_capabilities?: Record<string, { agent: boolean }>;
@@ -73,6 +74,7 @@ const idPattern = /^[a-z][a-z0-9-]*$/;
 const disabledModelsSchema = z.array(z.string());
 const normalizeDisabledModels = (models: string[] = []) => [...new Set(models.filter(model => model.trim()))];
 const capabilitySchema = z.object({
+  enabled: z.boolean().optional(),
   quota_exhausted_at: z.iso.datetime().optional(),
   quota_reset_at: z.iso.datetime().optional(),
   quota_reason: z.string().optional(),
@@ -83,7 +85,7 @@ const capabilitySchema = z.object({
 }).refine(provider => Object.keys(provider.model_capabilities ?? {}).every(model => provider.models.includes(model)), '能力声明的模型须在 models 中');
 
 export function isProviderModelEnabled(provider: Provider, model: string): boolean {
-  return !provider.disabled_models?.includes(model);
+  return provider.enabled !== false && !provider.disabled_models?.includes(model);
 }
 
 export function modelAgentCapability(provider: Provider, model: string): boolean | null {
@@ -118,7 +120,7 @@ type StoredProvider = (Provider | LegacyProvider) & { builtin_tools?: boolean; a
 function cleanProvider(stored: StoredProvider): Provider {
   capabilitySchema.parse(stored);
   const { builtin_tools: _builtin, allow_cli_tools: _cli, attrs: _attrs, model_attrs: _modelAttrs, ...rest } = stored;
-  const provider = { ...rest, disabled_models: normalizeDisabledModels(rest.disabled_models) };
+  const provider = { ...rest, enabled: rest.enabled ?? true, disabled_models: normalizeDisabledModels(rest.disabled_models) };
   // 旧 Anthropic 记录没有 runtime 和 auth，使用 API 密钥。
   return provider.api === 'anthropic' && provider.auth !== 'oauth' ? { ...provider, runtime: 'claude', auth: 'api_key' } : provider;
 }
@@ -166,7 +168,9 @@ export function openProviders(dir: string): Providers {
       get: id => structuredClone(config.read().find(p => p.id === id)),
       save(provider) {
         const cleaned = cleanProvider(provider);
-        save([...config.read().filter(p => p.id !== provider.id), cleaned]);
+        const list = config.read();
+        const index = list.findIndex(p => p.id === provider.id);
+        save(index === -1 ? [...list, cleaned] : list.map((p, i) => (i === index ? cleaned : p)));
       },
       delete(id) {
         save(config.read().filter(p => p.id !== id));
@@ -232,7 +236,7 @@ export function importProvider({ repository, keys }: Providers, { id, name, file
   const { key, ...config } = parseClaudeSettings(readFileSync(file, 'utf8'), file);
   keys.write(id, key);
   const old = repository.get(id);
-  const provider: Provider = { id, name, runtime: 'claude', auth: 'api_key', api: 'anthropic', ...config, disabled_models: old?.disabled_models,
+  const provider: Provider = { id, name, enabled: old?.enabled ?? true, runtime: 'claude', auth: 'api_key', api: 'anthropic', ...config, disabled_models: old?.disabled_models,
     quota_exhausted_at: old?.quota_exhausted_at, quota_reset_at: old?.quota_reset_at, quota_reason: old?.quota_reason,
     status: 'unchecked', checked_at: null, error: null };
   repository.save(provider);
@@ -243,9 +247,10 @@ function view({ keys }: Providers, stored: Provider, now = Date.now()) {
   const provider = isQuotaCooling(stored, now) ? stored : withoutQuota(stored);
   const model_capabilities = Object.fromEntries(provider.models.map(model => [model, { agent: modelAgentCapability(provider, model) }]));
   const disabled_models = provider.disabled_models ?? [];
+  const enabled = provider.enabled ?? true;
   return provider.auth === 'api_key'
-    ? { ...provider, model_capabilities, disabled_models, key_set: keys.has(provider.id) }
-    : { ...provider, model_capabilities, disabled_models,
+    ? { ...provider, enabled, model_capabilities, disabled_models, key_set: keys.has(provider.id) }
+    : { ...provider, enabled, model_capabilities, disabled_models,
       cli_path: provider.cli_path ?? null, cli_version: provider.cli_version ?? null,
       auth_status: provider.status === 'available' ? 'logged_in' as const : 'not_logged_in' as const,
       account_email: null, account_plan: null };
@@ -277,30 +282,69 @@ const hostProviders = {
   agy: { id: 'agy', name: 'Antigravity', runtime: 'agy', auth: 'google', api: 'cloud_code', models: AGY_DEFAULT_MODELS },
 } as const;
 
-export async function discoverHostProviders(providers: Providers, { id }: { id?: HostRuntime } = {}, opts?: HostCliOptions): Promise<ProviderView[]> {
-  const probes = await Promise.all((id ? [id] : hostIds).map(async runtime => ({ runtime, probe: await probeHostCli(runtime, opts) })));
-  return probes.flatMap(({ runtime, probe }) => {
+export async function discoverHostProviders(
+  providers: Providers,
+  { id, trigger = 'manual' }: { id?: HostRuntime; trigger?: 'startup' | 'manual' } = {},
+  opts?: HostCliOptions,
+): Promise<ProviderView[]> {
+  const results = await Promise.all((id ? [id] : hostIds).map(async runtime => {
     const existing = providers.repository.get(runtime);
-    if (existing && existing.auth !== hostProviders[runtime].auth) return [];
-    const { models: detected, ...status } = probe;
+    if (existing && existing.auth !== hostProviders[runtime].auth) return undefined;
+    if (existing && existing.enabled === false) return view(providers, existing);
+    const probe = await probeHostCli(runtime, { ...opts, trigger });
+    const latest = providers.repository.get(runtime);
+    if (latest && latest.auth !== hostProviders[runtime].auth) return undefined;
+    if (latest && latest.enabled === false) return view(providers, latest);
+    const base = latest ?? existing;
     const defaults = hostProviders[runtime];
-    const source = existing?.models_source;
-    const manual = existing && (source === 'manual' || source === undefined);
+    if (probe.skippedRemote) {
+      const discovered: Provider = base
+        ? {
+          ...defaults, ...base,
+          enabled: base.enabled ?? true,
+          cli_path: probe.cli_path,
+          cli_version: probe.cli_version,
+          ...(base.status === 'not_installed' ? { status: 'unchecked' as const, error: null } : {}),
+          models: [...base.models],
+          models_source: base.models_source === 'builtin' ? 'default' : base.models_source,
+        }
+        : {
+          ...defaults,
+          enabled: true,
+          cli_path: probe.cli_path,
+          cli_version: probe.cli_version,
+          status: 'unchecked',
+          checked_at: null,
+          error: null,
+          models: [...defaults.models],
+          default_model: defaults.models[0],
+          models_source: 'default',
+        };
+      providers.repository.save(discovered);
+      return view(providers, discovered);
+    }
+    const { models: detected, skippedRemote: _skipped, error: probeError, ...status } = probe;
+    const source = base?.models_source;
+    const manual = base && (source === 'manual' || source === undefined);
     const refreshed = !manual && detected?.length ? detected : undefined;
-    const models = refreshed ?? existing?.models ?? defaults.models;
-    const previousDefault = existing?.default_model;
+    const models = refreshed ?? base?.models ?? defaults.models;
+    const previousDefault = base?.default_model;
     const models_source = refreshed || source === 'cli' ? 'discovered' : manual ? 'manual' : source ?? 'default';
     const discovered: Provider = {
-      ...defaults, ...existing, ...status, checked_at: new Date().toISOString(), error: null,
+      ...defaults, ...base, ...status,
+      enabled: base?.enabled ?? true,
+      checked_at: new Date().toISOString(),
+      error: status.status === 'available' ? null : (probeError ?? null),
       models: [...models], default_model: previousDefault && models.includes(previousDefault) ? previousDefault : models[0],
       models_source: models_source === 'builtin' ? 'default' : models_source,
-      ...(refreshed && existing?.model_capabilities ? { model_capabilities: Object.fromEntries(
-        Object.entries(existing.model_capabilities).filter(([model]) => models.includes(model)),
+      ...(refreshed && base?.model_capabilities ? { model_capabilities: Object.fromEntries(
+        Object.entries(base.model_capabilities).filter(([model]) => models.includes(model)),
       ) } : {}),
     };
     providers.repository.save(discovered);
-    return [view(providers, discovered)];
-  });
+    return view(providers, discovered);
+  }));
+  return results.filter((item): item is ProviderView => item !== undefined);
 }
 
 export function registerHostDiscoveryCmd(add: Register, providers: Providers, opts?: HostCliOptions) {
@@ -433,7 +477,7 @@ export function createProvider(providers: Providers, input: CreateProviderInput)
 
   providers.keys.write(id, api_key);
   const provider: Provider = {
-    id, name, ...(api === 'openai' ? { runtime: 'openai', api } : { runtime: 'claude', api }), auth: 'api_key', base_url,
+    id, name, enabled: true, ...(api === 'openai' ? { runtime: 'openai', api } : { runtime: 'claude', api }), auth: 'api_key', base_url,
     models, disabled_models, default_model, models_source: 'manual',
     status: 'unchecked', checked_at: null, error: null,
   };
@@ -454,6 +498,7 @@ export interface UpdateProviderInput {
   models?: string[];
   disabled_models?: string[];
   default_model?: string;
+  enabled?: boolean;
 }
 
 export function updateProvider(providers: Providers, input: UpdateProviderInput) {
@@ -466,13 +511,21 @@ export function updateProvider(providers: Providers, input: UpdateProviderInput)
     if (mutatesCustom) {
       throw new CmdError('INVALID_ARGUMENTS', '官方 CLI 提供商不支持修改连接信息或模型列表');
     }
-    const next = { ...provider, disabled_models: normalizeDisabledModels(input.disabled_models ?? provider.disabled_models) };
+    const next: Provider = {
+      ...provider,
+      enabled: input.enabled ?? provider.enabled ?? true,
+      disabled_models: normalizeDisabledModels(input.disabled_models ?? provider.disabled_models),
+    };
     providers.repository.save(next);
     return view(providers, next);
   }
 
   let next: Provider = { ...provider };
   let resetStatus = false;
+
+  if (input.enabled !== undefined) {
+    next.enabled = input.enabled;
+  }
 
   if (input.name !== undefined) {
     const name = input.name.trim();
@@ -709,6 +762,7 @@ export async function checkProvider(providers: Providers, id: string, run: Check
   const provider = providers.repository.get(id);
   if (!provider) throw new CmdError('INVALID_ARGUMENTS', `未知 AI 提供商：${id}`);
   if (provider.auth !== 'api_key') throw new CmdError('EXECUTION_FAILED', '账号登录的提供商看登录状态，不做检查');
+  if (provider.enabled === false) return { provider: view(providers, provider), duration_ms: 0 };
   const key = providers.keys.read(id);
   const snapshotBaseUrl = provider.base_url;
   const snapshotKeyHash = createHash('sha256').update(key).digest('hex');
@@ -723,7 +777,7 @@ export async function checkProvider(providers: Providers, id: string, run: Check
   }
   const duration_ms = Math.round(performance.now() - started);
   const current = providers.repository.get(id);
-  if (!current || current.auth !== 'api_key' || current.base_url !== snapshotBaseUrl) {
+  if (!current || current.auth !== 'api_key' || current.base_url !== snapshotBaseUrl || current.enabled === false) {
     const stale = current ?? { ...provider, status: error ? 'unavailable' : 'available', checked_at: now().toISOString(), error };
     return { provider: view(providers, stale), duration_ms };
   }
@@ -821,7 +875,7 @@ export function registerAccountCmds(
   });
   add({
     name: 'account.update',
-    description: '更新 AI 提供商的禁用模型；第三方 API Key 提供商还可更新名称、接口地址、密钥和模型列表',
+    description: '更新 AI 提供商的启用状态和禁用模型；第三方 API Key 提供商还可更新名称、接口地址、密钥和模型列表',
     schema: z.object({
       id: z.string(),
       name: z.string().optional(),
@@ -830,6 +884,7 @@ export function registerAccountCmds(
       models: z.array(z.string()).optional(),
       disabled_models: disabledModelsSchema.optional(),
       default_model: z.string().optional(),
+      enabled: z.boolean().optional(),
     }).strict(),
     roles: ['user'], risk: 'internal',
     execute: args => {

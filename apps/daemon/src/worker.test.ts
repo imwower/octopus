@@ -904,3 +904,27 @@ test('P1 回归：emergency_locked 与 sweep_failed_at 态下 worker.update 仅�
   assert.equal(w.store.getAgent(normal.address)?.paused_report, null);
   assert.deepEqual(woke, [normal.address]);
 });
+
+test('提供商禁用后从 worker 候选和 describe 排除，重新启用后恢复', async t => {
+  const w = world(t);
+  w.providers.repository.save({
+    id: 'alt', name: 'Alt', runtime: 'claude', api: 'anthropic', auth: 'api_key',
+    base_url: 'https://alt.example', models: ['a1'], default_model: 'a1', status: 'available', checked_at: null, error: null,
+  });
+  w.models.setWorkers(['prov/m1', 'alt/a1']);
+  w.providers.repository.save({ ...w.providers.repository.get('prov')!, enabled: false });
+
+  const { models: listed, default_model } = z.object({
+    models: z.array(z.object({ ref: z.string() })),
+    default_model: z.string().nullable(),
+  }).parse(w.daemon.catalog.describe('worker.spawn', 'main.ch1.local'));
+  assert.deepEqual(listed.map(m => m.ref), ['alt/a1']);
+  assert.equal(default_model, 'alt/a1');
+  assert.equal(failed(await w.main('worker.spawn', { grants: ['shell'], model: 'prov/m1' })).code, 'INVALID_ARGUMENTS');
+  const created = spawned.parse(ok(await w.main('worker.spawn', { grants: ['shell'] })));
+  assert.equal(created.model, 'alt/a1');
+
+  w.providers.repository.save({ ...w.providers.repository.get('prov')!, enabled: true });
+  const createdProv = spawned.parse(ok(await w.main('worker.spawn', { grants: ['shell'], model: 'prov/m1' })));
+  assert.equal(createdProv.model, 'prov/m1');
+});

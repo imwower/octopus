@@ -6,6 +6,7 @@ window.OCTO_I18N = (() => {
   // 同一个词做导航和页名时英文用复数，做字段标签时用单数：放在 data-sg 元素里的取 SG 的单数；
   // 反过来以单数为主的词，放在 data-pl 元素里的取 PL 的复数。
   const SG = { 连接器: 'Connector', 应用: 'App', 凭证: 'Credential', 工作台: 'Desktop', 项目: 'Project', Agent: 'Agent' }, PL = { 令牌: 'Tokens' };
+  const COL = { 启用: { en: 'Enabled', ja: '有効' } };
   const rows = [
     ["节点", "Node", "ノード"],
     ["旧节点", "Legacy node", "旧ノード"],
@@ -350,7 +351,7 @@ window.OCTO_I18N = (() => {
     ['职责提示词', 'Duty prompt', '役割プロンプト'], ['连接并读取模型', 'Connect and read models', '接続してモデルを読み込む'], ['手动添加模型', 'Add a model manually', 'モデルを手動で追加'], ['没有项目使用', 'Not used by any project', '使用しているプロジェクトはありません'],
     ['搜索凭证', 'Search credentials', '認証情報を検索'],
     ['请选择凭证', 'Choose a credential', '認証情報を選んでください'], ['取消全选', 'Deselect all', 'すべて選択解除'], ['密钥', 'Key', '鍵'], ['无','None','なし'], ['使用情况','Usage','使用状況'],
-    ['接入方式', 'Connection', '接続方法'], ['网络：开启', 'Network: On', 'ネットワーク：オン'], ['API 密钥不对', 'The API key is not valid', 'API キーが正しくありません'], ['值', 'Value', '値'], ['删除模型', 'Remove model', 'モデルを削除'], ['可用模型', 'Available models', '利用できるモデル'], ['恢复内置职责', 'Restore built-in duty', '組み込みの役割に戻す'],
+    ['接入方式', 'Connection', '接続方式'], ['网络：开启', 'Network: On', 'ネットワーク：オン'], ['API 密钥不对', 'The API key is not valid', 'API キーが正しくありません'], ['值', 'Value', '値'], ['删除模型', 'Remove model', 'モデルを削除'], ['可用模型', 'Available models', '利用できるモデル'], ['恢复内置职责', 'Restore built-in duty', '組み込みの役割に戻す'],
     ['项目', 'Projects', 'プロジェクト'], ['工作台', 'Desktops', 'デスクトップ'],
     ['这个模型已不可用，请重新选择', 'This model is no longer available. Choose another.', 'このモデルは利用できなくなりました。選び直してください'],
     ['重新选择', 'Choose again', '選び直す'], ['继承系统默认', 'Use system default', 'システム既定を使う'], ['覆盖', 'Override', '上書き'],
@@ -372,6 +373,7 @@ window.OCTO_I18N = (() => {
     ['请在终端安装对应 CLI，然后刷新。', 'Install the CLI in your terminal, then refresh.', 'ターミナルで CLI をインストールしてから更新してください。'],
     ['请在终端登录对应 CLI，然后刷新。', 'Sign in to the CLI in your terminal, then refresh.', 'ターミナルで CLI にログインしてから更新してください。'],
     ['无法检查，请重试。', 'Unable to check. Try again.', '確認できませんでした。再試行してください。'],
+    ['检查超时，请重试。', 'Check timed out. Try again.', '確認がタイムアウトしました。再試行してください。'],
     ['已全部禁用', 'All disabled', 'すべて無効'],
     ['全不选', 'Clear all', 'すべて解除'], ['筛选模型', 'Filter models', 'モデルを絞り込む'],
     ['展开', 'Expand', '展開'], ['收起', 'Collapse', '折りたたむ'], ['收起模型', 'Collapse models', 'モデルを折りたたむ'],
@@ -717,7 +719,9 @@ window.OCTO_I18N = (() => {
     ['已暂停的 Agent', 'Paused agents', '一時停止中のエージェント'],
     ['近期异常', 'Recent errors', '直近の異常'],
     ['前往频道', 'Go to channel', 'チャンネルへ'],
+    ['忽略', 'Dismiss', '無視'],
     ['全部忽略', 'Dismiss all', 'すべて無視'],
+    ['无法忽略告警，请重试。', 'Unable to dismiss alert. Try again.', 'アラートを無視できませんでした。再試行してください。'],
     ['当前没有异常', 'No active alerts', '現在異常はありません'],
     ['系统告警', 'System alerts', 'システムアラート'],
     ['无', 'None', 'なし'],
@@ -749,7 +753,7 @@ window.OCTO_I18N = (() => {
     ['列出可用的目标：名称、类型（local / service / browser）、状态（unchecked 未检查、ok 可用、down 不可用）；服务目标另带所属程序、凭证类型和服务启用状态（apps）。服务目标只来自本项目选用的服务。main 看到的服务目标只能授予 worker，自己不能用。看不到地址细节和凭证内容。', 'List available targets with name, type (local / service / browser), and status (unchecked / ok / down); service targets also include connector, credential type, and enabled app state. main can only grant project service targets to workers and cannot see endpoints or secrets.', '利用可能な対象（名前、種別 local / service / browser、状態）を一覧表示します。サービス対象はプロジェクトで選択済みのものに限られ、main は worker への付与のみ可能で URL やシークレットは参照できません。'],
     ['列出 AI 提供商及状态，不含密钥', 'List AI providers and their status without API keys', 'AI プロバイダーと状態の一覧を取得します（キーは含みません）'],
     ['新增第三方 API Key AI 提供商，密钥按独立 0600 文件存储且不返回明文', 'Add a third-party API-key AI provider; the key is stored in a dedicated 0600 file and never returned in plaintext', 'サードパーティ API キー方式の AI プロバイダーを追加します。キーは 0600 の専用ファイルに保存され、平文では返しません'],
-    ['更新 AI 提供商的禁用模型；第三方 API Key 提供商还可更新名称、接口地址、密钥和模型列表', 'Update disabled models for an AI provider; third-party API-key providers can also update name, base URL, key, and model list', 'AI プロバイダーの無効化モデルを更新します。サードパーティ API キー方式は名前、API URL、キー、モデル一覧も更新できます'],
+    ['更新 AI 提供商的启用状态和禁用模型；第三方 API Key 提供商还可更新名称、接口地址、密钥和模型列表', 'Update enabled status and disabled models for an AI provider; third-party API-key providers can also update name, base URL, key, and model list', 'AI プロバイダーの有効状態と無効化モデルを更新します。サードパーティ API キー方式は名前、API URL、キー、モデル一覧も更新できます'],
     ['删除第三方 API Key AI 提供商及其密钥；官方 CLI 或仍被引用的提供商不可删除', 'Delete a third-party API-key AI provider and its key; official CLI or referenced providers cannot be deleted', 'サードパーティ API キー方式の AI プロバイダーとキーを削除します。公式 CLI や参照中のプロバイダーは削除できません'],
     ['只读探测第三方 AI 提供商的 /v1/models（或 /models）可用模型列表；传 id 且不传 api_key 时在服务端复用已存密钥', 'Probe available models from a third-party AI provider /v1/models (or /models) endpoint read-only; reuses the stored key when id is given without api_key', 'サードパーティ AI プロバイダーの /v1/models（または /models）から利用可能なモデル一覧を読み取り専用で取得します。id 指定かつ api_key 省略時は保存済みキーを再利用します'],
     ['清除一个 AI 提供商的额度冷却，返回更新后的状态', 'Clear an AI provider quota cooldown and return its updated status', 'AI プロバイダーの利用枠クールダウンを解除し、更新後の状態を返します'],
@@ -785,7 +789,7 @@ window.OCTO_I18N = (() => {
     ['吊销应用的事件入站令牌。', 'Revoke an app event ingest token.', 'アプリのイベント着信トークンを失効させます。'],
     ['读系统运行日志，按项目、最低级别、来源、时间和关键字过滤，新的在前。业务项目的 Agent 只能读本项目日志。', 'Read system runtime logs filtered by project, minimum level, source, time, and keyword, newest first; project agents can only read their own project logs.', 'システム実行ログをプロジェクト・最低レベル・ソース・時刻・キーワードで絞り込み、新しい順に取得します。プロジェクトのエージェントは自プロジェクトのログのみ閲覧できます。'],
     ['查看仍暂停的 Agent 和最近的系统异常。', 'Inspect currently paused agents and recent system alerts.', '一時停止中のエージェントと直近のシステム異常を確認します。'],
-    ['持久化记录系统异常的已忽略水位时间（单调不回退，且不超过当前服务端时间）。', 'Persist the dismissed watermark timestamp for system alerts (monotonic and capped at current server time).', 'システム異常の既読・無視基準時刻を永続化します（単調増加し、現在のサーバー時刻を超えません）。'],
+    ['忽略单条已暂停 Agent 全局告警（传 key），按可见键集合与水位批量忽略（传 keys 和/或 at），或省略参数忽略当前全部异常与已暂停告警。', 'Dismiss a single paused-agent global alert by key, batch-dismiss visible paused keys and/or advance the error watermark (keys and/or at), or omit arguments to dismiss all active errors and paused alerts.', 'key で一時停止中エージェントのグローバル警告を 1 件無視するか、keys や at で表示中のキーと基準時刻を一括無視します（省略時は現在の異常と一時停止中警告をすべて無視します）。'],
     ['读 daemon 的版本和启动时间。只读。', 'Read the daemon version and start time (read-only).', 'daemon のバージョンと起動時刻を読み取り専用で取得します。'],
     ['列出服务、程序、配置和指令开关。', 'List apps, connectors, options, and command toggles.', 'アプリ、コネクタ、設定、コマンドの有効状態を一覧表示します。'],
     ['查看指定应用的配置和指令开关。', 'Inspect options and command toggles for a specific app.', '指定したアプリの設定とコマンドの有効状態を確認します。'],
@@ -963,7 +967,7 @@ window.OCTO_I18N = (() => {
     [/^已启用 (\d+) \/ (\d+)$/, '$1 / $2 enabled', '$1 / $2 有効'], [/^(.+) · 已禁用$/, '$1 · Disabled', '$1 · 無効'],
     [/^(\S+) 的模型$/, 'Model for $1', '$1 のモデル'], [/^(\S+) 的可用模型$/, 'Available models for $1', '$1 が使えるモデル'], [/^(\S+) 的职责提示词$/, 'Duty prompt for $1', '$1 の役割プロンプト'],
     [/^(\d+) 个运行中$/, '$1 running', '実行中 $1 件'], [/^清空 (.+) 的登录态？$/, 'Clear sign-in state of $1?', '$1 のログイン状態を消去しますか？'],
-    [/^启用 (\S+)$/, 'Enable $1', '$1 を有効にする'],
+    [/^启用 (.+)$/, 'Enable $1', '$1 を有効にする'],
     [/^会从 (.+) 中移除。$/, m => `It will be removed from ${m[1].split('、').join(', ')}.`, m => `${m[1].split('、').join('、')} から外されます。`],
     [/^服务 (.+) 已修改$/, 'Service $1 was changed', 'サービス $1 が変更されました'],
     [/^应用 (.+) 已修改$/, 'App $1 was changed', 'アプリ $1 が変更されました'],
@@ -1058,7 +1062,10 @@ window.OCTO_I18N = (() => {
       const v = n.nodeValue;
       if ((!CJK.test(v) && !dict[lang].has(v.trim())) || n.parentElement.closest(SKIP)) continue;
       const core = v.trim();
-      let out = lang === 'en' && SG[core] && n.parentElement.closest('[data-sg]') ? SG[core] : lang === 'en' && PL[core] && n.parentElement.closest('[data-pl]') ? PL[core] : tr(core, lang);
+      let out = COL[core]?.[lang] && n.parentElement.closest('[role="columnheader"]') ? COL[core][lang]
+        : lang === 'en' && SG[core] && n.parentElement.closest('[data-sg]') ? SG[core]
+        : lang === 'en' && PL[core] && n.parentElement.closest('[data-pl]') ? PL[core]
+        : tr(core, lang);
       if (out == null) {
         if (!n.parentElement.closest(SOFT)) { miss(core); continue; }
         // 只有运行记录按“ · ”分段翻译；提示词可能是用户写的，整段不动。

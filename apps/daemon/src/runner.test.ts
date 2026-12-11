@@ -4153,3 +4153,21 @@ test('重新启用被禁用模型后自动清除活跃 worker 的 no_model 暂�
   await pause(80);
   assert.equal(w.startsOf('w1.ch1').length, startsBefore, '自动清除暂停状态时不得强行唤醒 worker');
 });
+
+test('禁用整个提供商后引用它的 worker 按禁用模型暂停，重新启用后自动清除暂停态', async t => {
+  const w = world(t, { roles: ['main', 'worker'] });
+  const d = await w.boot();
+  const w1 = z.object({ address: z.string() }).parse(ok(await d.as(MAIN)('worker.spawn', { grants: ['shell'], model: 'prov/m1' }))).address;
+
+  w.providers.repository.save({ ...w.providers.repository.get('prov')!, enabled: false });
+  ok(await d.as(MAIN)('outbox.send', { to: w1, body: '触发禁用提供商暂停' }));
+  await until(() => d.store.getAgent(w1)?.pause_code === 'no_model', '禁用提供商后暂停');
+  assert.equal(d.store.getAgent(w1)?.pause_message, '角色模型已禁用，请换选或重新启用模型');
+
+  d.store.closeInbox(w1);
+  w.providers.repository.save({ ...w.providers.repository.get('prov')!, enabled: true });
+  const cleared = d.runner.clearRecoveredNoModelPauses();
+  assert.ok(cleared.includes(w1));
+  assert.equal(d.store.getAgent(w1)?.paused_report, null);
+  assert.equal(d.store.getAgent(w1)?.pause_code, null);
+});

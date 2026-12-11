@@ -169,11 +169,13 @@ export const dutyHtml = prompt => (prompt.source === 'builtin'
 
 // 能力声明为不能做 Agent 的模型不列为候选（ui.md 第 7.2 节）。
 export const enabledModels = p => p.models.filter(m => !p.disabled_models?.includes(m));
-export const modelDisabled = (providers, ref, invalid = []) => invalid.some(i => i.ref === ref && i.error === 'MODEL_DISABLED')
-  || providers.some(p => p.disabled_models?.some(m => `${p.id}/${m}` === ref));
+export const modelDisabled = (providers, ref, invalid = []) => Boolean(ref) && (
+  invalid.some(i => i.ref === ref && i.error === 'MODEL_DISABLED')
+  || providers.some(p => (p.enabled === false && String(ref).startsWith(`${p.id}/`)) || p.disabled_models?.some(m => `${p.id}/${m}` === ref))
+);
 export const disabledModelTag = disabled => disabled ? ' <span class="tag">已禁用</span>' : '';
 export const modelName = ref => ref.slice(ref.indexOf('/') + 1);
-const agentModels = p => enabledModels(p).filter(m => p.model_capabilities?.[m]?.agent !== false);
+const agentModels = p => p.enabled === false ? [] : enabledModels(p).filter(m => p.model_capabilities?.[m]?.agent !== false);
 export const modelOptions = providers => providers.flatMap(p => agentModels(p).map(m => ({ ref: `${p.id}/${m}`, label: `${m} · ${p.name}` })));
 export const groupedModelOptions = (providers, selected, error) => {
   const disabled = error === 'MODEL_DISABLED' || modelDisabled(providers, selected);

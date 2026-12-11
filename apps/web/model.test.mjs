@@ -216,10 +216,10 @@ test('顶部告警条：摘要拼装与按 latest_at 生成关闭键', () => {
   assert.equal(visibleAlerts(newerBatch, '2026-12-06T06:30:00.000Z').count, 1);
   assert.equal(isAlertBannerDismissed(newerBatch, '2026-12-06T06:30:00.000Z'), false);
 
-  // 忽略水位仅过滤 recent_errors，存在活跃 paused_agents 时绝不隐藏告警条
+  // 忽略水位仅过滤 recent_errors；存在未忽略 paused_agents 时保留告警条，按 key 忽略全部 paused_agents 后隐藏告警条
   const pausedWithOldError = {
     count: 2,
-    paused_agents: [{ project: 'p1', channel: 'ch1', address: 'w1.ch1.local', role: 'worker', reason: 'quota' }],
+    paused_agents: [{ key: 'k-w1', project: 'p1', channel: 'ch1', address: 'w1.ch1.local', role: 'worker', reason: 'quota' }],
     recent_errors: [{ time: '2026-12-06T06:28:00.000Z', source: 'daemon', message: 'old', count: 1 }],
     latest_at: '2026-12-06T06:29:00.000Z',
     dismissed_at: '2026-12-06T06:30:00.000Z',
@@ -228,6 +228,27 @@ test('顶部告警条：摘要拼装与按 latest_at 生成关闭键', () => {
   assert.equal(filteredPaused.recent_errors.length, 0);
   assert.equal(filteredPaused.paused_agents.length, 1);
   assert.equal(isAlertBannerDismissed(pausedWithOldError, '2026-12-06T06:30:00.000Z'), false);
+  const dismissedAllPaused = visibleAlerts(pausedWithOldError, '2026-12-06T06:30:00.000Z', new Set(['k-w1']));
+  assert.equal(dismissedAllPaused.count, 0);
+  assert.equal(dismissedAllPaused.paused_agents.length, 0);
+  assert.equal(isAlertBannerDismissed(pausedWithOldError, '2026-12-06T06:30:00.000Z', new Set(['k-w1'])), true);
+  assert.equal(isAlertBannerDismissed({ ...pausedWithOldError, paused_agents: [{ ...pausedWithOldError.paused_agents[0], key: 'k-w1-new' }] }, '2026-12-06T06:30:00.000Z', new Set(['k-w1'])), false);
+  // 部分忽略单条暂停 Agent 时保留其余暂停项与未忽略近期异常，且数组与 Set 形式均可工作
+  const mixedBatch = {
+    count: 3,
+    paused_agents: [
+      { key: 'k-w1', project: 'p1', channel: 'ch1', address: 'w1.ch1.local', role: 'worker', reason: 'quota' },
+      { key: 'k-w2', project: 'p1', channel: 'ch1', address: 'w2.ch1.local', role: 'worker', reason: 'no_model' },
+    ],
+    recent_errors: [{ time: '2026-12-06T06:31:00.000Z', source: 'daemon', message: 'new', count: 1 }],
+    latest_at: '2026-12-06T06:31:00.000Z',
+    dismissed_at: '2026-12-06T06:30:00.000Z',
+  };
+  const partialPaused = visibleAlerts(mixedBatch, '2026-12-06T06:30:00.000Z', ['k-w1']);
+  assert.equal(partialPaused.count, 2);
+  assert.deepEqual(partialPaused.paused_agents.map(a => a.key), ['k-w2']);
+  assert.equal(partialPaused.recent_errors.length, 1);
+  assert.equal(isAlertBannerDismissed(mixedBatch, '2026-12-06T06:30:00.000Z', ['k-w1']), false);
 
   // worker.stop 错误映射为用户可读文案，绝不透出原始 EXECUTION_FAILED
   assert.equal(workerStopErrorText({ code: 'NETWORK' }), '网络连接异常，请重试');

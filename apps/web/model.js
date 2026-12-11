@@ -382,10 +382,12 @@ export function filterAlertErrors(errors, dismissedAt) {
     return !isIsoTimestamp(t) || Date.parse(t) > cutoff;
   });
 }
-export function visibleAlerts(alerts, dismissedAt) {
+export function visibleAlerts(alerts, dismissedAt, dismissedKeys) {
   if (!alerts) return null;
   const watermark = maxIsoTimestamp(dismissedAt, alerts.dismissed_at);
-  const paused_agents = Array.isArray(alerts.paused_agents) ? alerts.paused_agents : [];
+  const hidden = dismissedKeys ? (dismissedKeys instanceof Set ? dismissedKeys : new Set(dismissedKeys)) : null;
+  const paused_agents = (Array.isArray(alerts.paused_agents) ? alerts.paused_agents : [])
+    .filter(item => !(hidden && item?.key && hidden.has(item.key)));
   const recent_errors = filterAlertErrors(alerts.recent_errors, watermark);
   return {
     ...alerts,
@@ -395,13 +397,9 @@ export function visibleAlerts(alerts, dismissedAt) {
     dismissed_at: watermark || alerts.dismissed_at || null,
   };
 }
-export function isAlertBannerDismissed(alerts, dismissedAt) {
-  if (!alerts) return true;
-  const watermark = maxIsoTimestamp(dismissedAt, alerts.dismissed_at);
-  const paused = Array.isArray(alerts.paused_agents) ? alerts.paused_agents : [];
-  if (paused.length > 0) return false;
-  const errors = filterAlertErrors(alerts.recent_errors, watermark);
-  return errors.length === 0;
+export function isAlertBannerDismissed(alerts, dismissedAt, dismissedKeys) {
+  const visible = visibleAlerts(alerts, dismissedAt, dismissedKeys);
+  return !visible || visible.count === 0;
 }
 export function workerStopErrorText(error) {
   const code = error?.code;
