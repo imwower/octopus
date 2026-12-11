@@ -116,6 +116,7 @@ const uiBridge = createUiBridge();
 const readPeerSecret = credentialReader(store, secrets, ['token']);
 const peer = createPeer({ store, mailbox, artifacts, readSecret: ref => readPeerSecret(ref).secret,
   cancelWork: channel => runner.cancelChannelWork(channel), report: () => logs.write('error', 'peer', '节点协作处理失败'),
+  emitChannelUpdated: channel => { daemon.emitChannelUpdated(channel); },
 });
 const daemon = createDaemon({
   auth, mailbox, web, turns, assets: { store, root: artifacts }, revealCredential: id => revealCredential(store, secrets, id), onMcpCall, peer, log: logs, dynamic: apps.dynamic, enabled: apps.enabled, disabledReason: apps.disabledReason, visible: apps.visible, discoverScope: apps.discoverScope, version: apps.version, modelProxy, uiBridge, uiStore: store,
@@ -130,7 +131,6 @@ registerUiCopilotCmds(daemon.register, { store, mailbox, bridge: uiBridge, turns
 registerCanvasCmds(daemon.register, { store, mailbox, emitCanvas: daemon.emitCanvas });
 const models = openAgentModels(dir, providers);
 const config = openAgentConfig(dir, models, store);
-registerRoleCmds(daemon.register, config);
 daemon.registerSettingsCatalog();
 registerCredentialCmds(daemon.register, { store, secrets, mailbox, onCredentialChange: names => names.forEach(name => bindingChanged(name)) });
 registerArtifactCmds(daemon.register, store, artifacts, desktops, { emit: daemon.emitAsset });
@@ -152,6 +152,10 @@ const openai = createNativeOpenAiRuntime({
   abandonCalls: address => store.abandonCalls(new Date().toISOString(), mailbox.readOnly, address),
 });
 const runner = createRunner({ store, mailbox, daemon, turns, models, providers: providers.repository, config, shell, apps, url: () => agentUrl, log: logs, runtimes: { codex, agy, claude, openai } });
+const clearRecoveredPauses = () => {
+  if (runner.clearRecoveredNoModelPauses().length) daemon.emitAlert();
+};
+registerRoleCmds(daemon.register, config, { onChanged: clearRecoveredPauses });
 registerManageCmds(daemon.register, store, desktops, config, daemon.sockets, { apps, mailbox, shell, browser, daemon, turns: runner, artifacts });
 registerAccountCmds(daemon.register, providers, claudeCheckRunner(), {
   references(id) {
@@ -165,9 +169,7 @@ registerAccountCmds(daemon.register, providers, claudeCheckRunner(), {
     store.providerSessions.deleteByProvider(id);
     store.nativeOpenAiHistory.deleteByProvider(id);
   },
-  onModelsChanged() {
-    if (runner.clearRecoveredNoModelPauses().length) daemon.emitAlert();
-  },
+  onModelsChanged: clearRecoveredPauses,
 });
 registerHostDiscoveryCmd(daemon.register, providers);
 browser.register(daemon.register, { apps });
@@ -197,6 +199,8 @@ function tickSchedules() {
     logs.write('error', 'schedules', '计划调度失败');
   }
 }
+// 关闭要等容器停完，期间再收到信号（连按两次 Ctrl-C）不再关一次。
+let stopping = false;
 server.listen(port, host, () => {
   const address = server.address();
   if (!address || typeof address === 'string') return;
@@ -205,10 +209,15 @@ server.listen(port, host, () => {
   logs.write('info', 'daemon', `已启动：${listening}`);
   agentUrl = `http://127.0.0.1:${address.port}/mcp`;
   peer.start();
-  void runner.start();
+  const runnerStarted = runner.start();
   tickSchedules();
   scheduleTimer = setInterval(tickSchedules, 15_000).unref();
-  void discoverHostProviders(providers, { trigger: 'startup' }).catch(() => logs.write('warn', 'daemon', '宿主机 CLI 发现失败'));
+  void discoverHostProviders(providers, { trigger: 'startup' })
+    .catch(() => logs.write('warn', 'daemon', '宿主机 CLI 发现失败'))
+    .then(async () => {
+      await runnerStarted;
+      if (!stopping) clearRecoveredPauses();
+    });
   // 退役旧浏览器服务，Docker 恢复后再回收遗留容器。
   void browser.startup();
   void managed.restoreRunning().catch(error => {
@@ -218,8 +227,6 @@ server.listen(port, host, () => {
   http.followEvents(apps.eventPeers);
 });
 
-// 关闭要等容器停完，期间再收到信号（连按两次 Ctrl-C）不再关一次。
-let stopping = false;
 for (const signal of ['SIGINT', 'SIGTERM'] as const) {
   process.on(signal, async () => {
     if (stopping) return;

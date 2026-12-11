@@ -236,7 +236,7 @@ export type { RunnerContainers, TurnRequest } from './runtime.ts';
 export interface RunnerOptions {
   store: Store;
   mailbox: Pick<Mailbox, 'systemEvent' | 'schedules' | 'publish' | 'onQueued' | 'canRead' | 'dropApprovals' | 'readOnly'> & Partial<Pick<Mailbox, 'recordChatReply'>>;
-  daemon: Pick<Daemon, 'agents' | 'sockets'> & Partial<Pick<Daemon, 'catalog' | 'hasEnabledCmd'>>;
+  daemon: Pick<Daemon, 'agents' | 'sockets'> & Partial<Pick<Daemon, 'catalog' | 'hasEnabledCmd' | 'emitAlert'>>;
   turns: Turns;
   providers: ProviderRepository;
   models: Pick<AgentModels, 'resolve' | 'error'>;
@@ -1218,6 +1218,36 @@ export function createRunner({ store, mailbox, daemon, turns, models, providers,
     if (agent) push(agent, store.openTurn(address)?.started_at ?? null);
   }
 
+  function clearRecoveredNoModelPauses() {
+    const cleared: string[] = [];
+    for (const ch of store.listChannels()) {
+      for (const agent of store.listAgents(ch.id)) {
+        if (
+          agent.stopped_at !== null
+          || agent.paused_report === null
+          || agent.pause_code !== 'no_model'
+          || agent.emergency_locked
+          || agent.sweep_failed_at !== null
+        ) continue;
+        const ref = agent.role === 'worker'
+          ? agent.model
+          : config.model(agent.role, ch.project, ch.id);
+        if (!ref || models.error(ref) !== null) continue;
+        store.updateAgent(agent.address, {
+          paused_report: null,
+          pause_code: null,
+          pause_message: null,
+          failures: 0,
+          retries: 0,
+          unhandled_count: 0,
+        });
+        changed(agent.address);
+        cleared.push(agent.address);
+      }
+    }
+    return cleared;
+  }
+
   mailbox.onQueued(notify);
   store.events.onPublish(() => {
     for (const address of store.events.pendingRecipients()) notify(address, false);
@@ -1265,6 +1295,7 @@ export function createRunner({ store, mailbox, daemon, turns, models, providers,
         }
       }
       if (stopping) return;
+      if (clearRecoveredNoModelPauses().length) daemon.emitAlert?.();
       started = true;
       scan();
       for (const { address, until } of store.sleepers()) scheduleSleepWake(address, until);
@@ -1294,35 +1325,7 @@ export function createRunner({ store, mailbox, daemon, turns, models, providers,
     },
     changed,
     output,
-    clearRecoveredNoModelPauses() {
-      const cleared: string[] = [];
-      for (const ch of store.listChannels()) {
-        for (const agent of store.listAgents(ch.id)) {
-          if (
-            agent.stopped_at !== null
-            || agent.paused_report === null
-            || agent.pause_code !== 'no_model'
-            || agent.emergency_locked
-            || agent.sweep_failed_at !== null
-          ) continue;
-          const ref = agent.role === 'worker'
-            ? agent.model
-            : config.model(agent.role, ch.project, ch.id);
-          if (!ref || models.error(ref) !== null) continue;
-          store.updateAgent(agent.address, {
-            paused_report: null,
-            pause_code: null,
-            pause_message: null,
-            failures: 0,
-            retries: 0,
-            unhandled_count: 0,
-          });
-          changed(agent.address);
-          cleared.push(agent.address);
-        }
-      }
-      return cleared;
-    },
+    clearRecoveredNoModelPauses,
     activeProviderRefs(id: string) {
       const refs = new Set<string>();
       for (const [address, handle] of running) {

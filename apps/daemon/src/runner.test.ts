@@ -28,7 +28,7 @@ import { createMailbox } from './mailbox.ts';
 import { registerManageCmds } from './manage.ts';
 import { BUILTIN_DUTIES, createRunner, createTurns, PUBLIC_RULES, systemPrompt, type RunnerContainers, type TurnRequest } from './runner.ts';
 import type { Runtime, TurnExit } from './runtime.ts';
-import { openAgentConfig } from './agent-config.ts';
+import { openAgentConfig, registerRoleCmds } from './agent-config.ts';
 import { createShell } from './shell.ts';
 import { openStore, type Store } from './store.ts';
 import { enlistAgent, registerWorkerCmds } from './worker.ts';
@@ -4170,4 +4170,168 @@ test('禁用整个提供商后引用它的 worker 按禁用模型暂停，重新
   assert.ok(cleared.includes(w1));
   assert.equal(d.store.getAgent(w1)?.paused_report, null);
   assert.equal(d.store.getAgent(w1)?.pause_code, null);
+});
+
+test('role.update 切换系统/频道模型或清除频道覆盖后自动清除已恢复的 no_model 暂停并推送 agent 与 system.alert', async t => {
+  const w = world(t, { roles: ['chat', 'main', 'worker'] });
+  const provider = {
+    ...w.providers.repository.get('prov')!,
+    models: ['m1', 'm2'],
+    default_model: 'm1',
+    disabled_models: [] as string[],
+  };
+  w.providers.repository.save(provider);
+  const d = await w.boot();
+  // ch2 显式覆盖 main 为 prov/m1（禁用前设置）
+  w.config.update({ project: 'p1', channel: 'ch2', role: 'main', model: 'prov/m1' });
+
+  const clearRecoveredPauses = () => {
+    if (d.runner.clearRecoveredNoModelPauses().length) d.daemon.emitAlert();
+  };
+  registerRoleCmds(d.daemon.register, w.config, { onChanged: clearRecoveredPauses });
+
+  // 禁用 prov/m1，让 ch1/ch2 的 main 与 chat 因 no_model 暂停
+  w.providers.repository.save({ ...provider, disabled_models: ['m1'] });
+  ok(await d.as('chat.ch1.local')('outbox.send', { to: 'main.ch1.local', body: '触发 ch1 main 暂停' }));
+  ok(await d.as('chat.ch2.local')('outbox.send', { to: 'main.ch2.local', body: '触发 ch2 main 暂停' }));
+  ok(await d.user('channel.post', { channel: 'ch1', body: '触发 ch1 chat 暂停' }));
+  ok(await d.user('channel.post', { channel: 'ch2', body: '触发 ch2 chat 暂停' }));
+  await until(
+    () => d.store.getAgent('main.ch1.local')?.pause_code === 'no_model'
+      && d.store.getAgent('main.ch2.local')?.pause_code === 'no_model'
+      && d.store.getAgent('chat.ch1.local')?.pause_code === 'no_model'
+      && d.store.getAgent('chat.ch2.local')?.pause_code === 'no_model',
+    'ch1/ch2 的 main 和 chat 均因模型禁用暂停',
+  );
+  for (const addr of ['main.ch1.local', 'main.ch2.local', 'chat.ch1.local', 'chat.ch2.local']) d.store.closeInbox(addr);
+
+  const frames = () => d.pushes.map(p => JSON.parse(p.text) as { type?: string; address?: string; paused_report?: number | null; pause_code?: string | null });
+
+  // 1) 更新系统默认 main 为有效模型 prov/m2：清除继承系统默认的 main.ch1，不清除频道覆盖仍指禁用模型的 main.ch2
+  d.pushes.length = 0;
+  ok(await d.user('role.update', { role: 'main', model: 'prov/m2' }));
+  assert.equal(d.store.getAgent('main.ch1.local')?.paused_report, null);
+  assert.equal(d.store.getAgent('main.ch1.local')?.pause_code, null);
+  assert.equal(d.store.getAgent('main.ch2.local')?.pause_code, 'no_model', '频道覆盖指向禁用模型时不得随系统默认被清除');
+  assert.ok(frames().some(f => f.type === 'agent' && f.address === 'main.ch1.local' && f.paused_report === null && f.pause_code === null));
+  assert.ok(frames().some(f => f.type === 'system.alert'));
+
+  // 2) 清除 ch2 的 main 频道覆盖（model: null），使其继承有效系统默认 prov/m2：自动清除 main.ch2
+  d.pushes.length = 0;
+  ok(await d.user('role.update', { project: 'p1', channel: 'ch2', role: 'main', model: null }));
+  assert.equal(d.store.getAgent('main.ch2.local')?.paused_report, null);
+  assert.equal(d.store.getAgent('main.ch2.local')?.pause_code, null);
+  assert.ok(frames().some(f => f.type === 'agent' && f.address === 'main.ch2.local' && f.paused_report === null));
+  assert.ok(frames().some(f => f.type === 'system.alert'));
+
+  // 3) ch2 频道覆盖 chat 直接切换到有效模型 prov/m2：仅清除 chat.ch2，chat.ch1 仍保持 no_model 暂停
+  d.pushes.length = 0;
+  ok(await d.user('role.update', { project: 'p1', channel: 'ch2', role: 'chat', model: 'prov/m2' }));
+  assert.equal(d.store.getAgent('chat.ch2.local')?.paused_report, null);
+  assert.equal(d.store.getAgent('chat.ch2.local')?.pause_code, null);
+  assert.equal(d.store.getAgent('chat.ch1.local')?.pause_code, 'no_model', '未覆盖且仍继承禁用模型的 chat.ch1 应保持暂停');
+  assert.ok(frames().some(f => f.type === 'agent' && f.address === 'chat.ch2.local' && f.paused_report === null));
+  assert.ok(frames().some(f => f.type === 'system.alert'));
+});
+
+test('role.update 自动清理尊重已停止、急停锁定、非 no_model 暂停与 sweep_failed_at 门禁', async t => {
+  const w = world(t, { roles: ['chat', 'main', 'worker'] });
+  const provider = {
+    ...w.providers.repository.get('prov')!,
+    models: ['m1', 'm2'],
+    default_model: 'm1',
+    disabled_models: [] as string[],
+  };
+  w.providers.repository.save(provider);
+  const d = await w.boot();
+  for (const ch of ['ch3', 'ch4', 'ch5', 'ch6']) {
+    d.store.addChannel({ id: ch, project: 'p1', name: ch, created_at: new Date(START).toISOString() });
+  }
+  const clearRecoveredPauses = () => {
+    if (d.runner.clearRecoveredNoModelPauses().length) d.daemon.emitAlert();
+  };
+  registerRoleCmds(d.daemon.register, w.config, { onChanged: clearRecoveredPauses });
+
+  const seed = (address: string, channel: string, role: 'chat' | 'main' | 'worker', patch: Parameters<Store['updateAgent']>[1]) => {
+    d.store.addAgent({
+      address, channel, role, session_id: randomUUID(), model: role === 'worker' ? 'prov/m1' : null,
+      grants: [], targets: [], failures: 1, retries: 1, paused_report: null,
+      created_at: new Date(START).toISOString(), stopped_at: null, sweep_failed_at: null,
+    });
+    d.store.updateAgent(address, patch);
+  };
+
+  seed('main.ch1.local', 'ch1', 'main', { paused_report: 101, pause_code: 'no_model', pause_message: '模型已禁用' });
+  seed('main.ch2.local', 'ch2', 'main', { paused_report: 102, pause_code: 'no_model', pause_message: '模型已禁用', stopped_at: new Date(START).toISOString() });
+  seed('main.ch3.local', 'ch3', 'main', { paused_report: 103, pause_code: 'no_model', pause_message: '模型已禁用', emergency_locked: true });
+  seed('main.ch4.local', 'ch4', 'main', { paused_report: 104, pause_code: 'auth_required', pause_message: '需要登录' });
+  seed('main.ch5.local', 'ch5', 'main', { paused_report: 105, pause_code: 'quota_exceeded', pause_message: '额度不足' });
+  seed('main.ch6.local', 'ch6', 'main', { paused_report: 106, pause_code: 'no_model', pause_message: '模型已禁用', sweep_failed_at: new Date(START).toISOString() });
+
+  w.providers.repository.save({ ...provider, disabled_models: ['m1'] });
+  d.pushes.length = 0;
+  ok(await d.user('role.update', { role: 'main', model: 'prov/m2' }));
+
+  assert.equal(d.store.getAgent('main.ch1.local')?.paused_report, null, '正常 no_model 暂停应被清除');
+  assert.equal(d.store.getAgent('main.ch2.local')?.paused_report, 102, '已停止 Agent 不得清除');
+  assert.equal(d.store.getAgent('main.ch3.local')?.paused_report, 103, '急停锁定 Agent 不得清除');
+  assert.equal(d.store.getAgent('main.ch4.local')?.paused_report, 104, 'auth_required 暂停不得清除');
+  assert.equal(d.store.getAgent('main.ch5.local')?.paused_report, 105, 'quota_exceeded 暂停不得清除');
+  assert.equal(d.store.getAgent('main.ch6.local')?.paused_report, 106, '存在 sweep_failed_at 的 Agent 不得清除');
+
+  // 再次更新且无可清除项时不应误发 system.alert
+  d.pushes.length = 0;
+  ok(await d.user('role.update', { role: 'main', effort: 'high' }));
+  assert.ok(!d.pushes.some(p => JSON.parse(p.text).type === 'system.alert'), '无可清除项时不应触发 system.alert');
+});
+
+test('daemon 启动（runner.start）自动清除解析模型已恢复可用的陈旧 no_model 暂停并推送 system.alert，保留仍失效或受门禁保护的暂停', async t => {
+  const w = world(t, { roles: ['chat', 'main', 'worker'] });
+  const provider = {
+    ...w.providers.repository.get('prov')!,
+    models: ['m1', 'm2'],
+    default_model: 'm1',
+    disabled_models: [] as string[],
+  };
+  w.providers.repository.save(provider);
+  const d1 = await w.boot();
+  w.models.setWorkers(['prov/m1', 'prov/m2']);
+  const wDisabled = z.object({ address: z.string() }).parse(ok(await d1.as(MAIN)('worker.spawn', { grants: ['shell'], model: 'prov/m1' }))).address;
+  const wRecovered = z.object({ address: z.string() }).parse(ok(await d1.as(MAIN)('worker.spawn', { grants: ['shell'], model: 'prov/m2' }))).address;
+  const wLocked = z.object({ address: z.string() }).parse(ok(await d1.as(MAIN)('worker.spawn', { grants: ['shell'], model: 'prov/m2' }))).address;
+
+  // 模拟停机前存在多个陈旧暂停态
+  d1.store.addAgent({
+    address: 'main.ch1.local', channel: 'ch1', role: 'main', session_id: randomUUID(), model: null,
+    grants: [], targets: [], failures: 2, retries: 1, paused_report: null,
+    created_at: new Date(START).toISOString(), stopped_at: null, sweep_failed_at: null,
+  });
+  d1.store.addAgent({
+    address: 'chat.ch1.local', channel: 'ch1', role: 'chat', session_id: randomUUID(), model: null,
+    grants: [], targets: [], failures: 1, retries: 0, paused_report: null,
+    created_at: new Date(START).toISOString(), stopped_at: null, sweep_failed_at: null,
+  });
+  d1.store.updateAgent('main.ch1.local', { paused_report: 201, pause_code: 'no_model', pause_message: '模型已禁用' });
+  d1.store.updateAgent(wDisabled, { paused_report: 202, pause_code: 'no_model', pause_message: '模型已禁用' });
+  d1.store.updateAgent(wRecovered, { paused_report: 203, pause_code: 'no_model', pause_message: '模型已禁用' });
+  d1.store.updateAgent(wLocked, { paused_report: 204, pause_code: 'no_model', pause_message: '模型已禁用', emergency_locked: true });
+  d1.store.updateAgent('chat.ch1.local', { paused_report: 205, pause_code: 'quota_exceeded', pause_message: '额度不足' });
+  await d1.exit();
+
+  // 重启前：m1 仍禁用，m2 有效可用，且系统 main 已切到 prov/m2
+  w.providers.repository.save({ ...provider, disabled_models: ['m1'] });
+  w.config.update({ role: 'main', model: 'prov/m2' });
+
+  const d2 = await w.boot();
+  assert.equal(d2.store.getAgent('main.ch1.local')?.paused_report, null, '启动应清除已切到有效模型的 main');
+  assert.equal(d2.store.getAgent('main.ch1.local')?.pause_code, null);
+  assert.equal(d2.store.getAgent(wRecovered)?.paused_report, null, '启动应清除模型已恢复可用的 worker');
+  assert.equal(d2.store.getAgent(wRecovered)?.pause_code, null);
+  assert.equal(d2.store.getAgent(wDisabled)?.pause_code, 'no_model', '模型仍禁用的 worker 应保持暂停');
+  assert.equal(d2.store.getAgent(wLocked)?.pause_code, 'no_model', '急停锁定的 worker 应保持暂停');
+  assert.equal(d2.store.getAgent('chat.ch1.local')?.pause_code, 'quota_exceeded', '非 no_model 暂停应保持不变');
+  const frames = d2.pushes.map(p => JSON.parse(p.text) as { type?: string; address?: string; paused_report?: number | null });
+  assert.ok(frames.some(f => f.type === 'agent' && f.address === 'main.ch1.local' && f.paused_report === null));
+  assert.ok(frames.some(f => f.type === 'agent' && f.address === wRecovered && f.paused_report === null));
+  assert.ok(frames.some(f => f.type === 'system.alert'));
 });

@@ -406,6 +406,29 @@ test('角色读取保留禁用模型，写入时拒绝选用', async t => {
   assert.match(JSON.stringify(result), /MODEL_DISABLED/);
 });
 
+test('registerRoleCmds 仅在 role.update 成功时触发 onChanged 回调，校验失败时不触发', async t => {
+  const w = world(t);
+  w.store.addChannel({ id: 'c1', project: 'p1', name: 'c1', created_at: new Date().toISOString() });
+  let changes = 0;
+  const daemon = createDaemon({ auth: createAuth({ passwords: openPasswords(w.dir) }) });
+  registerRoleCmds(daemon.register, w.config, { onChanged: () => { changes += 1; } });
+  const call = (name: string, args: unknown) => daemon.catalog.execute({ name, arguments: args }, 'user:admin');
+
+  assert.ok(!('error' in await call('role.update', { role: 'main', model: 'fake/m1' })));
+  assert.equal(changes, 1);
+  assert.ok(!('error' in await call('role.update', { project: 'p1', role: 'main', model: 'fake/org/m2' })));
+  assert.equal(changes, 2);
+  assert.ok(!('error' in await call('role.update', { project: 'p1', channel: 'c1', role: 'main', model: 'fake/m1' })));
+  assert.equal(changes, 3);
+  assert.ok(!('error' in await call('role.update', { project: 'p1', channel: 'c1', role: 'main', model: null })));
+  assert.equal(changes, 4);
+
+  assert.ok('error' in await call('role.update', { role: 'main', model: 'fake/missing' }));
+  assert.ok('error' in await call('role.update', { project: 'missing', role: 'main', model: 'fake/m1' }));
+  assert.equal(changes, 4, 'role.update 失败时不得触发 onChanged');
+});
+
+
 
 test('系统和项目配置缓存不隔离文件编辑、更新或事务回退', t => {
   const { config, dir } = world(t);

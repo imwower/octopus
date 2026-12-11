@@ -17,7 +17,7 @@ import type { Mailbox } from './mailbox.ts';
 import type { NodeAccessToken } from './node-tokens.ts';
 import { activePeerRun, peerState, type PeerRun } from './peer-store.ts';
 import { PEER_MAX_FRAME, PEER_WS, PeerError, peerOffline, peerRpc, type PeerRpc } from './peer-rpc.ts';
-import type { App, Store } from './store.ts';
+import type { App, Channel, Store } from './store.ts';
 
 const alias = z.string().max(64).regex(/^[a-z][a-z0-9-]*$/).refine(value => value !== 'local');
 const id = z.uuid();
@@ -26,7 +26,7 @@ const resultText = z.string().max(64_000);
 const key = z.string().min(1).max(200);
 const scope = z.object({ project: key });
 const runInput = scope.extend({ delegation_id: id });
-const delegateInput = runInput.extend({ from: key, body: text, request_id: key, chain_id: id, hops: z.literal(1) });
+const delegateInput = runInput.extend({ from: key, from_channel_name: z.string().max(128).optional(), body: text, request_id: key, chain_id: id, hops: z.literal(1) });
 const discovery = z.object({
   node_id: z.string().min(1),
   projects: z.array(z.object({
@@ -68,6 +68,59 @@ const unauthenticated = () => new PeerError(401, 'UNAUTHENTICATED', '节点接�
 const missing = () => new PeerError(404, 'NOT_FOUND', '节点资源不存在');
 const responseError = z.object({ error: z.object({ code: z.string(), message: z.string() }) });
 const digest = (value: string) => createHash('sha256').update(value).digest('hex');
+const CHANNEL_NAME_MAX = 64;
+const PEER_LABEL_MAX = 32;
+const LEGACY_COLLAB_NAME = /^collab-[0-9a-f]{24}$/;
+
+function sanitizeChannelSegment(raw: string | undefined): string {
+  if (!raw) return '';
+  return raw
+    .replace(/[\p{Cc}\p{Cf}<>"'`&/\\]+/gu, ' ')
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^-+|-+$/g, '');
+}
+
+function fitLength(value: string, max: number): string {
+  if (value.length <= max) return value;
+  let end = max;
+  const code = value.charCodeAt(end - 1);
+  if (code >= 0xd800 && code <= 0xdbff) end -= 1;
+  return value.slice(0, end).replace(/-+$/g, '') || value.slice(0, end);
+}
+
+function collabChannelName(
+  store: Store,
+  project: string,
+  channelId: string,
+  host: string,
+  hash: string,
+  fromChannelName: string | undefined,
+): string {
+  const peerLabel = fitLength(sanitizeChannelSegment(host) || 'peer', PEER_LABEL_MAX);
+  const suffix = `(${peerLabel})`;
+  const baseLabel = sanitizeChannelSegment(fromChannelName) || `collab-${hash.slice(0, 8)}`;
+  const taken = new Set(
+    store.listChannels(project)
+      .filter(c => c.id !== channelId)
+      .map(c => c.name),
+  );
+  const candidate = (extra: string) => {
+    const budget = CHANNEL_NAME_MAX - suffix.length - extra.length;
+    const head = fitLength(baseLabel, Math.max(1, budget));
+    return `${head}${extra}${suffix}`;
+  };
+  const primary = candidate('');
+  if (!taken.has(primary)) return primary;
+  const withHash = candidate(`-${hash.slice(0, 4)}`);
+  if (!taken.has(withHash)) return withHash;
+  for (let n = 2; ; n++) {
+    const next = candidate(`-${hash.slice(0, 4)}-${n}`);
+    if (!taken.has(next)) return next;
+  }
+}
 const publicState = (run: PeerRun) => ({ delegation_id: run.delegation_id, run_id: run.run_id, state: run.state, result: run.result, artifacts: run.artifacts });
 function parse<S extends z.ZodType>(schema: S, value: unknown): z.output<S> {
   const result = schema.safeParse(value);
@@ -99,11 +152,12 @@ type Identity = { token: NodeAccessToken; proof: string };
 type Link = { rpc: PeerRpc; identity?: Identity; host?: string; gate?: string; subscriptions: Set<string>; outbound?: true; binding?: string };
 type Binding = { app: App; endpoints: string[]; secret: string; revision: string };
 
-export function createPeer({ store, mailbox, artifacts, readSecret, cancelWork, report }: {
+export function createPeer({ store, mailbox, artifacts, readSecret, cancelWork, report, emitChannelUpdated }: {
   store: Store; mailbox: Mailbox; artifacts: string;
   readSecret: (ref: { id: string; version: number }) => string | undefined;
   cancelWork: (channel: string) => void | Promise<void>;
   report: () => void;
+  emitChannelUpdated?: (channel: Channel & { apps: Record<string, boolean> }) => void;
 }) {
   const runs = store.peerRuns;
   const sockets = new WebSocketServer({ noServer: true, maxPayload: PEER_MAX_FRAME });
@@ -185,19 +239,30 @@ export function createPeer({ store, mailbox, artifacts, readSecret, cancelWork, 
     }
     if (runs.get(input.delegation_id)) throw new PeerError(409, 'CONFLICT', '委派编号已被使用');
     const created_at = new Date().toISOString();
-    const name = `collab-${digest(JSON.stringify([host, sender.channel])).slice(0, 24)}`;
-    const channel = `${input.project}-${name}`;
+    const hash = digest(JSON.stringify([host, sender.channel])).slice(0, 24);
+    const channel = `${input.project}-collab-${hash}`;
     if (runs.forChannel(channel) || cancelling.has(channel)) throw new PeerError(409, 'CONFLICT', '此协作频道已有任务运行中');
-    const message = store.transaction(() => {
+    const { from_channel_name, ...runData } = input;
+    const { message, renamedChannel } = store.transaction(() => {
       const existing = store.getChannel(channel);
-      if (!existing) store.addChannel({ id: channel, project: input.project, name, created_at, source: { kind: 'peer', peer: host, channel: sender.channel } });
-      else if (existing.project !== input.project || existing.source?.channel !== sender.channel || existing.source?.kind !== 'peer') throw denied();
-      else if (existing.archived_at !== null) throw new PeerError(409, 'CONFLICT', '协作频道已归档，无法接收新委派');
+      let renamedChannel: Channel | undefined;
+      if (!existing) {
+        const name = collabChannelName(store, input.project, channel, host, hash, from_channel_name);
+        store.addChannel({ id: channel, project: input.project, name, created_at, is_default: false, source: { kind: 'peer', peer: host, channel: sender.channel } });
+      } else {
+        if (existing.project !== input.project || existing.source?.channel !== sender.channel || existing.source?.kind !== 'peer') throw denied();
+        if (existing.archived_at !== null) throw new PeerError(409, 'CONFLICT', '协作频道已归档，无法接收新委派');
+        if (LEGACY_COLLAB_NAME.test(existing.name)) {
+          const upgraded = collabChannelName(store, input.project, channel, host, hash, from_channel_name);
+          if (upgraded !== existing.name) renamedChannel = store.updateChannel(channel, { name: upgraded });
+        }
+      }
       const row = store.insert({ project: input.project, channel, from: agentAddress('main', sender.channel, host), to: agentAddress('main', channel),
         kind: 'message', body: input.body, status: 'queued', request_id: null, chain_id: input.chain_id, hops: input.hops, created_at, origin: 'node' });
-      runs.save({ ...input, run_id: randomUUID(), channel, host, message_id: row.id, token_id: token.id, state: 'running' });
-      return row;
+      runs.save({ ...runData, run_id: randomUUID(), channel, host, message_id: row.id, token_id: token.id, state: 'running' });
+      return { message: row, renamedChannel };
     });
+    if (renamedChannel) emitChannelUpdated?.({ ...renamedChannel, apps: store.channelApps(channel) });
     mailbox.publish(message);
     return { accepted: true, ...publicState(runs.get(input.delegation_id)!) };
   }
@@ -820,7 +885,8 @@ export function createPeer({ store, mailbox, artifacts, readSecret, cancelWork, 
           return handle(async () => {
             const agent = locateAgent(store, caller);
             if (!request_id) throw invalid();
-            if (!agent || store.getChannel(agent.channel)?.source?.kind === 'peer') throw denied();
+            const sourceChannel = agent ? store.getChannel(agent.channel) : undefined;
+            if (!agent || sourceChannel?.source?.kind === 'peer') throw denied();
             const project = resolveTarget(host, agent.project, agent.channel);
             const prior = runs.find(null, caller, request_id);
             if (prior) {
@@ -837,7 +903,8 @@ export function createPeer({ store, mailbox, artifacts, readSecret, cancelWork, 
             syncPolling();
             sending.add(delegation_id);
             try {
-              const reply = await call(config, 'delegate', { delegation_id, project, body, from: caller, request_id, chain_id: run.chain_id, hops: 1 }, signal);
+              const from_channel_name = sourceChannel?.name;
+              const reply = await call(config, 'delegate', { delegation_id, project, body, from: caller, ...(from_channel_name ? { from_channel_name } : {}), request_id, chain_id: run.chain_id, hops: 1 }, signal);
               const state = runView.extend({ accepted: z.literal(true) }).safeParse(reply);
               if (!state.success || state.data.delegation_id !== delegation_id) throw new PeerError(502, 'PEER_UNCERTAIN', '节点确认响应无效');
               syncRun(run, state.data);

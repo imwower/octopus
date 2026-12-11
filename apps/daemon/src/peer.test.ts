@@ -59,7 +59,7 @@ async function node(t: TestContext, name: string) {
     readOnly: apps.readOnly,
     resolveTarget: apps.resolveTarget,
   });
-  const peer = createPeer({ store, mailbox, artifacts, readSecret: ref => secrets.get(ref.id), report: () => errors.push('peer failure'), cancelWork: channel => { cancelled.push(channel); } });
+  const peer = createPeer({ store, mailbox, artifacts, readSecret: ref => secrets.get(ref.id), report: () => errors.push('peer failure'), cancelWork: channel => { cancelled.push(channel); }, emitChannelUpdated: channel => { daemon.emitChannelUpdated(channel); } });
   const daemon = createDaemon({ auth: createAuth({ passwords }), mailbox, assets: { store, root: artifacts }, dynamic: apps.dynamic,
     enabled: apps.enabled, visible: apps.visible, disabledReason: apps.disabledReason, uiStore: store,
     peer: { ...peer,
@@ -893,4 +893,171 @@ test('P1 #5: event.emit 发布的本地自定义事件可被发现并触发事�
   assert.equal(emitted.duplicate, false);
   const run = a.store.schedules.active(created.id);
   assert.equal(run?.event_id, emitted.id);
+});
+
+test('跨节点协作频道展示名：出站附带 from_channel_name，接收端生成 <channel>(<peer>) 且保持稳定 ID、source 与结果回传', async t => {
+  const a = await node(t, 'alpha');
+  const b = await node(t, 'beta');
+  const grant = b.issue('local');
+  const reverseGrant = a.issue('local');
+  await a.add('remote-b', [b.origin], grant.key, 'beta', reverseGrant.token.id);
+  // 接收端 b 将 a 的入站令牌绑定到本机已认证短别名 mini
+  await b.add('mini', [a.origin], reverseGrant.key, 'alpha', grant.token.id);
+  b.transport.upgrade = false;
+
+  // 1) 通过 mock HTTP 核实出站 delegate 显式附带 from_channel_name
+  const seenBodies: Array<Record<string, unknown>> = [];
+  const spy = createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(Buffer.from(chunk));
+    const raw = Buffer.concat(chunks).toString('utf8');
+    const parsed = (raw ? JSON.parse(raw) : {}) as Record<string, unknown>;
+    if (req.url === '/node/v1/delegate') seenBodies.push(parsed);
+    const forwarded = await b.post(req.url!, parsed, grant.key);
+    res.writeHead(forwarded.status, { 'content-type': 'application/json' });
+    res.end(await forwarded.text());
+  });
+  spy.on('upgrade', (_req, socket) => { socket.end('HTTP/1.1 503 Unavailable\r\nConnection: close\r\n\r\n'); });
+  spy.listen(0, '127.0.0.1');
+  await once(spy, 'listening');
+  t.after(() => spy.close());
+  const spyAddr = spy.address();
+  assert.ok(spyAddr && typeof spyAddr === 'object');
+  const spyOrigin = `http://127.0.0.1:${spyAddr.port}`;
+  a.store.updateApp('remote-b', { config: { endpoints: [spyOrigin], inbound_grant: reverseGrant.token.id } });
+  a.peer.bindingChanged('remote-b');
+
+  const d = await delegate(a, 'remote-b', 'req-readable-1', '请执行跨节点任务');
+  assert.equal(d.accepted, true);
+  assert.equal(seenBodies.length, 1);
+  assert.equal(seenBodies[0]?.from_channel_name, 'default');
+
+  const ch = collab(b);
+  assert.match(ch.id, /^beta-collab-[0-9a-f]{24}$/);
+  assert.equal(ch.name, 'default(mini)');
+  assert.equal(ch.is_default, false);
+  assert.deepEqual(ch.source, { kind: 'peer', peer: 'mini', channel: a.project.channel.id });
+
+  // 2) 结果回传仍经稳定通道 id 正常送达发起端
+  const inbox = b.store.inbox(agentAddress('main', ch.id));
+  assert.equal(inbox.length, 1);
+  assert.ok(inbox[0]?.chain_id);
+  await reply(b, ch, '协作完成', inbox[0].chain_id);
+  const done = await status(a, 'remote-b', d.delegation_id);
+  assert.equal(done.state, 'completed');
+  assert.equal(done.result, '协作完成');
+});
+
+test('跨节点协作频道展示名：旧版省略回退、清洗截断、同项目重名消歧与旧 collab-<24hex> 自动升级（不覆盖手动改名）', async t => {
+  const a = await node(t, 'alpha');
+  const b = await node(t, 'beta');
+  const grant = b.issue('local');
+  const reverseGrant = a.issue('local');
+  await b.add('mini', [a.origin], reverseGrant.key, 'alpha', grant.token.id);
+
+  const sendDelegate = async (payload: {
+    fromChannel: string;
+    fromChannelName?: string;
+    requestId: string;
+  }) => {
+    const res = await b.post('/node/v1/delegate', {
+      delegation_id: randomUUID(),
+      project: 'beta',
+      from: agentAddress('main', payload.fromChannel),
+      ...(payload.fromChannelName !== undefined ? { from_channel_name: payload.fromChannelName } : {}),
+      body: `任务 ${payload.requestId}`,
+      request_id: payload.requestId,
+      chain_id: randomUUID(),
+      hops: 1,
+    }, grant.key);
+    assert.equal(res.status, 200);
+    return state.parse(await res.json());
+  };
+
+  // 1) 旧版发起端省略 from_channel_name -> collab-<hash8>(mini)
+  await sendDelegate({ fromChannel: 'ch-legacy', requestId: 'req-legacy-1' });
+  const chLegacy = b.store.listChannels('beta').find(c => c.source?.channel === 'ch-legacy');
+  assert.ok(chLegacy);
+  const legacyHash = /^beta-collab-([0-9a-f]{24})$/.exec(chLegacy.id)?.[1];
+  assert.ok(legacyHash);
+  assert.equal(chLegacy.name, `collab-${legacyHash.slice(0, 8)}(mini)`);
+
+  // 2) 同项目重名冲突（手动已有 default(mini)，以及两个不同远端频道都叫 default）均生成 <= 64 字符的唯一名称
+  ok(await b.user('channel.create', { project: 'beta', name: 'default(mini)' }));
+  await sendDelegate({ fromChannel: 'ch-dup-a', fromChannelName: 'default', requestId: 'req-dup-a' });
+  await sendDelegate({ fromChannel: 'ch-dup-b', fromChannelName: 'default', requestId: 'req-dup-b' });
+  const chDupA = b.store.listChannels('beta').find(c => c.source?.channel === 'ch-dup-a');
+  const chDupB = b.store.listChannels('beta').find(c => c.source?.channel === 'ch-dup-b');
+  assert.ok(chDupA && chDupB);
+  const hashA = /^beta-collab-([0-9a-f]{24})$/.exec(chDupA.id)![1]!;
+  const hashB = /^beta-collab-([0-9a-f]{24})$/.exec(chDupB.id)![1]!;
+  assert.equal(chDupA.name, `default-${hashA.slice(0, 4)}(mini)`);
+  assert.equal(chDupB.name, `default-${hashB.slice(0, 4)}(mini)`);
+  assert.notEqual(chDupA.name, chDupB.name);
+  assert.ok(chDupA.name.length <= 64 && chDupB.name.length <= 64);
+
+  // 3) 长名称、空白、控制字符与 HTML 特殊字符安全清洗且 <= 64 字符
+  await sendDelegate({ fromChannel: 'ch-dirty', fromChannelName: '  <script>Alert(1)</script>\x00\x07\t需求 讨论  ', requestId: 'req-dirty' });
+  const chDirty = b.store.listChannels('beta').find(c => c.source?.channel === 'ch-dirty');
+  assert.ok(chDirty);
+  assert.ok(chDirty.name.endsWith('(mini)'));
+  assert.ok(chDirty.name.length <= 64);
+  assert.ok(!/[<>'"`&/\\\p{Cc}\p{Cf}\s]/u.test(chDirty.name));
+  assert.ok(chDirty.name.includes('需求-讨论'));
+
+  await sendDelegate({ fromChannel: 'ch-blank', fromChannelName: '\x00\t <>  ', requestId: 'req-blank' });
+  const chBlank = b.store.listChannels('beta').find(c => c.source?.channel === 'ch-blank');
+  assert.ok(chBlank);
+  const blankHash = /^beta-collab-([0-9a-f]{24})$/.exec(chBlank.id)![1]!;
+  assert.equal(chBlank.name, `collab-${blankHash.slice(0, 8)}(mini)`);
+
+  await sendDelegate({ fromChannel: 'ch-long', fromChannelName: 'Very-Long-Channel-Name-'.repeat(5), requestId: 'req-long' });
+  const chLong = b.store.listChannels('beta').find(c => c.source?.channel === 'ch-long');
+  assert.ok(chLong);
+  assert.ok(chLong.name.endsWith('(mini)'));
+  assert.ok(chLong.name.length <= 64);
+  assert.ok(!chLong.name.includes('-(mini)'));
+
+  // 4) 既有旧 collab-<24hex> 频道在下次委派时自动升级为可读名并广播 channel.updated；非旧名/手动改名不再覆盖也不广播 channel.updated
+  const channelUpdatedEvents: Array<{ type: string; channel: Record<string, unknown> }> = [];
+  const origPush = b.daemon.sockets.push;
+  b.daemon.sockets.push = (text, visible) => {
+    if (visible(admin)) {
+      const parsed = JSON.parse(text) as { type?: string; channel?: Record<string, unknown> };
+      if (parsed.type === 'channel.updated' && parsed.channel) {
+        channelUpdatedEvents.push({ type: parsed.type, channel: parsed.channel });
+      }
+    }
+    return origPush(text, visible);
+  };
+
+  const dFirst = await sendDelegate({ fromChannel: 'ch-upgrade', requestId: 'req-upg-seed' });
+  const chUpgrade = b.store.listChannels('beta').find(c => c.source?.channel === 'ch-upgrade');
+  assert.ok(chUpgrade);
+  assert.equal(channelUpdatedEvents.length, 0);
+  const upgradeHash = /^beta-collab-([0-9a-f]{24})$/.exec(chUpgrade.id)![1]!;
+  // 模拟存量旧库里的 collab-<24hex> 名称，并先结束上一轮委派以便复用
+  const seedInbox = b.store.inbox(agentAddress('main', chUpgrade.id));
+  assert.ok(seedInbox[0]?.chain_id);
+  await reply(b, chUpgrade, 'seed done', seedInbox[0].chain_id);
+  b.store.updateChannel(chUpgrade.id, { name: `collab-${upgradeHash}` });
+  assert.equal(b.store.getChannel(chUpgrade.id)?.name, `collab-${upgradeHash}`);
+
+  const dSecond = await sendDelegate({ fromChannel: 'ch-upgrade', fromChannelName: 'ops', requestId: 'req-upg-2' });
+  assert.notEqual(dSecond.delegation_id, dFirst.delegation_id);
+  const upgraded = b.store.getChannel(chUpgrade.id);
+  assert.equal(upgraded?.id, chUpgrade.id);
+  assert.equal(upgraded?.name, 'ops(mini)');
+  assert.deepEqual(upgraded?.source, { kind: 'peer', peer: 'mini', channel: 'ch-upgrade' });
+  assert.deepEqual(channelUpdatedEvents, [{ type: 'channel.updated', channel: { ...upgraded, apps: {} } }]);
+
+  // 结束第二轮并手动改名后，再收到新委派不得覆盖用户的手动改名，也不广播 channel.updated
+  const secondInbox = b.store.inbox(agentAddress('main', chUpgrade.id));
+  assert.ok(secondInbox[0]?.chain_id);
+  await reply(b, chUpgrade, 'second done', secondInbox[0].chain_id);
+  ok(await b.user('channel.update', { id: chUpgrade.id, name: '手工命名频道' }));
+  channelUpdatedEvents.length = 0;
+  await sendDelegate({ fromChannel: 'ch-upgrade', fromChannelName: 'ops-v2', requestId: 'req-upg-3' });
+  assert.equal(b.store.getChannel(chUpgrade.id)?.name, '手工命名频道');
+  assert.equal(channelUpdatedEvents.length, 0);
 });

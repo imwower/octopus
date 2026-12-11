@@ -320,7 +320,18 @@ export function openAgentConfig(dir: string, models: AgentModels, projects: Pick
 }
 export type AgentConfig = ReturnType<typeof openAgentConfig>;
 
-export function registerRoleCmds(add: Register, config: AgentConfig) {
+export function registerRoleCmds(add: Register, config: AgentConfig, opts?: { onChanged?: () => void }) {
   add({ name: 'role.get', description: '读取系统默认、项目或频道（带 project 和 channel）的角色模型、职责和公共规则', schema: roleGetSchema, roles: ['user'], risk: 'read', execute: args => config.view(args.project, args.channel) });
-  add({ name: 'role.update', description: '更新单个系统、项目或频道（带 project 和 channel）角色的模型、职责或思考强度；chat、main 用 model，worker 用 models（可用模型，整组替换，至少一个）；null 清除本层设置，职责在新会话生效', schema: roleUpdateSchema, roles: ['user'], risk: 'internal', execute: args => config.update(args) });
+  add({
+    name: 'role.update',
+    description: '更新单个系统、项目或频道（带 project 和 channel）角色的模型、职责或思考强度；chat、main 用 model，worker 用 models（可用模型，整组替换，至少一个）；null 清除本层设置，职责在新会话生效',
+    schema: roleUpdateSchema,
+    roles: ['user'],
+    risk: 'internal',
+    execute: args => {
+      const updated = config.update(args);
+      opts?.onChanged?.();
+      return updated;
+    },
+  });
 }
