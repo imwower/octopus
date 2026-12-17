@@ -43,6 +43,7 @@ function failed(r: ExecuteResult | object) {
 const credential = (id: string, name: string, type: Credential['type'] = 'token'): Credential => ({
   id, name, type, fields: type === 'password' ? { username: 'ops' } : type === 'key' ? { username: 'deploy' } : {},
   version: 1, has_secret: type !== 'headers', header_names: type === 'headers' ? ['X-Api-Key'] : [], status: 'unchecked', created_at: AT, updated_at: AT, last_used_at: null,
+  refresh_status: null, refresh_error: null, token_expires_at: null, refreshed_at: null,
 });
 const DEV = credential('crd_dev', 'shop-dev', 'token');
 const PROD = credential('crd_prod', 'shop-prod', 'password');

@@ -4733,3 +4733,37 @@ test('Stage 2：copilot.js 作用域过滤（channel.top 默认排除 peer）、
   assert.equal(intentCalls[2].target, 'current_channel');
   C.unmountSandboxes();
 });
+
+test('令牌自动刷新：ZH/EN/JA 三语术语对齐且前端源码无禁用旧词', () => {
+  const ctx = vm.createContext({ window: {}, console });
+  vm.runInContext(read('i18n.js').toString(), ctx);
+  const { tr } = ctx.window.OCTO_I18N;
+  const cases = [
+    ['自动刷新', 'Auto-refresh', '自動更新'],
+    ['刷新方式', 'Refresh method', '更新方式'],
+    ['刷新地址', 'Refresh URL', '更新 URL'],
+    ['刷新失败', 'Refresh failed', '更新失敗'],
+    ['立即刷新', 'Refresh now', '今すぐ更新'],
+    ['账号密码登录', 'Username & password', 'アカウントログイン'],
+    ['高级选项', 'Advanced options', '詳細設定'],
+    ['当前令牌', 'Current token', '現在のトークン'],
+    ['编辑更新', 'Edit & update', '編集して更新'],
+    ['验证并保存中…', 'Verifying & saving…', '検証して保存中…'],
+    ['修改刷新凭据将重置关联应用的长期规则', 'Editing refresh credentials resets standing rules for linked apps', '更新認証情報を変更すると、関連アプリの長期ルールがリセットされます'],
+    ['令牌 · 自动刷新', 'Token · Auto-refresh', 'トークン · 自動更新'],
+    ['Token 头', 'Token header', 'Token ヘッダー'],
+    ['剩余 1 小时 42 分', '1h 42m left', '残り 1 時間 42 分'],
+    ['剩余 2 天 3 小时', '2d 3h left', '残り 2 日 3 時間'],
+    ['剩余 15 分钟', '15m left', '残り 15 分'],
+    ['剩余不足 1 分钟', '< 1 min left', '残り 1 分未満'],
+    ['凭证 api-oauth 刷新失败：HTTP 401', 'Credential api-oauth refresh failed: HTTP 401', '認証情報 api-oauth の更新に失敗しました：HTTP 401'],
+  ];
+  for (const [zh, en, ja] of cases) {
+    assert.equal(tr(zh, 'en'), en, `en: ${zh}`);
+    assert.equal(tr(zh, 'ja'), ja, `ja: ${zh}`);
+  }
+  const forbidden = new RegExp(`${String.fromCodePoint(0x7eed, 0x671f)}|${String.fromCodePoint(0x6362, 0x7968)}`);
+  for (const file of readdirSync(here, { recursive: true }).filter(f => /\.(?:js|mjs|css|html)$/.test(f))) {
+    assert.doesNotMatch(read(file).toString(), forbidden, `apps/web/${file} 不应包含非统一旧术语`);
+  }
+});

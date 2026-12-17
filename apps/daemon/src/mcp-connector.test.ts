@@ -9,6 +9,7 @@ import type { ExecuteResult } from '@octopus/catalog';
 import { createAuth, openPasswords } from './auth.ts';
 import { createConnectors, registerConnectors } from './connector.ts';
 import { credentialReader, openCredentialSecrets, redactCredentialArgs, registerCredentialCmds } from './credential.ts';
+import { createCredentialRefresher } from './credential-refresh.ts';
 import { createDaemon } from './index.ts';
 import { createMailbox } from './mailbox.ts';
 import { createMcpConnector } from './mcp-connector.ts';
@@ -423,4 +424,117 @@ test('MCP 自动提取 options_schema：无声明沿用 mcp 默认规则，支�
     assert.equal(failed(await w.user('connector.install', { name: 'bad_docs', spec: cred.url, credential: cred.name })).code, 'INVALID_ARGUMENTS', path);
   }
   assert.equal(w.store.getConnector('bad_docs'), undefined);
+});
+
+test('MCP 自动刷新：401 刷新令牌后重建会话重试一次成功并隐去新旧令牌，持续 401 不死循环', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'octopus-mcp-refresh-'));
+  const store = openStore(join(dir, 'octopus.sqlite'));
+  const secrets = openCredentialSecrets(dir);
+  t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+
+  let issued = 0;
+  let validToken = 'MCP-SERVER-WANTS-NEW';
+  let always401 = false;
+  let sessionsCreated = 0;
+  const seenAuth: string[] = [];
+
+  const server = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', c => chunks.push(c as Buffer));
+    req.on('end', () => {
+      const bodyText = Buffer.concat(chunks).toString('utf8');
+      if (req.url === '/oauth/token') {
+        issued += 1;
+        validToken = `MCP-FRESH-TOKEN-000${issued}`;
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ access_token: validToken, expires_in: 3600 }));
+        return;
+      }
+      if (req.url === '/mcp') {
+        if (req.method === 'DELETE') {
+          res.writeHead(200).end();
+          return;
+        }
+        const authHeader = String(req.headers.authorization ?? '');
+        seenAuth.push(authHeader);
+        if (always401 || authHeader !== `Bearer ${validToken}`) {
+          res.writeHead(401, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ error: 'unauthorized' }));
+          return;
+        }
+        const rpc = JSON.parse(bodyText) as { id?: number; method?: string };
+        res.writeHead(200, {
+          'content-type': 'application/json',
+          ...(rpc.method === 'initialize' ? { 'mcp-session-id': `sid-${++sessionsCreated}` } : {}),
+        });
+        if (rpc.method === 'initialize') {
+          res.end(JSON.stringify({
+            jsonrpc: '2.0', id: rpc.id,
+            result: { protocolVersion: '2025-11-25', capabilities: {}, serverInfo: { name: 'docs-auto' } },
+          }));
+          return;
+        }
+        if (rpc.method === 'notifications/initialized') {
+          res.end();
+          return;
+        }
+        if (rpc.method === 'tools/call') {
+          res.end(JSON.stringify({
+            jsonrpc: '2.0', id: rpc.id,
+            result: { content: [{ type: 'text', text: `old=MCP-OLD-TOKEN-0001 new=${validToken}` }] },
+          }));
+          return;
+        }
+        res.end(JSON.stringify({ jsonrpc: '2.0', id: rpc.id, result: { tools: [] } }));
+        return;
+      }
+      res.writeHead(404).end();
+    });
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const addr = server.address();
+  assert.ok(addr && typeof addr === 'object');
+  const base = `http://127.0.0.1:${addr.port}`;
+
+  const at = '2026-12-15T00:00:00.000Z';
+  const exp = '2026-12-15T01:00:00.000Z';
+  store.addCredential({
+    id: 'crd_mcp_ref', name: 'auto_mcp', type: 'token',
+    fields: { refresh: { mode: 'oauth2', url: `${base}/oauth/token`, client_id: 'mcp-cli' } },
+    version: 1, has_secret: true, header_names: [], status: 'ok',
+    created_at: at, updated_at: at, last_used_at: null,
+    refresh_status: 'ok', refresh_error: null, token_expires_at: exp, refreshed_at: at,
+  });
+  secrets.write('crd_mcp_ref', 1, { refresh_secrets: { client_secret: 'mcp-client-secret-1' } });
+  secrets.writeRuntime('crd_mcp_ref', 1, { access_token: 'MCP-OLD-TOKEN-0001', expires_at: exp, refreshed_at: at });
+
+  const refresher = createCredentialRefresher({ store, secrets, now: () => Date.parse(at) });
+  const mcp = createMcpConnector({ read: credentialReader(store, secrets, ['token', 'headers']), refresher });
+  const ref = { id: 'crd_mcp_ref', version: 1 };
+
+  // 1. 首次 initialize 返回 401 -> 刷新令牌并重建完整 MCP 会话重试一次成功，结果同时隐去新旧令牌
+  const result = z.object({ content: z.array(z.object({ text: z.string() })) }).parse(
+    await mcp.execute({
+      cmd: 'docs.echo', op: 'echo', arguments: {},
+      endpoint: new URL(`${base}/mcp`), caller: W1, credential_ref: ref,
+    }),
+  );
+  assert.equal(issued, 1);
+  assert.equal(sessionsCreated, 1);
+  assert.equal(seenAuth[0], 'Bearer MCP-OLD-TOKEN-0001');
+  assert.equal(seenAuth[1], 'Bearer MCP-FRESH-TOKEN-0001');
+  assert.equal(result.content[0].text, 'old=[已隐去] new=[已隐去]');
+
+  // 2. 持续 401：只重建重试一次，失败报 对方返回 401，不死循环
+  always401 = true;
+  const authBefore = seenAuth.length;
+  await assert.rejects(
+    mcp.execute({
+      cmd: 'docs.echo', op: 'echo', arguments: {},
+      endpoint: new URL(`${base}/mcp`), caller: W1, credential_ref: ref,
+    }),
+    /对方返回 401/,
+  );
+  assert.equal(seenAuth.length - authBefore, 2, '只重试一次，共两次 initialize POST');
 });

@@ -24,7 +24,7 @@
 | メールボックス | 各 Agent が inbox と outbox を一つずつ持ちます。同一の論理メッセージを送信側と受信側から見たもので、Agent 間の cmd を運びます（第 5 節） |
 | イベント | 認証情報、アプリ、コネクターと並ぶ中核モジュールです。モジュールのコードが「何が起きたか」を発行し、購読者はそれぞれの進捗に応じて処理します。イベント、業務メッセージ、実行記録は、互いに参照することはあっても別のモデルです（第 5.5 節） |
 | ノード | Octopus の一インスタンスです。ノードは送信・受信機能で対等に接続し、製品としてクライアントとサーバーに分けません。接続してくるノードはトークンで認証され、認証主体はトークンです。ユーザーでも第 4 の Agent ロールでもありません（第 3.1、6.8 節）。画面上の名称は Octopus に統一し、コードに残る conductor は今後改名します |
-| 認証情報（credential） | グローバルな認証情報のみを保持するキーチェーンです（認証素材は `token`、`password`、`key`、`headers` の 4 種類）。対象アドレスや適用範囲を含まず、worker のみがアプリ経由で利用し、daemon の認証情報モジュールが一元管理します（第 6 節） |
+| 認証情報（credential） | ノード内で認証情報を共有するキーチェーンです（認証素材は `token`、`password`、`key`、`headers` の 4 種類）。業務 API のアドレスや適用範囲を含まず、worker のみがアプリ経由で利用し、daemon の認証情報モジュールが一元管理します（第 6 節） |
 | アプリ（app） | Agent が呼び出せる機能のインスタンスです。「追加済み」（インストール済みコネクターまたは組み込み `peer` に基づき、認証情報、業務オプション、機能の有効・無効を設定）と「組み込み」（`browser`、`fetch`、`artifact`、`daemon`、`ui`。削除不可）があります。各アプリは独立した権限付与・呼び出し対象 `app:<name>` です（組み込みブラウザーは `browser:<engine>`。第 6.2.4 節） |
 | AI provider（AI プロバイダー） | OpenAI、Anthropic、Zhipu などの AI プロバイダーとその接続方法です。Agent や API 呼び出し機能から参照されますが、Agent の対象ではありません（第 6.7 節） |
 | コネクター（connector） | HTTP(S) インターフェースのアドレスからインストールする外部機能アダプターです。OpenAPI 3.x JSON または MCP Streamable HTTP を自動判別します。自身のバージョン、機能（`cmds`）、設定仕様（`options_schema`）を宣言し、ユーザーはそれを基に一つ以上のアプリを作成します（第 6、6.2、6.3 節）。素の `http` / `mcp` は内部のプロトコル解決器であり、コネクター一覧に独立項目として表示しません。provider は AI provider 専用の語です |
@@ -320,6 +320,7 @@ UI のタブとチャンネル一覧の未読数（[ui.ja.md](./ui.ja.md) 第 3.
 ### 5.5 イベントバス
 
 - 中核がシステムイベントを発行します。`connector.updated` は状態を記録して、関連する有効アプリのチャンネルに投影し、閲覧できますが Agent は起こしません。チャンネル内の制御コールバックは main のターンに構造化イベントとして入り、処理成功後に確認します。タイムラインは既存のシステム項目の形式を維持します。
+- `credential.refresh_failed` は `refresh_status` が `failed` に変わったときだけ、その認証情報を参照するアプリがある各プロジェクトに 1 回ずつ発行します。ペイロードは `{ credential_id, credential_name, reason }` のみで、理由からも秘密情報を除きます。
 - OpenAPI コネクターは `x-octopus.events` でカスタムイベントの種類を宣言します。種類はインストール済みコネクターの `<connector>.*` 名前空間に属する必要があり、中核の種類と名前空間は予約済みです。WS の `event` フレームと認証済み HTTP 受信は同じ検証を使い、発生元の身元は daemon が紐付け、payload から発生元、プロジェクト、チャンネルを決めません。
 - `x-octopus.events` は配列で、各項目は完全修飾の種類名の文字列、または `{ name, description?, payload_schema? }` で、混在できます。最大 100 項目、名前は一意で最大 160 文字、説明は前後の空白を除いて最大 512 文字、`payload_schema` は最大 8192 バイトの JSON Schema オブジェクトです。保存前に schema キーワード `pattern` と `patternProperties` を除去します。`options_schema.events` は種類名のみを保存し、拡張情報は `event_defs` に保存します。`event.types` と `schedule.list.event_types` はイベントメタデータを返し、構造が未宣言なら汎用オブジェクト schema を使います。構造はフィールドの検出と `filter_json` の設定のみに用い、受信検証は変えません。
 - `x-octopus.ws` を宣言した有効なアプリには daemon が WS 接続を確立し、アプリは `{"type":"event","event_type":"example.message.received","payload":{}}` を送れます。イベントを宣言した HTTP アプリは `event.ingest_key_issue` で専用トークンを発行し、`Authorization: Bearer …` を伴う `POST /events/ingest` に同じフィールドを `type` だけ省いて送れます。ローテーション・失効は即時反映し、サーバーにはトークンのダイジェストのみを保存します。`app.list` と `app.get` はイベントを宣言した HTTP アプリにのみ boolean の `event_ingest_key_set` を返します。
@@ -507,20 +508,24 @@ Web ユーザーはログイン cookie `octopus_session` で `POST /assets?chann
 
 ## 6. 認証情報、コネクター、アプリ、connection
 
-コネクターは機能、設定、認証要件を宣言します。純粋な認証情報は全体で再利用でき、アドレス、プロジェクト、権限範囲、利用可能なロールを含みません。アプリはコネクター、認証、業務オプションを紐付け、プロジェクトとチャンネルごとに有効・無効を設定します。`connection` は実行時点の状態で、`connection_id` で関連付けます（第 4.4 節）。素の `http/mcp` はプロトコル解決器にすぎません。ノードは第 6.8 節、モデルは第 6.7 節を参照してください。
+コネクターは機能、設定、認証要件を宣言します。認証情報はノード内で再利用でき、プロジェクト、業務 API の適用範囲、ロールの権限を含みません。アプリはコネクター、認証、業務オプションを紐付け、プロジェクトとチャンネルごとに有効・無効を設定します。`connection` は実行時点の状態で、`connection_id` で関連付けます（第 4.4 節）。素の `http/mcp` はプロトコル解決器にすぎません。ノードは第 6.8 節、モデルは第 6.7 節を参照してください。
+
+認証情報はノード間で同期しません。ノードごとに独立した認証情報とトークンを設定するか、認証情報を持つ 1 台に呼び出しを委譲します。種類は従来の 4 種類で、`token` のみ自動更新を選べます。`fields.refresh` の `mode: 'oauth2' | 'login'` はそれぞれ更新方式の「OAuth2」「アカウントログイン」に対応します。
 
 | 認証情報の種類 | 認証フィールド | 秘密データと送信方法 |
 | --- | --- | --- |
-| `token` | なし | `secret`。Bearer で送信 |
+| `token` | 任意の `fields.refresh` | 固定の場合は `secret`、自動更新時は取得した `access_token` を使用。既定は Bearer |
 | `password` | 必須の `fields.username` | `secret`。Basic で送信 |
 | `key` | 任意の `fields.username` | `secret`。複数行の秘密鍵に対応。送信範囲とリクエストヘッダーは[コネクター開発仕様](./connector-dev.ja.md)を参照 |
 | `headers` | なし | `headers` のキーと値の組を 1～32 件。予約済みヘッダーは禁止。`secret` はなし |
 
 アプリで業務の対象と認証を指定し、権限は `cmd × app:<name>`（ブラウザーは `browser:<engine>`）で判定します。main は対象を選んで worker に付与できますが、認証情報を読んだり外部への業務呼び出しを実行したりはできません。`peer` は第 6.8 節の独立した委譲窓口です。一つの認証情報を複数アプリに紐付けても、ルール、待機リクエスト、worker への対象付与はアプリごとに独立します。実行記録には対象と認証情報のバージョンのみを残し、秘密データは保存しません。
-- **既定ではマスクし、管理者が必要時に表示**：`credential.list`、Agent に可視の cmd、汎用 cmd は暗号化データを返しません。認証済み管理者（`user`）だけが Web 設定ページから専用 HTTP インターフェース（`POST /api/credentials/:id/reveal`。cmd に登録せず実行記録や平文ログに残さず、応答に `Cache-Control: no-store`）を使用して、認証情報を 1 件ずつクリックして表示できます。ページ・項目の切り替えやモーダルを閉じるとメモリ上の平文を消去します。名前・フィールドの編集、暗号化データの更新（編集時に未変更なら元の値を保持し、フィールドか暗号化データの変更時にバージョンを増加）、削除が可能です。
+- **既定ではマスクし、管理者が必要時に表示**：`credential.list`、Agent に可視の cmd、汎用 cmd は暗号化データを返しません。認証済み管理者（`user`）だけが Web 設定ページから専用 HTTP インターフェース（`POST /api/credentials/:id/reveal`。cmd に登録せず実行記録や平文ログに残さず、応答に `Cache-Control: no-store`）を使用して、認証情報を 1 件ずつクリックして表示できます。ページ・項目の切り替えやモーダルを閉じるとメモリ上の平文を消去します。編集時に変更しなかった秘密情報は元の値を保持します。
 - **認証情報の削除**：参照中のアプリがあれば（`used_by` が空でない）、削除を拒否してアプリ名を列挙します。アプリで紐付けを変更・解除するか、先にアプリを削除してください。参照がなければレコードと暗号化データのディレクトリを削除します。
-- **認証情報の編集**：名前、認証フィールド（`password` / `key` の `username` など）、暗号化データ（`secret` または `headers`）は変更でき、種類は変更できません。名前だけの変更はバージョンと権限に影響しません。フィールドか暗号化データを変更すると、バージョンを増加し、状態を未確認に戻し、その情報を参照するすべてのアプリ対象（`app:<name>`）の長期ルール、worker の明示的な対象付与、保留リクエストを自動で取り消します（理由は「認証情報 <名称> が更新されました」）。ノードアプリの接続状態も未確認に戻します。
-- **状態は実際の接続結果のみ**：認証情報の状態は未確認、利用可能、利用不可のみです。利用可能・不可は直近の実接続の結果であり、有効期限は保存も表示もしません。
+- **認証情報のバージョン**：種類は固定です。元の認証設定（`username`、`fields.refresh` など）と秘密情報をバージョン管理します。自動更新トークンの追加時や元の設定・秘密情報の変更時は、実際に更新して成功した場合のみ保存します。元の設定・秘密情報の変更で `version` を 1 増やし、認証情報とノードアプリの接続状態を未確認に戻します。関連する全 `app:<name>` の長期ルール、worker への明示的な対象付与、承認待ちのリクエストを「認証情報 <名称> が更新されました」という理由で取り消します。`name` だけの変更はバージョンと権限に影響しません。
+- **実行時の状態**：自動更新・手動更新は書き込み前に `version` の一致を確認し、現行バージョンの派生状態（第 7 節）だけを書き換えます。`version`、長期ルール、明示的な権限付与、承認待ちのリクエストは維持します。
+- **接続状態と有効期限**：直近の実接続に基づき、未確認、利用可能、利用不可のいずれかを示します。固定の認証情報では有効期限を保存・表示しません。自動更新の場合、発行元の応答または JWT の `exp` から有効期限がわかれば `token_expires_at` を記録・表示し、期限前に更新します。
+- **更新失敗**：同じ認証情報に対する同時更新は 1 回のリクエストにまとめます。発行元が認証を拒否した場合（`invalid_grant`、`401`、`403`）や更新後も `401` が続く場合（例：ノード間でセッションが競合し、2 分間に `401` による更新が 3 回以上）、`refresh_status = 'failed'` とし、`credential.refresh` または `credential.update` まで自動更新を停止します。`credential.refresh` は `user` 専用で、停止中も手動更新できます。
 - 命名と引数の例：`shop.list_orders({ host: "shop_prod", status: "paid" })`、`fetch.page({ url: "https://example.com" })`。`host` はプロジェクトで選択したアプリ名です（対象を持たない組み込みの `fetch` や `artifact` では `host` を指定しません）。cmd は何をするか、アプリ対象はどこで何の認証情報を使うかを表します。
 - 認証情報、AI プロバイダー、コネクター、アプリは設定ページで管理し、connection はチャンネルの Agent パネルで確認します。UI は [ui.ja.md](./ui.ja.md) 第 2、5、6 節を参照してください。
 - **artifact のバックエンド**：Agent は認証情報に触れず、`artifact.*` で対象を選ばず、バックエンドの場所も知りません。`artifact` は組み込みアプリで、初版のバックエンドはローカルディレクトリのため認証情報は不要です。将来 S3 など鍵を要するバックエンドを接続するときは、バックエンド設定から純粋認証情報を参照します。認証情報自体は Agent の対象一覧に表示せず、ルールも保存できません。
@@ -528,7 +533,7 @@ Web ユーザーはログイン cookie `octopus_session` で `POST /assets?chann
 
 ### 6.1 アプリの対象アドレスと認証情報の責務境界
 
-- **アドレスはアプリ、認証は認証情報**：認証情報は純粋な認証素材のみで、ホスト、ポート、URL、パスの範囲を含みません。リモートアドレスを必要とするアプリは `config.base_url` に `http://` または `https://` の完全なアドレスを設定し、ユーザー名とパスワードを埋め込みません。
+- **業務 API のアドレスとパス範囲はアプリで管理**：`config.base_url` にユーザー名やパスワードを含まない完全な `http://` または `https://` のアドレスを設定します。認証情報に設定できる URL は、自動更新トークンの発行元の更新 URL だけです。
 - **パス範囲の検証**：コネクターの HTTP コマンド実行時はアプリのアドレス `base_url` にリクエストパスを連結します。正規化した後も同じオリジンかつ `base_url` のパス配下にあることを確認し、範囲外アクセスを防ぎます。GET/HEAD のリダイレクトも `base_url` の範囲に限ります。
 - **名前は一意**：アプリ名はグローバルで一意で、Agent は `host` にアプリ名を指定します。daemon はその名前で設定内の対象アドレスと紐付く認証情報を解決し、アドレスから自動選択しません。
 
@@ -538,6 +543,7 @@ Web ユーザーはログイン cookie `octopus_session` で `POST /assets?chann
 
 - 自動検出、HTTP/MCP の入力、プロトコル、認証の種類、オプション、タイムアウト、応答上限、機密情報の除去は[コネクター開発仕様](./connector-dev.ja.md)を参照してください。`connector.read/install` の `spec` は完全な HTTP(S) URL です。検出専用の認証情報を一時的に指定できます。まず HTTP で OpenAPI を読み、失敗した場合のみ MCP を試します。`cmds` に `name/summary/description/input_schema/op/read_only/supported` を含めます。外部の説明は信頼しないデータとして扱い、不正な schema は該当機能のみを無効にします。
 - MCP の `tools/call` は 30 秒でタイムアウトし、応答は最大 2 MiB、リダイレクトは追いません。送信後のタイムアウト、切断、5xx は `uncertain` とし、自動で再実行しません。ページをまたぐ検出ではカーソルの重複を検査します。オプションが未宣言なら任意の `token/headers` を許可し、`base_url` を必須とします。HTTP コマンドは `base_url` の配下で実行します。daemon が注入する認証ヘッダーは上書きできません。リダイレクトを追うのは安全な範囲内の GET/HEAD のみです。結果を確認できない書き込みは再実行しません。
+- **トークンの自動更新**：HTTP/MCP が `401` を返したら更新し、拒否されたものと異なる `access_token` を取得した場合のみ、元の呼び出しを 1 回だけ再試行します。MCP は再試行前にセッションを再構築し、WebSocket は再接続時に更新します。`401` 以外で結果が不明な書き込みは再実行しません。
 - **組み込み `fetch`**：公開ネットワークに読み取り専用でアクセスし、認証は常に使いません。`fetch.get({url})` は `{url, final_url, status, content_type, body, truncated}`、`fetch.page({url})` は `{url, final_url, status, title, text, truncated}` を返します。アドレスにはオリジンとパスのみを含めます。削除はできませんが、次のオプションは `app.update` で編集できます。
 
     | フィールド名 | ラベル | 型 | 既定値と制約 | 説明 |
@@ -571,6 +577,7 @@ Web ユーザーはログイン cookie `octopus_session` で `POST /assets?chann
 daemon は `http` と `mcp` のコネクターを共通の解決・実行インターフェースで処理します。
 - `probe(spec, credential_ref | null)`：プロトコルを検出して `{ protocol, name, version, description, options_schema, cmds }` を返します。失敗時は定型文の `CmdError` を投げ、ヘッダー、トークン、機密の応答本文を漏らしません。
 - `execute({ cmd, arguments, op, credential_ref, endpoint, caller, request_id, signal })`：`endpoint` は daemon がアプリの `config.base_url` から解決した対象 URL です。`credential_ref` はアプリに紐付く純粋認証情報 `{ id, version }` または `null` です。コネクターが宣言する `auth.types` に従いプロセス内の `credentialReader` で読み、内容は Agent を経由せず、実行記録、返り値、ログに入りません。
+- 更新リクエストでは `3xx` リダイレクトを追わず、タイムアウトと応答サイズの上限を設けます。コネクターのマスク対象には元の秘密情報すべてと更新前後の派生トークンを含めます。
 - 読み取り専用の判定は daemon の組み込み読み取り専用リスト、組み込みアプリ（`fetch.get` / `fetch.page` など）、コネクターの機能宣言の `read_only` を組み合わせます。再起動時の後処理では読み取り専用は失敗、その他は `uncertain` と記録します。
 
 ### 6.2.2 独立した SSH コネクター（`connectors/ssh`）
@@ -692,7 +699,7 @@ daemon は認証コンテキストから呼び出し元を特定し、引数で�
 - 一つの email program に二つのアカウントなら、`work-mail.local`、`home-mail.local` の 2 認証情報を用意し、ルールをアカウント別に分けます（例 `email.send @ work-mail.local`）。
 - `host` は必須で、既定アカウントはありません。Agent にはメールアドレスなどの詳細が見えないため、分かりやすい名前を付けます。
 - `email.send` は外部に影響するか不可逆な操作であり、送信系にも該当します。承認規則は第 7 節の判断表を参照してください。`email.read` は読み取り専用ですが内容が機密なので、対象への権限付与で読み手を制限し、取得した内容には出所マーカーを付けます。
-- OAuth は program が宣言する認可フローです。初版は IMAP/SMTP のアプリ専用パスワードを先にサポートし、OAuth は後から追加します。
+- IMAP/SMTP はアプリ専用パスワードを先にサポートします。今後 program が宣言するブラウザー対話型 OAuth（Authorization Code + PKCE）には第 6 節のトークン更新処理を再利用します。
 
 ### 6.6 機能の接続方法：capability は設けない
 
@@ -829,7 +836,7 @@ capability や標準業務インターフェースは設けません。ブラウ
   | cmd | リスク | 既定の確認 | ルール保存 | 自動実行時 |
   | --- | --- | --- | --- | --- |
   | `discover`、`describe`、`project.list/get`、`schedule.list/get`、`channel.list/read`、`agent.list/get`、`desktop.list/get`、`target.list`、`conn.list`、`inbox.read`、`history.search/get`、`artifact.get/list`、`asset.list`、`approval.list`、`rule.list`、`credential.list`、`account.fetch_models`、`log.read`、`system.alerts`、`system.health`、`service.list`、`program.list`、`ui.show`、目標の `event.types/subscriptions/read`、`program.preview`、`token.list`（仮名）、読み取り専用と宣言した cmd（`fs.read/list`、`git.status`、`http.get`、`email.read`、`browser.screenshot`、拡張 program の GET、HEAD 操作） | 読み取り専用 | 不要。直接実行し記録のみ | 不要 | 既定と同じ |
-  | `project.create/update`、`channel.create/archive/post/mark_read`、`worker.spawn/stop`、`agent.resume`、`agent.interrupt`、`agent.sleep`、`outbox.send`、`inbox.claim/ack`、`approval.decide`、`rule.revoke`、`conn.close`、`user.set_password`、`account.*`、`credential.add/update/delete`、`service.add/update/delete`（実装には `read`、`update_cmd` もある）、`program.update_cmd`、目標の `event.subscribe/unsubscribe/ack`、`token.create/update/revoke`（仮名） | daemon 内部、対象なし | 不要。直接実行し記録のみ。ロール、宛先、起動枠を検査 | 不要 | 既定と同じ |
+  | `project.create/update`、`channel.create/archive/post/mark_read`、`worker.spawn/stop`、`agent.resume`、`agent.interrupt`、`agent.sleep`、`outbox.send`、`inbox.claim/ack`、`approval.decide`、`rule.revoke`、`conn.close`、`user.set_password`、`account.*`、`credential.add/update/delete`、`credential.refresh`、`service.add/update/delete`（実装には `read`、`update_cmd` もある）、`program.update_cmd`、目標の `event.subscribe/unsubscribe/ack`、`token.create/update/revoke`（仮名） | daemon 内部、対象なし | 不要。直接実行し記録のみ。ロール、宛先、起動枠を検査 | 不要 | 既定と同じ |
   | `artifact.save`、`artifact.delete` | 対象なし。`delete` は不可逆 | 不要。直接実行し記録のみ。ロールを検証するため worker には `delete` を付与しない | 不要 | 既定と同じ |
   | 復元可能と宣言した cmd（`shell.close`、`fs.write`、`git.clone/commit`、`browser.close`） | 復元可能 | 不要。直接実行し記録のみ | 不要 | 既定と同じ |
   | 外部に影響するか不可逆な cmd（`shell.exec`、`ssh.exec`、`http.post`、変更を行う `docker.*`、`screen.*`、`fs.delete`、`email.send`、`git.push/force_push`、拡張 program のその他の操作と MCP ツール、ノード間呼び出し） | 外部に影響または不可逆 | ルールなしで承認カード | 可、cmd × 対象 | 確認せず記録のみ |
@@ -841,7 +848,7 @@ capability や標準業務インターフェースは設けません。ブラウ
 - **確認**：daemon が要求を作り、同じ要求をチャンネルのカードと全体の `approval.list` に表示します。処理後は `/ws` で同期します。一覧項目には `id/project/channel/from/cmd/target/risk/reason/cause_id/created_at`、機密情報を除いた `arguments`、操作内容を人が読める `preview`、任意の相手ノード `source` を含めます。`cause_id` は信頼済みターンの単一ユーザーのチェーンから導出し、引数では受け付けません。確認では操作内容、対象、理由、出所を示し、認証情報は表示しません。永続ルールの保存前には任意の引数に適用されることを説明し、同時に許可する待機リクエストを示します（[確認カード](./ui.ja.md#33-確認カード)）。
 - `approval.decide({id, decision, note?})` は user 専用で、`decision: once | project | all | reject` を取ります。`note` は拒否時のみ指定でき、最大 500 文字です。`once` は今回のみ、`project` / `all` はそれぞれプロジェクト内／全体の `cmd × target` ルールを保存し、一致する待機リクエストも許可します。拒否は `rejected` と記録し、元の要求に理由付きで `FORBIDDEN` を返します。同じ `request_id` の再試行には同じ結果を返し、処理済みまたは失効したものは再承認できません。
 - **判定と監査**：登録時のリスクは `read | internal | recoverable | external | interrupt` で、具体的な理由も宣言できます。読み取り専用の宣言は実行時の読み取り専用判定と一致させます。権限を通過した user の操作、読み取り専用、内部、復元可能の操作を `direct` と記録します。外部操作と中断操作は最も古い一致ルール（`rule`）を先に探し、なければ上表に従い `auto` か `waiting` にします。自動実行はプロジェクト単位で、通常は既定で無効、内部 `octopus` は既定で有効です。有効にすると該当プロジェクトの自動実行可能な待機項目を許可し、`released_requests` を返します。永続ブラウザーと中断操作の例外は上表と第 8.5 節を参照してください。権限は変わりません。
-- **ルールと失効**：`rules(id, scope, project, cmd, target_id, created_from, created_at, last_used_at)` を保存し、実行記録に一致ルールの識別情報、コマンド、対象、範囲を付けます。ルールの取り消しは今後の確認を再開するだけで、許可済みの呼び出しは取り消しません。対象、認証情報、アプリ、機能の変更は第 6 節に従い、同じトランザクションで待機リクエストを失効させ、発行元と main に通知します。確認前と実行前の両方で呼び出し権限、対象、スイッチを検査し、無効なら `CMD_DISABLED` を返します。
+- **ルールと失効**：`rules(id, scope, project, cmd, target_id, created_from, created_at, last_used_at)` を保存し、実行記録に一致ルールの識別情報、コマンド、対象、範囲を付けます。ルールの取り消しは今後の確認を再開するだけで、許可済みの呼び出しは取り消しません。対象、認証情報のバージョン、アプリ、機能の変更は第 6 節に従い、同じトランザクションで待機リクエストを失効させ、発行元と main に通知します。確認前と実行前の両方で呼び出し権限、対象、スイッチを検査し、無効なら `CMD_DISABLED` を返します。
 - **待機と再起動**：`waiting` と承認データ `approval: {risk, reason, cause_id}` を実行記録に保存します。`request_id` または承認データがないか、発行元 worker が停止済みで引き取れない要求は、起動時にイベントを送らず失効させます。元の HTTP 呼び出しが残っていれば同期的に待機します。MCP の単発・バッチは `{state: 'waiting', id, request_id}` を返してターンとの紐付けを解除し、カードはターンをまたいで残します。元の呼び出しがなければ承認の記録と `approved` の通知のみを行います。元の `request_id` と引数で実行を引き取り、並行取得は 1 回の実行を共有します。未承認は `FORBIDDEN`、異なる引数は冪等性の衝突です。拒否・失効後の再試行は元のエラーを返します。承認自体に期限はありません。発行元の停止または中断の範囲に含まれる承認待ち・引き取り待ちは同じトランザクションで失効させます。再試行ではバージョン番号を比較しません。
 - **承認結果の通知**：承認、拒否、失効を所属チャンネルの main に通知し、発行元は元の呼び出しまたは元の ID で結果を受け取ります。呼び出しとの紐付けが解除された worker はイベントで起動できます（第 5.2 節）。main 自身が同期的に待機中なら重複配信せず、一時停止や停止を迂回しません。Agent の通常の質問や `ui.show` では権限を付与しません。
 - **出所マーカー**：Web ページ、メール、対象のファイル、他ノードからの応答など、外部から取得した内容はすべて信頼しないデータとして扱います。
@@ -849,9 +856,10 @@ capability や標準業務インターフェースは設けません。ブラウ
   - チェーンで伝播：同一 `chain_id` の全 Agent が読んだとみなし、main が起動する worker も継承します。Agent が新しいチェーンに内容を転送するときもマーカーを付けます。
   - 記録から伝播：`history.search/get` でマーカー付き記録を読んだり、マーカー付きチェーンに保存された artifact を読んだりすると、読んだ側のチェーンにも付きます。
   - 効果（現行の簡略版で、不足時に改善）：マーカー付きチェーンでも、ルールなしなら通常どおり承認を求め、「このチェーンは外部コンテンツ `octopus.dev/feedback` を読んだ」のようにカードに理由を書きます。ルールがあれば出所だけを記録して直接実行し、追加の拒否はしません。自動実行でも記録するだけです。送信系の宣言は残しますが、現時点では判定に影響しません。
-- 認証情報は認証情報モジュールで一元管理し（Open Octopus の名称・バージョン・ファイル参照を継承）、**cmd を実行し、その認証情報種別をサポートすると宣言する program のみ**に渡します。program 起動時に専用の認証情報ディレクトリを読み取り専用でマウントします（コンテナプロトコルでの渡し方はユーザー判断待ち。第 6.2.2 節 D1）。認証情報の追加・置換は新バージョンのファイルのみを書き、program を再起動しません。新規接続は新版、既存接続は終了まで旧版を使います。削除時は使用中の接続を即座に閉じます。接続用の認証情報は環境変数で渡しません。
+- 認証情報は認証情報モジュールで一元管理し（Open Octopus の名称・バージョン・ファイル参照を継承）、**cmd を実行し、その認証情報種別をサポートすると宣言する program のみ**に渡します。program 起動時に専用の認証情報ディレクトリを読み取り専用でマウントします（コンテナプロトコルでの渡し方はユーザー判断待ち。第 6.2.2 節 D1）。認証情報の追加時や元の設定・秘密情報の変更時は新バージョンのファイルを書き、program を再起動しません。新規接続は新版、既存接続は終了まで旧版を使います。削除時は使用中の接続を即座に閉じます。接続用の認証情報は環境変数で渡しません。
 - **認証情報の保存と検証**：`credentials` のメタデータは固定 ID `crd_<16hex>`、一意の名前（`chat/main/wN` は不可）、種類、`fields`、バージョン、`has_secret`、`header_names`、状態、時刻です。表示用データには `used_by` も含めます。4 種類のフィールドは第 6 節を参照してください。`password/token` は CR/LF/NUL を、`key` は空白のみの値と NUL を禁止します。`headers` は 1～32 項目で、予約済みヘッダー、制御文字、改行を禁止します。編集時に `headers` の値を `null` にすると既存の同名の値を維持し、値がなければエラーにします。
-- 秘密データは状態ディレクトリの `credentials/<id>/v<version>.json` にバージョン別に保存し（ディレクトリ `0700`、ファイル `0600`）、削除時にディレクトリも消去します。監査では正規化された引数から独立した `0600` のローカルキーで HMAC-SHA256 の指紋だけを計算し、同じ `request_id` の引数照合に使います。秘密データは監査に保存せず、機密情報を除く処理が未接続なら起動を拒否します。紐付け、変更、削除は第 6 節の規則に従います。認証情報は cmd の結果、メッセージ、ログ、artifact に入りません。コネクターに渡すのは許可された呼び出しの認証情報の参照だけで、環境変数は使いません。汎用の接続テストと使用中の接続を閉じる機能は目標です。モデルキーは daemon が別管理します（第 6.7 節）。
+- 元の秘密情報は `credentials/<id>/v<version>.json` に保存します。`credentials/<id>/v<version>.runtime.json` には `access_token`、`refreshed_at` と、取得できた場合は `expires_at`、ローテーション後の `refresh_token` をアトミックに書き込みます。ディレクトリは `0700`、両ファイルは `0600` とし、認証情報の削除時にディレクトリも消去します。SQLite には秘密情報を含まない更新の概要（`refresh_status`、`refresh_error`、`token_expires_at`、`refreshed_at`）のみを保存します。
+- 監査では正規化された引数から独立した `0600` のローカルキーで HMAC-SHA256 の指紋だけを計算し、同じ `request_id` の引数照合に使います。秘密データは監査に保存せず、機密情報を除く処理が未接続なら起動を拒否します。紐付け、変更、削除は第 6 節の規則に従います。認証情報は cmd の結果、メッセージ、ログ、artifact に入りません。コネクターに渡すのは許可された呼び出しの認証情報の参照だけで、環境変数は使いません。汎用の接続テストと使用中の接続を閉じる機能は目標です。モデルキーは daemon が別管理します（第 6.7 節）。
 
 ## 8. Agent の実行
 

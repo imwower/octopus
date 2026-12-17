@@ -559,6 +559,23 @@ export function createMailbox({ store, turns, maxWorkers = 5, claimTimeoutMs = 1
     return () => { for (const row of rows) publish(row); };
   }
 
+  function credentialRefreshFailed(credential_id: string, credential_name: string, reason: string) {
+    const after = store.transaction(() => {
+      const written = store.events.append('credential.refresh_failed', { credential_id, credential_name, reason }, {
+        at: now().toISOString(), origin: { caller: 'daemon', request_id: null, cause_id: null },
+      });
+      if (written.duplicate) return () => {};
+      const projects = new Set(store.listApps().filter(app => app.enabled && app.credential === credential_id)
+        .flatMap(app => store.appProjects(app.name).filter(project => !store.disabledApps(project).includes(app.name))));
+      schedules.receive(written.event, projects);
+      distributeEvent(store, written.event, () => {}, projects);
+      const rows = [...projects].flatMap(project => store.listChannels(project)).map(channel =>
+        projectEvent(channel.id, `凭证 ${credential_name} 刷新失败：${reason}`, written.event.type, `credential:${credential_id}`, 'main'));
+      return () => { for (const row of rows) publish(row); };
+    });
+    after();
+  }
+
   function ingestEvent(app: string, input: unknown) {
     const parsed = connectorEvent.safeParse(input);
     if (!parsed.success) throw new CmdError('INVALID_ARGUMENTS', '事件格式无效');
@@ -1055,6 +1072,7 @@ export function createMailbox({ store, turns, maxWorkers = 5, claimTimeoutMs = 1
       publish(projectEvent(channel, body, type, null, 'main'));
     },
     connectorUpdated,
+    credentialRefreshFailed,
     ingestEvent,
     eventAppForToken: store.events.appForKey,
     currentChain(caller: string, supplied?: string) {

@@ -9,6 +9,7 @@ import { CmdError } from '@octopus/catalog';
 import { locateAgent } from './address.ts';
 import { createDaemon, type McpCall } from './index.ts';
 import { credentialReader, openCredentialSecrets, redactCredentialArgs, registerCredentialCmds, revealCredential } from './credential.ts';
+import { createCredentialRefresher } from './credential-refresh.ts';
 import { openAgentModels } from './agent-models.ts';
 import { openAgentConfig, registerRoleCmds } from './agent-config.ts';
 import { claudeCheckRunner, openProviders, registerAccountCmds, registerHostDiscoveryCmd, discoverHostProviders } from './ai-provider.ts';
@@ -81,9 +82,17 @@ const managed = createManagedConnectors({
   workspaceVolume: workspacesVolume(dir, store.instanceId),
   ensureWorkspaceVolume: options => desktops.ensureWorkspacesVolume(options),
 });
+const credentialRefresher = createCredentialRefresher({
+  store,
+  secrets,
+  log: logs,
+  onRefreshFailed: notice => { mailbox.credentialRefreshFailed(notice.credential_id, notice.credential_name, notice.reason); },
+});
 const workspaceToken = process.env.OCTOPUS_WORKSPACE_TOKEN;
 const http = createHttpConnector({
-  read: credentialReader(store, secrets, ['token', 'password', 'headers', 'key']), log: logs,
+  read: credentialReader(store, secrets, ['token', 'password', 'headers', 'key']),
+  refresher: credentialRefresher,
+  log: logs,
   receiveEvent: (app, frame) => { mailbox.ingestEvent(app, frame); },
   resolveManagedSocket: name => managed.resolveSocket(name),
   managedWorkspaceToken: name => managed.workspaceToken(name),
@@ -100,7 +109,7 @@ const http = createHttpConnector({
 });
 const connectors = createConnectors([
   { program: http, source: 'builtin' },
-  { program: createMcpConnector({ read: credentialReader(store, secrets, ['token', 'headers']) }), source: 'builtin' },
+  { program: createMcpConnector({ read: credentialReader(store, secrets, ['token', 'headers']), refresher: credentialRefresher }), source: 'builtin' },
 ]);
 // daemon 里注册的 cmd 只在 app.list 执行时取，那时 daemon 已建好。
 const artifacts = join(dir, 'artifacts');
@@ -132,7 +141,7 @@ registerCanvasCmds(daemon.register, { store, mailbox, emitCanvas: daemon.emitCan
 const models = openAgentModels(dir, providers);
 const config = openAgentConfig(dir, models, store);
 daemon.registerSettingsCatalog();
-registerCredentialCmds(daemon.register, { store, secrets, mailbox, onCredentialChange: names => names.forEach(name => bindingChanged(name)) });
+registerCredentialCmds(daemon.register, { store, secrets, mailbox, refresher: credentialRefresher, onCredentialChange: names => names.forEach(name => bindingChanged(name)) });
 registerArtifactCmds(daemon.register, store, artifacts, desktops, { emit: daemon.emitAsset });
 const shell = createShell({ store, desktops, onOutput: (address, line) => runner.output(address, line), onChange: daemon.emitConn });
 shell.register(daemon.register);

@@ -46,7 +46,7 @@ test('connector_app_v1 使用新表，旧库打开失败且保留原结构', t =
   assert.deepEqual(columns('connectors'), ['name', 'protocol', 'spec', 'options_schema', 'version', 'description', 'created_at', 'updated_at', 'read_at']);
   assert.deepEqual(columns('connector_cmds'), ['name', 'connector', 'description', 'input_schema', 'op', 'read_only', 'supported', 'canvas_readable']);
   assert.deepEqual(columns('apps'), ['name', 'kind', 'connector', 'credential', 'config', 'enabled', 'created_at', 'updated_at']);
-  assert.deepEqual(columns('credentials'), ['id', 'name', 'type', 'fields', 'version', 'has_secret', 'header_names', 'status', 'created_at', 'updated_at', 'last_used_at']);
+  assert.deepEqual(columns('credentials'), ['id', 'name', 'type', 'fields', 'version', 'has_secret', 'header_names', 'status', 'created_at', 'updated_at', 'last_used_at', 'refresh_status', 'refresh_error', 'token_expires_at', 'refreshed_at']);
   assert.deepEqual(columns('app_cmds'), ['app', 'cmd', 'enabled']);
   assert.deepEqual(columns('project_apps'), ['project', 'app', 'enabled', 'options_json']);
   assert.deepEqual(columns('channel_apps'), ['channel', 'app', 'enabled']);
@@ -226,4 +226,96 @@ test('ui_user_prefs：active_preset_id 跨重启持久化、按 user_id 隔离�
   // resetUiDefault 清空 active_preset_id
   store2.resetUiDefault(alice);
   assert.equal(store2.getUiState(alice).active_preset_id, null);
+});
+
+test('credentials 刷新列幂等迁移与版本守卫写入', t => {
+  const file = dbPath(t);
+  // 模拟旧库：schema_version 已为 connector_app_v1，但 credentials 表缺少 4 个自动刷新列
+  const initial = openStore(file);
+  initial.close();
+  const raw = new DatabaseSync(file);
+  raw.exec(`
+    DROP TABLE credentials;
+    CREATE TABLE credentials (
+      id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, type TEXT NOT NULL, fields TEXT NOT NULL,
+      version INTEGER NOT NULL DEFAULT 1, has_secret INTEGER NOT NULL DEFAULT 0,
+      header_names TEXT NOT NULL DEFAULT '[]', status TEXT NOT NULL DEFAULT 'active',
+      created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, last_used_at INTEGER
+    );
+    INSERT INTO credentials (id, name, type, fields, version, has_secret, header_names, status, created_at, updated_at, last_used_at)
+    VALUES ('crd_legacy', 'legacy_tok', 'token', '{}', 1, 1, '[]', 'ok', 1765500000000, 1765500000000, NULL);
+  `);
+  raw.close();
+
+  // 第一次打开自动补列，第二次打开幂等通过
+  const s1 = openStore(file);
+  const legacy = s1.getCredential('crd_legacy');
+  assert.ok(legacy);
+  assert.equal(legacy.refresh_status, null);
+  assert.equal(legacy.refresh_error, null);
+  assert.equal(legacy.token_expires_at, null);
+  assert.equal(legacy.refreshed_at, null);
+  s1.close();
+
+  const store = openStore(file);
+  t.after(() => store.close());
+
+  const at = '2026-12-15T01:00:00.000Z';
+  const exp = '2026-12-15T02:00:00.000Z';
+  store.addCredential({
+    id: 'crd_auto', name: 'auto_tok', type: 'token',
+    fields: { refresh: { mode: 'oauth2', url: 'https://auth.example.com/token', client_id: 'cid' } },
+    version: 1, has_secret: true, header_names: [], status: 'unchecked',
+    created_at: at, updated_at: at, last_used_at: null,
+    refresh_status: 'ok', refresh_error: null, token_expires_at: exp, refreshed_at: at,
+  });
+
+  // updateCredentialRefreshState 命中版本时更新 4 列，不递增 version 也不修改 updated_at
+  const exp2 = '2026-12-15T03:00:00.000Z';
+  const ref2 = '2026-12-15T02:00:00.000Z';
+  assert.equal(store.updateCredentialRefreshState('crd_auto', 1, {
+    refresh_status: 'failed',
+    refresh_error: '刷新令牌已失效，请编辑更新。',
+    token_expires_at: exp2,
+    refreshed_at: ref2,
+  }), true);
+  const afterRefresh = store.getCredential('crd_auto')!;
+  assert.equal(afterRefresh.version, 1);
+  assert.equal(afterRefresh.updated_at, at);
+  assert.equal(afterRefresh.refresh_status, 'failed');
+  assert.equal(afterRefresh.refresh_error, '刷新令牌已失效，请编辑更新。');
+  assert.equal(afterRefresh.token_expires_at, exp2);
+  assert.equal(afterRefresh.refreshed_at, ref2);
+
+  // 版本不匹配时不写入且返回 false
+  assert.equal(store.updateCredentialRefreshState('crd_auto', 2, {
+    refresh_status: 'ok',
+    refresh_error: null,
+    token_expires_at: null,
+    refreshed_at: null,
+  }), false);
+  assert.equal(store.getCredential('crd_auto')?.refresh_status, 'failed');
+
+  // updateCredential 保留 token_expires_at / refreshed_at 为 ISO 字符串（不被 Date.parse 成整数）
+  const at2 = '2026-12-15T04:00:00.000Z';
+  store.updateCredential('crd_auto', {
+    version: 2,
+    status: 'unchecked',
+    refresh_status: 'ok',
+    refresh_error: null,
+    token_expires_at: exp2,
+    refreshed_at: at2,
+    updated_at: at2,
+  });
+  const v2 = store.getCredential('crd_auto')!;
+  assert.equal(v2.version, 2);
+  assert.equal(v2.token_expires_at, exp2);
+  assert.equal(v2.refreshed_at, at2);
+
+  // updateCredentialStatusIfVersion 拒绝陈旧版本覆盖，接受当前版本
+  assert.equal(store.updateCredentialStatusIfVersion('crd_auto', 1, { status: 'down' }), false);
+  assert.equal(store.getCredential('crd_auto')?.status, 'unchecked');
+  assert.equal(store.updateCredentialStatusIfVersion('crd_auto', 2, { status: 'ok', last_used_at: at2 }), true);
+  assert.equal(store.getCredential('crd_auto')?.status, 'ok');
+  assert.equal(store.getCredential('crd_auto')?.last_used_at, at2);
 });

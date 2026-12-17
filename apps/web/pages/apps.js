@@ -13,7 +13,7 @@ const disabledTag = app => app.enabled === false ? '<span class="tag">已禁用<
 const ENGINE_ERRORS = new Set(['Docker 未运行，无法安装容器引擎。', '安装失败，请检查 Docker 与网络后重试。']);
 const engineError = message => ENGINE_ERRORS.has(message) ? message : '无法保存，请重试。';
 const SYSTEM_EVENTS = new Set([
-  'connector.updated', 'approval.resolved', 'worker.stopped', 'channel.stopped', 'agent.paused', 'agent.interrupted', 'schedule.fired',
+  'connector.updated', 'credential.refresh_failed', 'approval.resolved', 'worker.stopped', 'channel.stopped', 'agent.paused', 'agent.interrupted', 'schedule.fired',
   'ui.version.discarded', 'ui.version.published', 'ui.version.rolled_back', 'ui.version.reset', 'ui.version.deleted',
   'ui.capability.granted', 'ui.capability.denied', 'ui.capability.revoked',
 ]);

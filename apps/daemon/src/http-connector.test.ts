@@ -11,6 +11,7 @@ import { CmdError, type ExecuteResult } from '@octopus/catalog';
 import { createAuth, openPasswords } from './auth.ts';
 import { createConnectors, registerConnectors, validateAppSchema } from './connector.ts';
 import { credentialReader, openCredentialSecrets, redactCredentialArgs, registerCredentialCmds } from './credential.ts';
+import { createCredentialRefresher } from './credential-refresh.ts';
 import { createHttpConnector, credentialAuth, openApiCmds, openApiOptionsSchema } from './http-connector.ts';
 import { createDaemon } from './index.ts';
 import { createMailbox } from './mailbox.ts';
@@ -1210,4 +1211,190 @@ test('http-connector 按状态码分级记日志：普通 4xx 记 warn 不触发
     { level: 'error', source: 'http-connector', message: '探测连接器：对方返回 504' },
   ]);
   assert.doesNotMatch(JSON.stringify(entries), new RegExp(`${TOKEN}|127\\.0\\.0\\.1|/status/|secret_q`));
+});
+
+test('HTTP 自动刷新：自定义请求头注入、临期预刷新、401 刷新重试一次并同时隐去新旧令牌且不死循环', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'octopus-http-refresh-'));
+  const store = openStore(join(dir, 'octopus.sqlite'));
+  const secrets = openCredentialSecrets(dir);
+  t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+
+  let clock = Date.parse('2026-12-15T00:00:00.000Z');
+  let issued = 0;
+  let validToken = 'OLD-ACCESS-TOKEN-0001';
+  const ROOT_PASSWORD = 'ROOT-LOGIN-PASSWORD-001';
+  const receivedHeaders: IncomingHttpHeaders[] = [];
+  let always401 = false;
+
+  const server = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', c => chunks.push(c as Buffer));
+    req.on('end', () => {
+      if (req.url === '/auth/login') {
+        issued += 1;
+        validToken = `REFRESHED-TOKEN-000${issued}`;
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ token: validToken, expires_in: 120 }));
+        return;
+      }
+      if (req.url === '/api/data') {
+        receivedHeaders.push(req.headers);
+        if (always401 || req.headers['token'] !== validToken) {
+          res.writeHead(401, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ error: `rejected old=OLD-ACCESS-TOKEN-0001 new=${validToken} pw=${ROOT_PASSWORD}` }));
+          return;
+        }
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({
+          ok: true,
+          echo_old: 'OLD-ACCESS-TOKEN-0001',
+          echo_new: validToken,
+          echo_pw: ROOT_PASSWORD,
+        }));
+        return;
+      }
+      res.writeHead(404).end();
+    });
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const addr = server.address();
+  assert.ok(addr && typeof addr === 'object');
+  const base = new URL(`http://127.0.0.1:${addr.port}`);
+
+  const at = new Date(clock).toISOString();
+  const initialExp = new Date(clock + 120_000).toISOString();
+  store.addCredential({
+    id: 'crd_http_ref', name: 'auto_http', type: 'token',
+    fields: { refresh: { mode: 'login', url: `${base.origin}/auth/login`, username: 'svc', header_name: 'Token' } },
+    version: 1, has_secret: true, header_names: [], status: 'ok',
+    created_at: at, updated_at: at, last_used_at: null,
+    refresh_status: 'ok', refresh_error: null, token_expires_at: initialExp, refreshed_at: at,
+  });
+  secrets.write('crd_http_ref', 1, { refresh_secrets: { password: ROOT_PASSWORD } });
+  secrets.writeRuntime('crd_http_ref', 1, { access_token: 'OLD-ACCESS-TOKEN-0001', expires_at: initialExp, refreshed_at: at });
+
+  const refresher = createCredentialRefresher({ store, secrets, now: () => clock });
+  const http = createHttpConnector({
+    read: credentialReader(store, secrets, ['token', 'password', 'headers', 'key']),
+    refresher,
+  });
+  t.after(() => http.close());
+  const ref = { id: 'crd_http_ref', version: 1 };
+
+  // 1. 401 响应式刷新 + 重试一次成功：自定义头 Token 注入，不发 Authorization，响应中同时隐去旧令牌、新令牌和根密码
+  validToken = 'SERVER-EXPECTS-NEW';
+  const res1 = z.object({ status: z.number(), body: z.record(z.string(), z.unknown()) }).parse(
+    await http.execute({ cmd: 'svc.get', app: 'svc', op: 'GET /api/data', arguments: {}, endpoint: base, caller: W1, credential_ref: ref }),
+  );
+  assert.equal(res1.status, 200);
+  assert.equal(issued, 1);
+  assert.equal(receivedHeaders.length, 2);
+  assert.equal(receivedHeaders[0]['token'], 'OLD-ACCESS-TOKEN-0001');
+  assert.equal(receivedHeaders[0]['authorization'], undefined);
+  assert.equal(receivedHeaders[1]['token'], 'REFRESHED-TOKEN-0001');
+  assert.equal(receivedHeaders[1]['authorization'], undefined);
+  assert.equal(res1.body.echo_old, '[已隐去]');
+  assert.equal(res1.body.echo_new, '[已隐去]');
+  assert.equal(res1.body.echo_pw, '[已隐去]');
+
+  // 2. 临期主动预刷新：推进 95s（剩 25s <= 30s 窗口），请求直接携带新令牌一次成功
+  clock += 95_000;
+  const res2 = z.object({ status: z.number() }).parse(
+    await http.execute({ cmd: 'svc.get', app: 'svc', op: 'GET /api/data', arguments: {}, endpoint: base, caller: W1, credential_ref: ref }),
+  );
+  assert.equal(res2.status, 200);
+  assert.equal(issued, 2);
+  assert.equal(receivedHeaders.length, 3);
+  assert.equal(receivedHeaders[2]['token'], 'REFRESHED-TOKEN-0002');
+
+  // 3. 持续 401：最多重试一次即失败（不死循环），且错误消息里同时隐去新旧令牌和根密码
+  always401 = true;
+  const beforeReqs = receivedHeaders.length;
+  await assert.rejects(
+    http.execute({ cmd: 'svc.get', app: 'svc', op: 'GET /api/data', arguments: {}, endpoint: base, caller: W1, credential_ref: ref }),
+    err => {
+      assert.ok(err instanceof CmdError);
+      assert.match(err.message, /对方返回 401/);
+      assert.ok(!err.message.includes('OLD-ACCESS-TOKEN-0001'));
+      assert.ok(!err.message.includes('REFRESHED-TOKEN-0002'));
+      assert.ok(!err.message.includes('REFRESHED-TOKEN-0003'));
+      assert.ok(!err.message.includes(ROOT_PASSWORD));
+      return true;
+    },
+  );
+  assert.equal(receivedHeaders.length - beforeReqs, 2, '只重试一次，共发 2 次请求');
+});
+
+test('followEvents 在 prepare 期间关闭 http 时取消信号、不泄漏 WebSocket 连接且无未处理拒绝', async t => {
+  const server = createServer((_req, res) => { res.writeHead(404).end(); });
+  const wss = new WebSocketServer({ noServer: true });
+  let upgrades = 0;
+  server.on('upgrade', (req, socket, head) => {
+    upgrades += 1;
+    wss.handleUpgrade(req, socket, head, ws => wss.emit('connection', ws, req));
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => { wss.close(); server.closeAllConnections(); server.close(); });
+  const addr = server.address();
+  assert.ok(addr && typeof addr === 'object');
+  const base = new URL(`http://127.0.0.1:${addr.port}`);
+
+  const unhandled: unknown[] = [];
+  const onUnhandled = (reason: unknown) => { unhandled.push(reason); };
+  process.on('unhandledRejection', onUnhandled);
+  t.after(() => { process.off('unhandledRejection', onUnhandled); });
+
+  const read: ReturnType<typeof credentialReader> = () => ({ type: 'token', fields: {}, secret: 'static-fallback' });
+  const ref = { id: 'crd_ev', version: 1 };
+
+  // 场景 1：prepare 收到 transport.signal，并在 close() 后按 signal 抛出 AbortError
+  let entered1!: () => void;
+  const entered1P = new Promise<void>(resolve => { entered1 = resolve; });
+  let release1!: () => void;
+  const gate1 = new Promise<void>(resolve => { release1 = resolve; });
+  let seenSignal1: AbortSignal | undefined;
+  const refresher1 = {
+    async prepare(_ref: { id: string; version: number }, signal?: AbortSignal) {
+      seenSignal1 = signal;
+      entered1();
+      await gate1;
+      signal?.throwIfAborted();
+      return { token: 'tok-1', extraSecrets: [] };
+    },
+    async refreshOnUnauthorized() { return null; },
+  } as unknown as ReturnType<typeof createCredentialRefresher>;
+
+  const http1 = createHttpConnector({ read, refresher: refresher1, receiveEvent: () => {} });
+  http1.followEvents(() => [{ app: 'ev1', endpoint: base, credential_ref: ref, config: { path: '/ws', protocol: 'octopus-http-ws-v1' } }]);
+  await entered1P;
+  assert.ok(seenSignal1 instanceof AbortSignal);
+  assert.equal(seenSignal1.aborted, false);
+  await http1.close();
+  assert.equal(seenSignal1.aborted, true);
+  release1();
+
+  // 场景 2：prepare 在 close() 后即使正常返回令牌，reconcile 也不会再调用 transport.follow 建连
+  let entered2!: () => void;
+  const entered2P = new Promise<void>(resolve => { entered2 = resolve; });
+  let release2!: () => void;
+  const gate2 = new Promise<void>(resolve => { release2 = resolve; });
+  const refresher2 = {
+    async prepare() {
+      entered2();
+      await gate2;
+      return { token: 'tok-2', extraSecrets: [] };
+    },
+    async refreshOnUnauthorized() { return null; },
+  } as unknown as ReturnType<typeof createCredentialRefresher>;
+
+  const http2 = createHttpConnector({ read, refresher: refresher2, receiveEvent: () => {} });
+  http2.followEvents(() => [{ app: 'ev2', endpoint: base, credential_ref: ref, config: { path: '/ws', protocol: 'octopus-http-ws-v1' } }]);
+  await entered2P;
+  await http2.close();
+  release2();
+
+  await new Promise(resolve => setTimeout(resolve, 40));
+  assert.equal(upgrades, 0);
+  assert.deepEqual(unhandled, []);
 });

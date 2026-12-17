@@ -3212,17 +3212,18 @@ function modal(m, entering = false) {
     ? { title: '新建频道', body: field('chname', '频道名称', { req: true }, m), actions: `<button class="btn primary" data-act="newch-ok" ${m.busy ? 'disabled' : ''}>创建</button>` }
     : m.kind === 'alerts' ? alertsModal()
     : MODALS[m.kind](m);
-  const err = m.errs._ ? `<p class="field-err" role="alert">${esc(m.errs._)}</p>` : '';
+  const err = !r.foot && m.errs._ ? `<p class="field-err" role="alert">${esc(m.errs._)}</p>` : '';
   const actions = `${r.cancel === false ? '' : `<button class="btn" data-act="modal-close"${m.busy ? ' disabled' : ''}>取消</button>`}${r.actions}`;
   const classes = (r.wide ? ` modal-wide${typeof r.wide === 'string' ? ` ${r.wide}` : ''}` : r.modalClass ? ` ${r.modalClass}` : '') + (r.fixed ? ' modal-fixed' : '');
   const heading = `<h2 id="m-title">${esc(r.title)}</h2>`;
   const head = r.close ? `<div class="modal-head">${heading}${r.meta ? `<span class="modal-meta">${esc(r.meta)}</span>` : ''}<button class="icon modal-x" data-act="modal-close" aria-label="关闭"${m.busy ? ' disabled' : ''}>${I.x}</button></div>` : heading;
   const body = r.body + err;
+  const foot = r.foot ? `<div class="modal-foot">${r.foot}<div class="modal-actions">${actions}</div></div>` : `<div class="modal-actions">${actions}</div>`;
   return `<div class="scrim${entering ? ' is-entering' : ''}" data-act="scrim"><div class="modal${classes}" role="dialog" aria-modal="true" aria-labelledby="m-title">
-    ${head}${r.wide || r.fixed ? `<div class="modal-body">${body}</div>` : body}<div class="modal-actions">${actions}</div></div></div>`;
+    ${head}${r.wide || r.fixed ? `<div class="modal-body">${body}</div>` : body}${foot}</div></div>`;
 }
 // 草稿有没有改过：界面状态（错误、提交中、展开、当前分类、搜索词）不算，空输入不算。
-const draftOf = m => JSON.stringify(m, (k, v) => (['errs', 'busy', 'clean', 'back', 'ret', 'tab', 'step', 'more', 'q', 'filter', 'open', 'listTop', 'listTopByTab', 'resetListTop', 'original', 'origApps', 'edits', 'editor', 'writes', 'focusQ', 'keyFile', 'keyReading', 'keyReadSeq', 'secretVisible', 'secretDirty', 'revealedSecret', 'revealedHeaders', 'hdrVisible', 'hdrDirty', 'revealBusy', 'revealSeq', 'revealErr'].includes(k) ? undefined
+const draftOf = m => JSON.stringify(m, (k, v) => (['errs', 'busy', 'clean', 'back', 'ret', 'tab', 'step', 'more', 'q', 'filter', 'open', 'listTop', 'listTopByTab', 'resetListTop', 'original', 'origApps', 'edits', 'editor', 'writes', 'focusQ', 'keyFile', 'keyReading', 'keyReadSeq', 'secretVisible', 'secretDirty', 'revealedSecret', 'revealedHeaders', 'hdrVisible', 'hdrDirty', 'revealBusy', 'revealSeq', 'revealErr', 'advOpen', 'rsecVisible', 'rsecDirty', 'revealedRefreshSecrets'].includes(k) ? undefined
   : k === 'form' ? Object.fromEntries(Object.entries(v).filter(([, x]) => x !== '' && x != null)) : v));
 function openModal(m, trigger) {
   clearComposing();
@@ -3240,6 +3241,7 @@ function closeModal() {
     P.modal.revealBusy = false;
     P.modal.revealedSecret = null;
     P.modal.revealedHeaders = null;
+    P.modal.revealedRefreshSecrets = null;
   }
   for (const key of P.modal?.writes ?? []) delete P.writes[key];
   if (P.confirm?.kind === 'worker-stop' && P.confirm.scope === 'alerts') P.confirm = null;

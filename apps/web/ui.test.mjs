@@ -582,3 +582,182 @@ test('模型页：简化右上角添加按钮、6 列启用开关、禁用态渲
   assert.equal(roleRefreshes, 1);
   assert.equal(ctx.S.focus, '#prov-enable-agy');
 });
+
+test('令牌自动刷新编辑：改配置实时切换关联规则提示且不重绘，关自动刷新须填静态令牌', async () => {
+  const { credentialPages } = await import('./pages/credentials.js');
+  const prevDoc = globalThis.document;
+  const noticeEl = { hidden: true };
+  globalThis.document = { getElementById: id => (id === 'cred-root-notice' ? noticeEl : null) };
+  try {
+    const cred = {
+      id: 'c_auto', name: 'api-oauth', type: 'token',
+      fields: { refresh: { mode: 'oauth2', url: 'https://auth.example.test/token', client_id: 'cid-1' } },
+      has_secret: true, header_names: [], version: 1, status: 'ok',
+      refresh_status: 'ok', refresh_error: null, token_expires_at: null, refreshed_at: '2026-12-15T00:00:00.000Z',
+      refresh_secret_keys: ['client_secret'], last_used_at: null, used_by: ['shop_api'],
+    };
+    const P = { modal: null };
+    const submits = [];
+    let renders = 0;
+    const ctx = {
+      P, S: { focus: null },
+      state: (_k, init) => init(),
+      data: () => ({ value: [cred] }),
+      openModal(m) { P.modal = { errs: {}, form: {}, ...m }; },
+      readModal() {},
+      failModal(errs) { Object.assign(P.modal, { errs, busy: false }); },
+      render() { renders += 1; },
+      submit(_m, _k, cmd, args) { submits.push({ cmd, args }); },
+      refresh() {}, refreshRules() {}, refreshApprovals() {},
+    };
+    const mod = credentialPages(ctx);
+    mod.acts['cred-edit']({ dataset: { id: 'c_auto' } });
+    // 初始未改动根配置时提示隐藏
+    assert.match(mod.modals.cred(P.modal).foot, /id="cred-root-notice"[^>]*hidden>修改刷新凭据将重置关联应用的长期规则/);
+    // 输入新刷新地址：实时显示提示且 onInput 返回 false（不触发整页重绘）
+    P.modal.form.refreshUrl = 'https://auth2.example.test/token';
+    assert.equal(mod.onInput({ target: { id: 'f-refreshUrl', dataset: { field: 'refreshUrl' }, value: P.modal.form.refreshUrl } }), false);
+    assert.equal(noticeEl.hidden, false);
+    assert.equal(renders, 0);
+    // 改回原地址：提示恢复隐藏
+    P.modal.form.refreshUrl = 'https://auth.example.test/token';
+    mod.onInput({ target: { id: 'f-refreshUrl', dataset: { field: 'refreshUrl' }, value: P.modal.form.refreshUrl } });
+    assert.equal(noticeEl.hidden, true);
+    // 关闭自动刷新：必须填写新静态令牌，保存时传 fields: {} + secret
+    assert.equal(mod.onChange({ target: { id: 'f-auto-refresh', checked: false } }), true);
+    assert.doesNotMatch(mod.modals.cred(P.modal).foot, /id="cred-root-notice"[^>]*hidden/);
+    mod.acts['cred-save']();
+    assert.equal(P.modal.errs.secret, '请填写令牌');
+    assert.equal(submits.length, 0);
+    P.modal.form.secret = 'static-tok-new';
+    mod.acts['cred-save']();
+    assert.equal(submits.length, 1);
+    assert.deepEqual(submits[0], { cmd: 'credential.update', args: { id: 'c_auto', fields: {}, secret: 'static-tok-new' } });
+  } finally {
+    globalThis.document = prevDoc;
+  }
+});
+
+test('自动刷新失败提示条：后端 OAuth2 与登录认证拒绝文案均展示编辑更新，服务异常展示重试', async () => {
+  const { credentialPages } = await import('./pages/credentials.js');
+  const renderWithError = refresh_error => {
+    const cred = {
+      id: 'c_err', name: 'api-auth', type: 'token',
+      fields: { refresh: { mode: 'login', url: 'https://auth.example.test/login', username: 'ops' } },
+      has_secret: true, header_names: [], version: 1, status: 'ok',
+      refresh_status: 'failed', refresh_error, token_expires_at: null, refreshed_at: '2026-12-15T00:00:00.000Z',
+      refresh_secret_keys: ['password'], last_used_at: null, used_by: [],
+    };
+    const stateMap = new Map();
+    const ctx = {
+      P: { modal: null }, S: { focus: null },
+      state: (k, init) => { if (!stateMap.has(k)) stateMap.set(k, init()); return stateMap.get(k); },
+      need: () => ({ block: '', values: [[cred]] }),
+      data: () => ({ value: [cred] }),
+      time: t => t,
+    };
+    return credentialPages(ctx).views.credentials();
+  };
+
+  for (const authMsg of [
+    '登录凭据无效，请编辑更新。',
+    '刷新认证失败，请检查凭据后编辑更新（bad_client）。',
+    '刷新令牌已失效，请编辑更新。',
+  ]) {
+    const html = renderWithError(authMsg);
+    assert.match(html, /id="cred-alert-edit"[^>]*>编辑更新<\/button>/, authMsg);
+    assert.doesNotMatch(html, /id="cred-alert-retry"/, authMsg);
+  }
+  const transientHtml = renderWithError('刷新失败（状态码 503）');
+  assert.match(transientHtml, /id="cred-alert-retry"[^>]*>重试<\/button>/);
+  assert.doesNotMatch(transientHtml, /id="cred-alert-edit"/);
+});
+
+test('编辑凭证查看密文后切换自动刷新开关：未改动密文自动清空，不误触发变更警告或重发密文', async () => {
+  const { credentialPages } = await import('./pages/credentials.js');
+
+  // 1. 自动刷新凭证：查看 Client Secret 后关再开自动刷新，不误判密文已改、不显长期规则警告、仅改名提交不含 refresh_secrets
+  {
+    const cred = {
+      id: 'c_auto_toggle', name: 'api-oauth', type: 'token',
+      fields: { refresh: { mode: 'oauth2', url: 'https://auth.example.test/token', client_id: 'cid-1' } },
+      has_secret: true, header_names: [], version: 1, status: 'ok',
+      refresh_status: 'ok', refresh_error: null, token_expires_at: null, refreshed_at: '2026-12-15T00:00:00.000Z',
+      refresh_secret_keys: ['client_secret'], last_used_at: null, used_by: ['shop_api'],
+    };
+    const P = { modal: null };
+    const submits = [];
+    const ctx = {
+      P, S: { focus: null },
+      state: (_k, init) => init(),
+      data: () => ({ value: [cred] }),
+      openModal(m) { P.modal = { errs: {}, form: {}, ...m }; },
+      readModal() {},
+      failModal(errs) { Object.assign(P.modal, { errs, busy: false }); },
+      render() {},
+      submit(_m, _k, cmd, args) { submits.push({ cmd, args }); },
+      revealCredential: async () => ({ refresh_secrets: { client_secret: 'old-client-sec' } }),
+      refresh() {}, refreshRules() {}, refreshApprovals() {},
+    };
+    const mod = credentialPages(ctx);
+    mod.acts['cred-edit']({ dataset: { id: 'c_auto_toggle' } });
+    mod.acts['cred-rsec-toggle']({ dataset: { k: 'clientSecret' } });
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(P.modal.rsecVisible.clientSecret, true);
+    assert.equal(P.modal.form.clientSecret, 'old-client-sec');
+
+    assert.equal(mod.onChange({ target: { id: 'f-auto-refresh', checked: false } }), true);
+    assert.equal(P.modal.form.clientSecret, '');
+    assert.equal(mod.onChange({ target: { id: 'f-auto-refresh', checked: true } }), true);
+    assert.equal(P.modal.form.clientSecret, '');
+    assert.match(mod.modals.cred(P.modal).foot, /id="cred-root-notice"[^>]*hidden>修改刷新凭据将重置关联应用的长期规则/);
+
+    P.modal.form.name = 'api-oauth-2';
+    mod.acts['cred-save']();
+    assert.equal(submits.length, 1);
+    assert.deepEqual(submits[0], { cmd: 'credential.update', args: { id: 'c_auto_toggle', name: 'api-oauth-2' } });
+  }
+
+  // 2. 静态令牌凭证：查看令牌后开再关自动刷新，不误判令牌已改、仅改名提交不含 secret
+  {
+    const cred = {
+      id: 'c_static_toggle', name: 'api-static', type: 'token',
+      fields: {},
+      has_secret: true, header_names: [], version: 1, status: 'ok',
+      refresh_status: null, refresh_error: null, token_expires_at: null, refreshed_at: null,
+      refresh_secret_keys: [], last_used_at: null, used_by: ['shop_api'],
+    };
+    const P = { modal: null };
+    const submits = [];
+    const ctx = {
+      P, S: { focus: null },
+      state: (_k, init) => init(),
+      data: () => ({ value: [cred] }),
+      openModal(m) { P.modal = { errs: {}, form: {}, ...m }; },
+      readModal() {},
+      failModal(errs) { Object.assign(P.modal, { errs, busy: false }); },
+      render() {},
+      submit(_m, _k, cmd, args) { submits.push({ cmd, args }); },
+      revealCredential: async () => ({ secret: 'old-static-tok' }),
+      refresh() {}, refreshRules() {}, refreshApprovals() {},
+    };
+    const mod = credentialPages(ctx);
+    mod.acts['cred-edit']({ dataset: { id: 'c_static_toggle' } });
+    mod.acts['cred-secret-toggle']();
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(P.modal.secretVisible, true);
+    assert.equal(P.modal.form.secret, 'old-static-tok');
+
+    assert.equal(mod.onChange({ target: { id: 'f-auto-refresh', checked: true } }), true);
+    assert.equal(P.modal.form.secret, '');
+    assert.equal(mod.onChange({ target: { id: 'f-auto-refresh', checked: false } }), true);
+    assert.equal(P.modal.form.secret, '');
+
+    P.modal.form.name = 'api-static-2';
+    mod.acts['cred-save']();
+    assert.equal(submits.length, 1);
+    assert.deepEqual(submits[0], { cmd: 'credential.update', args: { id: 'c_static_toggle', name: 'api-static-2' } });
+  }
+});

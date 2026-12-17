@@ -8,11 +8,16 @@ import { agentAddress, locateAgent } from './address.ts';
 import type { Connector, Store } from './store.ts';
 
 const connectorUpdate = z.strictObject({ name: z.string().min(1), version: z.string() });
+const credentialRefreshFailed = z.strictObject({
+  credential_id: z.string().min(1),
+  credential_name: z.string().min(1),
+  reason: z.string().min(1),
+});
 const remoteType = z.literal('connector.updated');
 export const UI_VERSION_EVENT_PREFIX = 'ui.version.';
 export const UI_CAPABILITY_EVENT_PREFIX = 'ui.capability.';
 export const systemTypes = [
-  'connector.updated', 'approval.resolved', 'worker.stopped', 'channel.stopped', 'agent.paused', 'agent.interrupted', 'schedule.fired',
+  'connector.updated', 'credential.refresh_failed', 'approval.resolved', 'worker.stopped', 'channel.stopped', 'agent.paused', 'agent.interrupted', 'schedule.fired',
   'ui.version.discarded', 'ui.version.published', 'ui.version.rolled_back', 'ui.version.reset', 'ui.version.deleted',
   'ui.capability.granted', 'ui.capability.denied', 'ui.capability.revoked',
 ] as const;
@@ -191,11 +196,15 @@ export function openEvents(db: DatabaseSync) {
   const streamEvents = db.prepare(`SELECT e.* FROM event_deliveries d JOIN events e ON e.id = d.event_id
     WHERE d.subscription_id = ?1 AND e.cursor > ?2 AND ${enabledInProject('?3', deliveryChannel)} AND ${visibleToViewer('e.', '?4')} ORDER BY e.cursor LIMIT ?5`);
   const ackProject = db.prepare('UPDATE project_event_subscriptions SET cursor = ? WHERE id = ?');
+  const appsHasCredential = db.prepare('PRAGMA table_info(apps)').all().some(r => r.name === 'credential');
   const localProjectStmt = db.prepare(`SELECT e.* FROM events e WHERE e.node IS NULL AND e.cursor > ?2 AND (
     e.project = ?1 OR (e.project IS NULL AND e.type = 'connector.updated' AND EXISTS (
       SELECT 1 FROM project_apps p JOIN apps a ON a.name = p.app
       WHERE p.project = ?1 AND p.enabled = 1 AND a.enabled = 1 AND a.connector = json_extract(e.payload, '$.name')
-    ))
+    ))${appsHasCredential ? ` OR (e.project IS NULL AND e.type = 'credential.refresh_failed' AND EXISTS (
+      SELECT 1 FROM project_apps p JOIN apps a ON a.name = p.app
+      WHERE p.project = ?1 AND p.enabled = 1 AND a.enabled = 1 AND a.credential = json_extract(e.payload, '$.credential_id')
+    ))` : ''}
   ) ORDER BY e.cursor LIMIT ?3`);
   const localTypesStmt = db.prepare('SELECT DISTINCT type FROM events WHERE project = ? AND node IS NULL ORDER BY type');
   const saveKey = db.prepare('INSERT INTO event_ingest_keys (app, hash) VALUES (?, ?) ON CONFLICT(app) DO UPDATE SET hash = excluded.hash');
@@ -486,7 +495,7 @@ export function registerEventCmds(
   add({
     name: 'event.types', description: '列出可订阅的本地事件类型与数据结构。',
     roles: ['user'], risk: 'read', schema: z.strictObject({}),
-    execute: () => ({ types: [...systemTypes.map(type => ({ type, schema: z.toJSONSchema(type === 'connector.updated' ? connectorUpdate : eventPayload) })),
+    execute: () => ({ types: [...systemTypes.map(type => ({ type, schema: z.toJSONSchema(type === 'connector.updated' ? connectorUpdate : type === 'credential.refresh_failed' ? credentialRefreshFailed : eventPayload) })),
       ...store.listConnectors().flatMap(entry => (entry.options_schema.events ?? []).map(type => {
         const details = connectorEventDetails(entry, type);
         return { type, schema: details.payload_schema, ...details };

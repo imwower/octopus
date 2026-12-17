@@ -1,5 +1,6 @@
 import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -7,6 +8,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 import { createAuth, openPasswords } from './auth.ts';
 import { credentialReader, openCredentialSecrets, redactCredentialArgs, registerCredentialCmds, revealCredential } from './credential.ts';
+import { createCredentialRefresher } from './credential-refresh.ts';
 import { createDaemon } from './index.ts';
 import { createMailbox } from './mailbox.ts';
 import { registerManageCmds } from './manage.ts';
@@ -40,6 +42,11 @@ const view = z.strictObject({
   header_names: z.array(z.string()),
   version: z.number(),
   status: z.string(),
+  refresh_status: z.enum(['ok', 'failed']).nullable(),
+  refresh_error: z.string().nullable(),
+  token_expires_at: z.string().nullable(),
+  refreshed_at: z.string().nullable(),
+  refresh_secret_keys: z.array(z.string()),
   created_at: z.string(),
   updated_at: z.string(),
   last_used_at: z.string().nullable(),
@@ -448,4 +455,191 @@ test('POST /api/credentials/:id/reveal：仅管理员会话可调、防 Agent/�
   assert.equal(afterRows, beforeRows);
   assert.ok(!w.daemon.cmds().some(c => c.name.includes('reveal')));
   assertNoSecrets(w, await w.list());
+});
+
+test('自动刷新凭证：保存时验真、编辑失败不回滚/不失效规则、仅改名不重换、credential.refresh 不升版本不撤规则、脱敏、reveal 与删运行时文件', async t => {
+  let failExchange = true;
+  let seq = 0;
+  let exchangeCalls = 0;
+  const authServer = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', c => chunks.push(c as Buffer));
+    req.on('end', () => {
+      exchangeCalls += 1;
+      if (failExchange) {
+        res.writeHead(401, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: 'invalid_client' }));
+        return;
+      }
+      seq += 1;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ access_token: `live-access-token-${seq}`, expires_in: 3600, refresh_token: `rotated-rt-${seq}` }));
+    });
+  });
+  await new Promise<void>(resolve => authServer.listen(0, '127.0.0.1', resolve));
+  t.after(() => { authServer.closeAllConnections(); authServer.close(); });
+  const addr = authServer.address();
+  assert.ok(addr && typeof addr === 'object');
+  const tokenUrl = `http://127.0.0.1:${addr.port}/oauth/token`;
+
+  const w = world(t);
+  const CLIENT_SECRET = 'SUPER-SECRET-CLIENT-001';
+  const REFRESH_TOKEN = 'SUPER-SECRET-RT-001';
+  const NEW_SECRET = 'SUPER-SECRET-CLIENT-002';
+
+  // 1. credential.add 保存时验真失败：不落库、不写密文文件
+  const failAdd = failed(await w.user('credential.add', {
+    name: 'auto_api',
+    type: 'token',
+    fields: { refresh: { mode: 'oauth2', url: tokenUrl, client_id: 'cli-1', header_name: 'Token' } },
+    refresh_secrets: { client_secret: CLIENT_SECRET, refresh_token: REFRESH_TOKEN },
+  }));
+  assert.equal(failAdd.code, 'EXECUTION_FAILED');
+  assert.equal(w.store.credentialByName('auto_api'), undefined);
+  assert.equal((await w.list()).length, 0);
+
+  // 2. credential.add 保存时验真成功：写 v1.json 与 v1.runtime.json (0600)，不泄露密文
+  failExchange = false;
+  const added = view.parse(ok(await w.user('credential.add', {
+    name: 'auto_api',
+    type: 'token',
+    fields: { refresh: { mode: 'oauth2', url: tokenUrl, client_id: 'cli-1', header_name: 'Token' } },
+    refresh_secrets: { client_secret: CLIENT_SECRET, refresh_token: REFRESH_TOKEN },
+  })));
+  assert.equal(added.version, 1);
+  assert.equal(added.refresh_status, 'ok');
+  assert.equal(added.refresh_error, null);
+  assert.ok(added.token_expires_at);
+  assert.ok(added.refreshed_at);
+  assert.deepEqual(added.refresh_secret_keys, ['client_secret', 'refresh_token']);
+  const runtimeFile = join(w.dir, 'credentials', added.id, 'v1.runtime.json');
+  assert.equal(existsSync(runtimeFile), true);
+  assert.equal(statSync(runtimeFile).mode & 0o777, 0o600);
+
+  // 执行记录里 refresh_secrets 的值全部换成了指纹，且数据库不含任何密文
+  const addCalls = w.store.search({ project: null }, { cmd: 'credential.add' }, { limit: 10, offset: 0, order: 'asc' }).rows;
+  const lastAddArgs = z.object({ arguments: z.object({ refresh_secrets: z.record(z.string(), z.string()) }) }).parse(JSON.parse(addCalls.at(-1)!.body)).arguments;
+  assert.match(lastAddArgs.refresh_secrets.client_secret, /^hmac-sha256:[0-9a-f]{32}$/);
+  assert.match(lastAddArgs.refresh_secrets.refresh_token, /^hmac-sha256:[0-9a-f]{32}$/);
+  const dbDump = readFileSync(w.db).toString('latin1');
+  for (const s of [CLIENT_SECRET, REFRESH_TOKEN, NEW_SECRET, 'live-access-token-1', 'rotated-rt-1']) {
+    assert.ok(!dbDump.includes(s), `数据库不应含密文 ${s}`);
+  }
+
+  // 绑定应用与确认规则、worker 目标授权
+  w.expose(added.id, 'shop_auto', 'p1');
+  const target = appTargetId('shop_auto');
+  const rule = w.store.addRule({ scope: 'all', project: null, cmd: 'test.exec', target_id: target, created_from: null, created_at: AT });
+  enlistAgent(w.store, 'w3.ch1.local', { targets: [target] });
+
+  // 3. credential.update 仅改名：不触发上游换取、不升版本、不撤规则
+  const callsBeforeRename = exchangeCalls;
+  const renamed = updated.parse(ok(await w.user('credential.update', { id: added.id, name: 'auto_api_v1' })));
+  assert.equal(exchangeCalls, callsBeforeRename);
+  assert.equal(renamed.version, 1);
+  assert.equal(renamed.rules_removed, 0);
+  assert.ok(w.store.listRules().some(r => r.id === rule.id));
+
+  // 4. credential.refresh 手动刷新：换新运行时令牌，不升版本，不撤规则和 worker 授权
+  const refreshed = view.parse(ok(await w.user('credential.refresh', { id: added.id })));
+  assert.equal(refreshed.version, 1);
+  assert.equal(refreshed.refresh_status, 'ok');
+  assert.equal(w.secrets.readRuntime(added.id, 1)?.access_token, 'live-access-token-2');
+  assert.ok(w.store.listRules().some(r => r.id === rule.id));
+  assert.deepEqual(w.store.getAgent('w3.ch1.local')?.targets, [target]);
+
+  // revealCredential 返回当前访问令牌 + 有效 refresh_secrets（含轮换后的 refresh_token）
+  const revealed = revealCredential(w.store, w.secrets, added.id);
+  assert.deepEqual(revealed, {
+    id: added.id,
+    type: 'token',
+    secret: 'live-access-token-2',
+    refresh_secrets: { client_secret: CLIENT_SECRET, refresh_token: 'rotated-rt-2' },
+  });
+
+  // 5. credential.update 编辑验真失败：原版本、原 runtime、规则与 worker 授权全部保持不变
+  failExchange = true;
+  const failUpd = failed(await w.user('credential.update', {
+    id: added.id,
+    refresh_secrets: { client_secret: NEW_SECRET },
+  }));
+  assert.equal(failUpd.code, 'EXECUTION_FAILED');
+  assert.equal(w.store.getCredential(added.id)?.version, 1);
+  assert.equal(w.secrets.readRuntime(added.id, 1)?.access_token, 'live-access-token-2');
+  assert.ok(w.store.listRules().some(r => r.id === rule.id));
+  assert.deepEqual(w.store.getAgent('w3.ch1.local')?.targets, [target]);
+
+  // 6. credential.update 编辑验真成功：升版本到 v2、写 v2.runtime.json、撤销关联应用规则和授权
+  failExchange = false;
+  const okUpd = updated.parse(ok(await w.user('credential.update', {
+    id: added.id,
+    refresh_secrets: { client_secret: NEW_SECRET },
+  })));
+  assert.equal(okUpd.version, 2);
+  assert.equal(okUpd.rules_removed, 1);
+  assert.equal(w.secrets.readRuntime(added.id, 2)?.access_token, 'live-access-token-3');
+  assert.deepEqual(w.store.getAgent('w3.ch1.local')?.targets, []);
+
+  // 7. 切回静态令牌：升版本到 v3，清空 4 个刷新状态列；此时 credential.refresh 应被拒绝
+  const backStatic = updated.parse(ok(await w.user('credential.update', {
+    id: added.id,
+    fields: {},
+    secret: TOKEN,
+  })));
+  assert.equal(backStatic.version, 3);
+  assert.deepEqual(backStatic.fields, {});
+  assert.equal(backStatic.refresh_status, null);
+  assert.equal(backStatic.refresh_error, null);
+  assert.equal(backStatic.token_expires_at, null);
+  assert.equal(backStatic.refreshed_at, null);
+  assert.deepEqual(backStatic.refresh_secret_keys, []);
+  assert.equal(failed(await w.user('credential.refresh', { id: added.id })).code, 'INVALID_ARGUMENTS');
+
+  // 8. 解绑后删除凭证，连同 v*.runtime.json 一起清除
+  w.expose(null, 'shop_auto', 'p1');
+  ok(await w.user('credential.delete', { id: added.id }));
+  assert.equal(existsSync(join(w.dir, 'credentials', added.id)), false);
+  assert.equal(existsSync(runtimeFile), false);
+});
+
+test('credential.refresh_failed 系统事件只投递给引用该凭证的项目，且不含密文', async t => {
+  const SECRET = 'SECRET-PW-NEVER-LEAK';
+  const authServer = createServer((_req, res) => {
+    res.writeHead(401, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ error: 'invalid_grant', error_description: `bad ${SECRET}` }));
+  });
+  await new Promise<void>(resolve => authServer.listen(0, '127.0.0.1', resolve));
+  t.after(() => { authServer.closeAllConnections(); authServer.close(); });
+  const addr = authServer.address();
+  assert.ok(addr && typeof addr === 'object');
+
+  const w = world(t);
+  const at = '2026-12-15T00:00:00.000Z';
+  w.store.addCredential({
+    id: 'crd_evt', name: 'evt_tok', type: 'token',
+    fields: { refresh: { mode: 'oauth2', url: `http://127.0.0.1:${addr.port}/token`, client_id: 'c1' } },
+    version: 1, has_secret: true, header_names: [], status: 'ok',
+    created_at: at, updated_at: at, last_used_at: null,
+    refresh_status: 'ok', refresh_error: null, token_expires_at: '2026-12-15T01:00:00.000Z', refreshed_at: at,
+  });
+  w.secrets.write('crd_evt', 1, { refresh_secrets: { refresh_token: SECRET } });
+  w.secrets.writeRuntime('crd_evt', 1, { access_token: 'tok-0', expires_at: '2026-12-15T01:00:00.000Z', refreshed_at: at });
+  // 只有 p1 的应用绑定了该凭证，p2 未绑定
+  w.expose('crd_evt', 'svc_p1', 'p1');
+
+  const refresher = createCredentialRefresher({
+    store: w.store,
+    secrets: w.secrets,
+    onRefreshFailed: notice => w.mailbox.credentialRefreshFailed(notice.credential_id, notice.credential_name, notice.reason),
+  });
+  assert.equal(await refresher.refreshOnUnauthorized({ id: 'crd_evt', version: 1 }, 'tok-0'), null);
+
+  const p1Msgs = w.store.search({ project: 'p1' }, {}, { limit: 20, offset: 0, order: 'asc' }).rows;
+  const p2Msgs = w.store.search({ project: 'p2' }, {}, { limit: 20, offset: 0, order: 'asc' }).rows;
+  const p1Alerts = p1Msgs.filter(m => m.event_type === 'credential.refresh_failed');
+  const p2Alerts = p2Msgs.filter(m => m.event_type === 'credential.refresh_failed');
+  assert.equal(p1Alerts.length, 1);
+  assert.equal(p2Alerts.length, 0);
+  assert.match(p1Alerts[0].body, /刷新/);
+  assert.ok(!p1Alerts[0].body.includes(SECRET));
 });

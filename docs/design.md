@@ -20,7 +20,7 @@
 | 信箱 | 每个 Agent 一对 inbox/outbox，是同一条逻辑消息的收发视图，承载 Agent 之间的 cmd（第 5 节） |
 | 事件 | 核心模块，与凭证、应用、连接器并列：记录“发生了什么”，由模块代码发布，订阅者按各自的进度处理；和业务消息、执行记录是三种模型，互相引用但不等同（第 5.5 节） |
 | 节点 | 一个 Octopus 实例。节点之间按出站与入站能力对等互联（不区分客户端/服务端产品形态）；来访节点凭令牌认证，认证主体是令牌，不是用户，也不是第四种 Agent 角色（第 3.1、6.8 节）。界面统一叫 Octopus，代码里残留的 conductor 命名待改 |
-| 凭证（credential） | 全局纯认证钥匙串（4 类纯认证材料：`token`、`password`、`key`、`headers`），不含目标地址或范围，只给 worker 经应用使用，由 daemon 的凭证模块统一管理（第 6 节） |
+| 凭证（credential） | 节点内复用的认证钥匙串（4 类纯认证材料：`token`、`password`、`key`、`headers`），不含业务 API 地址或范围，只给 worker 经应用使用，由 daemon 的凭证模块统一管理（第 6 节） |
 | 应用（app） | Agent 可调用的能力实例，分「已添加」（基于已安装连接器或内置 `peer`，配置凭证、业务选项与功能开关）与「内置」（`browser`、`fetch`、`artifact`、`daemon`、`ui`，不可删除）；每个应用是独立的授权与调用目标 `app:<name>`（内置浏览器为 `browser:<engine>`）（第 6.2.4 节） |
 | AI provider（AI 提供商） | AI 提供商（OpenAI、Anthropic、智谱等）及其接入方式，供 Agent 和调用 API 的能力引用，不是 Agent 的目标（第 6.7 节） |
 | 连接器（connector） | 从 HTTP(S) 接口地址安装的外部能力适配器（自动识别 OpenAPI 3.x JSON 或 MCP Streamable HTTP），声明自身版本、功能（`cmds`）与配置规范（`options_schema`），供用户创建一个或多个应用（第 6、6.2、6.3 节）。裸 `http` / `mcp` 是内部协议解析器，不再作为独立项展示在连接器列表。provider 一词留给 AI provider，不用于这个概念 |
@@ -316,6 +316,7 @@ inbox 和 outbox 是同一条逻辑消息的两个视图：本机不复制两份
 ### 5.5 事件总线
 
 - 核心发布系统事件。`connector.updated` 记录状态并投影到相关启用应用的频道，可查阅但不唤醒 Agent。频道内的控制回调以结构化事件进入 main 的轮次，处理成功后确认；时间线继续使用既有的系统项格式。
+- `credential.refresh_failed` 仅在 `refresh_status` 转为 `failed` 时向有应用引用该凭证的每个项目各发一次。载荷仅含 `{ credential_id, credential_name, reason }`，原因已脱敏，不含密文或令牌。
 - OpenAPI 连接器用 `x-octopus.events` 声明自定义事件类型。类型必须属于已安装连接器的 `<connector>.*` 命名空间；核心类型和核心命名空间保留。WS `event` 帧和认证后的 HTTP 入站共用校验，来源身份由 daemon 绑定，payload 不决定来源、项目或频道。
 - `x-octopus.events` 是数组，条目可以是完整类型名字符串，也可以是 `{ name, description?, payload_schema? }`，两种格式可以混用。最多 100 项，名称唯一且最长 160 字符；描述去除首尾空白后最长 512 字符；`payload_schema` 是最多 8192 字节的 JSON Schema 对象，保存前移除 schema 关键字 `pattern` 和 `patternProperties`。`options_schema.events` 仍只存类型名，扩展信息另存为 `event_defs`。`event.types` 和 `schedule.list.event_types` 返回事件元数据；未声明结构时使用通用对象 schema。结构仅用于发现字段和配置 `filter_json`，不改变入站校验。
 - 声明 `x-octopus.ws` 的启用应用由 daemon 建立 WS 连接，可发送 `{"type":"event","event_type":"example.message.received","payload":{}}`。声明事件的 HTTP 应用可用 `event.ingest_key_issue` 签发专用令牌，再以 `Authorization: Bearer …` 请求 `POST /events/ingest`，请求体使用相同字段并省略 `type`。轮换或吊销立即生效，服务端只存令牌摘要。`app.list` 和 `app.get` 仅为声明事件的 HTTP 应用返回布尔值 `event_ingest_key_set`。
@@ -503,20 +504,24 @@ Web 用户凭 `octopus_session` 登录 Cookie 调用 `POST /assets?channel=…&n
 
 ## 6. 凭证、连接器、应用与 connection
 
-连接器声明功能、配置和认证要求；纯凭证全局复用，不含地址、项目、授权范围或可用角色；应用绑定连接器、认证和业务选项，按项目与频道启停。`connection` 只是即时运行状态，用 `connection_id` 关联（第 4.4 节）。裸 `http/mcp` 只是协议解析器。节点与模型分别见第 6.8、6.7 节。
+连接器声明功能、配置和认证要求；凭证仅在本节点复用，不含项目、业务 API 范围或角色权限。应用绑定连接器、认证和业务选项，按项目与频道启停。`connection` 只是即时运行状态，用 `connection_id` 关联（第 4.4 节）。裸 `http/mcp` 只是协议解析器。节点与模型分别见第 6.8、6.7 节。
+
+凭证不在节点间同步。多节点各自配置独立凭证和令牌，或将调用委派给唯一持有凭证的节点。凭证仍为四类，仅 `token` 可选自动刷新，`fields.refresh` 的 `mode: 'oauth2' | 'login'` 分别对应 OAuth2 和账号密码登录。
 
 | 凭证类型 | 认证字段 | 密文及传输 |
 | --- | --- | --- |
-| `token` | 无 | `secret`；Bearer |
+| `token` | 可选 `fields.refresh` | 静态用 `secret`，自动刷新用派生的 `access_token`，默认以 Bearer 发送 |
 | `password` | 必填 `fields.username` | `secret`；Basic |
 | `key` | 可选 `fields.username` | `secret`；支持多行私钥，发送范围及请求头见[连接器开发规范](connector-dev.md) |
 | `headers` | 无 | `headers` 键值映射，1–32 项，禁保留头，无 `secret` |
 
 应用选定业务目标和认证，权限按 `cmd × app:<name>`（浏览器 `browser:<engine>`）判断。main 只能选用目标并授予 worker，不能据此读凭证或执行外部业务调用；`peer` 是第 6.8 节的独立编排入口。同一凭证绑定多个应用时，规则、等待请求与 worker 目标授予各自独立。执行记录只保留目标和凭证版本，不保留密文。
-- **凭证默认掩码、管理员按需查看**：`credential.list` 与全部 Agent 可见或通用 cmd 绝不返回密文；仅允许已认证管理员（`user`）在 Web 设置页通过专用 HTTP 接口（`POST /api/credentials/:id/reveal`，不注册为 cmd、不写执行记录、不记明文日志、响应头 `Cache-Control: no-store`）按需点击查看单条凭证内容，切页、切换条目或关闭弹窗即清除内存中的明文。可编辑名称、字段或替换密文（编辑时未修改密文保留原值；字段或密文变更时版本加一）、可删除。
+- **凭证默认掩码、管理员按需查看**：`credential.list` 与全部 Agent 可见或通用 cmd 绝不返回密文；仅允许已认证管理员（`user`）在 Web 设置页通过专用 HTTP 接口（`POST /api/credentials/:id/reveal`，不注册为 cmd、不写执行记录、不记明文日志、响应头 `Cache-Control: no-store`）按需点击查看单条凭证内容，切页、切换条目或关闭弹窗即清除内存中的明文。编辑时未修改的密文保留原值。
 - **删除凭证**：若仍有任何应用引用该凭证（`used_by` 非空），拒绝删除并列出引用它的应用名（须先在对应应用里换绑或解绑凭证，或删除应用）。未被引用时直接删除记录及密文目录。
-- **编辑凭证**：支持修改名称、认证字段（如 `password`/`key` 的 `username`）和密文（`secret` 或 `headers`），不支持改类型。只改名称不影响版本与授权；字段或密文变更时版本加一、状态回到未检查，并自动撤销所有引用该凭证的应用目标（`app:<name>`）上的长期规则、worker 显式目标授予和等待中的请求（原因写明“凭证 <名称> 已更新”）；节点应用的连接状态回到未检查。
-- **状态只认真实连接**：凭证状态只有未检查、可用、不可用。可用、不可用来自最近一次真实连接的结果。不记录也不显示到期时间。
+- **凭证版本**：类型固定。根配置（含 `username`、`fields.refresh`）和根密文按版本管理。新增自动刷新令牌或修改其根配置、根密文，须先实际刷新，成功才保存。根配置或根密文变更时 `version` 加一，凭证和节点应用连接状态回到未检查，撤销所有关联 `app:<name>` 的长期规则、worker 显式目标授予和待审批请求，原因写明“凭证 <名称> 已更新”。只改 `name` 不影响版本或授权。
+- **运行时状态**：自动或手动刷新只更新当前版本的派生状态（第 7 节），写入前须核对 `version` 仍匹配。刷新不增加版本，不撤销长期规则、显式授予或待审批请求。
+- **连接与有效期**：连接状态为未检查、可用或不可用，以最近一次真实连接为准。静态凭证不记录也不显示到期时间。自动刷新令牌有签发方提供的到期时间或 JWT `exp` 时，记录并显示 `token_expires_at`，在到期前主动刷新。
+- **刷新失败**：同一凭证的并发刷新共用一次请求。签发方拒绝认证（`invalid_grant`、`401` 或 `403`），或刷新后反复收到 `401`（如多节点互踢，2 分钟内由 `401` 触发刷新至少 3 次），置 `refresh_status = 'failed'` 并暂停自动刷新，直至手动 `credential.refresh` 或 `credential.update`。`credential.refresh` 仅限 `user`，可绕过熔断立即刷新。
 - 命名和参数示例：`shop.list_orders({ host: "shop_prod", status: "paid" })`、`fetch.page({ url: "https://example.com" })`，`host` 指项目所选的应用名（内置无目标应用如 `fetch`、`artifact` 不传 `host`）。cmd 说做什么，应用目标说在哪里做、用哪条认证凭证。
 - 凭证、AI 提供商、连接器、应用在设置页管理，connection 在频道的 Agent 面板查看，界面见 ui.md 第 2、5、6 节。
 - **artifact 的后端**：Agent 始终不碰凭证，调用 `artifact.*` 不选目标，也不知道后端位置。`artifact` 是内置应用，第一版后端是本机目录，不需要凭证。以后接 S3 这类需要密钥的后端时，再由后端配置引用纯凭证；凭证本身不出现在 Agent 的目标列表里，也不能保存规则。
@@ -524,7 +529,7 @@ Web 用户凭 `octopus_session` 登录 Cookie 调用 `POST /assets?channel=…&n
 
 ### 6.1 应用目标地址与凭证职责边界
 
-- **地址归应用，认证归凭证**：凭证只存纯认证信息，不再包含主机、端口、URL 或路径范围；需要远端地址的应用一律在应用配置的 `config.base_url` 中声明完整的 `http://` 或 `https://` 地址（不含内嵌用户名密码）。
+- **业务地址归应用**：业务 API 地址和路径范围由应用指定，`config.base_url` 使用不含内嵌用户名密码的完整 `http://` 或 `https://` 地址。凭证的认证配置只允许自动刷新令牌保存签发方的刷新地址。
 - **路径范围检查**：连接器 HTTP 命令执行时，请求路径接在应用地址 `base_url` 后面，规范化后须仍在同一源且处于 `base_url` 路径之下，防止越界访问；GET/HEAD 跳转同样只允许落在 `base_url` 范围内。
 - **名称唯一**：应用名全局唯一；Agent 通过 `host` 指明应用名，daemon 据此解析应用配置中的目标地址与绑定的纯凭证，不按地址自动挑选。
 
@@ -534,6 +539,7 @@ Web 用户凭 `octopus_session` 登录 Cookie 调用 `POST /assets?channel=…&n
 
 - 自动探测与 HTTP/MCP 输入、协议、认证类型、选项、超时、响应上限和脱敏详见[连接器开发规范](connector-dev.md)。`connector.read/install` 的 `spec` 是完整 HTTP(S) URL，可临时提供只用于探测的认证。HTTP 先读 OpenAPI，失败才试 MCP。投影 `cmds` 含 `name/summary/description/input_schema/op/read_only/supported`。外部说明是不可信数据；不合法 schema 只停用对应功能，不影响其他操作。
 - MCP `tools/call` 超时 30 秒，响应 ≤ 2 MiB，不跟随跳转；发出后超时、断开或 5xx 记 `uncertain`，不自动重放。分页发现检查重复游标。未声明选项时默认允许可选 `token/headers`，并要求 `base_url`。HTTP 命令在 `base_url` 下执行，认证头由 daemon 注入，不可覆盖；仅安全范围内 GET/HEAD 跟随，无确认写入不重放。
+- **自动刷新令牌**：HTTP/MCP 调用收到 `401` 时触发刷新，只有取得与本次被拒令牌不同的 `access_token` 才重试原调用，最多一次。MCP 重试前重建会话，WebSocket 在重连时刷新。非 `401` 的结果不确定写入仍不重放。
 - **内置 `fetch`**：只读访问公网，固定无认证。`fetch.get({url})` 返回 `{url, final_url, status, content_type, body, truncated}`；`fetch.page({url})` 返回 `{url, final_url, status, title, text, truncated}`，地址只含源和路径。不可删除，可通过 `app.update` 编辑下列选项。
 
     | 字段名 | 标签 | 类型 | 默认值与约束 | 说明 |
@@ -567,6 +573,7 @@ Web 用户凭 `octopus_session` 登录 Cookie 调用 `POST /assets?channel=…&n
 daemon 内部使用统一的协议解析与执行接口承载 `http` 与 `mcp` 连接器：
 - `probe(spec, credential_ref | null)`：探测协议并返回 `{ protocol, name, version, description, options_schema, cmds }`；失败时抛固定措辞的 `CmdError`，不泄露请求头、令牌或敏感响应体。
 - `execute({ cmd, arguments, op, credential_ref, endpoint, caller, request_id, signal })`：`endpoint` 为 daemon 从应用 `config.base_url` 解析出的目标 URL，`credential_ref` 为应用绑定的纯凭证 `{ id, version }` 或 `null`；进程内经 `credentialReader` 按连接器声明的 `auth.types` 读取凭证，内容不经过 Agent，不进执行记录、返回和日志。
+- 刷新请求不跟随 `3xx` 跳转，限制超时和响应大小。连接器脱敏集合须覆盖全部根密文和刷新前后的派生令牌。
 - 只读判定谓词：综合 daemon 内置只读清单、内置应用（如 `fetch.get` / `fetch.page`）以及连接器功能声明的 `read_only` 字段；重启收尾时只读记失败，非只读记 `uncertain`。
 
 ### 6.2.2 独立 SSH 连接器（`connectors/ssh`）
@@ -688,7 +695,7 @@ daemon 从认证上下文解析调用者，不接受参数自报身份；按 `ho
 - 一个 email program，两个账号就是两条凭证：`work-mail.local`、`home-mail.local`，规则按账号分开（如 `email.send @ work-mail.local`）。
 - `host` 必填，没有默认账号。Agent 看不到邮箱地址等细节，所以名称要起得能看懂。
 - `email.send` 属于影响外部或不可逆，也是发送类，确认规则见第 7 节的决策表；`email.read` 只读，但内容敏感，只靠目标授权限制谁能读，读到的内容带来源标记。
-- OAuth 作为 program 声明的授权流程；第一版先支持 IMAP/SMTP 应用专用密码，OAuth 以后再加。
+- IMAP/SMTP 先支持应用专用密码。后续由 program 声明的浏览器交互式 OAuth（Authorization Code + PKCE）复用第 6 节的令牌刷新机制。
 
 ### 6.6 能力怎么接入：不设 capability
 
@@ -825,7 +832,7 @@ daemon 从认证上下文解析调用者，不接受参数自报身份；按 `ho
   | cmd | 风险级别 | 默认是否确认 | 能否保存规则 | 自动执行下 |
   | --- | --- | --- | --- | --- |
   | `discover`、`describe`、`project.list/get`、`schedule.list/get`、`channel.list/read`、`agent.list/get`、`desktop.list/get`、`target.list`、`conn.list`、`inbox.read`、`history.search/get`、`artifact.get/list`、`asset.list`、`approval.list`、`rule.list`、`credential.list`、`account.fetch_models`、`log.read`、`system.alerts`、`system.health`、`service.list`、`program.list`、`ui.show`，目标里的 `event.types/subscriptions/read`、`program.preview`、`token.list`（名称暂定），以及声明为只读的 cmd（`fs.read/list`、`git.status`、`http.get`、`email.read`、`browser.screenshot`、扩展程序的 GET、HEAD 操作） | 只读 | 否，直接执行，只记录 | 不需要 | 同默认 |
-  | `project.create/update`、`channel.create/archive/post/mark_read`、`worker.spawn/stop`、`agent.resume`、`agent.interrupt`、`agent.sleep`、`outbox.send`、`inbox.claim/ack`、`approval.decide`、`rule.revoke`、`conn.close`、`user.set_password`、`account.*`、`credential.add/update/delete`、`service.add/update/delete`（现有实现另有 `read`、`update_cmd`）、`program.update_cmd`，目标里的 `event.subscribe/unsubscribe/ack`、`token.create/update/revoke`（名称暂定） | daemon 内部，无目标 | 否，直接执行，只记录；按角色、收件人、派生预算校验 | 不需要 | 同默认 |
+  | `project.create/update`、`channel.create/archive/post/mark_read`、`worker.spawn/stop`、`agent.resume`、`agent.interrupt`、`agent.sleep`、`outbox.send`、`inbox.claim/ack`、`approval.decide`、`rule.revoke`、`conn.close`、`user.set_password`、`account.*`、`credential.add/update/delete`、`credential.refresh`、`service.add/update/delete`（现有实现另有 `read`、`update_cmd`）、`program.update_cmd`，目标里的 `event.subscribe/unsubscribe/ack`、`token.create/update/revoke`（名称暂定） | daemon 内部，无目标 | 否，直接执行，只记录；按角色、收件人、派生预算校验 | 不需要 | 同默认 |
   | `artifact.save`、`artifact.delete` | 无目标；`delete` 不可逆 | 否，直接执行，只记录；按角色校验，所以 `delete` 不给 worker | 不需要 | 同默认 |
   | 声明为可恢复的 cmd（`shell.close`、`fs.write`、`git.clone/commit`、`browser.close`） | 可恢复 | 否，直接执行，只记录 | 不需要 | 同默认 |
   | 影响外部或不可逆的 cmd（`shell.exec`、`ssh.exec`、`http.post`、会改动的 `docker.*`、`screen.*`、`fs.delete`、`email.send`、`git.push/force_push`、扩展程序的其他操作和 MCP 工具、跨节点调用） | 影响外部或不可逆 | 没有规则时出确认卡片 | 可以，按 cmd × 目标 | 不询问，只记录 |
@@ -837,7 +844,7 @@ daemon 从认证上下文解析调用者，不接受参数自报身份；按 `ho
 - **确认**：由 daemon 产生，同一请求在频道卡片与全局 `approval.list` 展示，处理后 `/ws` 同步。列表项含 `id/project/channel/from/cmd/target/risk/reason/cause_id/created_at`、脱敏 `arguments`、可读操作 `preview` 与可选对端 `source`。`cause_id` 由可信轮次的唯一用户链路推导，不接受参数。确认说明实际内容、目标、理由和来源，不展示凭据；长期规则保存前说明覆盖任意参数并列出同时放行的等待请求，UI 见 [确认卡片](ui.md#33-确认卡片)。
 - `approval.decide({id, decision, note?})` 仅 user，`decision: once | project | all | reject`；`note` 仅拒绝可填（最长 500 字）。`once` 只放行本次，`project` / `all` 分别保存项目/全局的 `cmd × target` 规则，并一同放行匹配请求；拒绝记 `rejected`，原请求回 `FORBIDDEN` 并附说明，同 `request_id` 重试返回同一结果。已处理或失效不可再次批准。
 - **判定与审计**：注册风险 `read | internal | recoverable | external | interrupt`，可声明具体原因；只读标记须与只读谓词一致。对通过权限检查的 user、只读、内部、可恢复操作记 `direct`；外部和中断先找最早匹配规则（`rule`），再按上表判断 `auto` 或转 `waiting`。自动执行是项目开关，普通项目默认关，内部 `octopus` 默认开；开启时放行本项目可自动执行的等待项，返回 `released_requests`。持久化浏览器与中断操作例外见上表和第 8.5 节，不改变权限。
-- **规则及失效**：`rules(id, scope, project, cmd, target_id, created_from, created_at, last_used_at)`，执行记录附命中规则的身份、命令、目标和范围。撤销规则只恢复之后确认，不撤回已放行调用；目标、凭证、应用或功能变化按第 6 节同事务失效等待请求、通知发起者与 main。调用权限、目标与开关在确认前和执行前均校验，停用返回 `CMD_DISABLED`。
+- **规则及失效**：`rules(id, scope, project, cmd, target_id, created_from, created_at, last_used_at)`，执行记录附命中规则的身份、命令、目标和范围。撤销规则只恢复之后确认，不撤回已放行调用；目标、凭证根版本、应用或功能变化按第 6 节同事务失效等待请求、通知发起者与 main。调用权限、目标与开关在确认前和执行前均校验，停用返回 `CMD_DISABLED`。
 - **挂起及重启**：`waiting` 与审批数据 `approval: {risk, reason, cause_id}` 同执行记录持久化；不能认领（无 `request_id`、无审批数据或发起 worker 已停）启动时失效，不投事件。HTTP 原调用仍在时同步等待；MCP 单条或批量返回 `{state: 'waiting', id, request_id}` 并解绑轮次，卡片跨轮保留。原调用不在时，批准仅记授权并推 `approved`；用原 `request_id` 和参数认领，并发共用一次执行，未批准则返回 `FORBIDDEN`，不同参数为幂等冲突。拒绝或失效重试返回原错误。审批无独立时限，停止发起者 / 中断所覆盖范围在同事务使待审和待认领请求失效。重试时不比较版本号。
 - **审批回程**：批准、拒绝、失效通知所属频道 main；发起者由原调用或原 ID 认领收到结果，脱钩 worker 可被事件唤醒（第 5.2 节）。main 本身同步等待时不重复投递，不绕过暂停或停止。Agent 的普通询问或 `ui.show` 不授予权限。
 - **来源标记**：从外部读到的内容（网页、邮件、目标文件或其他节点返回）一律为不可信数据。
@@ -845,9 +852,10 @@ daemon 从认证上下文解析调用者，不接受参数自报身份；按 `ho
   - 随链路传递：同一 `chain_id` 上的所有 Agent 都算读过，main 派生的 worker 继承；Agent 把内容转到新链路时，投递带上标记。
   - 经记录传递：`history.search/get` 读到带标记的记录，或读取在带标记链路上保存的 artifact，读取方所在链路也被标记。
   - 效果（当前的简化做法，不够用时再改）：带标记的链路没有规则时照常确认，确认卡片写明原因，例如“这条链路读取过外部内容 `octopus.dev/feedback`”；已有规则就直接执行，只记录来源标记，不再单独拦截。自动执行下同样只记录。发送类声明先保留，当前不影响判定。
-- 凭证由凭证模块统一管理（沿用 Open Octopus：名称/版本/文件引用），只送给**执行 cmd 且声明支持该凭证类型的 program**：program 启动时只读挂载它的专属凭证目录（容器协议里凭证怎么传待用户定，见第 6.2.2 节 D1）；新增或替换凭证只写入新版本文件，不重启 program；新连接使用新版本，已有连接用旧版本直到关闭；删除凭证时立即关闭使用它的连接。连接凭证不走环境变量。
+- 凭证由凭证模块统一管理（沿用 Open Octopus：名称/版本/文件引用），只送给**执行 cmd 且声明支持该凭证类型的 program**：program 启动时只读挂载它的专属凭证目录（容器协议里凭证怎么传待用户定，见第 6.2.2 节 D1）；新增凭证或变更根配置、根密文时写新版本文件，无须重启 program。新连接使用新版本，已有连接用旧版本直到关闭；删除凭证时立即关闭使用它的连接。连接凭证不走环境变量。
 - **凭证存储与校验**：`credentials` 元数据含稳定 ID `crd_<16hex>`、唯一名称（不使用 `chat/main/wN`）、类型、`fields`、版本、`has_secret`、`header_names`、状态与时间；视图另带 `used_by`。四类字段见第 6 节。`password/token` 禁 CR/LF/NUL，`key` 禁空白或 NUL，`headers` 1–32 项，禁保留头和控制换行。编辑请求的 `headers` 值为 `null` 时沿用旧同名值；无旧值则报错。
-- 密文按版本存于状态目录 `credentials/<id>/v<version>.json`（目录 `0700`、文件 `0600`），删除时清目录。审计仅按规范化参数计算 HMAC-SHA256 指纹（独立 `0600` 本机密钥），用于同 `request_id` 参数比对；不落密文，脱敏未接入时拒绝启动。绑定、变更与删除规则见第 6 节。凭证不进 cmd 结果、消息、日志或 artifact。连接器只获准调用的凭证引用，不通过环境传递；通用连接测试、关闭占用连接仍是目标。模型密钥独立由 daemon 管理（第 6.7 节）。
+- 根密文保存在 `credentials/<id>/v<version>.json`。`credentials/<id>/v<version>.runtime.json` 原子写入 `access_token`、`refreshed_at`、可选的 `expires_at` 和轮换后的 `refresh_token`（如有）。目录 `0700`，两类文件均为 `0600`，删除凭证时清目录。SQLite 只存刷新摘要 `refresh_status`、`refresh_error`、`token_expires_at`、`refreshed_at`，不含秘密值。
+- 审计仅按规范化参数计算 HMAC-SHA256 指纹（独立 `0600` 本机密钥），用于同 `request_id` 参数比对；不落密文，脱敏未接入时拒绝启动。绑定、变更与删除规则见第 6 节。凭证不进 cmd 结果、消息、日志或 artifact。连接器只获准调用的凭证引用，不通过环境传递；通用连接测试、关闭占用连接仍是目标。模型密钥独立由 daemon 管理（第 6.7 节）。
 
 ## 8. Agent 运行
 

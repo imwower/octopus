@@ -9,6 +9,7 @@ import { z } from 'zod';
 import { CmdError } from '@octopus/catalog';
 import { encodeAppOptions, MAX_OPTIONS_HEADER_BYTES, parseHttpUrl, type CmdSnapshot, type Connector, type ConnectorCall, type TargetSnapshot } from './connector.ts';
 import type { credentialReader } from './credential.ts';
+import type { CredentialRefresher, PreparedToken } from './credential-refresh.ts';
 import type { ConnectorEvent } from './events.ts';
 import type { CredentialRef } from './apps.ts';
 import type { Log } from './log.ts';
@@ -44,20 +45,55 @@ const isRecord = (value: unknown): value is Record<string, unknown> => typeof va
 
 // 以下几个 http、mcp 共用。
 
-// 纯凭证的认证请求头与密文隐去列表（第 6.1.1 节）：token 按 Bearer，password 按 Basic，headers 按自定义请求头原样带上；无凭证则空。只在程序里用。
+export type CredentialAuthOverride = {
+  token?: string;
+  headerName?: string;
+  extraSecrets?: readonly string[];
+};
+
+// 纯凭证的认证请求头与密文隐去列表（第 6.1.1 节）：token 默认按 Bearer（自动刷新配置了 header_name 时按自定义请求头），password 按 Basic，headers 按自定义请求头原样带上；无凭证则空。只在程序里用。
 export function credentialAuth(
   read: ReturnType<typeof credentialReader>,
   ref: Parameters<ReturnType<typeof credentialReader>>[0] | null,
   endpoint?: URL,
+  override?: CredentialAuthOverride,
 ) {
   if (ref === null) return { auth: {} as Record<string, string>, secrets: [] as string[] };
   const credential = read(ref);
   const auth: Record<string, string> = {};
   const secrets: string[] = [];
   if (credential.type === 'token') {
-    if (!credential.secret) throw new CmdError('INVALID_ARGUMENTS', '令牌凭证缺少内容');
-    auth.authorization = `Bearer ${credential.secret}`;
-    secrets.push(credential.secret, auth.authorization);
+    const token = override?.token ?? credential.secret;
+    if (!token) throw new CmdError('INVALID_ARGUMENTS', '令牌凭证缺少内容');
+    const refreshCfg = isRecord(credential.fields.refresh) ? credential.fields.refresh : undefined;
+    const headerName = typeof override?.headerName === 'string' && override.headerName
+      ? override.headerName
+      : typeof refreshCfg?.header_name === 'string' && refreshCfg.header_name
+        ? refreshCfg.header_name
+        : undefined;
+    if (headerName) {
+      auth[headerName] = token;
+    } else {
+      auth.authorization = `Bearer ${token}`;
+      secrets.push(auth.authorization);
+    }
+    secrets.push(token);
+    if (isRecord(credential.refresh_secrets)) {
+      for (const value of Object.values(credential.refresh_secrets)) {
+        if (typeof value === 'string' && value) secrets.push(value);
+      }
+    }
+    if ('runtime' in credential && credential.runtime) {
+      if (credential.runtime.rotated_refresh_token) secrets.push(credential.runtime.rotated_refresh_token);
+      for (const prev of credential.runtime.previous_tokens ?? []) {
+        if (prev) secrets.push(prev);
+      }
+    }
+    if (override?.extraSecrets) {
+      for (const extra of override.extraSecrets) {
+        if (extra) secrets.push(extra);
+      }
+    }
   } else if (credential.type === 'password') {
     const username = typeof credential.fields.username === 'string' ? credential.fields.username : '';
     if (!username || username.includes(':')) throw new CmdError('INVALID_ARGUMENTS', '密码凭证的用户名无效');
@@ -97,7 +133,7 @@ export function credentialAuth(
   } else {
     throw new CmdError('INVALID_ARGUMENTS', `不支持的凭证类型：${credential.type}`);
   }
-  return { auth, secrets };
+  return { auth, secrets: [...new Set(secrets)] };
 }
 
 // 常见短词只在对应请求头字段或整份纯文本响应中匹配。
@@ -455,8 +491,9 @@ export type HttpConnector = Connector & {
   close(): Promise<void>;
 };
 
-export function createHttpConnector({ read, timeoutMs = 30_000, log, ensureWorkspace, workspaceAuth, receiveEvent, resolveManagedSocket, managedWorkspaceToken }: {
+export function createHttpConnector({ read, refresher, timeoutMs = 30_000, log, ensureWorkspace, workspaceAuth, receiveEvent, resolveManagedSocket, managedWorkspaceToken }: {
   read: ReturnType<typeof credentialReader>;
+  refresher?: CredentialRefresher;
   timeoutMs?: number;
   log?: Pick<Log, 'write'>;
   ensureWorkspace?: (caller: string) => Promise<string>;
@@ -471,8 +508,10 @@ export function createHttpConnector({ read, timeoutMs = 30_000, log, ensureWorks
   });
   let eventBindings: (() => EventPeer[]) | undefined;
   let eventTimer: NodeJS.Timeout | undefined;
-  const keyFor = (base: URL, credential: CredentialRef | null, encodedOptions?: string) =>
-    createHash('sha256').update(JSON.stringify([base.href, credential, encodedOptions ?? null])).digest('hex');
+  const keyFor = (base: URL, credential: CredentialRef | null, encodedOptions?: string, token?: string) => {
+    const baseKey = createHash('sha256').update(JSON.stringify([base.href, credential, encodedOptions ?? null])).digest('hex');
+    return token ? `${baseKey}:${createHash('sha256').update(token).digest('hex').slice(0, 16)}` : baseKey;
+  };
   const socketUrl = (base: URL, path: string) => {
     const url = new URL(base.origin);
     url.protocol = base.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -481,7 +520,14 @@ export function createHttpConnector({ read, timeoutMs = 30_000, log, ensureWorks
   };
   const handler = (app: string, url: URL, key: string, auth: Record<string, string>, secrets: string[]) => receiveEvent && ((frame: ConnectorEvent) => {
     const current = eventBindings?.().find(binding => binding.app === app);
-    if (eventBindings && (!current || socketUrl(current.endpoint, current.config.path).href !== url.href || keyFor(current.endpoint, current.credential_ref) !== key)) return false;
+    if (eventBindings && (!current || socketUrl(current.endpoint, current.config.path).href !== url.href)) return false;
+    if (eventBindings && current && current.credential_ref?.id !== undefined) {
+      // 凭证版本或引用变更时停止旧连接；令牌刷新由 followEvents 轮询平滑切换。
+      const expectedKey = keyFor(current.endpoint, current.credential_ref);
+      if (!key.startsWith(expectedKey) && key !== expectedKey) return false;
+    } else if (eventBindings && current && key !== keyFor(current.endpoint, current.credential_ref)) {
+      return false;
+    }
     try {
       const payload = z.record(z.string(), z.json()).parse(parseHidden(JSON.stringify(frame.payload), secrets, auth));
       receiveEvent(app, { ...frame, payload });
@@ -518,75 +564,107 @@ export function createHttpConnector({ read, timeoutMs = 30_000, log, ensureWorks
     return { status, content_type, text };
   }
 
-  async function request({ base, auth, secrets, method, url, body, signal, ws, eventContext, label, socketPath, quiet }: {
+  async function request({ base, auth, secrets, method, url, body, signal, ws, eventContext, label, socketPath, quiet, refreshAuth }: {
     base: URL; auth: Record<string, string>; secrets: string[]; method: Method; url: URL; body?: unknown; signal?: AbortSignal;
     ws?: NonNullable<ConnectorCall['http_ws']> & { credKey: string };
     eventContext?: ConnectorCall['event_context'];
     label: string;
     socketPath?: string;
     quiet?: boolean;
+    refreshAuth?: () => Promise<{ auth: Record<string, string>; secrets: string[]; credKey?: string } | null>;
   }) {
     const uncertain = !SAFE.has(method) || ws?.read_only === false;
     const deadline = AbortSignal.timeout(timeoutMs);
     const abort = ws ? AbortSignal.any(signal ? [signal, deadline, transport.signal] : [deadline, transport.signal])
       : signal ? AbortSignal.any([signal, deadline]) : deadline;
     const payload = body === undefined || SAFE.has(method) ? undefined : JSON.stringify(body);
+    let activeAuth = auth;
+    let activeSecrets = [...secrets];
+    let activeWs = ws;
+    let retried = false;
+    const initialUrl = url;
     let logged = false;
     try {
       if (socketPath) {
-        const headers: Record<string, string> = {
-          ...(payload === undefined ? {} : { 'content-type': 'application/json' }),
-          ...auth,
-          ...(eventContext ? { 'x-octopus-event-chain': eventContext.chain_id, 'x-octopus-event-depth': String(eventContext.depth) } : {}),
-        };
-        const response = await udsRequest({ socketPath, path: `${url.pathname}${url.search}`, method, headers, body: payload, signal: abort, uncertain });
-        if (response.status < 200 || response.status >= 300) {
-          const error = upstreamError(response.status, response.text, [...secrets, ...Object.values(auth)]);
-          logged = true;
-          if (!quiet) log?.write(upstreamLogLevel(response.status), 'http-connector', `${label}：对方返回 ${response.status}`);
-          throw error;
-        }
-        return response;
-      }
-      if (ws) {
-        const wsUrl = socketUrl(base, ws.config.path);
-        const query = new Map<string, string | string[]>();
-        for (const [name, value] of url.searchParams) {
-          const previous = query.get(name);
-          if (Array.isArray(previous)) previous.push(value);
-          else query.set(name, previous === undefined ? value : [previous, value]);
-        }
-        const response = await transport.request({
-          app: ws.app, url: wsUrl, protocol: ws.config.protocol, credKey: ws.credKey, auth, signal: abort,
-          onEvent: ws.events ? handler(ws.app, wsUrl, ws.credKey, auth, secrets) : undefined,
-          frame: { method, path: url.pathname, query: Object.fromEntries(query), body: payload === undefined ? null : body, event_context: eventContext },
-        }).catch((error: unknown) => {
-          if (!(error instanceof WsInterrupted)) throw error;
-          if (ws.read_only && SAFE.has(method) && !abort.aborted) return undefined;
-          throw new CmdError('EXECUTION_FAILED', deadline.aborted
-            ? `WebSocket 请求在 ${timeoutMs / 1000} 秒内没有收到响应`
-            : 'WebSocket 请求已发送，响应未收到', { uncertain });
-        });
-        if (response) {
-          const { status } = response;
-          if (status < 200 || status >= 300) {
-            let text: string | undefined;
-            try { text = JSON.stringify(response.body); }
-            catch { /* 无法序列化的错误体只报告状态码。 */ }
-            logged = true;
-            log?.write(upstreamLogLevel(status), 'http-connector', `${label}：对方返回 ${status}`);
-            throw upstreamError(status, text ?? '', [...secrets, ...Object.values(auth)]);
+        for (;;) {
+          const headers: Record<string, string> = {
+            ...(payload === undefined ? {} : { 'content-type': 'application/json' }),
+            ...activeAuth,
+            ...(eventContext ? { 'x-octopus-event-chain': eventContext.chain_id, 'x-octopus-event-depth': String(eventContext.depth) } : {}),
+          };
+          const response = await udsRequest({ socketPath, path: `${url.pathname}${url.search}`, method, headers, body: payload, signal: abort, uncertain });
+          if (response.status === 401 && !retried && refreshAuth) {
+            retried = true;
+            const next = await refreshAuth();
+            if (next) {
+              activeAuth = next.auth;
+              activeSecrets = [...new Set([...activeSecrets, ...next.secrets])];
+              abort.throwIfAborted();
+              continue;
+            }
           }
-          const text = method === 'HEAD' || status === 204 || status === 205 || response.body == null ? '' : JSON.stringify(response.body);
-          if (Buffer.byteLength(text) > MAX_BYTES) throw new CmdError('EXECUTION_FAILED', `响应超过 2 MiB（状态码 ${status}）`, { uncertain });
-          return { status, content_type: text ? 'application/json' : null, text };
+          if (response.status < 200 || response.status >= 300) {
+            const error = upstreamError(response.status, response.text, [...activeSecrets, ...Object.values(activeAuth)]);
+            logged = true;
+            if (!quiet) log?.write(upstreamLogLevel(response.status), 'http-connector', `${label}：对方返回 ${response.status}`);
+            throw error;
+          }
+          return { ...response, auth: activeAuth, secrets: activeSecrets };
         }
-        abort.throwIfAborted();
+      }
+      if (activeWs) {
+        for (;;) {
+          const wsUrl = socketUrl(base, activeWs.config.path);
+          const query = new Map<string, string | string[]>();
+          for (const [name, value] of url.searchParams) {
+            const previous = query.get(name);
+            if (Array.isArray(previous)) previous.push(value);
+            else query.set(name, previous === undefined ? value : [previous, value]);
+          }
+          const response = await transport.request({
+            app: activeWs.app, url: wsUrl, protocol: activeWs.config.protocol, credKey: activeWs.credKey, auth: activeAuth, signal: abort,
+            onEvent: activeWs.events ? handler(activeWs.app, wsUrl, activeWs.credKey, activeAuth, activeSecrets) : undefined,
+            frame: { method, path: url.pathname, query: Object.fromEntries(query), body: payload === undefined ? null : body, event_context: eventContext },
+          }).catch((error: unknown) => {
+            if (!(error instanceof WsInterrupted)) throw error;
+            if (activeWs?.read_only && SAFE.has(method) && !abort.aborted) return undefined;
+            throw new CmdError('EXECUTION_FAILED', deadline.aborted
+              ? `WebSocket 请求在 ${timeoutMs / 1000} 秒内没有收到响应`
+              : 'WebSocket 请求已发送，响应未收到', { uncertain });
+          });
+          if (response) {
+            const { status } = response;
+            if (status === 401 && !retried && refreshAuth) {
+              retried = true;
+              const next = await refreshAuth();
+              if (next) {
+                activeAuth = next.auth;
+                activeSecrets = [...new Set([...activeSecrets, ...next.secrets])];
+                if (next.credKey) activeWs = { ...activeWs, credKey: next.credKey };
+                abort.throwIfAborted();
+                continue;
+              }
+            }
+            if (status < 200 || status >= 300) {
+              let text: string | undefined;
+              try { text = JSON.stringify(response.body); }
+              catch { /* 无法序列化的错误体只报告状态码。 */ }
+              logged = true;
+              log?.write(upstreamLogLevel(status), 'http-connector', `${label}：对方返回 ${status}`);
+              throw upstreamError(status, text ?? '', [...activeSecrets, ...Object.values(activeAuth)]);
+            }
+            const text = method === 'HEAD' || status === 204 || status === 205 || response.body == null ? '' : JSON.stringify(response.body);
+            if (Buffer.byteLength(text) > MAX_BYTES) throw new CmdError('EXECUTION_FAILED', `响应超过 2 MiB（状态码 ${status}）`, { uncertain });
+            return { status, content_type: text ? 'application/json' : null, text, auth: activeAuth, secrets: activeSecrets };
+          }
+          abort.throwIfAborted();
+          break;
+        }
       }
       for (let hops = 0; ; hops += 1) {
         const response = await fetch(url, {
           method, redirect: 'manual', signal: abort,
-          headers: { ...(payload === undefined ? {} : { 'content-type': 'application/json' }), ...auth,
+          headers: { ...(payload === undefined ? {} : { 'content-type': 'application/json' }), ...activeAuth,
             ...(eventContext ? { 'x-octopus-event-chain': eventContext.chain_id, 'x-octopus-event-depth': String(eventContext.depth) } : {}) },
           body: payload,
         });
@@ -598,13 +676,30 @@ export function createHttpConnector({ read, timeoutMs = 30_000, log, ensureWorks
           url = next;
           continue;
         }
-        if (!response.ok) {
-          const error = upstreamError(response.status, await errorText(response), [...secrets, ...Object.values(auth)]);
+        if (response.status === 401 && !retried && refreshAuth) {
+          retried = true;
+          const text401 = await errorText(response);
+          const next = await refreshAuth();
+          if (next) {
+            activeAuth = next.auth;
+            activeSecrets = [...new Set([...activeSecrets, ...next.secrets])];
+            url = initialUrl;
+            hops = -1;
+            abort.throwIfAborted();
+            continue;
+          }
+          const error = upstreamError(response.status, text401, [...activeSecrets, ...Object.values(activeAuth)]);
           logged = true;
           log?.write(upstreamLogLevel(response.status), 'http-connector', `${label}：对方返回 ${response.status}`);
           throw error;
         }
-        return { status: response.status, content_type: response.headers.get('content-type'), text: await textOf(response, uncertain) };
+        if (!response.ok) {
+          const error = upstreamError(response.status, await errorText(response), [...activeSecrets, ...Object.values(activeAuth)]);
+          logged = true;
+          log?.write(upstreamLogLevel(response.status), 'http-connector', `${label}：对方返回 ${response.status}`);
+          throw error;
+        }
+        return { status: response.status, content_type: response.headers.get('content-type'), text: await textOf(response, uncertain), auth: activeAuth, secrets: activeSecrets };
       }
     } catch (e) {
       const error = requestFailure(e, deadline, timeoutMs, uncertain);
@@ -615,11 +710,11 @@ export function createHttpConnector({ read, timeoutMs = 30_000, log, ensureWorks
 
   // 返回给 Agent 的：状态码、内容类型和响应体（JSON 解析后给出），不含响应头。
   async function call(input: Parameters<typeof request>[0]) {
-    const { status, content_type, text } = await request(input);
-    const safeType = content_type === null ? null : redactor(input.secrets)(content_type);
-    if (text === '' || !/json/i.test(content_type ?? '')) return { status, content_type: safeType, body: text === '' ? null : hide(text, input.secrets, input.auth) };
+    const { status, content_type, text, secrets, auth } = await request(input);
+    const safeType = content_type === null ? null : redactor(secrets)(content_type);
+    if (text === '' || !/json/i.test(content_type ?? '')) return { status, content_type: safeType, body: text === '' ? null : hide(text, secrets, auth) };
     try {
-      return { status, content_type: safeType, body: parseHidden(text, input.secrets, input.auth) };
+      return { status, content_type: safeType, body: parseHidden(text, secrets, auth) };
     } catch {
       throw new CmdError('EXECUTION_FAILED', `响应不是有效的 JSON（状态码 ${status}）`, { uncertain: !SAFE.has(input.method) });
     }
@@ -667,9 +762,19 @@ export function createHttpConnector({ read, timeoutMs = 30_000, log, ensureWorks
     async read_target(ref, spec) {
       if (spec === undefined) throw new CmdError('INVALID_ARGUMENTS', 'http 的扩展程序须提供完整的接口文档地址');
       const url = parseHttpUrl(spec, '接口文档地址');
-      const { auth, secrets } = credentialAuth(read, ref, url);
-      const { status, text } = await request({ base: new URL(url.origin), auth, secrets, method: 'GET', url, label: '探测连接器' });
-      return parseOpenApiDoc(status, text, secrets, auth);
+      const prepared: PreparedToken | null = ref && refresher ? await refresher.prepare(ref) : null;
+      const { auth, secrets } = credentialAuth(read, ref, url, prepared ?? undefined);
+      const refreshAuth = ref && refresher && prepared
+        ? async () => {
+          const next = await refresher.refreshOnUnauthorized(ref, prepared.token);
+          if (!next) return null;
+          return credentialAuth(read, ref, url, next);
+        }
+        : undefined;
+      const { status, text, secrets: finalSecrets, auth: finalAuth } = await request({
+        base: new URL(url.origin), auth, secrets, method: 'GET', url, label: '探测连接器', refreshAuth,
+      });
+      return parseOpenApiDoc(status, text, finalSecrets, finalAuth);
     },
     // 仅供 daemon 内部 managed-connectors 读取官方托管连接器 UDS 的 OpenAPI 文档。
     async read_managed(name: string, opts?: { quiet?: boolean }) {
@@ -687,59 +792,93 @@ export function createHttpConnector({ read, timeoutMs = 30_000, log, ensureWorks
       if (unixName && !socketPath) {
         throw new CmdError('EXECUTION_FAILED', `官方连接器 ${unixName} 未启动或不可用`);
       }
-      const { auth, secrets } = credentialAuth(read, credential_ref, endpoint);
+      const prepared: PreparedToken | null = credential_ref && refresher ? await refresher.prepare(credential_ref, signal) : null;
+      const initialCred = credentialAuth(read, credential_ref, endpoint, prepared ?? undefined);
       const base = unixName ? new URL('http://localhost') : endpoint;
       if (!op) throw new Error(`${cmd} 没有读到的操作`);
       const { method, path: relative, body } = operation(op, z.record(z.string(), z.unknown()).parse(args));
-      delete auth['x-octopus-options'];
       const encodedOptions = options ? encodeAppOptions(options) : undefined;
       if (encodedOptions && Buffer.byteLength(encodedOptions) > MAX_OPTIONS_HEADER_BYTES) {
         throw new CmdError('INVALID_ARGUMENTS', `应用配置项总大小超过上限（${MAX_OPTIONS_HEADER_BYTES} 字节）`);
       }
-      if (encodedOptions) auth['x-octopus-options'] = encodedOptions;
+      let workspaceKey: string | undefined;
+      let workspaceTokenValue: string | undefined;
       if (http_workspace) {
         if (!ensureWorkspace) throw new CmdError('FORBIDDEN', '此连接器需要 worker 工作区');
-        const key = await ensureWorkspace(caller);
+        workspaceKey = await ensureWorkspace(caller);
         signal?.throwIfAborted();
-        auth['x-octopus-workspace'] = key;
-        delete auth['x-octopus-workspace-token'];
-        secrets.push(key);
         if (unixName) {
-          const token = managedWorkspaceToken?.(unixName);
-          if (token) {
-            auth['x-octopus-workspace-token'] = token;
-            secrets.push(token);
-          }
+          workspaceTokenValue = managedWorkspaceToken?.(unixName);
         } else if (workspaceAuth && isLoopback(base) && workspaceAuth.origins.includes(base.origin)) {
-          auth['x-octopus-workspace-token'] = workspaceAuth.token;
-          secrets.push(workspaceAuth.token);
+          workspaceTokenValue = workspaceAuth.token;
         }
       }
+      const applyHeaders = ({ auth, secrets }: { auth: Record<string, string>; secrets: string[] }) => {
+        delete auth['x-octopus-options'];
+        if (encodedOptions) auth['x-octopus-options'] = encodedOptions;
+        if (workspaceKey !== undefined) {
+          auth['x-octopus-workspace'] = workspaceKey;
+          delete auth['x-octopus-workspace-token'];
+          secrets.push(workspaceKey);
+          if (workspaceTokenValue) {
+            auth['x-octopus-workspace-token'] = workspaceTokenValue;
+            secrets.push(workspaceTokenValue);
+          }
+        }
+        return { auth, secrets: [...new Set(secrets)] };
+      };
+      const { auth, secrets } = applyHeaders(initialCred);
       const ws = !unixName && !http_workspace && http_ws ? {
         ...http_ws,
-        credKey: keyFor(base, credential_ref, encodedOptions),
+        credKey: keyFor(base, credential_ref, encodedOptions, prepared?.token),
       } : undefined;
+      const refreshAuth = credential_ref && refresher && prepared
+        ? async () => {
+          const next = await refresher.refreshOnUnauthorized(credential_ref, prepared.token, signal);
+          if (!next) return null;
+          const rebuilt = applyHeaders(credentialAuth(read, credential_ref, endpoint, next));
+          return {
+            ...rebuilt,
+            ...(ws ? { credKey: keyFor(base, credential_ref, encodedOptions, next.token) } : {}),
+          };
+        }
+        : undefined;
       const target = app ?? http_ws?.app;
       const label = target ? `应用 ${target} 执行 ${cmd}` : `执行 ${cmd}`;
-      return call({ base, auth, secrets, method, url: urlOf(base, relative), body, signal, ws, eventContext: event_context, label, socketPath });
+      return call({ base, auth, secrets, method, url: urlOf(base, relative), body, signal, ws, eventContext: event_context, label, socketPath, refreshAuth });
     },
     followEvents(bindings: () => EventPeer[]) {
       if (!receiveEvent || eventBindings) return;
       eventBindings = bindings;
-      const reconcile = () => transport.follow(bindings().flatMap(({ app, endpoint, credential_ref, config }) => {
+      let reconciling = false;
+      const reconcile = async () => {
+        if (reconciling || transport.signal.aborted) return;
+        reconciling = true;
         try {
-          const { auth, secrets } = credentialAuth(read, credential_ref, endpoint);
-          const url = socketUrl(endpoint, config.path);
-          const credKey = keyFor(endpoint, credential_ref);
-          const onEvent = handler(app, url, credKey, auth, secrets);
-          return onEvent ? [{ app, url, credKey, protocol: config.protocol, auth, onEvent }] : [];
-        } catch (error) {
-          if (!(error instanceof CmdError)) throw error;
-          return [];
+          const resolved = [];
+          for (const { app, endpoint, credential_ref, config } of bindings()) {
+            if (transport.signal.aborted) return;
+            try {
+              const prepared = credential_ref && refresher ? await refresher.prepare(credential_ref, transport.signal) : null;
+              if (transport.signal.aborted) return;
+              const { auth, secrets } = credentialAuth(read, credential_ref, endpoint, prepared ?? undefined);
+              const url = socketUrl(endpoint, config.path);
+              const credKey = keyFor(endpoint, credential_ref, undefined, prepared?.token);
+              const onEvent = handler(app, url, credKey, auth, secrets);
+              if (onEvent) resolved.push({ app, url, credKey, protocol: config.protocol, auth, onEvent });
+            } catch (error) {
+              if (transport.signal.aborted) return;
+              if (!(error instanceof CmdError)) throw error;
+            }
+          }
+          if (transport.signal.aborted) return;
+          transport.follow(resolved);
+        } finally {
+          reconciling = false;
         }
-      }));
-      reconcile();
-      eventTimer = setInterval(reconcile, 2000).unref();
+      };
+      void reconcile();
+      eventTimer = setInterval(() => { void reconcile(); }, 2000).unref();
     },
     close: async () => { clearInterval(eventTimer); transport.close(); },
   };

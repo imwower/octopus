@@ -156,17 +156,35 @@ export type Rule = z.output<typeof ruleSchema>;
 // 凭证内容不在库里：只记版本，密文在状态目录的版本文件里（credential.ts）。has_secret 为密码、令牌或密钥有没有填，header_names 是自定义请求头的名称。
 // 凭证是全局的，供服务绑定使用（第 6 节）。
 export const credentialTypes = ['password', 'token', 'key', 'headers'] as const;
+export const credentialRefreshStatuses = ['ok', 'failed'] as const;
+export type CredentialRefreshStatus = typeof credentialRefreshStatuses[number];
+export type CredentialStatus = 'unchecked' | 'ok' | 'down' | 'active';
 const epoch = z.number().transform(value => new Date(value).toISOString());
 const configValue = z.union([z.string(), z.number(), z.boolean(), z.array(z.string())]);
 const credentialSchema = z.object({
   id: z.string(), name: z.string(), type: z.enum(credentialTypes),
-  fields: json(z.record(z.string(), z.union([z.string(), z.number(), z.array(z.string())]))),
+  fields: json(z.record(z.string(), z.unknown())),
   version: z.number(),
   has_secret: z.number().transform(n => n === 1), header_names: json(z.array(z.string())),
   status: z.enum(['unchecked', 'ok', 'down', 'active']), created_at: epoch, updated_at: epoch, last_used_at: epoch.nullable(),
+  refresh_status: z.enum(credentialRefreshStatuses).nullable(),
+  refresh_error: z.string().nullable(),
+  token_expires_at: z.string().nullable(),
+  refreshed_at: z.string().nullable(),
 });
 export type Credential = z.output<typeof credentialSchema>;
-export type CredentialChange = Partial<Pick<Credential, 'name' | 'fields' | 'version' | 'has_secret' | 'header_names' | 'status' | 'updated_at' | 'last_used_at'>>;
+export type NewCredential = Omit<Credential, 'refresh_status' | 'refresh_error' | 'token_expires_at' | 'refreshed_at'>
+  & Partial<Pick<Credential, 'refresh_status' | 'refresh_error' | 'token_expires_at' | 'refreshed_at'>>;
+export type CredentialChange = Partial<Pick<Credential,
+  'name' | 'fields' | 'version' | 'has_secret' | 'header_names' | 'status' | 'updated_at' | 'last_used_at'
+  | 'refresh_status' | 'refresh_error' | 'token_expires_at' | 'refreshed_at'
+>>;
+export type CredentialRefreshState = {
+  refresh_status: CredentialRefreshStatus | null;
+  refresh_error: string | null;
+  token_expires_at: string | null;
+  refreshed_at: string | null;
+};
 export const connectorProtocols = ['http', 'mcp'] as const;
 const connectorSchema = z.object({
   name: z.string(), protocol: z.enum(connectorProtocols), spec: z.string(),
@@ -512,6 +530,10 @@ const COLUMN_MIGRATIONS: readonly [string, string, string][] = [
   ['ui_versions', 'rev', 'INTEGER NOT NULL DEFAULT 1'],
   ['ui_versions', 'capability_msg_id', 'TEXT'],
   ['canvases', 'pinned', 'INTEGER NOT NULL DEFAULT 0'],
+  ['credentials', 'refresh_status', 'TEXT'],
+  ['credentials', 'refresh_error', 'TEXT'],
+  ['credentials', 'token_expires_at', 'TEXT'],
+  ['credentials', 'refreshed_at', 'TEXT'],
 ];
 
 const SCHEMA = `
@@ -677,7 +699,8 @@ CREATE TABLE IF NOT EXISTS credentials (
   id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, type TEXT NOT NULL, fields TEXT NOT NULL,
   version INTEGER NOT NULL DEFAULT 1, has_secret INTEGER NOT NULL DEFAULT 0,
   header_names TEXT NOT NULL DEFAULT '[]', status TEXT NOT NULL DEFAULT 'active',
-  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, last_used_at INTEGER
+  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, last_used_at INTEGER,
+  refresh_status TEXT, refresh_error TEXT, token_expires_at TEXT, refreshed_at TEXT
 );
 CREATE TABLE IF NOT EXISTS channel_reads (
   reader TEXT NOT NULL, channel TEXT NOT NULL, last_read INTEGER NOT NULL, PRIMARY KEY (reader, channel)
@@ -934,10 +957,11 @@ export function openStore(path: string) {
   };
   let configVersion = 0;
   const bumpConfig = () => { configVersion++; };
+  const EPOCH_DATE_COLS = new Set(['created_at', 'updated_at', 'last_used_at', 'read_at']);
   const encodeColumn = (col: string, val: unknown, parseDates: boolean): SQLInputValue => {
     if (val === undefined || val === null) return null;
     if (typeof val === 'boolean') return val ? 1 : 0;
-    if (parseDates && typeof val === 'string' && col.endsWith('_at')) return Date.parse(val);
+    if (parseDates && typeof val === 'string' && EPOCH_DATE_COLS.has(col)) return Date.parse(val);
     if (typeof val === 'object') return JSON.stringify(val);
     return val as SQLInputValue;
   };
@@ -999,11 +1023,14 @@ export function openStore(path: string) {
     touchRule: db.prepare('UPDATE rules SET last_used_at = ? WHERE id = ?'),
     deleteRulesFor: db.prepare('DELETE FROM rules WHERE target_id = ?'),
     deleteRulesForTargetCmd: db.prepare('DELETE FROM rules WHERE target_id = ? AND cmd = ?'),
-    addCredential: db.prepare(`INSERT INTO credentials (id, name, type, fields, version, has_secret, header_names, status, created_at, updated_at, last_used_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`),
+    addCredential: db.prepare(`INSERT INTO credentials (id, name, type, fields, version, has_secret, header_names, status, created_at, updated_at, last_used_at, refresh_status, refresh_error, token_expires_at, refreshed_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`),
     getCredential: db.prepare('SELECT * FROM credentials WHERE id = ?'),
     credentialByName: db.prepare('SELECT * FROM credentials WHERE name = ?'),
     listCredentials: db.prepare('SELECT * FROM credentials ORDER BY name'),
+    updateCredentialRefreshState: db.prepare(`UPDATE credentials
+      SET refresh_status = ?, refresh_error = ?, token_expires_at = ?, refreshed_at = ?
+      WHERE id = ? AND version = ?`),
     deleteCredential: db.prepare('DELETE FROM credentials WHERE id = ?'),
     disabledBrowserEngines: db.prepare('SELECT id FROM disabled_browser_engines ORDER BY id'),
     browserEngineDisabled: db.prepare('SELECT 1 FROM disabled_browser_engines WHERE id = ?'),
@@ -1522,9 +1549,10 @@ export function openStore(path: string) {
     deleteRulesFor(target_id: string, cmd?: string): number {
       return Number((cmd === undefined ? statements.deleteRulesFor.run(target_id) : statements.deleteRulesForTargetCmd.run(target_id, cmd)).changes);
     },
-    addCredential(c: Credential) {
+    addCredential(c: NewCredential) {
       statements.addCredential.run(c.id, c.name, c.type, JSON.stringify(c.fields),
-        c.version, c.has_secret ? 1 : 0, JSON.stringify(c.header_names), c.status, Date.parse(c.created_at), Date.parse(c.updated_at), c.last_used_at === null ? null : Date.parse(c.last_used_at));
+        c.version, c.has_secret ? 1 : 0, JSON.stringify(c.header_names), c.status, Date.parse(c.created_at), Date.parse(c.updated_at), c.last_used_at === null ? null : Date.parse(c.last_used_at),
+        c.refresh_status ?? null, c.refresh_error ?? null, c.token_expires_at ?? null, c.refreshed_at ?? null);
       bumpConfig();
     },
     getCredential(id: string): Credential | undefined {
@@ -1540,6 +1568,32 @@ export function openStore(path: string) {
     },
     updateCredential(id: string, change: CredentialChange) {
       updateByKey('credentials', 'id', id, change, { parseDates: true, bump: true });
+    },
+    updateCredentialRefreshState(id: string, expectedVersion: number, state: CredentialRefreshState): boolean {
+      const result = statements.updateCredentialRefreshState.run(
+        state.refresh_status,
+        state.refresh_error,
+        state.token_expires_at,
+        state.refreshed_at,
+        id,
+        expectedVersion,
+      );
+      return Number(result.changes) > 0;
+    },
+    updateCredentialStatusIfVersion(
+      id: string,
+      expectedVersion: number,
+      patch: { status?: CredentialStatus; last_used_at?: string | null },
+    ): boolean {
+      const entries = Object.entries(patch).filter(([, v]) => v !== undefined)
+        .map(([c, v]): [string, SQLInputValue] => [c, encodeColumn(c, v, true)]);
+      if (entries.length === 0) return false;
+      const result = cachedStmt(
+        `UPDATE credentials SET ${entries.map(([c]) => `${quote(c)} = ?`).join(', ')} WHERE "id" = ? AND "version" = ?`,
+      ).run(...entries.map(([, v]) => v), id, expectedVersion);
+      const changed = Number(result.changes) > 0;
+      if (changed && patch.status !== undefined) bumpConfig();
+      return changed;
     },
     deleteCredential(id: string) {
       statements.deleteCredential.run(id);

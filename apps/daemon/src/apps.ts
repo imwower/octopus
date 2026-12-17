@@ -528,18 +528,20 @@ export function createApps({ store, connectors, managedConnectors, cmds = () => 
           if (credential_ref) {
             const current = store.getCredential(credential_ref.id);
             const at = now().toISOString();
-            if (current && (current.status === 'unchecked' || current.status === 'down')) {
-              store.updateCredential(credential_ref.id, { status: 'ok', last_used_at: at });
-            } else if (current) {
-              store.updateCredential(credential_ref.id, { last_used_at: at });
+            if (current && current.version === credential_ref.version) {
+              if (current.status === 'unchecked' || current.status === 'down') {
+                store.updateCredentialStatusIfVersion(credential_ref.id, credential_ref.version, { status: 'ok', last_used_at: at });
+              } else {
+                store.updateCredentialStatusIfVersion(credential_ref.id, credential_ref.version, { last_used_at: at });
+              }
             }
           }
           return result;
         } catch (err) {
           if (credential_ref && (!(err instanceof CmdError) || err.code === 'EXECUTION_FAILED')) {
             const current = store.getCredential(credential_ref.id);
-            if (current && current.status !== 'down') {
-              store.updateCredential(credential_ref.id, { status: 'down' });
+            if (current && current.version === credential_ref.version && current.status !== 'down') {
+              store.updateCredentialStatusIfVersion(credential_ref.id, credential_ref.version, { status: 'down' });
             }
           }
           throw err;

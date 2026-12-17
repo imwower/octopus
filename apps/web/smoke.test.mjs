@@ -6347,3 +6347,218 @@ test('Stage 2 端到端：peer 频道小窗隔离、作用域过滤、source_kin
   assert.equal(v2Draft.draft.id !== draft.draft.id, true);
   assert.deepEqual(b.problems, []);
 });
+
+test('凭证：令牌自动刷新（OAuth2 / 账号密码登录、验真失败停留、详情四行、立即刷新清缓存、失败提示条、仅改名与关联规则警告）', { timeout: 30000 }, async t => {
+  let oauthSeq = 0;
+  let oauthFailMode = null; // null | 'invalid_grant' | '503'
+  const oauthHits = [];
+  const loginHits = [];
+  const upstream = createServer((req, res) => {
+    const chunks = [];
+    req.on('data', c => chunks.push(c));
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf8');
+      if (req.url === '/oauth2/token') {
+        const params = Object.fromEntries(new URLSearchParams(raw));
+        oauthHits.push(params);
+        if (oauthFailMode === 'invalid_grant') {
+          res.writeHead(401, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ error: 'invalid_grant', error_description: 'Refresh token revoked' }));
+          return;
+        }
+        if (oauthFailMode === '503') {
+          res.writeHead(503, { 'content-type': 'text/plain' });
+          res.end('service unavailable');
+          return;
+        }
+        if (params.client_secret !== 'good-secret') {
+          res.writeHead(401, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ error: 'invalid_client', error_description: 'Bad client secret' }));
+          return;
+        }
+        oauthSeq += 1;
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ access_token: `tok_oauth_${oauthSeq}`, expires_in: 7200 }));
+        return;
+      }
+      if (req.url === '/auth/login') {
+        const body = JSON.parse(raw);
+        loginHits.push(body);
+        if (body.user !== 'ops' || body.pwd !== 'pass-123') {
+          res.writeHead(401, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ message: 'invalid credentials' }));
+          return;
+        }
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ data: { jwt: 'tok_login_1', ttl: 3600 } }));
+        return;
+      }
+      if (req.url === '/spec.json') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({
+          openapi: '3.0.3',
+          info: { title: 'Auto API', version: '1.0.0' },
+          components: { securitySchemes: { bearer: { type: 'http', scheme: 'bearer' } } },
+          security: [{ bearer: [] }],
+          paths: { '/ping': { get: { operationId: 'ping', summary: 'Ping', responses: { 200: { description: 'ok' } } } } },
+        }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+  });
+  await new Promise(resolve => upstream.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => upstream.close(resolve)));
+  const upstreamBase = `http://127.0.0.1:${upstream.address().port}`;
+
+  const { base, other } = await startDaemon(t);
+  const cmdCalls = [];
+  const b = boot(base, {
+    hash: '#settings/credentials',
+    intercept(name, response, args) {
+      if (name) cmdCalls.push([name, args]);
+      return response;
+    },
+  });
+  await b.until(/id="login-user"/, '登录页');
+  b.fields['#login-pass'] = PASSWORD;
+  b.act('login');
+  await b.until(/还没有凭证/, '进入凭证空态');
+
+  const listCreds = async () => (await other('credential.list', {})).credentials;
+
+  // 1. 静态令牌：自动刷新开关默认关闭，列表标签为「令牌」，无「立即刷新」
+  b.act('cred-add');
+  assert.match(b.html(), /id="f-auto-refresh"/);
+  assert.doesNotMatch(b.html(), /id="f-auto-refresh"[^>]*checked/);
+  b.input({ field: 'name' }, 'static-tok');
+  b.input({ field: 'secret' }, 'static-secret-val');
+  b.act('cred-save');
+  await b.until(/<code translate="no">static-tok<\/code><span class="tag">令牌<\/span>/, '静态令牌已创建');
+  assert.doesNotMatch(b.html(), /id="cred-refresh"|立即刷新/);
+
+  // 2. 自动刷新 OAuth2：保存验真失败留在弹窗并展示行内错误，不落库
+  b.act('cred-add');
+  b.check({ autoRefresh: '1' }, true, 'f-auto-refresh');
+  assert.match(b.html(), /id="cred-mode-oauth2"[^>]*aria-pressed="true"/);
+  assert.match(b.html(), /id="cred-adv-toggle"[^>]*aria-expanded="false"/);
+  b.input({ field: 'name' }, 'oauth-api');
+  b.input({ field: 'refreshUrl' }, `${upstreamBase}/oauth2/token`);
+  b.input({ field: 'clientId' }, 'cid-1');
+  b.input({ field: 'clientSecret' }, 'wrong-secret');
+  b.act('cred-save');
+  await b.until(/class="modal-err" role="alert"/, '保存验真失败行内提示');
+  assert.match(b.html(), /id="m-title">添加凭证<\/h2>/);
+  assert.equal((await listCreds()).some(c => c.name === 'oauth-api'), false);
+  assert.deepEqual(b.problems.splice(0), ['credential.add EXECUTION_FAILED']);
+
+  // 3. 修正密文并填写 Refresh Token 与高级选项 Scope，保存成功
+  b.input({ field: 'clientSecret' }, 'good-secret');
+  b.input({ field: 'refreshToken' }, 'rt-initial');
+  b.act('cred-adv-toggle');
+  assert.match(b.html(), /id="cred-adv-toggle"[^>]*aria-expanded="true"[^]*id="f-scope"/);
+  b.input({ field: 'scope' }, 'read write');
+  b.act('cred-save');
+  await b.until(/<code translate="no">oauth-api<\/code><span class="tag">自动刷新<\/span>/, 'OAuth2 自动刷新凭证已创建');
+  assert.doesNotMatch(b.html(), /class="dot-bad"|class="pill s-bad"|class="cred-alert"/);
+  // 详情卡 1：4 行（类型、刷新方式、当前令牌+有效期、最近使用）与立即刷新按钮
+  assert.match(b.html(), /id="cred-refresh"[^>]*>[^]*立即刷新/);
+  assert.match(b.html(), /<dt>类型<\/dt><dd>令牌 · 自动刷新<\/dd>/);
+  assert.match(b.html(), new RegExp(`<dt>刷新方式<\\/dt><dd>[^]*OAuth2[^]*${upstreamBase.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/oauth2/token`));
+  assert.match(b.html(), /<dt>当前令牌<\/dt>[^]*cred-secret-val" translate="no">••••••••<\/code>[^]*id="cred-reveal"[^]*class="cred-expiry">剩余 /);
+  assert.match(b.html(), /<dt>最近使用<\/dt>/);
+
+  const oauthCred = (await listCreds()).find(c => c.name === 'oauth-api');
+  assert.equal(oauthCred.version, 1);
+  assert.equal(oauthHits.at(-1).grant_type, 'refresh_token');
+  assert.equal(oauthHits.at(-1).scope, 'read write');
+
+  // 4. 详情眼睛查看当前令牌，再点「立即刷新」：调用 credential.refresh、不升版本、清空已揭示明文，重查见新令牌
+  b.act('cred-reveal', { id: oauthCred.id });
+  await b.until(/cred-secret-val" translate="no">tok_oauth_1<\/code>/, '查看当前 OAuth2 访问令牌');
+  b.act('cred-refresh', { id: oauthCred.id });
+  await b.until(() => cmdCalls.some(([n]) => n === 'credential.refresh'), '触发 credential.refresh');
+  await b.until(/cred-secret-val" translate="no">••••••••<\/code>/, '立即刷新后清除已揭示令牌');
+  assert.doesNotMatch(b.html(), /tok_oauth_1/);
+  assert.equal((await listCreds()).find(c => c.id === oauthCred.id).version, 1);
+  b.act('cred-reveal', { id: oauthCred.id });
+  await b.until(/cred-secret-val" translate="no">tok_oauth_2<\/code>/, '刷新后再点眼睛显示新令牌');
+
+  // 5. 刷新失败状态：瞬时错展示行内「重试」且不触发熔断红点；认证错落库失败并展示红点、「刷新失败」标签与「编辑更新」
+  oauthFailMode = '503';
+  b.act('cred-refresh', { id: oauthCred.id });
+  await b.until(/class="cred-alert" role="alert"[^]*id="cred-alert-retry"[^>]*>重试<\/button>/, '服务异常展示重试');
+  assert.doesNotMatch(b.html(), /class="pill s-bad"|class="dot-bad"/);
+
+  oauthFailMode = 'invalid_grant';
+  b.act('cred-refresh', { id: oauthCred.id });
+  await b.until(/class="pill s-bad">刷新失败<\/span>[^]*class="cred-alert" role="alert"[^]*id="cred-alert-edit"[^>]*>编辑更新<\/button>/, '认证失败展示编辑更新');
+  assert.match(b.html(), /<code translate="no">oauth-api<\/code><span class="dot-bad"/);
+
+  oauthFailMode = null;
+  b.act('cred-refresh', { id: oauthCred.id });
+  await b.until(/^(?![^]*class="pill s-bad")/, '重试恢复后隐藏失败标记');
+  assert.doesNotMatch(b.html(), /class="dot-bad"|class="cred-alert"/);
+
+  // 6. 账号密码登录模式 + 高级选项（自定义请求头、请求体模板、令牌路径、有效期路径）
+  b.act('cred-add');
+  b.check({ autoRefresh: '1' }, true, 'f-auto-refresh');
+  b.act('cred-refresh-mode', { mode: 'login' });
+  assert.match(b.html(), /id="cred-mode-login"[^>]*aria-pressed="true"/);
+  b.input({ field: 'name' }, 'login-api');
+  b.input({ field: 'refreshUrl' }, `${upstreamBase}/auth/login`);
+  b.input({ field: 'loginUsername' }, 'ops');
+  b.input({ field: 'loginPassword' }, 'pass-123');
+  b.act('cred-adv-toggle');
+  b.change('f-inject-mode', 'header');
+  assert.match(b.html(), /id="f-headerName"/);
+  b.input({ field: 'headerName' }, 'Token');
+  b.input({ field: 'bodyTemplate' }, '{"user":"{{username}}","pwd":"{{password}}"}');
+  b.input({ field: 'tokenPath' }, 'data.jwt');
+  b.input({ field: 'expiresInPath' }, 'data.ttl');
+  b.act('cred-save');
+  await b.until(/<code translate="no">login-api<\/code><span class="tag">自动刷新<\/span>/, '账号密码登录自动刷新凭证已创建');
+  assert.match(b.html(), /账号密码登录<\/span><span class="tag">Token 头<\/span>/);
+  assert.deepEqual(loginHits[0], { user: 'ops', pwd: 'pass-123' });
+  const loginCred = (await listCreds()).find(c => c.name === 'login-api');
+  b.act('cred-reveal', { id: loginCred.id });
+  await b.until(/cred-secret-val" translate="no">tok_login_1<\/code>/, '查看登录模式换取的令牌');
+
+  // 7. 绑定应用后：仅改名只发 { id, name } 且无长期规则警告；清除 Refresh Token 展示警告并切为 client_credentials
+  await other('connector.install', { name: 'auto_api_conn', spec: `${upstreamBase}/spec.json` });
+  await other('app.add', {
+    name: 'auto_api_app', connector: 'auto_api_conn', credential: oauthCred.id,
+    config: { base_url: upstreamBase },
+  });
+  b.act('cred-sel', { id: oauthCred.id });
+  b.act('go', { view: 'settings', set: 'credentials' });
+  await b.until(/data-act="svc-open" data-v="auto_api_app"/, '刷新凭证关联应用');
+
+  cmdCalls.length = 0;
+  b.act('cred-edit', { id: oauthCred.id });
+  assert.match(b.html(), /id="cred-root-notice"[^>]*hidden>修改刷新凭据将重置关联应用的长期规则/);
+  b.input({ field: 'name' }, 'oauth-renamed');
+  b.act('cred-save');
+  await b.until(/<code translate="no">oauth-renamed<\/code>/, '仅改名保存成功');
+  const renameCall = cmdCalls.find(([n]) => n === 'credential.update');
+  assert.deepEqual(renameCall[1], { id: oauthCred.id, name: 'oauth-renamed' });
+  assert.equal((await listCreds()).find(c => c.id === oauthCred.id).version, 1);
+
+  cmdCalls.length = 0;
+  b.act('cred-edit', { id: oauthCred.id });
+  assert.match(b.html(), /id="cred-clear-rt"[^>]*>清除<\/button>/);
+  b.act('cred-clear-rt');
+  assert.doesNotMatch(b.html(), /id="cred-root-notice"[^>]*hidden/);
+  assert.match(b.html(), /id="cred-root-notice"[^>]*>修改刷新凭据将重置关联应用的长期规则/);
+  b.act('cred-save');
+  await b.until(/^(?![^]*id="m-title")/, '清除 Refresh Token 保存成功');
+  const clearCall = cmdCalls.find(([n]) => n === 'credential.update');
+  assert.deepEqual(clearCall[1], { id: oauthCred.id, refresh_secrets: { refresh_token: null } });
+  assert.equal(oauthHits.at(-1).grant_type, 'client_credentials');
+  const afterClear = (await listCreds()).find(c => c.id === oauthCred.id);
+  assert.equal(afterClear.version, 2);
+  assert.deepEqual(afterClear.refresh_secret_keys, ['client_secret']);
+
+  assert.deepEqual(b.problems, []);
+});

@@ -5,7 +5,9 @@
 import { z } from 'zod';
 import { CmdError } from '@octopus/catalog';
 import { parseHttpUrl, type Connector } from './connector.ts';
+import type { CredentialRef } from './apps.ts';
 import type { credentialReader } from './credential.ts';
+import type { CredentialRefresher } from './credential-refresh.ts';
 import { MAX_BYTES, MAX_SCHEMA_BYTES, chunksOf, credentialAuth, parseHidden, requestFailure, textOf } from './http-connector.ts';
 
 const MCP_CREDENTIAL_TYPES = ['token', 'headers'] as const;
@@ -70,7 +72,18 @@ function mcpAppSchema(init: Record<string, unknown>): unknown {
   return null;
 }
 
-export function createMcpConnector({ read, timeoutMs = 30_000 }: { read: ReturnType<typeof credentialReader>; timeoutMs?: number }): Connector {
+class McpUnauthorizedError extends Error {
+  constructor() {
+    super('对方返回 401');
+    this.name = 'McpUnauthorizedError';
+  }
+}
+
+export function createMcpConnector({ read, refresher, timeoutMs = 30_000 }: {
+  read: ReturnType<typeof credentialReader>;
+  refresher?: CredentialRefresher;
+  timeoutMs?: number;
+}): Connector {
   // 对这条请求的回答：不是 text/event-stream 的都按 JSON 解析成一条消息；text/event-stream 读到这条请求的响应为止，前面的通知和对方的请求不理会。
   // 响应要 id 相同、没有 method（对方发来的请求也带 id）。uncertain 见 session 的 call。
   async function replyOf(response: Response, id: number, secrets: string[], auth: Record<string, string>, uncertain: boolean) {
@@ -119,6 +132,7 @@ export function createMcpConnector({ read, timeoutMs = 30_000 }: { read: ReturnT
       const response = await fetch(base, { method: 'POST', redirect: 'manual', signal: abort, headers, body: JSON.stringify(body) });
       if (!response.ok) {
         await response.body?.cancel();
+        if (response.status === 401) throw new McpUnauthorizedError();
         throw new CmdError('EXECUTION_FAILED', `对方返回 ${response.status}`, { uncertain: uncertain && response.status >= 500 });
       }
       // 会话 ID 在 initialize 的响应头里，之后每个请求都带上。
@@ -133,6 +147,7 @@ export function createMcpConnector({ read, timeoutMs = 30_000 }: { read: ReturnT
       try {
         return await replyOf(await post({ jsonrpc: '2.0', id, method, params }, uncertain), id, secrets, auth, uncertain);
       } catch (e) {
+        if (e instanceof McpUnauthorizedError) throw e;
         throw requestFailure(e, deadline, timeoutMs, uncertain);
       }
     };
@@ -143,6 +158,7 @@ export function createMcpConnector({ read, timeoutMs = 30_000 }: { read: ReturnT
       try {
         await (await post({ jsonrpc: '2.0', method: 'notifications/initialized' })).body?.cancel();
       } catch (e) {
+        if (e instanceof McpUnauthorizedError) throw e;
         throw requestFailure(e, deadline, timeoutMs, false);
       }
       return await run(call, init);
@@ -151,6 +167,37 @@ export function createMcpConnector({ read, timeoutMs = 30_000 }: { read: ReturnT
       if (headers['mcp-session-id'] !== undefined && !abort.aborted) {
         await fetch(base, { method: 'DELETE', redirect: 'manual', signal: AbortSignal.timeout(CLOSE_MS), headers }).then(r => r.body?.cancel(), () => {});
       }
+    }
+  }
+
+  async function withRefreshedSession<T>(
+    ref: CredentialRef | null,
+    base: URL,
+    signal: AbortSignal | undefined,
+    run: (call: Call, init: Record<string, unknown>) => Promise<T>,
+  ): Promise<T> {
+    const prepared = ref && refresher ? await refresher.prepare(ref, signal) : null;
+    const initial = credentialAuth(read, ref, base, prepared ?? undefined);
+    try {
+      return await session({ base, auth: initial.auth, secrets: initial.secrets }, signal, run);
+    } catch (e) {
+      if (!(e instanceof McpUnauthorizedError)) throw e;
+      if (ref && refresher && prepared) {
+        const next = await refresher.refreshOnUnauthorized(ref, prepared.token, signal);
+        if (next) {
+          const rebuilt = credentialAuth(read, ref, base, next);
+          const mergedSecrets = [...new Set([...initial.secrets, ...rebuilt.secrets])];
+          try {
+            return await session({ base, auth: rebuilt.auth, secrets: mergedSecrets }, signal, run);
+          } catch (retryErr) {
+            if (retryErr instanceof McpUnauthorizedError) {
+              throw new CmdError('EXECUTION_FAILED', '对方返回 401');
+            }
+            throw retryErr;
+          }
+        }
+      }
+      throw new CmdError('EXECUTION_FAILED', '对方返回 401');
     }
   }
 
@@ -164,8 +211,7 @@ export function createMcpConnector({ read, timeoutMs = 30_000 }: { read: ReturnT
     read_target(ref, spec) {
       if (spec === undefined) throw new CmdError('INVALID_ARGUMENTS', 'mcp 的扩展程序须提供完整的服务器地址');
       const base = parseHttpUrl(spec, 'MCP 地址');
-      const { auth, secrets } = credentialAuth(read, ref);
-      return session({ base, auth, secrets }, undefined, async (call, init) => {
+      return withRefreshedSession(ref, base, undefined, async (call, init) => {
       const options_schema = mcpAppSchema(init);
       const tools: z.output<typeof toolsPage>['tools'] = [];
       const cursors = new Set<string>();
@@ -204,8 +250,7 @@ export function createMcpConnector({ read, timeoutMs = 30_000 }: { read: ReturnT
     async execute({ cmd, arguments: args, op, credential_ref, endpoint, signal }) {
       if (!endpoint) throw new Error(`${cmd} 没有目标地址`);
       if (!op) throw new Error(`${cmd} 没有读到的工具名`);
-      const { auth, secrets } = credentialAuth(read, credential_ref);
-      return session({ base: endpoint, auth, secrets }, signal, async call => {
+      return withRefreshedSession(credential_ref, endpoint, signal, async call => {
         const result = await call('tools/call', { name: op, arguments: args }, true);
         if (result.isError === true) throw new CmdError('EXECUTION_FAILED', '对方的工具报告出错');
         return result;
