@@ -577,4 +577,3 @@ test('prepare 与 refreshOnUnauthorized 合流到失败的 manualRefresh 时不�
   const retried = await unauthPromise;
   assert.equal(retried, null);
 });
-

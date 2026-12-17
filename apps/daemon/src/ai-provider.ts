@@ -74,6 +74,7 @@ const idPattern = /^[a-z][a-z0-9-]*$/;
 const disabledModelsSchema = z.array(z.string());
 const normalizeDisabledModels = (models: string[] = []) => [...new Set(models.filter(model => model.trim()))];
 const capabilitySchema = z.object({
+  auth: z.string().optional(),
   enabled: z.boolean().optional(),
   quota_exhausted_at: z.iso.datetime().optional(),
   quota_reset_at: z.iso.datetime().optional(),
@@ -82,7 +83,11 @@ const capabilitySchema = z.object({
   disabled_models: disabledModelsSchema.optional(),
   models_source: z.enum(['default', 'discovered', 'manual', 'cli', 'builtin']).optional(),
   model_capabilities: z.record(z.string(), z.strictObject({ agent: z.boolean() })).optional(),
-}).refine(provider => Object.keys(provider.model_capabilities ?? {}).every(model => provider.models.includes(model)), '能力声明的模型须在 models 中');
+}).refine(
+  provider => (provider.auth !== undefined && provider.auth !== 'api_key')
+    || Object.keys(provider.model_capabilities ?? {}).every(model => provider.models.includes(model)),
+  '能力声明的模型须在 models 中',
+);
 
 export function isProviderModelEnabled(provider: Provider, model: string): boolean {
   return provider.enabled !== false && !provider.disabled_models?.includes(model);
@@ -270,9 +275,10 @@ const AGY_DEFAULT_MODELS: readonly string[] = Object.freeze([
 ]);
 
 const CODEX_MODELS: readonly string[] = Object.freeze([
-  'gpt-6-astra', 'gpt-6.1-sol', 'gpt-6.1-terra', 'gpt-6-sol', 'gpt-6-luna',
-  'gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5.6-luna', 'gpt-daybreak-blue-latest',
-  'gpt-daybreak-red-latest', 'gpt-5.5', 'codex-auto-review',
+  'gpt-6.3-astra', 'gpt-6.2-sol', 'gpt-6.2-astra',
+  'gpt-6.1-terra', 'gpt-6.1-sol',
+  'gpt-6-astra', 'gpt-6-sol', 'gpt-6-luna',
+  'gpt-5.6-luna',
 ]);
 
 const hostIds = ['claude', 'codex', 'agy'] as const;
@@ -323,23 +329,39 @@ export async function discoverHostProviders(
       providers.repository.save(discovered);
       return view(providers, discovered);
     }
-    const { models: detected, skippedRemote: _skipped, error: probeError, ...status } = probe;
+    const { models: detected, models_origin: detectedOrigin, skippedRemote: _skipped, error: probeError, ...status } = probe;
     const source = base?.models_source;
-    const manual = base && (source === 'manual' || source === undefined);
-    const refreshed = !manual && detected?.length ? detected : undefined;
-    const models = refreshed ?? base?.models ?? defaults.models;
+    const manual = Boolean(base && (source === 'manual' || (source === undefined && runtime !== 'codex')));
+    const existingHasModels = Boolean(base?.models.length);
+    const existingIsDiscovered = source === 'discovered' || source === 'cli';
+    const isCacheDetected = detectedOrigin === 'cache';
+    const isLiveDetected = Boolean(detected?.length) && !isCacheDetected && detectedOrigin !== 'static';
+    const canApplyDetected = !manual && Boolean(detected?.length) && (
+      isLiveDetected || !existingHasModels || !existingIsDiscovered
+    );
+    const refreshed = canApplyDetected ? detected : undefined;
+    const models = refreshed ?? (existingHasModels ? base!.models : defaults.models);
     const previousDefault = base?.default_model;
-    const models_source = refreshed || source === 'cli' ? 'discovered' : manual ? 'manual' : source ?? 'default';
+    const disabledSet = new Set(base?.disabled_models ?? []);
+    const default_model = previousDefault && models.includes(previousDefault)
+      ? previousDefault
+      : models.find(model => !disabledSet.has(model)) ?? models[0];
+    const models_source = (refreshed && isLiveDetected) || source === 'cli'
+      ? 'discovered'
+      : manual
+        ? 'manual'
+        : refreshed && isCacheDetected
+          ? 'default'
+          : source === 'builtin'
+            ? 'default'
+            : base ? source : 'default';
     const discovered: Provider = {
       ...defaults, ...base, ...status,
       enabled: base?.enabled ?? true,
       checked_at: new Date().toISOString(),
       error: status.status === 'available' ? null : (probeError ?? null),
-      models: [...models], default_model: previousDefault && models.includes(previousDefault) ? previousDefault : models[0],
-      models_source: models_source === 'builtin' ? 'default' : models_source,
-      ...(refreshed && base?.model_capabilities ? { model_capabilities: Object.fromEntries(
-        Object.entries(base.model_capabilities).filter(([model]) => models.includes(model)),
-      ) } : {}),
+      models: [...models], default_model,
+      ...(models_source !== undefined ? { models_source } : {}),
     };
     providers.repository.save(discovered);
     return view(providers, discovered);
@@ -347,13 +369,21 @@ export async function discoverHostProviders(
   return results.filter((item): item is ProviderView => item !== undefined);
 }
 
-export function registerHostDiscoveryCmd(add: Register, providers: Providers, opts?: HostCliOptions) {
+export function registerHostDiscoveryCmd(
+  add: Register,
+  providers: Providers,
+  opts?: HostCliOptions & { onDiscovered?: () => void },
+) {
   add({
     name: 'account.discover',
     description: '探测宿主机 AI CLI 的安装、登录和模型状态',
     schema: z.object({ id: z.enum(hostIds).optional() }).strict(),
     roles: ['user'], risk: 'internal',
-    execute: args => discoverHostProviders(providers, args, opts),
+    execute: async args => {
+      const found = await discoverHostProviders(providers, args, opts);
+      opts?.onDiscovered?.();
+      return found;
+    },
   });
 }
 

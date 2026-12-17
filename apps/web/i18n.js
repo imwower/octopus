@@ -5,8 +5,8 @@ window.OCTO_I18N = (() => {
   const CJK = /[\u3040-\u30ff\u3400-\u9fff]/;
   // 同一个词做导航和页名时英文用复数，做字段标签时用单数：放在 data-sg 元素里的取 SG 的单数；
   // 反过来以单数为主的词，放在 data-pl 元素里的取 PL 的复数。
-  const SG = { 连接器: 'Connector', 应用: 'App', 凭证: 'Credential', 工作台: 'Desktop', 项目: 'Project', Agent: 'Agent' }, PL = { 令牌: 'Tokens' };
-  const COL = { 启用: { en: 'Enabled', ja: '有効' } };
+  const SG = { 连接器: 'Connector', 应用: 'App', 凭证: 'Credential', 工作台: 'Desktop', 项目: 'Project', Agent: 'Agent' }, PL = { 令牌: 'Tokens', 模型: 'Models' };
+  const COL = { 启用: { en: 'Enabled', ja: '有効' }, 模型: { en: 'Models', ja: 'モデル' } };
   const rows = [
     ["节点", "Node", "ノード"],
     ["旧节点", "Legacy node", "旧ノード"],
@@ -369,7 +369,7 @@ window.OCTO_I18N = (() => {
     ['当前密码不正确', 'The current password is incorrect', '現在のパスワードが正しくありません'],
     ['密码已修改', 'Password changed', 'パスワードを変更しました'],
     // 设置 · 提供商
-    ['刷新', 'Refresh', '更新'], ['需在终端登录', 'Terminal sign-in required', 'ターミナルでのログインが必要'],
+    ['刷新', 'Refresh', '更新'], ['刷新中…', 'Refreshing…', '更新中…'], ['需在终端登录', 'Terminal sign-in required', 'ターミナルでのログインが必要'],
     ['请在终端安装对应 CLI，然后刷新。', 'Install the CLI in your terminal, then refresh.', 'ターミナルで CLI をインストールしてから更新してください。'],
     ['请在终端登录对应 CLI，然后刷新。', 'Sign in to the CLI in your terminal, then refresh.', 'ターミナルで CLI にログインしてから更新してください。'],
     ['无法检查，请重试。', 'Unable to check. Try again.', '確認できませんでした。再試行してください。'],
@@ -415,7 +415,7 @@ window.OCTO_I18N = (() => {
     ['说明有变化', 'Description changed', '説明が変更'], ['接口变更', 'Endpoint changed', 'エンドポイントが変更'], ['已移除', 'Removed', '削除済み'],
     ['可选', 'Optional', '任意'], ['搜索功能', 'Search commands', 'コマンドを検索'], ['仅看变更', 'Changes only', '変更のみ'], ['没有匹配的功能', 'No matching commands', '一致するコマンドはありません'], ['全选', 'Select all', 'すべて選択'], ['刚刚', 'Just now', 'たった今'],
     ['读取结果和上次一致', 'Same as the last read', '前回の読み取りと同じです'], ['连不上这个地址', 'Cannot reach this address', 'このアドレスに接続できません'], ['认证失败，请选择或更换凭证', 'Authentication failed. Choose or change the credential', '認証に失敗しました。認証情報を選択または変更してください'],
-    ['接口地址', 'Endpoint', 'エンドポイント'], ['模型名称', 'Model names', 'モデル名'], ['API 密钥', 'API key', 'API キー'],
+    ['接口地址', 'Endpoint', 'エンドポイント'], ['模型名称', 'Model name', 'モデル名'], ['API 密钥', 'API key', 'API キー'],
 
     // 设置 · 程序和服务
     ['只读', 'Read-only', '読み取りのみ'], ['可恢复', 'Recoverable', '元に戻せる'], ['等待生效', 'Pending', '反映待ち'],

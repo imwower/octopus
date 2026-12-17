@@ -209,13 +209,15 @@ export function configPages(ctx) {
     const cli = editing && isCli(p);
     const busy = Boolean(m.busy || m.readingModels);
     const conn = cli
-      ? `<div class="field"><span class="field-label">类型</span><span>${provKind(p)}</span></div>`
+      ? `<div class="field"><span class="field-label">类型</span><span>${provKind(p)}${p.cli_version ? ` <code translate="no">${esc(p.cli_version)}</code>` : ''}</span></div>`
       : field('name', '名称', { req: true, hint: editing ? '' : 'DeepSeek', disabled: busy }, m)
         + field('url', '接口地址', { req: true, type: 'url', hint: 'https://', disabled: busy }, m)
         + field('key', 'API 密钥', { req: !editing, type: 'password', secret: true, hint: editing && p.key_set ? '已配置，留空表示不更换' : '', disabled: busy }, m);
     const count = m.models.filter(x => x.on && x.name.trim()).length;
     const total = m.models.filter(x => !x.manual || x.name.trim()).length;
-    const fetchBtn = cli ? '' : `<button type="button" class="btn sm" id="prov-read" data-act="prov-read"${busy ? ' disabled' : ''}>${m.readingModels ? '探测中…' : '探测模型'}</button>`;
+    const fetchBtn = cli
+      ? `<button type="button" class="btn sm" id="prov-cli-refresh" data-act="prov-cli-refresh"${busy || p.enabled === false ? ' disabled' : ''}>${m.readingModels ? '刷新中…' : '刷新'}</button>`
+      : `<button type="button" class="btn sm" id="prov-read" data-act="prov-read"${busy ? ' disabled' : ''}>${m.readingModels ? '探测中…' : '探测模型'}</button>`;
     const selectActs = m.models.some(x => !x.manual) ? `<div class="row prov-model-actions"><button type="button" class="link" id="prov-select-all" data-act="prov-select-all"${busy ? ' disabled' : ''}>全选</button><button type="button" class="link" id="prov-select-none" data-act="prov-select-none"${busy ? ' disabled' : ''}>全不选</button></div>` : '';
     const rows = visibleModels(m).map(({ model: x, index: j }) => {
       if (cli) {
@@ -227,7 +229,7 @@ export function configPages(ctx) {
       return `<li class="prov-m"><div class="pm-row pm-row-edit${x.on ? '' : ' pm-off'}"><label class="pm-pick"><input type="checkbox" id="pm-on-${j}" data-pm-on="${j}"${x.on ? ' checked' : ''}${busy ? ' disabled' : ''}><code translate="no">${esc(x.name)}</code></label><button type="button" class="btn sm" data-act="pm-del" data-i="${j}" aria-label="删除模型"${busy ? ' disabled' : ''}>−</button></div></li>`;
     }).join('');
     const models = `<fieldset class="prov-edit" aria-labelledby="prov-models-l">
-      <div class="prov-pane-head"><span class="field-label" id="prov-models-l">模型${cli ? '' : ' <span class="req" aria-hidden="true">*</span>'}</span>${total ? `<span class="tag">已启用 ${count} / ${total}</span>` : ''}
+      <div class="prov-pane-head"><span class="field-label" id="prov-models-l" data-pl>模型${cli ? '' : ' <span class="req" aria-hidden="true">*</span>'}</span>${total ? `<span class="tag">已启用 ${count} / ${total}</span>` : ''}
         ${m.models.length > 6 ? `<input class="txt" id="prov-filter" type="text" aria-label="筛选模型" placeholder="筛选模型" value="${esc(m.filter ?? '')}">` : ''}
         ${selectActs}${fetchBtn}</div>
       ${rows ? `<ul class="pool-list prov-models">${rows}</ul>` : (cli ? '' : '<div class="prov-empty">未探测模型</div>')}
@@ -251,12 +253,26 @@ export function configPages(ctx) {
       actions: `<button class="btn danger-solid" id="prov-del-ok" data-act="prov-del-ok" data-id="${esc(m.id)}"${m.busy ? ' disabled' : ''}>删除</button>`,
     };
   }
+  function mergeDisabledModels(serverDisabled, overrides) {
+    const next = new Set(serverDisabled ?? []);
+    if (overrides) {
+      for (const [name, on] of overrides) {
+        if (on) next.delete(name);
+        else next.add(name);
+      }
+    }
+    return [...next];
+  }
   function selectModels(on) {
     const m = ctx.P.modal;
     if (!m || m.busy || m.readingModels) return;
     ctx.readModal();
+    const overrides = m.toggledOverrides ??= new Map();
     for (const { model } of visibleModels(m)) {
-      if (!model.manual) model.on = on;
+      if (!model.manual) {
+        model.on = on;
+        if (model.name) overrides.set(model.name, on);
+      }
     }
     ctx.S.focus = on ? '#prov-select-all' : '#prov-select-none';
   }
@@ -313,6 +329,43 @@ export function configPages(ctx) {
       if (page === ctx.P && ctx.P.modal === m && m.probeSeq === seq) ctx.render();
     }
   }
+  async function refreshCliInModal() {
+    const m = ctx.P.modal, page = ctx.P;
+    if (!m || m.busy || m.readingModels) return;
+    const p = m.id ? provOf(m.id) : null;
+    if (!p || !isCli(p) || p.enabled === false) return;
+    ctx.readModal();
+    m.errs = {};
+    const seq = (m.probeSeq ?? 0) + 1;
+    m.probeSeq = seq;
+    m.readingModels = true;
+    ctx.render();
+    try {
+      await ctx.cmd('account.discover', { id: p.id });
+      if (page !== ctx.P) return;
+      await refreshProviders();
+      if (page !== ctx.P || ctx.P.modal !== m || m.probeSeq !== seq) return;
+      const latest = provOf(p.id);
+      if (latest) {
+        const latestDisabled = new Set(latest.disabled_models ?? []);
+        const overrides = m.toggledOverrides ?? new Map();
+        m.models = latest.models.map(name => ({
+          name,
+          on: overrides.has(name) ? overrides.get(name) : !latestDisabled.has(name),
+        }));
+        m.disabledModels = [...latestDisabled];
+      }
+      ctx.S.focus = '#prov-cli-refresh';
+    } catch (error) {
+      if (ctx.gone(error, page)) return;
+      if (page === ctx.P && ctx.P.modal === m && m.probeSeq === seq) {
+        ctx.failModal({ models: error.detail || '无法检查，请重试。' }, '#prov-cli-refresh');
+      }
+    } finally {
+      if (m.probeSeq === seq) m.readingModels = false;
+      if (page === ctx.P && ctx.P.modal === m && m.probeSeq === seq) ctx.render();
+    }
+  }
   async function saveProvider() {
     const m = ctx.P.modal;
     if (!m || m.busy || m.readingModels) return;
@@ -320,9 +373,7 @@ export function configPages(ctx) {
     syncManualModels(m);
     const p = m.id ? provOf(m.id) : null;
     if (p && isCli(p)) {
-      const current = new Set(m.models.map(x => x.name));
-      const disabled_models = [...new Set([...m.models.filter(x => !x.on).map(x => x.name),
-        ...m.disabledModels.filter(name => !current.has(name))])];
+      const disabled_models = mergeDisabledModels(p.disabled_models ?? m.disabledModels, m.toggledOverrides);
       await ctx.submit(m, `prov:${m.id}`, 'account.update', { id: m.id, disabled_models }, {
         done: refreshProviders,
         fail: error => ctx.failModal({ _: error.detail || '无法保存，请重试。' }, '.modal .btn.primary'),
@@ -414,19 +465,21 @@ export function configPages(ctx) {
         return false;
       },
       'prov-add': el => {
-        ctx.openModal({ kind: 'prov', models: [], disabledModels: [] }, el);
+        ctx.openModal({ kind: 'prov', models: [], disabledModels: [], toggledOverrides: new Map() }, el);
         ctx.S.focus = '#f-name';
       },
       'prov-edit': el => {
         const p = provOf(el.dataset.id);
         ctx.openModal({
           kind: 'prov', id: p.id, disabledModels: [...(p.disabled_models ?? [])],
+          toggledOverrides: new Map(),
           form: isCli(p) ? {} : { name: p.name, url: p.base_url, key: '' },
           original: isCli(p) ? null : { name: p.name, url: p.base_url, models: [...p.models] },
           models: p.models.map(name => ({ name, on: !p.disabled_models?.includes(name) })),
         }, el);
       },
       'prov-read': () => { fetchModels(); return false; },
+      'prov-cli-refresh': () => { refreshCliInModal(); return false; },
       'pm-add': () => {
         const m = ctx.P.modal;
         if (!m || m.busy || m.readingModels) return;
@@ -475,7 +528,11 @@ export function configPages(ctx) {
         ctx.readModal();
         const m = ctx.P.modal;
         if (e.target.id === 'prov-filter') m.filter = e.target.value;
-        else m.models[+e.target.dataset.pmOn].on = e.target.checked;
+        else {
+          const model = m.models[+e.target.dataset.pmOn];
+          model.on = e.target.checked;
+          if (model.name) (m.toggledOverrides ??= new Map()).set(model.name, model.on);
+        }
         if (e.target.id !== 'prov-filter') ctx.S.focus = `#pm-on-${e.target.dataset.pmOn}`;
         return true;
       }

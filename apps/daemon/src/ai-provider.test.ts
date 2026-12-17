@@ -362,6 +362,7 @@ test('重复发现保留用户的模型，同时保留 API 密钥条目', async 
     models: [model], default_model: model, status: 'unchecked', checked_at: null, error: null });
   const [found] = await discoverHostProviders(providers, { id: 'agy' }, opts);
   assert.deepEqual(found.models, [model]);
+  assert.equal(found.models_source, 'manual');
   assert.equal(providers.repository.get('deepseek')?.auth, 'api_key');
   assert.equal(providers.keys.read('deepseek'), key);
 });
@@ -402,12 +403,12 @@ test('account.discover replaces fallback models and account.list preserves provi
   assert.deepEqual(result.result, providersAfterRefresh);
   const [listed] = providersAfterRefresh;
   assert.deepEqual(listed.models, ['gemini-live', 'claude-live']);
-  assert.equal(listed.default_model, 'gemini-live');
+  assert.equal(listed.default_model, 'claude-live');
   assert.deepEqual(listed.disabled_models, disabled);
   assert.equal(listed.models_source, 'discovered');
-  modelOutput = `claude-live\ngemini-live\n${initial.default_model}`;
+  modelOutput = `${initial.default_model}\ngemini-live\nclaude-live`;
   const [refreshed] = await discoverHostProviders(providers, { id: 'agy' }, opts);
-  assert.equal(refreshed.default_model, 'gemini-live');
+  assert.equal(refreshed.default_model, 'claude-live');
   assert.deepEqual(refreshed.disabled_models, disabled);
   assert.ok(!('error' in await update({ disabled_models: [] })));
   assert.deepEqual(providers.repository.get('agy')?.disabled_models, []);
@@ -1243,4 +1244,139 @@ test('discoverHostProviders：禁用跳过零探测；启动跳过 agy models �
   assert.deepEqual(invoked, []);
   assert.equal(singleAfterDisable.enabled, false);
   assert.equal(singleAfterDisable.status, 'available');
+});
+
+test('account.discover 刷新 CLI 版本与 Codex 模型：兼容缺 models_source 的旧记录、不降级覆盖、跨临时消失保留 model_capabilities', async t => {
+  const { providers, state } = fixture(t);
+  const host = fakeHost(t, ['codex']);
+  const codexHome = join(host.home, '.codex');
+  let version = '0.119.0';
+  let discoveredModels: string[] | null = ['gpt-6.3-astra', 'gpt-6.2-sol', 'gpt-6-astra'];
+  let discoveredCallbacks = 0;
+
+  // 预存缺 models_source 的旧 Codex 记录（含 disabled_models 与 model_capabilities，以及不在静态新列表里的旧模型）
+  providers.repository.save({
+    id: 'codex', name: 'Codex', runtime: 'codex', api: 'responses', auth: 'chatgpt',
+    cli_version: '0.110.0',
+    models: ['gpt-6-astra', 'gpt-5.6-sol', 'gpt-5.6-luna'],
+    default_model: 'gpt-6-astra',
+    disabled_models: ['gpt-6.2-sol'],
+    model_capabilities: {
+      'gpt-6-astra': { agent: true },
+      'gpt-5.6-luna': { agent: false },
+    },
+    status: 'available', checked_at: null, error: null,
+  });
+
+  const run = async (_bin: string, args: string[]) => args[0] === '--version'
+    ? { code: 0, stdout: `codex-cli ${version}\n`, stderr: '' }
+    : { code: 0, stdout: 'Logged in', stderr: '' };
+
+  // 1) 启动阶段无 models_cache.json（static fallback）：不得用静态清单覆盖/删掉旧记录中的模型（保留 gpt-5.6-sol）
+  const [bootNoCache] = await discoverHostProviders(providers, { id: 'codex', trigger: 'startup' }, {
+    ...host, codexHome, run,
+    probeCodexModels: async () => { throw new Error('startup must not invoke codex app-server'); },
+  });
+  assert.deepEqual(bootNoCache.models, ['gpt-6-astra', 'gpt-5.6-sol', 'gpt-5.6-luna']);
+  assert.equal(bootNoCache.models_source, undefined);
+
+  // 2) 启动阶段存在本地 models_cache.json：对缺 models_source 的旧 Codex 记录直接升级，但不误标为 discovered
+  mkdirSync(codexHome, { recursive: true });
+  writeFileSync(join(codexHome, 'models_cache.json'), JSON.stringify({
+    models: [
+      { slug: 'gpt-6.3-astra', priority: 1, visibility: 'list' },
+      { slug: 'gpt-6-astra', priority: 2, visibility: 'list' },
+    ],
+  }));
+  const [bootWithCache] = await discoverHostProviders(providers, { id: 'codex', trigger: 'startup' }, {
+    ...host, codexHome, run,
+    probeCodexModels: async () => { throw new Error('startup must not invoke codex app-server'); },
+  });
+  assert.deepEqual(bootWithCache.models, ['gpt-6.3-astra', 'gpt-6-astra']);
+  assert.equal(bootWithCache.models_source, 'default');
+  // 即使 gpt-5.6-luna 暂时消失，持久化中的 model_capabilities 仍保留且可正常重读
+  assert.equal(bootWithCache.model_capabilities['gpt-5.6-luna'], undefined);
+  assert.deepEqual(providers.repository.get('codex')?.model_capabilities?.['gpt-5.6-luna'], { agent: false });
+  assert.deepEqual(openProviders(state).repository.get('codex')?.model_capabilities?.['gpt-5.6-luna'], { agent: false });
+
+  const daemon = createDaemon({ auth: createAuth({ passwords: openPasswords(tempDir(t)) }) });
+  registerHostDiscoveryCmd(daemon.register, providers, {
+    ...host, codexHome, run,
+    probeCodexModels: async () => discoveredModels,
+    onDiscovered: () => { discoveredCallbacks++; },
+  });
+
+  const runDiscover = async () => {
+    const res = await daemon.catalog.execute({ name: 'account.discover', arguments: { id: 'codex' } }, 'user:admin');
+    assert.ok(!('error' in res), JSON.stringify(res));
+    return (res.result as ReturnType<typeof listProviders>)[0];
+  };
+
+  // 3) 手动刷新走实时 RPC：更新 cli_version 与模型列表，models_source 标记为 discovered，保留原 default_model、disabled_models 与能力声明
+  const first = await runDiscover();
+  assert.equal(discoveredCallbacks, 1);
+  assert.equal(first.cli_version, '0.119.0');
+  assert.deepEqual(first.models, ['gpt-6.3-astra', 'gpt-6.2-sol', 'gpt-6-astra']);
+  assert.equal(first.models_source, 'discovered');
+  assert.equal(first.default_model, 'gpt-6-astra');
+  assert.deepEqual(first.disabled_models, ['gpt-6.2-sol']);
+  assert.deepEqual(first.model_capabilities['gpt-6-astra'], { agent: true });
+  assert.deepEqual(providers.repository.get('codex')?.model_capabilities?.['gpt-5.6-luna'], { agent: false });
+
+  // 4) 后续启动（仅读过期缓存）与手动刷新瞬时 RPC 失败回退过期缓存：均不得降级覆盖已 discovered 的模型列表，但仍刷新 cli_version
+  writeFileSync(join(codexHome, 'models_cache.json'), JSON.stringify({
+    models: [{ slug: 'gpt-stale-cache', priority: 1, visibility: 'list' }],
+  }));
+  version = '0.120.0';
+  const [startupStaleCache] = await discoverHostProviders(providers, { id: 'codex', trigger: 'startup' }, {
+    ...host, codexHome, run,
+    probeCodexModels: async () => { throw new Error('startup must not invoke codex app-server'); },
+  });
+  assert.equal(startupStaleCache.cli_version, '0.120.0');
+  assert.deepEqual(startupStaleCache.models, ['gpt-6.3-astra', 'gpt-6.2-sol', 'gpt-6-astra']);
+  assert.equal(startupStaleCache.models_source, 'discovered');
+
+  version = '0.121.0';
+  discoveredModels = null;
+  const transient = await runDiscover();
+  assert.equal(discoveredCallbacks, 2);
+  assert.equal(transient.cli_version, '0.121.0');
+  assert.deepEqual(transient.models, ['gpt-6.3-astra', 'gpt-6.2-sol', 'gpt-6-astra']);
+  assert.equal(transient.models_source, 'discovered');
+
+  // 5) 原默认模型下线时优先选第一个未禁用模型；且暂时消失的 gpt-5.6-luna 重新出现后仍保留其 agent: false 能力声明
+  discoveredModels = ['gpt-6.2-sol', 'gpt-6.3-astra', 'gpt-5.6-luna'];
+  const shifted = await runDiscover();
+  assert.equal(shifted.default_model, 'gpt-6.3-astra');
+  assert.deepEqual(shifted.disabled_models, ['gpt-6.2-sol']);
+  assert.deepEqual(shifted.model_capabilities['gpt-5.6-luna'], { agent: false });
+
+  // 6) models_source 为 default 的旧 Codex 记录在无缓存启动时不缩小模型列表；显式 manual 记录不被 RPC 覆盖
+  providers.repository.save({
+    id: 'codex', name: 'Codex', runtime: 'codex', api: 'responses', auth: 'chatgpt',
+    models: ['gpt-6-astra', 'gpt-5.6-sol'],
+    default_model: 'gpt-6-astra',
+    models_source: 'default',
+    status: 'available', checked_at: null, error: null,
+  });
+  const emptyCodexHome = join(host.home, '.codex-empty');
+  const [defaultNoCache] = await discoverHostProviders(providers, { id: 'codex', trigger: 'startup' }, {
+    ...host, codexHome: emptyCodexHome, run,
+  });
+  assert.deepEqual(defaultNoCache.models, ['gpt-6-astra', 'gpt-5.6-sol']);
+  assert.equal(defaultNoCache.models_source, 'default');
+
+  providers.repository.save({
+    id: 'codex', name: 'Codex', runtime: 'codex', api: 'responses', auth: 'chatgpt',
+    models: ['my-manual-codex'],
+    default_model: 'my-manual-codex',
+    models_source: 'manual',
+    status: 'available', checked_at: null, error: null,
+  });
+  const [manualKept] = await discoverHostProviders(providers, { id: 'codex', trigger: 'manual' }, {
+    ...host, codexHome, run,
+    probeCodexModels: async () => ['gpt-6.3-astra'],
+  });
+  assert.deepEqual(manualKept.models, ['my-manual-codex']);
+  assert.equal(manualKept.models_source, 'manual');
 });

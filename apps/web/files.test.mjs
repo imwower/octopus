@@ -69,19 +69,28 @@ test('界面文字：静态文案和动态文案在 en、ja 下都有翻译', ()
     ['搜索应用、凭证或功能', 'Search apps, credentials or commands', 'アプリ・認証情報・コマンドを検索'],
     ['添加', 'Add', '追加'], ['检查超时，请重试。', 'Check timed out. Try again.', '確認がタイムアウトしました。再試行してください。'],
     ['启用 Ollama GLM', 'Enable Ollama GLM', 'Ollama GLM を有効にする'],
+    ['模型', 'Model', 'モデル'], ['模型名称', 'Model name', 'モデル名'],
+    ['刷新', 'Refresh', '更新'], ['刷新中…', 'Refreshing…', '更新中…'],
   ]) assert.deepEqual(['zh', 'en', 'ja'].map(lang => tr(zh, lang)), [zh, en, ja]);
-  // 表头「启用」在 en/ja 翻译为 Enabled / 有効，按钮「启用」保持 Enable / 有効にする
-  const makeNode = (text, role) => ({
+  // 表头「启用」/「模型」及 data-pl 容器里的「模型」/「令牌」在 en 下用复数/状态词，角色单选标签「模型」保持单数 Model
+  const makeNode = (text, ctxSel = '') => ({
     nodeValue: text,
     parentElement: {
-      closest: sel => (sel === '[role="columnheader"]' && role === 'columnheader' ? {} : null),
+      closest: sel => (sel === ctxSel ? {} : null),
     },
   });
-  for (const [lang, expectedCol, expectedBtn] of [['en', 'Enabled', 'Enable'], ['ja', '有効', '有効にする']]) {
-    const colNode = makeNode('启用', 'columnheader');
+  for (const [lang, expectedCol, expectedBtn, expectedModelCol, expectedModelPl, expectedTokenPl, expectedModelSg] of [
+    ['en', 'Enabled', 'Enable', 'Models', 'Models', 'Tokens', 'Model'],
+    ['ja', '有効', '有効にする', 'モデル', 'モデル', 'トークン', 'モデル'],
+  ]) {
+    const colNode = makeNode('启用', '[role="columnheader"]');
     const btnNode = makeNode('启用', 'button');
+    const modelColNode = makeNode('模型', '[role="columnheader"]');
+    const modelPlNode = makeNode('模型', '[data-pl]');
+    const tokenPlNode = makeNode('令牌', '[data-pl]');
+    const modelSgNode = makeNode('模型');
     let idx = 0;
-    const nodes = [colNode, btnNode];
+    const nodes = [colNode, btnNode, modelColNode, modelPlNode, tokenPlNode, modelSgNode];
     const applyCtx = {
       window: {}, console,
       NodeFilter: { SHOW_TEXT: 4 },
@@ -94,6 +103,10 @@ test('界面文字：静态文案和动态文案在 en、ja 下都有翻译', ()
     applyCtx.window.OCTO_I18N.apply({ querySelectorAll: () => [] }, lang);
     assert.equal(colNode.nodeValue, expectedCol);
     assert.equal(btnNode.nodeValue, expectedBtn);
+    assert.equal(modelColNode.nodeValue, expectedModelCol);
+    assert.equal(modelPlNode.nodeValue, expectedModelPl);
+    assert.equal(tokenPlNode.nodeValue, expectedTokenPl);
+    assert.equal(modelSgNode.nodeValue, expectedModelSg);
   }
   const code = ['app.js', 'model.js', 'ui.js', 'capture.js', ...readdirSync(new URL('pages/', here)).map(f => `pages/${f}`)].map(f => read(f).toString()).join('\n').split('\n').filter(l => !l.trim().startsWith('//')).join('\n');
   const cjk = /[㐀-鿿]/;
