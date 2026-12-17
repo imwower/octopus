@@ -1,24 +1,29 @@
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { accessSync, constants, readFileSync, readdirSync, renameSync, rmSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, delimiter, dirname, resolve } from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
 import type { Agent } from './address.ts';
+import { createJsonRpc } from './jsonrpc-stdio.ts';
 import type { HostRuntime } from './runtime.ts';
 import { ensurePrivateDir, writePrivate } from './state.ts';
 
 export const VERSION_TIMEOUT_MS = 5_000;
 export const PROBE_TIMEOUT_MS = 8_000;
 export const AGY_PROBE_TIMEOUT_MS = 20_000;
+export const CODEX_MODELS_TIMEOUT_MS = 8_000;
 
 export type HostProbeError = 'probe_timeout' | 'probe_failed';
+export type HostProbeModelsOrigin = 'rpc' | 'cache' | 'static';
 
 export interface HostCliOptions {
   path?: string;
   home?: string;
+  codexHome?: string;
   fallbackDirs?: readonly string[];
   run?: (bin: string, args: string[], timeout: number) => Promise<{ code: number | null; stdout: string; stderr: string; timedOut?: boolean }>;
+  probeCodexModels?: (bin: string, opts: { timeout: number; codexHome?: string }) => Promise<string[] | null>;
   trigger?: 'startup' | 'manual';
 }
 
@@ -27,6 +32,7 @@ export interface HostCliProbe {
   cli_version: string | null;
   status: 'unchecked' | 'not_installed' | 'login_required' | 'available' | 'unavailable';
   models?: string[];
+  models_origin?: HostProbeModelsOrigin;
   error?: HostProbeError | null;
   skippedRemote?: boolean;
 }
@@ -62,6 +68,146 @@ function agyModels(stdout: string) {
     .filter(id => /^(?:[a-z0-9]+-)+[a-z0-9][a-z0-9._-]{0,79}$/i.test(id) && !/^(?:sk|ghp|xox[baprs]|ya29)-/i.test(id)))];
 }
 
+function isSafeModelId(id: string): boolean {
+  return id.length > 0 && id.length <= 120 && !/[\x00-\x1f\x7f\s]/.test(id) && !/^(?:sk|ghp|xox[baprs]|ya29)-/i.test(id);
+}
+
+function resolveCodexHome(opts: HostCliOptions): string {
+  if (opts.codexHome) return opts.codexHome;
+  if (opts.home) return resolve(opts.home, '.codex');
+  return process.env.CODEX_HOME || resolve(homedir(), '.codex');
+}
+
+function parseCodexModelListResult(raw: unknown): { models: string[]; nextCursor: string | null } {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return { models: [], nextCursor: null };
+  const obj = raw as Record<string, unknown>;
+  const items = Array.isArray(obj.data) ? obj.data : Array.isArray(obj.models) ? obj.models : [];
+  const models: string[] = [];
+  const seen = new Set<string>();
+  for (const item of items) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const entry = item as Record<string, unknown>;
+    if (entry.hidden === true || entry.visibility === 'hide') continue;
+    const rawId = typeof entry.model === 'string' ? entry.model
+      : typeof entry.id === 'string' ? entry.id
+      : typeof entry.slug === 'string' ? entry.slug
+      : '';
+    const id = rawId.trim();
+    if (!isSafeModelId(id) || seen.has(id)) continue;
+    seen.add(id);
+    models.push(id);
+  }
+  const nextCursor = typeof obj.nextCursor === 'string' && obj.nextCursor.trim() ? obj.nextCursor.trim() : null;
+  return { models, nextCursor };
+}
+
+export function readCodexModelsCache(codexHome: string): string[] | null {
+  let text: string;
+  try {
+    text = readFileSync(resolve(codexHome, 'models_cache.json'), 'utf8');
+  } catch {
+    return null;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+  const rawModels = (parsed as Record<string, unknown>).models;
+  if (!Array.isArray(rawModels)) return null;
+  const entries: Array<{ id: string; priority: number; index: number }> = [];
+  for (let index = 0; index < rawModels.length; index++) {
+    const item = rawModels[index];
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const entry = item as Record<string, unknown>;
+    if (entry.hidden === true || entry.visibility === 'hide') continue;
+    if (typeof entry.visibility === 'string' && entry.visibility !== 'list') continue;
+    const rawId = typeof entry.slug === 'string' ? entry.slug
+      : typeof entry.model === 'string' ? entry.model
+      : typeof entry.id === 'string' ? entry.id
+      : '';
+    const id = rawId.trim();
+    if (!isSafeModelId(id)) continue;
+    const priority = typeof entry.priority === 'number' && Number.isFinite(entry.priority)
+      ? entry.priority
+      : Number.POSITIVE_INFINITY;
+    entries.push({ id, priority, index });
+  }
+  entries.sort((a, b) => a.priority - b.priority || a.index - b.index);
+  const seen = new Set<string>();
+  const models: string[] = [];
+  for (const { id } of entries) {
+    if (seen.has(id)) continue;
+    seen.add(id);
+    models.push(id);
+  }
+  return models.length ? models : null;
+}
+
+export async function probeCodexModelsViaAppServer(
+  bin: string,
+  { timeout = CODEX_MODELS_TIMEOUT_MS, codexHome }: { timeout?: number; codexHome?: string } = {},
+): Promise<string[] | null> {
+  const env = codexHome ? { ...process.env, CODEX_HOME: codexHome } : process.env;
+  let child: ReturnType<typeof spawn>;
+  try {
+    child = spawn(bin, ['app-server', '--listen', 'stdio://'], { stdio: ['pipe', 'pipe', 'ignore'], env });
+  } catch {
+    return null;
+  }
+  const stdin = child.stdin;
+  const stdout = child.stdout;
+  if (!stdin || !stdout) {
+    try { child.kill('SIGKILL'); } catch {}
+    return null;
+  }
+  const rpc = createJsonRpc({ stdin, stdout }, { jsonrpcField: false });
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), timeout).unref();
+  child.on('error', () => {
+    ac.abort();
+    rpc.close();
+  });
+  try {
+    await rpc.request('initialize', { clientInfo: { name: 'octopus', version: '0.1.0' }, capabilities: { experimentalApi: true } }, ac.signal);
+    rpc.notify('initialized', {});
+    const seen = new Set<string>();
+    const models: string[] = [];
+    const seenCursors = new Set<string>();
+    let cursor: string | undefined;
+    for (let page = 0; page < 20; page++) {
+      const params = cursor ? { limit: 100, cursor } : { limit: 100 };
+      const result = await rpc.request<unknown>('model/list', params, ac.signal);
+      const parsed = parseCodexModelListResult(result);
+      for (const id of parsed.models) {
+        if (seen.has(id)) continue;
+        seen.add(id);
+        models.push(id);
+      }
+      if (!parsed.nextCursor || seenCursors.has(parsed.nextCursor)) break;
+      seenCursors.add(parsed.nextCursor);
+      cursor = parsed.nextCursor;
+    }
+    return models.length ? models : null;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+    rpc.close();
+    if (child.exitCode === null && child.signalCode === null) {
+      try { child.kill('SIGTERM'); } catch {}
+      const killTimer = setTimeout(() => {
+        if (child.exitCode === null && child.signalCode === null) {
+          try { child.kill('SIGKILL'); } catch {}
+        }
+      }, 200).unref();
+      child.once('exit', () => clearTimeout(killTimer));
+    }
+  }
+}
+
 export async function probeHostCli(runtime: HostRuntime, opts: HostCliOptions = {}): Promise<HostCliProbe> {
   const cli_path = resolveHostBinary(runtime, opts);
   if (!cli_path) return { cli_path, cli_version: null, status: 'not_installed' };
@@ -90,7 +236,29 @@ export async function probeHostCli(runtime: HostRuntime, opts: HostCliOptions = 
     }
   }
   if (result.code === 0) {
-    return runtime === 'agy' ? { ...info, status: 'available', models: agyModels(result.stdout) } : { ...info, status: 'available' };
+    if (runtime === 'agy') {
+      const models = agyModels(result.stdout);
+      return { ...info, status: 'available', models, ...(models.length ? { models_origin: 'rpc' } : {}) };
+    }
+    if (runtime === 'codex') {
+      const codexHome = resolveCodexHome(opts);
+      const explicitCodexHome = opts.codexHome ?? (opts.home ? codexHome : process.env.CODEX_HOME || undefined);
+      if (opts.trigger !== 'startup') {
+        const probe = opts.probeCodexModels ?? (opts.run ? undefined : probeCodexModelsViaAppServer);
+        if (probe) {
+          const rpcModels = await probe(cli_path, { timeout: CODEX_MODELS_TIMEOUT_MS, codexHome: explicitCodexHome }).catch(() => null);
+          if (rpcModels?.length) {
+            return { ...info, status: 'available', models: rpcModels, models_origin: 'rpc' };
+          }
+        }
+      }
+      const cached = readCodexModelsCache(codexHome);
+      if (cached?.length) {
+        return { ...info, status: 'available', models: cached, models_origin: 'cache' };
+      }
+      return { ...info, status: 'available', models_origin: 'static' };
+    }
+    return { ...info, status: 'available' };
   }
   const needsLogin = /not logged in|not authenticated|unauthenticated|login required|authentication required|(?:please|must|need to) (?:log[ -]?in|sign[ -]?in|authenticate)|(?:^|\D)401(?:\D|$)/i;
   const status = runtime !== 'agy' || needsLogin.test(`${result.stdout}\n${result.stderr}`) ? 'login_required' : 'unavailable';

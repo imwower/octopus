@@ -83,7 +83,7 @@ async function startDaemon(t, { provider, nodeApproval = false, channelActivity 
     codex: `case "$1" in --version) printf '0.99.1\\n';; *) exit 1;; esac`,
     agy: 'exit 1',
   })) writeFileSync(join(dir, name), `#!/bin/sh\n${script}\n`, { mode: 0o755 });
-  const env = { ...process.env, OCTOPUS_STATE_DIR: dir, OCTOPUS_DB: join(dir, 'octopus.sqlite'), PORT: '0', OCTOPUS_HOST: '127.0.0.1', ...extraEnv, PATH: `${dir}:${extraEnv.PATH ?? process.env.PATH}` };
+  const env = { ...process.env, OCTOPUS_STATE_DIR: dir, OCTOPUS_DB: join(dir, 'octopus.sqlite'), CODEX_HOME: join(dir, 'codex-home'), PORT: '0', OCTOPUS_HOST: '127.0.0.1', ...extraEnv, PATH: `${dir}:${extraEnv.PATH ?? process.env.PATH}` };
   assert.equal(spawnSync(process.execPath, [ADMIN, 'set-password'], { env, input: PASSWORD + '\n' }).status, 0);
   const ids = seed(env.OCTOPUS_DB, nodeApproval, channelActivity, scheduleApprovals, seedApprovals, billingTarget);
   if (provider) {
@@ -2643,6 +2643,8 @@ test('提供商：宿主 CLI 发现、状态、模型折叠和编辑弹窗', { t
   b.act('login');
   await b.until(/请在终端安装对应 CLI，然后刷新。/, '未安装');
   assert.equal(b.location.hash, '#config');
+  assert.match(b.html(), /<nav class="settings-nav" aria-label="设置" data-pl>/);
+  assert.match(b.html(), /id="setting-tab-providers"[^>]*>模型<\/button>/);
   assert.match(b.html(), /id="prov-discover" data-act="prov-discover">刷新/);
   assert.match(b.html(), /role="columnheader">模型/);
   const modelCell = () => b.html().match(/<span class="prov-model-tags" role="cell">([^]*?)<\/span>/)[1];
@@ -2669,18 +2671,43 @@ test('提供商：宿主 CLI 发现、状态、模型折叠和编辑弹窗', { t
   assert.deepEqual(calls, [{}, { id: 'codex' }]);
 
   b.act('prov-edit', { id: 'claude' });
-  assert.match(b.html(), /<div class="prov-top"><div class="field"><span class="field-label">类型<\/span><span><span translate="no">CLI · Claude<\/span><\/span><\/div><\/div>/);
+  assert.match(b.html(), /<div class="prov-top"><div class="field"><span class="field-label">类型<\/span><span><span translate="no">CLI · Claude<\/span> <code translate="no">2\.1\.0<\/code><\/span><\/div><\/div>/);
   const modalHtml = b.html().slice(b.html().indexOf('class="scrim'));
+  assert.match(modalHtml, /id="prov-models-l" data-pl>模型<\/span>/);
+  assert.match(modalHtml, /id="prov-cli-refresh" data-act="prov-cli-refresh">刷新<\/button>/);
   assert.doesNotMatch(modalHtml, /role="switch"/);
   b.escape();
-  // 关闭供应商开关：变灰“已禁用”、行内刷新禁用、保留模型列表，且 account.discover 跳过禁用项
+
+  // CLI 编辑弹窗内点刷新：即时更新弹窗内的 CLI 版本与最新模型列表
+  b.act('prov-edit', { id: 'codex' });
+  assert.match(b.html().slice(b.html().indexOf('class="scrim')), /CLI · Codex<\/span> <code translate="no">0\.100\.0<\/code>/);
+  mkdirSync(join(dir, 'codex-home'), { recursive: true });
+  writeFileSync(join(dir, 'codex-home', 'models_cache.json'), JSON.stringify({
+    models: [
+      { slug: 'gpt-6.3-astra', priority: 1, visibility: 'list' },
+      { slug: 'gpt-6.3-preview', priority: 2, visibility: 'list' },
+    ],
+  }));
+  writeFileSync(join(dir, 'codex'), '#!/bin/sh\ncase "$1" in --version) printf "0.120.0\\n";; esac\n', { mode: 0o755 });
+  b.act('prov-cli-refresh');
+  await b.until(/CLI · Codex<\/span> <code translate="no">0\.120\.0<\/code>[^]*gpt-6\.3-preview/, '弹窗内刷新后更新版本和模型');
+  assert.deepEqual(calls, [{}, { id: 'codex' }, { id: 'codex' }]);
+  b.escape();
+
+  // 角色页模型选择器保持单数语义（无 data-pl）
+  b.act('go', { view: 'settings', set: 'roles' });
+  await b.until(/id="role-models-chat">模型<\/span>/, '角色页单数模型标签');
+
+  // 切回模型页：关闭供应商开关，变灰“已禁用”、行内刷新禁用、保留模型列表
+  b.act('go', { view: 'settings', set: 'providers' });
+  await b.until(/id="prov-enable-codex"/, '切回模型页');
   b.act('prov-toggle', { id: 'codex' });
   await b.until(/id="prov-discover-codex"[^>]*disabled>刷新/, '禁用 codex 后禁用行内刷新');
   assert.match(b.html(), /id="prov-enable-codex" data-act="prov-toggle" data-id="codex" aria-label="启用 Codex">/);
   assert.doesNotMatch(b.html(), /id="prov-enable-codex"[^>]*checked/);
   const codexRow = b.html().slice(b.html().indexOf('Codex'), b.html().indexOf('id="prov-edit-codex"'));
   assert.match(codexRow, /class="pill s-idle">已禁用<\/span>/);
-  assert.match(codexRow, /gpt-6-astra<\/code>/);
+  assert.match(codexRow, /gpt-6\.3-astra<\/code>/);
   b.act('prov-toggle', { id: 'codex' });
   await b.until(/id="prov-enable-codex"[^>]*checked/, '重新启用 codex');
   assert.deepEqual(b.problems, []);

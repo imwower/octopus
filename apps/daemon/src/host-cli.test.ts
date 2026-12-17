@@ -5,7 +5,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { AGY_PROBE_TIMEOUT_MS, hostTurnRegistry, PROBE_TIMEOUT_MS, probeHostCli, signalGroup, VERSION_TIMEOUT_MS } from './host-cli.ts';
+import { AGY_PROBE_TIMEOUT_MS, hostTurnRegistry, PROBE_TIMEOUT_MS, probeCodexModelsViaAppServer, probeHostCli, readCodexModelsCache, signalGroup, VERSION_TIMEOUT_MS } from './host-cli.ts';
 
 for (const matching of [true, false]) {
   test(`启动回收按进程身份判断归属（${matching ? '相符' : '已复用'}）`, { timeout: 10_000 }, async t => {
@@ -119,4 +119,119 @@ test('probeHostCli：agy 手动探测用 20s 超时、启动跳过远端 models�
   });
   assert.deepEqual(spawnErr, { cli_path: join(binDir, 'claude'), cli_version: '2.0.0', status: 'unavailable', error: 'probe_failed' });
   assert.ok(!JSON.stringify(spawnErr).includes(secret));
+});
+
+test('Codex 模型探测：app-server model/list 分页与隐藏过滤、models_cache 回退及启动免子进程探测', { timeout: 10_000 }, async t => {
+  const root = mkdtempSync(join(tmpdir(), 'octopus-codex-models-'));
+  const binDir = join(root, 'bin');
+  const codexHome = join(root, 'codex-home');
+  mkdirSync(binDir, { recursive: true });
+  mkdirSync(codexHome, { recursive: true });
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  // 1) 真实子进程模拟 codex app-server --listen stdio://（含分页、hidden/visibility 过滤、去重、CODEX_HOME 透传）
+  const fakeCodex = join(binDir, 'codex');
+  const fakeScript = `#!/usr/bin/env node
+const readline = require('node:readline');
+if (process.argv[2] !== 'app-server') process.exit(0);
+const rl = readline.createInterface({ input: process.stdin });
+rl.on('line', line => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    process.stdout.write(JSON.stringify({ id: msg.id, result: { userAgent: 'fake-codex' } }) + '\\n');
+  } else if (msg.method === 'model/list') {
+    if (!msg.params || !msg.params.cursor) {
+      process.stdout.write(JSON.stringify({
+        id: msg.id,
+        result: {
+          data: [
+            { id: 'gpt-6.3-astra', model: 'gpt-6.3-astra', hidden: false, isDefault: true },
+            { id: 'gpt-hidden-1', model: 'gpt-hidden-1', hidden: true },
+            { id: 'gpt-hidden-2', model: 'gpt-hidden-2', visibility: 'hide' },
+            { slug: 'gpt-6.2-sol' },
+            { id: 'gpt-6.3-astra', model: 'gpt-6.3-astra' },
+          ],
+          nextCursor: 'page-2',
+        },
+      }) + '\\n');
+    } else if (msg.params.cursor === 'page-2') {
+      const envTag = process.env.CODEX_HOME === ${JSON.stringify(codexHome)} ? 'gpt-6.2-astra' : 'gpt-wrong-env';
+      process.stdout.write(JSON.stringify({
+        id: msg.id,
+        result: {
+          data: [{ id: envTag, model: envTag, hidden: false }],
+          nextCursor: null,
+        },
+      }) + '\\n');
+    }
+  }
+});
+`;
+  writeFileSync(fakeCodex, fakeScript, { mode: 0o755 });
+  const rpcModels = await probeCodexModelsViaAppServer(fakeCodex, { timeout: 5_000, codexHome });
+  assert.deepEqual(rpcModels, ['gpt-6.3-astra', 'gpt-6.2-sol', 'gpt-6.2-astra']);
+
+  // 2) readCodexModelsCache：按 priority 升序排序、过滤 hide/非 list、去重，以及缺失/损坏安全返回 null
+  assert.equal(readCodexModelsCache(codexHome), null);
+  writeFileSync(join(codexHome, 'models_cache.json'), '{not-valid-json');
+  assert.equal(readCodexModelsCache(codexHome), null);
+  writeFileSync(join(codexHome, 'models_cache.json'), JSON.stringify({
+    models: [
+      { slug: 'gpt-6.1-sol', priority: 10, visibility: 'list' },
+      { slug: 'gpt-hidden', priority: 0, visibility: 'hide' },
+      { slug: 'gpt-6.3-astra', priority: 1, visibility: 'list' },
+      { slug: 'gpt-6.2-sol', priority: 5, visibility: 'list' },
+      { slug: 'gpt-6.3-astra', priority: 2, visibility: 'list' },
+      { slug: 'gpt-unlisted', priority: 3, visibility: 'none' },
+      { slug: 'bad id with spaces', priority: 0, visibility: 'list' },
+    ],
+  }));
+  assert.deepEqual(readCodexModelsCache(codexHome), ['gpt-6.3-astra', 'gpt-6.2-sol', 'gpt-6.1-sol']);
+
+  // 3) probeHostCli('codex')：手动刷新优先走 RPC 并刷新 cli_version；RPC 失败回退 models_cache；启动跳过 RPC 直接读本地 cache
+  let ver = '0.119.0';
+  let rpcCalls = 0;
+  const run = async (_bin: string, args: string[]) => args[0] === '--version'
+    ? { code: 0, stdout: `codex-cli ${ver}\n`, stderr: '' }
+    : { code: 0, stdout: 'Logged in', stderr: '' };
+
+  const manualRpc = await probeHostCli('codex', {
+    path: binDir, fallbackDirs: [], codexHome, trigger: 'manual', run,
+    probeCodexModels: async () => { rpcCalls++; return ['gpt-6.3-astra', 'gpt-6.2-sol']; },
+  });
+  assert.equal(rpcCalls, 1);
+  assert.equal(manualRpc.cli_version, '0.119.0');
+  assert.equal(manualRpc.status, 'available');
+  assert.equal(manualRpc.models_origin, 'rpc');
+  assert.deepEqual(manualRpc.models, ['gpt-6.3-astra', 'gpt-6.2-sol']);
+
+  ver = '0.120.0';
+  const manualFallback = await probeHostCli('codex', {
+    path: binDir, fallbackDirs: [], codexHome, trigger: 'manual', run,
+    probeCodexModels: async () => { rpcCalls++; return null; },
+  });
+  assert.equal(rpcCalls, 2);
+  assert.equal(manualFallback.cli_version, '0.120.0');
+  assert.equal(manualFallback.models_origin, 'cache');
+  assert.deepEqual(manualFallback.models, ['gpt-6.3-astra', 'gpt-6.2-sol', 'gpt-6.1-sol']);
+
+  const startupProbe = await probeHostCli('codex', {
+    path: binDir, fallbackDirs: [], codexHome, trigger: 'startup', run,
+    probeCodexModels: async () => { rpcCalls++; return ['should-not-run']; },
+  });
+  assert.equal(rpcCalls, 2);
+  assert.equal(startupProbe.cli_version, '0.120.0');
+  assert.equal(startupProbe.models_origin, 'cache');
+  assert.deepEqual(startupProbe.models, ['gpt-6.3-astra', 'gpt-6.2-sol', 'gpt-6.1-sol']);
+
+  // 无 cache 且无 RPC 时返回 static 来源且不带 models
+  const emptyCodexHome = join(root, 'empty-codex-home');
+  mkdirSync(emptyCodexHome, { recursive: true });
+  const staticProbe = await probeHostCli('codex', {
+    path: binDir, fallbackDirs: [], codexHome: emptyCodexHome, trigger: 'startup', run,
+  });
+  assert.equal(staticProbe.status, 'available');
+  assert.equal(staticProbe.models, undefined);
+  assert.equal(staticProbe.models_origin, 'static');
 });

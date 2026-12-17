@@ -3102,7 +3102,7 @@ const prefsCard = () => `<section class="card"><div class="card-head"><h2>个人
 function settingsView() {
   const set = normalizeSet(P.set);
   const cur = SETS.find(([k]) => k === set)[1];
-  const nav = `<nav class="settings-nav${P.navOpen ? ' open' : ''}" aria-label="设置">
+  const nav = `<nav class="settings-nav${P.navOpen ? ' open' : ''}" aria-label="设置" data-pl>
     <button class="settings-nav-btn" id="settings-nav-btn" data-act="set-nav" aria-expanded="${P.navOpen}" aria-controls="settings-nav-list"><span>${cur}</span><span class="role-caret" aria-hidden="true"></span></button>
     <ul id="settings-nav-list">${SET_GROUPS.map(([grp, items], gi) => `<li class="nav-grp-title${gi ? ' nav-grp' : ''}" role="presentation">${grp}</li>${items.map(([k, l]) => `<li><button id="setting-tab-${k}" data-act="go" data-view="settings" data-set="${k}" data-ai-id="settings.${k}" aria-current="${set === k ? 'page' : 'false'}">${l}</button></li>`).join('')}`).join('')}</ul></nav>`;
   return `<div class="settings-layout">${nav}<div class="settings-content">${VIEWS[set]()}</div></div>`;

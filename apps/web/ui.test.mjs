@@ -582,3 +582,120 @@ test('模型页：简化右上角添加按钮、6 列启用开关、禁用态渲
   assert.equal(roleRefreshes, 1);
   assert.equal(ctx.S.focus, '#prov-enable-agy');
 });
+
+test('CLI 编辑弹窗：刷新与保存保留用户勾选增量，合并服务端最新 disabled_models，且跨临时消失不丢失', async () => {
+  const { configPages } = await import('./pages/config.js');
+  const state = {};
+  const P = { modal: null, busy: {} };
+  const submitted = [];
+  let serverProvider = {
+    id: 'codex', name: 'Codex', runtime: 'codex', api: 'responses', auth: 'chatgpt',
+    enabled: true, status: 'available', cli_version: '0.119.0',
+    models: ['model-a', 'model-b', 'model-c'],
+    disabled_models: [],
+  };
+  let nextServerProvider = serverProvider;
+  const ctx = {
+    S: { focus: null },
+    P,
+    state: (k, init) => (state[k] ??= init()),
+    data: k => (k === 'providers' ? { value: [serverProvider] } : { value: null }),
+    openModal: m => { P.modal = { errs: {}, form: {}, ...m }; },
+    readModal: () => {},
+    failModal: (errs, focus) => { P.modal.errs = errs; ctx.S.focus = focus; },
+    closeModal: () => { P.modal = null; },
+    render: () => {},
+    cmd: async name => {
+      assert.equal(name, 'account.discover');
+      return [nextServerProvider];
+    },
+    submit: async (_m, _key, cmd, args, opts) => {
+      submitted.push({ cmd, args });
+      opts.done?.();
+    },
+    refresh: async k => {
+      if (k === 'providers') serverProvider = nextServerProvider;
+    },
+    refreshRoles: () => {},
+    gone: () => false,
+  };
+  const mod = configPages(ctx);
+
+  // 打开 Codex 编辑弹窗并取消勾选 model-a
+  mod.acts['prov-edit']({ dataset: { id: 'codex' } });
+  mod.onInput({ target: { id: 'pm-on-0', dataset: { pmOn: '0' }, checked: false } });
+  assert.equal(P.modal.models[0].on, false);
+  assert.equal(P.modal.toggledOverrides.get('model-a'), false);
+
+  // 刷新 1：model-a 临时消失，且另一窗口在服务端禁用了 model-b
+  nextServerProvider = {
+    ...serverProvider,
+    cli_version: '0.120.0',
+    models: ['model-b', 'model-c'],
+    disabled_models: ['model-b'],
+  };
+  mod.acts['prov-cli-refresh']();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(P.modal.models, [
+    { name: 'model-b', on: false },
+    { name: 'model-c', on: true },
+  ]);
+
+  // 刷新 2：model-a 重新出现，仍保持用户取消勾选；model-b 仍保持服务端禁用
+  nextServerProvider = {
+    ...serverProvider,
+    models: ['model-a', 'model-b', 'model-c'],
+    disabled_models: ['model-b'],
+  };
+  mod.acts['prov-cli-refresh']();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(P.modal.models, [
+    { name: 'model-a', on: false },
+    { name: 'model-b', on: false },
+    { name: 'model-c', on: true },
+  ]);
+
+  // 保存时合并服务端 disabled_models 与本地增量：model-b 与 model-a 均保留禁用
+  mod.acts['prov-save']();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(submitted.length, 1);
+  assert.equal(submitted[0].cmd, 'account.update');
+  assert.deepEqual(new Set(submitted[0].args.disabled_models), new Set(['model-a', 'model-b']));
+
+  // 全选/全不选也写入 toggledOverrides，即使 model-a 临时消失后保存仍生效
+  serverProvider = {
+    ...serverProvider,
+    models: ['model-a', 'model-b'],
+    disabled_models: ['model-b'],
+  };
+  mod.acts['prov-edit']({ dataset: { id: 'codex' } });
+  mod.acts['prov-select-none']();
+  assert.equal(P.modal.toggledOverrides.get('model-a'), false);
+  assert.equal(P.modal.toggledOverrides.get('model-b'), false);
+  nextServerProvider = {
+    ...serverProvider,
+    models: ['model-b', 'model-d'],
+    disabled_models: ['model-c'],
+  };
+  mod.acts['prov-cli-refresh']();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(P.modal.models, [
+    { name: 'model-b', on: false },
+    { name: 'model-d', on: true },
+  ]);
+  mod.acts['prov-save']();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(new Set(submitted[1].args.disabled_models), new Set(['model-a', 'model-b', 'model-c']));
+
+  // 全选可显式重新启用服务端先前禁用的模型
+  serverProvider = {
+    ...serverProvider,
+    models: ['model-a', 'model-b'],
+    disabled_models: ['model-a', 'model-b'],
+  };
+  mod.acts['prov-edit']({ dataset: { id: 'codex' } });
+  mod.acts['prov-select-all']();
+  mod.acts['prov-save']();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(submitted[2].args.disabled_models, []);
+});

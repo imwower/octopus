@@ -171,7 +171,7 @@ registerAccountCmds(daemon.register, providers, claudeCheckRunner(), {
   },
   onModelsChanged: clearRecoveredPauses,
 });
-registerHostDiscoveryCmd(daemon.register, providers);
+registerHostDiscoveryCmd(daemon.register, providers, { onDiscovered: clearRecoveredPauses });
 browser.register(daemon.register, { apps });
 registerGrantTokenCmds(daemon.register, openConductorAuth(dir));
 registerNodeTokenCmds(daemon.register, store);
