@@ -1110,6 +1110,7 @@ export function openStore(path: string) {
     getArtifact: db.prepare('SELECT * FROM artifacts WHERE ref = ?'),
     listArtifacts: db.prepare('SELECT * FROM artifacts WHERE project = ? ORDER BY saved_at DESC, ref LIMIT ? OFFSET ?'),
     countArtifacts: db.prepare('SELECT COUNT(*) AS n FROM artifacts WHERE project = ?'),
+    countArtifactsByFile: db.prepare('SELECT COUNT(*) AS n FROM artifacts WHERE file = ?'),
     deleteArtifact: db.prepare('DELETE FROM artifacts WHERE ref = ?'),
     insert: db.prepare(`INSERT INTO messages (${COLUMNS.map(quote).join(', ')}) VALUES (${COLUMNS.map(() => '?').join(', ')}) RETURNING *`),
     answerUi: db.prepare('UPDATE messages SET ui_answer = ? WHERE id = ? AND ui_answer IS NULL'),
@@ -1418,6 +1419,7 @@ export function openStore(path: string) {
   function deleteChannel(id: string): { deleted: boolean; artifactFiles: string[] } {
     const existing = statements.getChannel.get(id);
     if (!existing) return { deleted: false, artifactFiles: [] };
+    const candidateFiles = new Set<string>();
     const artifactFiles: string[] = [];
     const chatAddr = agentAddress('chat', id);
     const mainAddr = agentAddress('main', id);
@@ -1425,7 +1427,7 @@ export function openStore(path: string) {
     transaction(() => {
       for (const r of db.prepare('SELECT file FROM artifacts WHERE channel = ?').all(id)) {
         const parsed = z.object({ file: z.string() }).safeParse(r);
-        if (parsed.success) artifactFiles.push(parsed.data.file);
+        if (parsed.success) candidateFiles.add(parsed.data.file);
       }
       db.prepare('DELETE FROM channel_apps WHERE channel = ?').run(id);
       db.prepare('DELETE FROM channel_reads WHERE channel = ?').run(id);
@@ -1444,6 +1446,9 @@ export function openStore(path: string) {
       db.prepare('DELETE FROM messages WHERE channel = ?').run(id);
       peerRuns.cancelChannel(id);
       db.prepare('DELETE FROM channels WHERE id = ?').run(id);
+      for (const file of candidateFiles) {
+        if (z.object({ n: z.number() }).parse(statements.countArtifactsByFile.get(file)).n === 0) artifactFiles.push(file);
+      }
     });
     bumpConfig();
     events.invalidateProjectSubscriptions();
@@ -1496,9 +1501,10 @@ export function openStore(path: string) {
         for (const ch of channels) {
           for (const f of deleteChannel(ch.id).artifactFiles) files.add(f);
         }
+        const projectCandidates = new Set<string>();
         for (const r of db.prepare('SELECT file FROM artifacts WHERE project = ?').all(id)) {
           const parsed = z.object({ file: z.string() }).safeParse(r);
-          if (parsed.success) files.add(parsed.data.file);
+          if (parsed.success) projectCandidates.add(parsed.data.file);
         }
         db.prepare('DELETE FROM project_apps WHERE project = ?').run(id);
         db.prepare('DELETE FROM rules WHERE project = ?').run(id);
@@ -1506,6 +1512,9 @@ export function openStore(path: string) {
         db.prepare('DELETE FROM canvas_versions WHERE canvas_id IN (SELECT id FROM canvases WHERE project = ?)').run(id);
         db.prepare('DELETE FROM canvases WHERE project = ?').run(id);
         db.prepare('DELETE FROM artifacts WHERE project = ?').run(id);
+        for (const file of projectCandidates) {
+          if (z.object({ n: z.number() }).parse(statements.countArtifactsByFile.get(file)).n === 0) files.add(file);
+        }
         db.prepare('DELETE FROM messages WHERE project = ?').run(id);
         db.prepare('DELETE FROM event_subscriptions WHERE owner = ?').run(id);
         db.prepare("DELETE FROM event_deliveries WHERE subscription_id IN (SELECT id FROM project_event_subscriptions WHERE owner = ? OR json_extract(config, '$.project_id') = ?)").run(id, id);
@@ -1711,6 +1720,9 @@ export function openStore(path: string) {
     },
     deleteArtifact(ref: string) {
       statements.deleteArtifact.run(ref);
+    },
+    countArtifactsByFile(file: string): number {
+      return z.object({ n: z.number() }).parse(statements.countArtifactsByFile.get(file)).n;
     },
     insert(fields: NewRow): Row {
       const { pause, attachments, ui, ui_answer, ui_response, canvas, ...message } = fields;

@@ -566,3 +566,84 @@ test('P1 #1/#2/#3：归档先落库阻断并发、清理失败报错可重试、
   ok(await user('channel.post', { channel: ch.id, body: '恢复后的新消息' }));
   assert.equal(store.inbox(`chat.${ch.id}.local`).length, 1, '恢复后新消息应进入 chat 收件箱供运行器处理');
 });
+
+test('P1 #1：删除频道/项目异步清理期间并发上传同 SHA-256 产物时，removeArtifactFiles 复查引用计数不误删在用文件', async t => {
+  const { dir, store, config } = world(t);
+  const artifacts = join(dir, 'artifacts');
+  mkdirSync(artifacts, { recursive: true });
+  const nowIso = '2026-12-18T00:00:00.000Z';
+
+  const sharedChSha = 'a'.repeat(64);
+  const orphanChSha = 'b'.repeat(64);
+  const sharedProjSha = 'c'.repeat(64);
+  const orphanProjSha = 'd'.repeat(64);
+  for (const sha of [sharedChSha, orphanChSha, sharedProjSha, orphanProjSha]) {
+    writeFileSync(join(artifacts, sha), `payload:${sha}`);
+  }
+
+  let chToDelete = '';
+  let reReferencedCh = false;
+  let reReferencedProj = false;
+  const daemon = createDaemon({ auth: createAuth({ passwords: openPasswords(dir) }), mailbox: createMailbox({ store }) });
+  registerManageCmds(daemon.register, store, { list: async () => [] }, config, daemon.sockets, {
+    artifacts,
+    shell: {
+      async end() {
+        await Promise.resolve();
+        // 模拟 store.deleteChannel 已提交、removeArtifactFiles 尚未执行的异步窗口内，另一频道上传了相同内容（同 SHA-256）
+        if (chToDelete && !reReferencedCh && !store.getChannel(chToDelete)) {
+          reReferencedCh = true;
+          store.addArtifact({
+            ref: 'artifact:concurrent-ch', project: 'p1', channel: 'ch1', name: 'reused.bin',
+            mime: 'application/octet-stream', size: 12, file: sharedChSha, saved_by: 'user:admin', saved_at: nowIso, message_id: null,
+          });
+        }
+        // 模拟 store.deleteProject 已提交、removeArtifactFiles 尚未执行的异步窗口内，另一项目上传了相同内容
+        if (!reReferencedProj && !store.getProject('p2')) {
+          reReferencedProj = true;
+          store.addArtifact({
+            ref: 'artifact:concurrent-proj', project: 'p1', channel: 'ch1', name: 'reused-proj.bin',
+            mime: 'application/octet-stream', size: 12, file: sharedProjSha, saved_by: 'user:admin', saved_at: nowIso, message_id: null,
+          });
+        }
+      },
+    },
+  });
+  const user = callAs(daemon.catalog, 'user:admin');
+
+  // 1) channel.delete 竞态窗口
+  const ch2 = channelItem.parse(ok(await user('channel.create', { project: 'p1', name: 'race-ch' })));
+  chToDelete = ch2.id;
+  store.addArtifact({
+    ref: 'artifact:ch-shared', project: 'p1', channel: ch2.id, name: 'shared.bin',
+    mime: 'application/octet-stream', size: 12, file: sharedChSha, saved_by: 'user:admin', saved_at: nowIso, message_id: null,
+  });
+  store.addArtifact({
+    ref: 'artifact:ch-orphan', project: 'p1', channel: ch2.id, name: 'orphan.bin',
+    mime: 'application/octet-stream', size: 12, file: orphanChSha, saved_by: 'user:admin', saved_at: nowIso, message_id: null,
+  });
+
+  // 先为 p2 建好项目避免在 channel.delete 时提前触发 !store.getProject('p2')
+  const p2 = createProject(store, 'p2', { now: new Date(nowIso) });
+  store.addArtifact({
+    ref: 'artifact:proj-shared', project: p2.project.id, channel: p2.channel.id, name: 'p-shared.bin',
+    mime: 'application/octet-stream', size: 12, file: sharedProjSha, saved_by: 'user:admin', saved_at: nowIso, message_id: null,
+  });
+  store.addArtifact({
+    ref: 'artifact:proj-orphan', project: p2.project.id, channel: p2.channel.id, name: 'p-orphan.bin',
+    mime: 'application/octet-stream', size: 12, file: orphanProjSha, saved_by: 'user:admin', saved_at: nowIso, message_id: null,
+  });
+
+  ok(await user('channel.delete', { id: ch2.id }));
+  assert.equal(reReferencedCh, true);
+  assert.equal(store.countArtifactsByFile(sharedChSha), 1);
+  assert.equal(existsSync(join(artifacts, sharedChSha)), true, '并发重新引用的内容寻址文件不得被误删');
+  assert.equal(existsSync(join(artifacts, orphanChSha)), false, '无剩余引用的孤立文件应正常删除');
+
+  // 2) project.delete 竞态窗口
+  ok(await user('project.delete', { id: 'p2' }));
+  assert.equal(reReferencedProj, true);
+  assert.equal(store.countArtifactsByFile(sharedProjSha), 1);
+  assert.equal(existsSync(join(artifacts, sharedProjSha)), true, '删项目异步窗口内被重新引用的文件不得被误删');
+  assert.equal(existsSync(join(artifacts, orphanProjSha)), false, '删项目后无引用的文件应正常删除');
+});

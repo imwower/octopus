@@ -475,8 +475,10 @@ pre { margin: 4px 0 0; padding: 8px 10px; border-radius: 8px; background: var(--
 .settings-nav ul button[aria-current="page"] { background: var(--accent-soft); color: var(--accent-text); }
 .settings-nav-btn { display: none; }
 .settings-content { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
-.prefs { display: flex; flex-wrap: wrap; gap: 12px 32px; padding: 14px 16px; }
+.prefs { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 32px; padding: 14px 16px; }
 .pref { display: flex; align-items: center; gap: 10px; font-size: 13px; }
+.upload-limit-ctrl { display: inline-flex; align-items: center; gap: 8px; }
+.upload-limit-input { width: 88px; font-variant-numeric: tabular-nums; }
 .health { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 12px; }
 .stat { display: grid; align-content: start; gap: 2px; padding: 12px 16px; text-align: left; font: inherit; color: inherit; }
 button.stat { cursor: pointer; }
@@ -1104,7 +1106,7 @@ button.pg-item-main:focus-visible { outline-offset: -2px; }
 .cmd-switch { display: inline-flex; align-items: center; justify-content: center; }
 @media (max-width: 760px) {
   .project-row .item-main.link, .project-row .item-row > .btn, .sys-grp .link, .about-kv a { display: inline-flex; align-items: center; min-height: 44px; }
-  .prefs .seg button, .prefs .sel, .role-model .sel { min-height: 44px; }
+  .prefs .seg button, .prefs .sel, .prefs .upload-limit-input, .role-model .sel { min-height: 44px; }
   .cmd-switch { min-width: 44px; min-height: 44px; }
 }
 

@@ -4104,13 +4104,13 @@ test('P1-1 与 P1-5：截屏录屏严格绑定发起频道，切频道/关标签
   await new Promise(r => setTimeout(r, 20));
   assert.deepEqual(uploads, []);
 
-  // 3) P1-5：超过 10 MiB 的文件即使带 limited: true，也不会被“已自动停止”覆盖报错
+  // 3) P1-5：超过当前上限（默认 100 MiB）的文件即使带 limited: true，也不会被“已自动停止”覆盖报错
   b.act('open', { id: ch1.id });
   b.act('run-shot');
-  const overFile = { name: 'big.webm', size: 10 * 1024 * 1024 + 1, type: 'video/webm' };
+  const overFile = { name: 'big.webm', size: 100 * 1024 * 1024 + 1, type: 'video/webm' };
   lastOpts.onFile(overFile, { limited: true });
-  assert.match(b.html(), /role="alert">单个附件不能超过 10 MiB</);
-  assert.doesNotMatch(b.html(), /录屏已达 10 MiB 上限，已自动停止/);
+  assert.match(b.html(), /role="alert">单个附件不能超过 100 MiB</);
+  assert.doesNotMatch(b.html(), /录屏已达 100 MiB 上限，已自动停止/);
   assert.deepEqual(uploads, []);
 
   // 4) 退出登录立刻 cancel，迟到 onFile 绝不触发上传
@@ -6822,5 +6822,44 @@ test('Gen UI Live Control 端到端：氛围光/胶囊四源更新、不误弹�
   await b.until(() => cmdCalls.some(([n]) => n === 'ui.version_publish'), '草稿胶囊发布按钮触发 ui.version_publish');
   assert.equal(pillEl.classList.contains('is-hidden'), true, '发布完成无草稿且无活跃 Agent 时胶囊自动隐藏');
 
+  assert.deepEqual(b.problems, []);
+});
+
+test('常规设置单文件上传上限：环境变量同步、越界校验、实时保存生效并同步到前端附件校验', { timeout: 30000 }, async t => {
+  const { base, other } = await startDaemon(t, { seedApprovals: false, extraEnv: { OCTOPUS_MAX_UPLOAD_MB: '64' } });
+  const initialHealth = await other('system.health');
+  assert.equal(initialHealth.max_upload_bytes, 64 * 1024 * 1024);
+
+  const b = boot(base, { hash: '#general' });
+  await b.until(/id="login-user"/, '登录页');
+  b.fields['#login-pass'] = PASSWORD;
+  b.act('login');
+  await b.until(/id="sys-upload-limit"[^>]*value="64"/, '常规页展示环境变量指定的 64 MiB 上传上限');
+
+  // 非法值拦截
+  b.fields['#sys-upload-limit'] = '2000';
+  b.act('sys-upload-save');
+  await b.until(/请输入 1 到 1024 之间的整数/, '超范围值应显示校验错误');
+
+  // 修改为 25 MiB 并保存，立即落库并同步前端上限
+  b.fields['#sys-upload-limit'] = '25';
+  b.act('sys-upload-save');
+  await b.until(/id="sys-upload-limit"[^>]*value="25"/, '保存后展示新上限 25 MiB');
+  const updatedHealth = await other('system.health');
+  assert.equal(updatedHealth.max_upload_bytes, 25 * 1024 * 1024);
+
+  // 切到频道页校验前端附件拦截已实时生效为 25 MiB
+  const { channels } = await other('channel.list');
+  const ch = channels.find(c => c.project === 'acme-web');
+  b.act('open', { id: ch.id });
+  await b.until(/id="composer"/, '切入频道页');
+  let capturedOpts = null;
+  const origShot = b.win.OCTO_CAPTURE.screenshot;
+  b.win.OCTO_CAPTURE.screenshot = opts => { capturedOpts = opts; };
+  b.act('run-shot');
+  assert.equal(capturedOpts?.maxBytes, 25 * 1024 * 1024);
+  capturedOpts.onFile({ name: 'over25.bin', size: 25 * 1024 * 1024 + 1, type: 'application/octet-stream' });
+  assert.match(b.html(), /role="alert">单个附件不能超过 25 MiB</);
+  b.win.OCTO_CAPTURE.screenshot = origShot;
   assert.deepEqual(b.problems, []);
 });

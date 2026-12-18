@@ -1856,7 +1856,7 @@ export function buildUiManifest() {
       },
       asset_bridge: {
         requestAsset: 'window.OCTO_SANDBOX.requestAsset(url) -> Promise<{ ok, blob, blob_url, content_type }>（图片/字体静态媒体）',
-        requestAssetBuffer: 'window.OCTO_SANDBOX.requestAssetBuffer(url) -> Promise<{ buffer: ArrayBuffer, mimeType: string }>（通过 Transferable 零拷贝传递 .wasm/.spz/.glb 等二进制产物，最大 10 MiB，拦截 HTML/SVG/XML/JS）',
+        requestAssetBuffer: 'window.OCTO_SANDBOX.requestAssetBuffer(url) -> Promise<{ buffer: ArrayBuffer, mimeType: string }>（通过 Transferable 零拷贝传递 .wasm/.spz/.glb 等二进制产物，最大 100 MiB，拦截 HTML/SVG/XML/JS）',
       },
       rendering_guidance: {
         standard_ui: '常规表单、看板、工作台与对话界面直接使用标准 HTML/CSS（零审批、即时加载）。',

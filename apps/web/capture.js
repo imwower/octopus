@@ -9,6 +9,36 @@ window.OCTO_CAPTURE = (() => {
   const BITRATE = 1_500_000;
   // 数据按秒分片；离上限还剩这么多时停止，留出最后一片和容器尾部的余量。
   const LIMIT_MARGIN = 1024 * 1024;
+  const SNAPSHOT_FREEZE_CSS = '*, *::before, *::after { animation: none !important; transition: none !important; }';
+  const limitMargin = maxBytes => Math.min(LIMIT_MARGIN, Math.floor(maxBytes * 0.1));
+  const formatLimit = bytes => {
+    const mb = bytes / (1024 * 1024);
+    return Number.isInteger(mb) ? `${mb} MiB` : `${Number(mb.toFixed(1))} MiB`;
+  };
+  const escXmlAttr = value => String(value).replace(/[&"<>]/g, ch => ({ '&': '&amp;', '"': '&quot;', '<': '&lt;', '>': '&gt;' }[ch]));
+  function svgRootAttrs(root, theme) {
+    const attrs = [`data-theme="${escXmlAttr(theme)}"`];
+    for (const attr of Array.from(root?.attributes ?? [])) {
+      const name = attr?.name;
+      if (name && (name.startsWith('data-ui-') || name.startsWith('data-fx-'))) {
+        attrs.push(`${name}="${escXmlAttr(attr.value)}"`);
+      }
+    }
+    return attrs.join(' ');
+  }
+  function rootCustomPropsCss(root) {
+    const rootCss = root?.style;
+    if (!rootCss || typeof rootCss.length !== 'number') return '';
+    const decls = [];
+    for (let i = 0; i < rootCss.length; i += 1) {
+      const prop = rootCss[i];
+      if (typeof prop === 'string' && prop.startsWith('--')) {
+        const val = typeof rootCss.getPropertyValue === 'function' ? rootCss.getPropertyValue(prop).trim() : '';
+        if (val) decls.push(`${prop}:${val};`);
+      }
+    }
+    return decls.length ? `:root{${decls.join('')}}` : '';
+  }
   const MIMES = ['video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm', 'video/mp4'];
   const HANDLES = ['nw', 'n', 'ne', 'e', 'se', 's', 'sw', 'w'];
   const svg = d => `<svg viewBox="0 0 24 24" aria-hidden="true">${d}</svg>`;
@@ -374,7 +404,7 @@ window.OCTO_CAPTURE = (() => {
     for (const [copy, [x, y]] of scrollOffsets) {
       for (const child of copy.children) child.style.translate = `${-x}px ${-y}px`;
     }
-    for (const overlay of clone.querySelectorAll('.cap-layer')) overlay.remove();
+    for (const overlay of clone.querySelectorAll('.cap-layer, .is-leaving')) overlay.remove();
     const bodyStyle = getComputedStyle(document.body);
     const cloneBody = clone.querySelector('body');
     if (cloneBody?.style) {
@@ -387,7 +417,7 @@ window.OCTO_CAPTURE = (() => {
     }
     Object.assign(clone.style, { width: `${W}px`, height: `${H}px`, overflow: 'hidden' });
     const snapshotStyle = document.createElement('style');
-    snapshotStyle.textContent = [...document.styleSheets].map(sheet => {
+    const sheetCss = [...document.styleSheets].map(sheet => {
       if (sheet.disabled) return '';
       let rules;
       try { rules = [...sheet.cssRules]; }
@@ -395,12 +425,17 @@ window.OCTO_CAPTURE = (() => {
       const css = rules.map(rule => rule.cssText).join('\n');
       const media = sheet.media.mediaText;
       return media && media !== 'all' ? `@media ${media}{${css}}` : css;
-    }).join('\n');
+    });
+    const customVarsCss = rootCustomPropsCss(root);
+    if (customVarsCss) sheetCss.push(customVarsCss);
+    // 禁用 SVG foreignObject 光栅化时的首帧动画/过渡，避免 from { opacity: 0 } 导致 .main 空白。
+    sheetCss.push(SNAPSHOT_FREEZE_CSS);
+    snapshotStyle.textContent = sheetCss.join('\n');
     clone.querySelector('head').append(snapshotStyle);
     const xhtml = new XMLSerializer().serializeToString(clone);
-    // 样式表中的 :root 指向外层 SVG，须同步当前生效的明暗主题。
+    // 样式表中的 :root 指向外层 SVG，须同步当前生效的明暗主题与 data-ui-*/data-fx-* 属性。
     const theme = getComputedStyle(root).colorScheme === 'dark' ? 'dark' : 'light';
-    const svg = `<svg xmlns="http://www.w3.org/2000/svg" data-theme="${theme}" width="${W}" height="${H}"><foreignObject width="100%" height="100%">${xhtml}</foreignObject></svg>`;
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" ${svgRootAttrs(root, theme)} width="${W}" height="${H}"><foreignObject width="100%" height="100%">${xhtml}</foreignObject></svg>`;
     const image = new Image();
     image.src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
     await image.decode();
@@ -647,7 +682,7 @@ window.OCTO_CAPTURE = (() => {
         if (sess.settled || !e.data.size) return;
         chunks.push(e.data);
         bytes += e.data.size;
-        if (opts.maxBytes && bytes >= opts.maxBytes - LIMIT_MARGIN && recorder.state === 'recording') { limited = true; recorder.stop(); }
+        if (opts.maxBytes && bytes >= opts.maxBytes - limitMargin(opts.maxBytes) && recorder.state === 'recording') { limited = true; recorder.stop(); }
       });
       recorder.addEventListener('stop', () => {
         if (sess.settled) return;
@@ -656,7 +691,7 @@ window.OCTO_CAPTURE = (() => {
           const type = mime.split(';')[0];
           const file = new File(chunks, fileName('rec', type), { type });
           if (opts.maxBytes && file.size > opts.maxBytes) {
-            opts.onError('录屏超过 10 MiB，未添加，请缩短后重录');
+            opts.onError(`录屏超过 ${formatLimit(opts.maxBytes)}，未添加，请缩短后重录`);
             return;
           }
           opts.onFile(file, { limited });
@@ -693,6 +728,6 @@ window.OCTO_CAPTURE = (() => {
     screenshotting: () => session?.kind === 'shot',
     recording: () => (session?.kind === 'rec' && session.startedAt ? { startedAt: session.startedAt } : null),
     // 下面这些只给单元测试用。
-    normRect, fitRect, moveRect, resizeRect, hitTest, barPos, isFullRect, cropBox, even, pickMime, fileName, arrowHead, drawShapes, errorText,
+    normRect, fitRect, moveRect, resizeRect, hitTest, barPos, isFullRect, cropBox, even, pickMime, fileName, arrowHead, drawShapes, errorText, limitMargin, formatLimit, svgRootAttrs, rootCustomPropsCss, SNAPSHOT_FREEZE_CSS,
   };
 })();

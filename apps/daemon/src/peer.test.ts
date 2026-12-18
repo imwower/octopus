@@ -15,7 +15,7 @@ import { openAgentConfig } from './agent-config.ts';
 import { openAgentModels } from './agent-models.ts';
 import { openProviders } from './ai-provider.ts';
 import { createApps } from './apps.ts';
-import { saveUpload } from './artifact.ts';
+import { saveUpload, setMaxUploadMb } from './artifact.ts';
 import { createAuth, openPasswords } from './auth.ts';
 import { isCanvasPermanentlyDenied, registerCanvasCmds } from './canvas.ts';
 import { createConnectors, registerConnectors } from './connector.ts';
@@ -1122,4 +1122,13 @@ test('Peer 因果归因：协作频道本地消息、视图操作与旧/已取�
   const thirdDone = await status(a, 'remote-b', third.delegation_id);
   assert.equal(thirdDone.state, 'completed');
   assert.equal(thirdDone.result, '第三轮真实结果');
+});
+
+test('Peer 代理产物大小上限默认 100 MiB 且随配置动态抬升（下限不低于 100 MiB）', async t => {
+  const a = await node(t, 'alpha');
+  assert.equal(a.peer.maxArtifactSize(), 100 * 1024 * 1024);
+  setMaxUploadMb(a.store, 256);
+  assert.equal(a.peer.maxArtifactSize(), 256 * 1024 * 1024);
+  setMaxUploadMb(a.store, 10);
+  assert.equal(a.peer.maxArtifactSize(), 100 * 1024 * 1024);
 });

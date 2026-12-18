@@ -7,7 +7,7 @@
 - **Agent 与执行**：三角色信箱协作、独立工作台与浏览器容器、宿主 CLI 和 daemon 原生 OpenAI 兼容工具循环已实现。`main` 可在本频道管理 worker，计划与订阅使用统一事件总线。
 - **应用与节点**：连接器、凭证和应用三层模型已统一；官方 Git / SSH 连接器支持 UDS 托管与启停。多节点委派收口到 `peer`，支持按项目授权、代理审批和结果回传。外部接入见 [连接器开发指南](connector-dev.md)。
 - **Web 与 Gen UI**：`apps/web/` 是唯一前端源码。聊天交互块、个人小窗、沙盒画布受控直调、全视口 Gen Shell 及原生回退已实现（Batch 5A / 5B）；审批卡片展示脱敏内容和原因。`account.fetch_models` 仅供用户只读探测，不改配置；界面追加并默认勾选新模型，保留旧项，不标记远端消失。
-- **WASM**：`runtime:wasm`、按授权合成 CSP 与撤销销毁、`requestAssetBuffer` 的 10 MiB Transferable 二进制桥已合入当前基线。daemon 两项和 Web VM 一项定向单测通过，未做真实浏览器或 GPU 验收，未重跑全量测试或 M1 门禁。
+- **WASM**：`runtime:wasm`、按授权合成 CSP 与撤销销毁、`requestAssetBuffer` 的 Transferable 二进制桥（上限随单文件上传上限收敛且封顶 100 MiB）已合入当前基线。daemon 两项和 Web VM 一项定向单测通过，未做真实浏览器或 GPU 验收，未重跑全量测试或 M1 门禁。
 - **开源**：已以干净单提交重开公开历史，并采用 [0BSD](../LICENSE)。随附第三方代码的许可见 [第三方声明](../THIRD_PARTY_NOTICES.md)。
 
 ## 下一步

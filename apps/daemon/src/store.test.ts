@@ -319,3 +319,36 @@ test('credentials 刷新列幂等迁移与版本守卫写入', t => {
   assert.equal(store.getCredential('crd_auto')?.status, 'ok');
   assert.equal(store.getCredential('crd_auto')?.last_used_at, at2);
 });
+
+test('内容寻址产物引用计数：跨频道/跨项目共享同一 file 时删频道/删项目不误标磁盘删除', t => {
+  const store = openStore(':memory:');
+  t.after(() => store.close());
+  const at = '2026-12-18T00:00:00.000Z';
+  store.addProject({ id: 'p1', name: 'p1', kind: 'user', auto_run: false, created_at: at });
+  store.addProject({ id: 'p2', name: 'p2', kind: 'user', auto_run: false, created_at: at });
+  store.addChannel({ id: 'c1', project: 'p1', name: 'c1', created_at: at });
+  store.addChannel({ id: 'c2', project: 'p1', name: 'c2', created_at: at });
+  store.addChannel({ id: 'c3', project: 'p2', name: 'c3', created_at: at });
+  const shared = 'a'.repeat(64);
+  const unique = 'b'.repeat(64);
+  store.addArtifact({ ref: 'artifact:shared/1', file: shared, project: 'p1', channel: 'c1', name: 's.bin', size: 10, saved_by: 'user', saved_at: at });
+  store.addArtifact({ ref: 'artifact:unique/1', file: unique, project: 'p1', channel: 'c1', name: 'u.bin', size: 10, saved_by: 'user', saved_at: at });
+  store.addArtifact({ ref: 'artifact:shared/2', file: shared, project: 'p1', channel: 'c2', name: 's.bin', size: 10, saved_by: 'user', saved_at: at });
+  store.addArtifact({ ref: 'artifact:shared/3', file: shared, project: 'p2', channel: 'c3', name: 's.bin', size: 10, saved_by: 'user', saved_at: at });
+  assert.equal(store.countArtifactsByFile(shared), 3);
+
+  const delC1 = store.deleteChannel('c1');
+  assert.equal(delC1.deleted, true);
+  assert.deepEqual(delC1.artifactFiles, [unique]);
+  assert.equal(store.countArtifactsByFile(shared), 2);
+
+  const delP1 = store.deleteProject('p1');
+  assert.equal(delP1.deleted, true);
+  assert.deepEqual(delP1.artifactFiles, []);
+  assert.equal(store.countArtifactsByFile(shared), 1);
+
+  const delP2 = store.deleteProject('p2');
+  assert.equal(delP2.deleted, true);
+  assert.deepEqual(delP2.artifactFiles, [shared]);
+  assert.equal(store.countArtifactsByFile(shared), 0);
+});

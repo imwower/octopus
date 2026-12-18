@@ -40,10 +40,17 @@ const prefs = {
   set: (k, v) => { try { localStorage.setItem(`octopus.${k}`, v); } catch { /* 无痕模式等：只是不记住偏好 */ } },
 };
 
+const DEFAULT_MAX_UPLOAD_BYTES = 100 * 1024 * 1024;
+const SANDBOX_ASSET_BUFFER_CAP = 100 * 1024 * 1024;
+const formatUploadLimit = bytes => {
+  const mib = bytes / (1024 * 1024);
+  return Number.isInteger(mib) ? `${mib} MiB` : `${Number(mib.toFixed(1))} MiB`;
+};
+
 // 登录后的全部页面状态；登出或会话过期时整个换掉，草稿不保留。
 function freshPage() {
   return {
-    loaded: false, failed: false, host: '', projects: [], channels: [], projectId: null, projPanel: false, drawer: false, sideCollapsed: false,
+    loaded: false, failed: false, host: '', maxUploadBytes: DEFAULT_MAX_UPLOAD_BYTES, projects: [], channels: [], projectId: null, projPanel: false, drawer: false, sideCollapsed: false,
     view: 'channel', set: 'general', tabs: [], active: null, lastUsed: {}, timelines: {}, streams: new Map(), heldStreams: new Set(), agents: new Map(), agentsFailed: {}, agentReads: new Map(),
     alerts: null, alertDismissedAt: prefs.get('alerts.dismissed') ?? '', alertDismissedKeys: new Set(), alertDismissingKeys: new Set(), alertDismissingAll: false, alertErr: '', alertsReqSeq: 0, stoppingWorkers: new Set(), workerStopErr: {},
     agentActivity: new Map(), runMsg: {}, sendErr: {}, uiErr: {}, uiDraft: {}, uiAnswers: new Map(), writes: {},
@@ -128,9 +135,30 @@ function sortProjects(list) {
   return [...list.filter(p => p.kind !== 'internal'), ...list.filter(p => p.kind === 'internal')];
 }
 
+const maxUploadBytes = () => (Number.isFinite(P.maxUploadBytes) && P.maxUploadBytes > 0 ? P.maxUploadBytes : DEFAULT_MAX_UPLOAD_BYTES);
+function syncHealthLimits(res) {
+  if (Number.isFinite(res?.max_upload_bytes) && res.max_upload_bytes > 0) P.maxUploadBytes = res.max_upload_bytes;
+}
+async function refreshSystemLimits() {
+  const page = P;
+  try {
+    const res = await cmd('system.health');
+    if (page !== P) return false;
+    syncHealthLimits(res);
+    if (P.data.health) {
+      P.data.health.value = res;
+      P.data.health.failed = false;
+    }
+    return true;
+  } catch (error) {
+    if (!(error instanceof SessionEnded)) console.error(error);
+    return false;
+  }
+}
+
 async function loadPage() {
   const page = P, initial = !P.loaded;
-  const shellReads = [refreshApprovals(), refreshRules(), refreshAlerts()];
+  const shellReads = [refreshApprovals(), refreshRules(), refreshAlerts(), refreshSystemLimits()];
   let uiState;
   try {
     const [{ projects }, { host, channels }, versions] = await Promise.all([
@@ -384,7 +412,11 @@ function needCall(id) {
 // ---------- 设置各页读到的数据 ----------
 // P.data[key] = { fn, value, failed, loading }：第一次用到时读，进页面和写操作后重读；读取期间又要求时读完再读一次。
 const SOURCES = {
-  health: () => cmd('system.health'),
+  health: async () => {
+    const res = await cmd('system.health');
+    syncHealthLimits(res);
+    return res;
+  },
   connectors: async () => (await cmd('connector.list', { include_builtin: true })).connectors,
   // 节点授权通过账号页管理，内置应用目录不列 token.*。
   apps: async () => (await cmd('app.list')).apps.map(s => (s.builtin ? { ...s, cmds: s.cmds.filter(c => !c.name.startsWith('token.')) } : s)),
@@ -1135,6 +1167,7 @@ function teardownSandboxesImmediately() {
         onNavigate: dispatchGenIntent, onRuntimeError: handleUiDegrade, onIntent: handleSandboxIntent,
         allowResize: activeUiCapabilities().includes('js'),
         allowAssetBridge: activeUiCapabilities().includes('js'),
+        maxAssetBytes: Math.min(maxUploadBytes(), SANDBOX_ASSET_BUFFER_CAP),
         createToken: () => rid().replaceAll('-', ''), win: window, doc: document,
       });
     }
@@ -3673,7 +3706,7 @@ function captureOpts(ch, { fromDock = false } = {}) {
   const page = P;
   const activeTarget = () => (page === P && (fromDock ? dockChannel() === ch : (P.view === 'channel' && P.active === ch)) ? tabOf(ch) : null);
   return {
-    maxBytes: MAX_ATTACHMENT,
+    maxBytes: maxUploadBytes(),
     localize: el => L.apply(el, S.lang),
     cancelTarget: () => (fromDock ? document.getElementById('copilot-dock')?.querySelector?.('[data-act="run-shot"]') : $('#run-shot')),
     onChange: () => { if (page === P) render(); },
@@ -3693,20 +3726,21 @@ function captureOpts(ch, { fromDock = false } = {}) {
       if (!t) return;
       const before = t.attachments?.length ?? 0;
       addAttachments([file], ch);
-      if (info?.limited && (t.attachments?.length ?? 0) > before) { t.uploadError = '录屏已达 10 MiB 上限，已自动停止'; render(); }
+      if (info?.limited && (t.attachments?.length ?? 0) > before) { t.uploadError = `录屏已达 ${formatUploadLimit(maxUploadBytes())} 上限，已自动停止`; render(); }
     },
   };
 }
 
-const MAX_ATTACHMENT = 10 * 1024 * 1024;
 async function addAttachments(files, ch = P.active) {
   const page = P, t = ensureTab(ch);
   if (!t) return;
   t.attachments ??= [];
   t.uploadError = '';
+  const limit = maxUploadBytes();
+  const limitText = formatUploadLimit(limit);
   const uploads = [];
   for (const file of files) {
-    if (file.size > MAX_ATTACHMENT) { t.uploadError = '单个附件不能超过 10 MiB'; continue; }
+    if (file.size > limit) { t.uploadError = `单个附件不能超过 ${limitText}`; continue; }
     if (t.attachments.length >= 10) { t.uploadError = '每条消息最多 10 个附件'; break; }
     const extension = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/gif': 'gif', 'image/webp': 'webp' }[file.type];
     const kind = extension ? 'image' : ['video/webm', 'video/mp4'].includes(file.type) ? 'video' : 'file';
@@ -3724,7 +3758,7 @@ async function addAttachments(files, ch = P.active) {
         return;
       }
       if (response.status !== 201) {
-        t.uploadError = response.status === 413 ? '单个附件不能超过 10 MiB' : '上传失败，请重新添加。';
+        t.uploadError = response.status === 413 ? `单个附件不能超过 ${formatUploadLimit(maxUploadBytes())}` : '上传失败，请重新添加。';
         t.attachments = t.attachments.filter(item => item !== draft);
       } else Object.assign(draft, await response.json(), { pending: false });
     } catch (error) {
@@ -4255,7 +4289,7 @@ const ctx = {
   S, get P() { return P; }, cmd, revealCredential: id => api.revealCredential(id), write, submit, render, queueRender, gone, state, data, refresh, need, time, fmtTime, failBlock, skeleton, prefsCard,
   openModal, closeModal, readModal, failModal, refreshRoles, go: dataset => go({ dataset }), act: (name, el) => ACT[name](el), projectOf, channelOf, channelsOf, activeChannelsOf, isArchivedChannel, isPinnedChannel, isDefaultChannel, applyChannelUpdate, curProject, pendingList,
   addProject, openTab, deleteScope: api.deleteScope, applyDeletion, refreshAgents, refreshAlerts, refreshRules, refreshApprovals, sortProjects, pendingOf, needCall, tabOf,
-  applyUiState, startUiPreview, exitUiPreview, slotWidgets, isHidden,
+  applyUiState, startUiPreview, exitUiPreview, slotWidgets, isHidden, maxUploadBytes, syncHealthLimits,
 };
 const APPR = approvalPages(ctx);
 const BROWSERS = browsersPages(ctx);
@@ -4861,6 +4895,7 @@ function render(replaceHash = false) {
       replaceSiblings(main, next.parentElement, keepPanel ? oldPanel : null);
     }
     replaceSiblings(app, nextApp, keepPreview);
+    syncAttrs(main, next.parentElement);
     for (const attr of Array.from(app.attributes)) if (!nextApp.hasAttribute(attr.name)) app.removeAttribute(attr.name);
     for (const { name, value } of nextApp.attributes) if (app.getAttribute(name) !== value) app.setAttribute(name, value);
     if (timelineChanged) {
@@ -5004,6 +5039,7 @@ function render(replaceHash = false) {
     onNavigate: dispatchGenIntent, onRuntimeError: handleUiDegrade, onIntent: handleSandboxIntent,
     allowResize: activeUiCapabilities().includes('js'),
     allowAssetBridge: activeUiCapabilities().includes('js'),
+    maxAssetBytes: Math.min(maxUploadBytes(), SANDBOX_ASSET_BUFFER_CAP),
     createToken: () => rid().replaceAll('-', ''), win: window, doc: document,
   });
   canvasBridge?.syncFrames?.(root);

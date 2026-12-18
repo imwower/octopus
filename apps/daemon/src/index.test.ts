@@ -1,20 +1,21 @@
 import { markQuotaExhausted, openProviders, registerAccountCmds } from './ai-provider.ts';
 import { openStore } from './store.ts';
 import { createMailbox } from './mailbox.ts';
-import { registerArtifactCmds } from './artifact.ts';
+import { registerArtifactCmds, getMaxUploadBytes } from './artifact.ts';
+import { registerSystemCmds } from './system-cmds.ts';
 import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdtempSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readdirSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { z } from 'zod';
 import { CmdError } from '@octopus/catalog';
 import { createAuth, openPasswords } from './auth.ts';
-import { createDaemon, type Daemon, type McpCall, type VncAttach } from './index.ts';
-import type { Duplex } from 'node:stream';
+import { createDaemon, streamUploadToTemp, type Daemon, type McpCall, type VncAttach } from './index.ts';
+import { PassThrough, Writable, type Duplex } from 'node:stream';
 
 const errorBody = z.object({ error: z.object({ code: z.string() }) });
 const descriptionBody = z.object({ version: z.string(), enabled: z.boolean() });
@@ -555,9 +556,9 @@ test('附件 HTTP：Cookie、原始上传、大小限制、频道及安全下载
   const png = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
   assert.equal((await upload('x.png', png, 'image/png', { cookie: '' })).status, 401);
   assert.equal((await upload('x.png', png, 'image/png', { cookie }, 'missing')).status, 400);
-  // 只送超限长度声明，避免服务端提前回应 413 时客户端仍在写 10 MiB 请求体。
+  // 只送超限长度声明，避免服务端提前回应 413 时客户端仍在写 100 MiB 请求体。
   const oversized = await new Promise<number | undefined>((resolve, reject) => {
-    const req = httpRequest(`${base}/assets?channel=ch1&name=x.png`, { method: 'POST', headers: { cookie, 'content-length': 10 * 1024 * 1024 + 1 } }, res => {
+    const req = httpRequest(`${base}/assets?channel=ch1&name=x.png`, { method: 'POST', headers: { cookie, 'content-length': 100 * 1024 * 1024 + 1 } }, res => {
       res.resume();
       resolve(res.statusCode);
     });
@@ -565,21 +566,16 @@ test('附件 HTTP：Cookie、原始上传、大小限制、频道及安全下载
     req.end();
   });
   assert.equal(oversized, 413);
-  const streamed = await new Promise<number | undefined>((resolve, reject) => {
-    const req = httpRequest(`${base}/assets?channel=ch1&name=large.bin`, { method: 'POST', headers: { cookie, 'transfer-encoding': 'chunked' } }, res => {
-      res.resume();
-      resolve(res.statusCode);
-    });
-    req.on('error', reject);
-    req.write(Buffer.alloc(10 * 1024 * 1024));
-    req.end(Buffer.from([0]));
-  });
-  assert.equal(streamed, 413);
+  assert.equal(readdirSync(root).filter(f => f.startsWith('.upload-')).length, 0);
   const response = await upload('目录/拼图.png', png, 'image/png');
   assert.equal(response.status, 201);
   const metadata = z.object({ ref: z.string(), name: z.string(), mime: z.string(), kind: z.string(), size: z.number(), source: z.string(), saved_at: z.iso.datetime() });
   const a = metadata.parse(await response.json());
   assert.deepEqual([a.name, a.mime, a.kind, a.size, a.source], ['目录拼图.png', 'image/png', 'image', png.length, 'user']);
+  const expectedSha = createHash('sha256').update(png).digest('hex');
+  assert.equal(store.getArtifact(a.ref)?.file, expectedSha);
+  assert.equal(statSync(join(root, expectedSha)).mode & 0o777, 0o600);
+  assert.equal(readdirSync(root).filter(f => f.startsWith('.upload-')).length, 0);
   assert.deepEqual(JSON.parse((await ws.next()).payload.toString()), { type: 'asset', channel: 'ch1' });
   const posted = await fetch(`${base}/execute`, { method: 'POST', headers: { cookie, 'content-type': 'application/json' },
     body: JSON.stringify({ name: 'channel.post', arguments: { channel: 'ch1', attachments: [a.ref] } }) });
@@ -1052,4 +1048,112 @@ test('execute_batch 回归：P1-1 审批跨轮存活并可批准认领、P1-2/P1
   assert.equal(queryParsed.results[0].state, undefined);
   assert.equal(queryParsed.results[1].ok, true);
   assert.deepEqual(ran, ['after-query-waiting']);
+});
+
+test('POST /assets 流式上传动态上限、413 临时文件清理、断连清理、去重与 0 字节流式下载', { timeout: 10000 }, async t => {
+  const root = mkdtempSync(join(tmpdir(), 'octopus-http-stream-assets-'));
+  const store = openStore(':memory:');
+  t.after(() => { store.close(); rmSync(root, { recursive: true, force: true }); });
+  const created_at = '2026-12-18T00:00:00.000Z';
+  store.addProject({ id: 'p', name: 'p', kind: 'user', auto_run: false, created_at });
+  store.addChannel({ id: 'ch1', name: 'c', project: 'p', created_at });
+  const daemon = await newDaemon(t, { assets: { root, store }, maxUploadBytes: () => getMaxUploadBytes(store), mailbox: createMailbox({ store }) });
+  registerSystemCmds(daemon.register, { version: null, started_at: created_at }, { store });
+  t.after(() => daemon.sockets.closeAll());
+  const { base, cookie } = await listen(t, daemon);
+
+  // 通过 system.config_update 实时调整上限为 1 MiB（免重启生效）
+  const setRes = await fetch(`${base}/execute`, {
+    method: 'POST',
+    headers: { cookie, 'content-type': 'application/json' },
+    body: JSON.stringify({ name: 'system.config_update', arguments: { max_upload_mb: 1 } }),
+  });
+  assert.equal(setRes.status, 200);
+
+  // 1) Chunked 流式上传超 1 MiB -> 返回 413 且无残留 .upload-* 文件
+  const streamed413 = await new Promise<{ status?: number; body: string }>((resolve, reject) => {
+    const req = httpRequest(`${base}/assets?channel=ch1&name=over.bin`, { method: 'POST', headers: { cookie, 'transfer-encoding': 'chunked' } }, res => {
+      const chunks: Buffer[] = [];
+      res.on('data', chunk => chunks.push(chunk));
+      res.on('end', () => resolve({ status: res.statusCode, body: Buffer.concat(chunks).toString('utf8') }));
+    });
+    req.on('error', reject);
+    req.write(Buffer.alloc(1024 * 1024));
+    req.end(Buffer.from([1]));
+  });
+  assert.equal(streamed413.status, 413);
+  assert.match(streamed413.body, /1 MiB/);
+  await new Promise(r => setTimeout(r, 30));
+  assert.deepEqual(readdirSync(root).filter(f => f.startsWith('.upload-')), []);
+
+  // 2) 客户端中途断开连接 -> 清理 .upload-* 临时文件
+  await new Promise<void>(resolve => {
+    const req = httpRequest(`${base}/assets?channel=ch1&name=aborted.bin`, { method: 'POST', headers: { cookie, 'content-length': String(512 * 1024) } });
+    req.on('error', () => resolve());
+    req.write(Buffer.alloc(64 * 1024, 0xab));
+    setTimeout(() => { req.destroy(); resolve(); }, 30);
+  });
+  await new Promise(r => setTimeout(r, 60));
+  assert.deepEqual(readdirSync(root).filter(f => f.startsWith('.upload-')), []);
+
+  // 3) 合法流式上传 + 重复内容去重 + 流式下载校验（含 0 字节文件）
+  const payload = Buffer.alloc(200 * 1024, 0x5a);
+  const sha = createHash('sha256').update(payload).digest('hex');
+  const up1 = await fetch(`${base}/assets?channel=ch1&name=a.bin`, { method: 'POST', headers: { cookie, 'content-type': 'application/octet-stream' }, body: payload });
+  assert.equal(up1.status, 201);
+  const a1 = z.object({ ref: z.string(), size: z.number() }).parse(await up1.json());
+  const up2 = await fetch(`${base}/assets?channel=ch1&name=b.bin`, { method: 'POST', headers: { cookie, 'content-type': 'application/octet-stream' }, body: payload });
+  assert.equal(up2.status, 201);
+  const a2 = z.object({ ref: z.string(), size: z.number() }).parse(await up2.json());
+  assert.notEqual(a1.ref, a2.ref);
+  assert.equal(store.getArtifact(a1.ref)?.file, sha);
+  assert.equal(store.getArtifact(a2.ref)?.file, sha);
+  assert.deepEqual(readdirSync(root).filter(f => f.startsWith('.upload-')), []);
+
+  const dl = await fetch(`${base}/assets/${encodeURIComponent(a1.ref)}`, { headers: { cookie } });
+  assert.equal(dl.status, 200);
+  assert.equal(dl.headers.get('content-length'), String(payload.length));
+  assert.deepEqual(Buffer.from(await dl.arrayBuffer()), payload);
+
+  const upEmpty = await fetch(`${base}/assets?channel=ch1&name=empty.txt`, { method: 'POST', headers: { cookie, 'content-type': 'text/plain' }, body: new Uint8Array(0) });
+  assert.equal(upEmpty.status, 201);
+  const emptyAsset = z.object({ ref: z.string(), size: z.number() }).parse(await upEmpty.json());
+  assert.equal(emptyAsset.size, 0);
+  const dlEmpty = await fetch(`${base}/assets/${encodeURIComponent(emptyAsset.ref)}`, { headers: { cookie } });
+  assert.equal(dlEmpty.status, 200);
+  assert.equal(dlEmpty.headers.get('content-length'), '0');
+  assert.equal((await dlEmpty.arrayBuffer()).byteLength, 0);
+});
+
+test('P1 #2：streamUploadToTemp 在 request end 后写流落盘失败（ENOSPC/EIO）时干净拒绝且不泄漏 .upload-* 临时文件', { timeout: 5000 }, async t => {
+  const root = mkdtempSync(join(tmpdir(), 'octopus-stream-flush-err-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  for (const [label, asyncFail, code] of [
+    ['异步落盘失败 ENOSPC', true, 'ENOSPC'],
+    ['同步落盘失败 EIO', false, 'EIO'],
+  ] as const) {
+    const req = Object.assign(new PassThrough(), { headers: {} as Record<string, string>, complete: false });
+    let createdTemp = '';
+    const upload = streamUploadToTemp(req, root, 1024 * 1024, tempPath => {
+      createdTemp = tempPath;
+      writeFileSync(tempPath, 'partial');
+      return new Writable({
+        write(_chunk, _enc, cb) { cb(); },
+        final(cb) {
+          const err = Object.assign(new Error(`flush failed: ${code}`), { code });
+          if (asyncFail) setTimeout(() => cb(err), 15);
+          else cb(err);
+        },
+      });
+    });
+
+    req.write(Buffer.from('hello world'));
+    req.complete = true;
+    req.end();
+
+    await assert.rejects(upload, { code }, label);
+    assert.ok(createdTemp.includes('.upload-'), label);
+    assert.deepEqual(readdirSync(root).filter(f => f.startsWith('.upload-')), [], `${label} 不应残留临时文件`);
+  }
 });

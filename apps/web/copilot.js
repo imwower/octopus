@@ -14,7 +14,7 @@ window.OCTO_COPILOT = (() => {
     'image/png', 'image/jpeg', 'image/gif', 'image/webp', 'image/avif', 'image/x-icon', 'image/vnd.microsoft.icon', 'image/bmp',
     'font/woff', 'font/woff2', 'font/ttf', 'font/otf', 'application/font-woff', 'application/font-woff2', 'application/x-font-ttf', 'application/x-font-otf',
   ]);
-  const MAX_ARTIFACT_BUFFER_BYTES = 10 * 1024 * 1024;
+  const MAX_ARTIFACT_BUFFER_BYTES = 100 * 1024 * 1024;
   const SANDBOX_MIN_HEIGHT = 120;
   const SANDBOX_MAX_HEIGHT = 900;
   const PROTECTED_RE = /(#copilot-dock\b|#copilot-layer\b|#copilot-aura\b|#copilot-live-pill\b|data-ui-escape|data-ui-host-safe)/i;

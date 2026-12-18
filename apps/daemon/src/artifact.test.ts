@@ -1,11 +1,25 @@
 import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readdirSync, rmSync, statSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdtempSync, readdirSync, rmSync, statSync, truncateSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { z } from 'zod';
 import { CmdError, type ExecuteResult } from '@octopus/catalog';
-import { registerArtifactCmds, saveUpload } from './artifact.ts';
+import {
+  DEFAULT_MAX_UPLOAD_BYTES,
+  getMaxUploadBytes,
+  MAX_INLINE_ARTIFACT_GET_BYTES,
+  MAX_UPLOAD_BYTES,
+  MAX_UPLOAD_BYTES_CAP,
+  MIN_UPLOAD_BYTES,
+  parseMaxUploadBytes,
+  registerArtifactCmds,
+  resolveMaxUploadBytes,
+  saveStreamedUpload,
+  saveUpload,
+  setMaxUploadMb,
+} from './artifact.ts';
 import { createAuth, openPasswords } from './auth.ts';
 import { createDaemon } from './index.ts';
 import { createMailbox } from './mailbox.ts';
@@ -312,4 +326,78 @@ test('asset.list({ project }) 跨频道汇总画布、图片、文件与链接�
   // 缺参或项目不存在时报错
   assert.equal(failed(await w.user('asset.list', {})).code, 'INVALID_ARGUMENTS');
   assert.equal(failed(await w.user('asset.list', { project: 'nonexistent' })).code, 'INVALID_ARGUMENTS');
+});
+
+test('上传上限解析与持久化：默认 100 MiB、环境变量钳制与 SQLite 运行时覆盖优先', async t => {
+  const w = world(t);
+  assert.equal(MAX_UPLOAD_BYTES, 100 * 1024 * 1024);
+  assert.equal(DEFAULT_MAX_UPLOAD_BYTES, 100 * 1024 * 1024);
+  assert.equal(MIN_UPLOAD_BYTES, 1 * 1024 * 1024);
+  assert.equal(MAX_UPLOAD_BYTES_CAP, 1024 * 1024 * 1024);
+
+  assert.equal(parseMaxUploadBytes(undefined), undefined);
+  assert.equal(parseMaxUploadBytes('0', 'mb'), undefined);
+  assert.equal(parseMaxUploadBytes('-5', 'mb'), undefined);
+  assert.equal(parseMaxUploadBytes('0.2', 'mb'), MIN_UPLOAD_BYTES);
+  assert.equal(parseMaxUploadBytes('2048', 'mb'), MAX_UPLOAD_BYTES_CAP);
+  assert.equal(resolveMaxUploadBytes({}), DEFAULT_MAX_UPLOAD_BYTES);
+  assert.equal(resolveMaxUploadBytes({ OCTOPUS_MAX_UPLOAD_MB: '256' }), 256 * 1024 * 1024);
+  assert.equal(resolveMaxUploadBytes({ OCTOPUS_MAX_UPLOAD_BYTES: String(32 * 1024 * 1024) }), 32 * 1024 * 1024);
+  assert.equal(resolveMaxUploadBytes({ OCTOPUS_MAX_UPLOAD_MB: '256' }, String(64 * 1024 * 1024)), 64 * 1024 * 1024);
+
+  // SQLite 覆盖优先于环境变量，且越界拒绝
+  assert.throws(() => setMaxUploadMb(w.store, 0), CmdError);
+  assert.throws(() => setMaxUploadMb(w.store, 1025), CmdError);
+  assert.equal(setMaxUploadMb(w.store, 42), 42 * 1024 * 1024);
+  assert.equal(getMaxUploadBytes(w.store, { OCTOPUS_MAX_UPLOAD_MB: '512' }), 42 * 1024 * 1024);
+});
+
+test('artifact.get 10 MiB 内联护栏：超过 10 MiB 的产物直接拒绝且不读入内存', async t => {
+  const w = world(t);
+  assert.equal(MAX_INLINE_ARTIFACT_GET_BYTES, 10 * 1024 * 1024);
+  const sha = createHash('sha256').update('sparse-big').digest('hex');
+  const temp1 = join(w.dir, 'temp-sparse-1');
+  writeFileSync(temp1, '');
+  truncateSync(temp1, MAX_INLINE_ARTIFACT_GET_BYTES + 1);
+  const uploaded = saveStreamedUpload(w.store, w.root, { id: 'ch1', project: 'p1' }, 'big.bin', temp1, sha, MAX_INLINE_ARTIFACT_GET_BYTES + 1, 'application/octet-stream');
+  const blocked = failed(await w.main('artifact.get', { ref: uploaded.ref, encoding: 'base64' }));
+  assert.equal(blocked.code, 'INVALID_ARGUMENTS');
+  assert.match(blocked.message, /10 MiB/);
+  assert.match(blocked.message, /\/assets\//);
+
+  // 即使数据库 size 被伪造为很小的值，磁盘实际体积超过 10 MiB 也会在 fstat 阶段被拦截
+  const sha2 = createHash('sha256').update('sparse-big-2').digest('hex');
+  const temp2 = join(w.dir, 'temp-sparse-2');
+  writeFileSync(temp2, '');
+  truncateSync(temp2, MAX_INLINE_ARTIFACT_GET_BYTES + 4096);
+  const forged = saveStreamedUpload(w.store, w.root, { id: 'ch1', project: 'p1' }, 'forged.bin', temp2, sha2, 16, 'application/octet-stream');
+  const blockedDisk = failed(await w.user('artifact.get', { ref: forged.ref, project: 'p1', encoding: 'base64' }));
+  assert.equal(blockedDisk.code, 'INVALID_ARGUMENTS');
+  assert.match(blockedDisk.message, /10 MiB/);
+});
+
+test('内容寻址去重与引用计数删除：相同 SHA-256 的两份上传删一份不误删底层文件', async t => {
+  const w = world(t);
+  const payload = Buffer.from('same-binary-content');
+  const sha = createHash('sha256').update(payload).digest('hex');
+  const t1 = join(w.dir, 'u1');
+  const t2 = join(w.dir, 'u2');
+  writeFileSync(t1, payload, { mode: 0o600 });
+  writeFileSync(t2, payload, { mode: 0o600 });
+  const a = saveStreamedUpload(w.store, w.root, { id: 'ch1', project: 'p1' }, 'a.bin', t1, sha, payload.length);
+  const b = saveStreamedUpload(w.store, w.root, { id: 'ch1', project: 'p1' }, 'b.bin', t2, sha, payload.length);
+  assert.notEqual(a.ref, b.ref);
+  assert.equal(existsSync(t1), false);
+  assert.equal(existsSync(t2), false);
+  assert.equal(existsSync(join(w.root, sha)), true);
+  assert.equal(w.store.countArtifactsByFile(sha), 2);
+
+  ok(await w.main('artifact.delete', { ref: a.ref }));
+  assert.equal(w.store.countArtifactsByFile(sha), 1);
+  assert.equal(existsSync(join(w.root, sha)), true);
+  assert.equal(got.parse(ok(await w.main('artifact.get', { ref: b.ref }))).content, 'same-binary-content');
+
+  ok(await w.main('artifact.delete', { ref: b.ref }));
+  assert.equal(w.store.countArtifactsByFile(sha), 0);
+  assert.equal(existsSync(join(w.root, sha)), false);
 });

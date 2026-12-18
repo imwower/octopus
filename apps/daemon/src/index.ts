@@ -1,13 +1,17 @@
 import type { Peer } from './peer.ts';
-import { constants, lstatSync, readFileSync } from 'node:fs';
-import { artifactPath, attachmentView, MAX_UPLOAD_BYTES, registerAssetList, resourceChannel, saveUpload } from './artifact.ts';
+import { constants, createWriteStream, lstatSync, rmSync } from 'node:fs';
+import { open as openFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { pipeline } from 'node:stream/promises';
+import { artifactPath, attachmentView, formatUploadLimit, getMaxUploadBytes, registerAssetList, resourceChannel, saveStreamedUpload } from './artifact.ts';
 import type { Store } from './store.ts';
+import { ensurePrivateDir } from './state.ts';
 import { toolSummary } from './agent-activity.ts';
 import type { BrowserEngineEvent } from './browser.ts';
 import { z } from 'zod';
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
-import type { Duplex } from 'node:stream';
+import type { Duplex, Readable, Writable } from 'node:stream';
 import { CmdError, createCatalog, type Cmd, type DisabledReason, type Dynamic, type ExecuteResult, type Failure } from '@octopus/catalog';
 import { roleOf, type Role } from './address.ts';
 import { ADMIN, createAgentTokens, type Auth } from './auth.ts';
@@ -21,6 +25,134 @@ import { findSandboxBlock, renderSandboxDocument, resolveEffectiveSystemUiSpec, 
 import { CANVAS_BATCH_MAX, CANVAS_SANDBOX_CSP, canvasDownloadDisposition, createCanvasDirect, renderCanvasSandboxDocument, type CanvasUpdatedEvent } from './canvas.ts';
 import { serveWebFile } from './web.ts';
 import { createSockets, refuseUpgrade, type BinarySocket } from './ws.ts';
+
+export type StreamUploadResult =
+  | { status: 'ok'; tempPath: string; sha256: string; size: number }
+  | { status: 'too_large' }
+  | { status: 'aborted' };
+
+function destroyWriteStream(ws: Writable, cleanup: () => void): Promise<void> {
+  return new Promise(resolve => {
+    let settled = false;
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve();
+    };
+    if (ws.closed) { done(); return; }
+    ws.once('close', done);
+    ws.once('error', done);
+    ws.destroy();
+  });
+}
+
+export async function streamUploadToTemp(
+  request: Readable & { headers: IncomingMessage['headers']; complete?: boolean },
+  root: string,
+  maxBytes: number,
+  openWriteStream: (tempPath: string) => Writable = tempPath => createWriteStream(tempPath, { flags: 'wx', mode: 0o600 }),
+): Promise<StreamUploadResult> {
+  const declared = request.headers['content-length'];
+  if (declared !== undefined && Number(declared) > maxBytes) {
+    return { status: 'too_large' };
+  }
+  ensurePrivateDir(root);
+  const tempPath = join(root, `.upload-${randomBytes(12).toString('hex')}`);
+  const hash = createHash('sha256');
+  let receivedBytes = 0;
+  let settled = false;
+  let cleaned = false;
+  const cleanup = () => {
+    if (cleaned) return;
+    cleaned = true;
+    try { rmSync(tempPath, { force: true }); } catch {}
+  };
+  let ws: Writable;
+  try {
+    ws = openWriteStream(tempPath);
+  } catch (err) {
+    cleanup();
+    throw err;
+  }
+
+  return new Promise<StreamUploadResult>((resolve, reject) => {
+    let ending = false;
+    let aborting = false;
+    let writeError: Error | null = null;
+    const detachRequest = () => {
+      request.off('data', onData);
+      request.off('end', onEnd);
+      request.off('aborted', onAbort);
+      request.off('close', onClose);
+      request.off('error', onReqError);
+    };
+
+    const finish = (outcome: StreamUploadResult | Error) => {
+      if (settled) return;
+      settled = true;
+      aborting = true;
+      detachRequest();
+      if (outcome instanceof Error) reject(outcome);
+      else resolve(outcome);
+    };
+
+    const onWsFinish = () => {
+      if (aborting || settled) return;
+      if (writeError) { abortAndCleanup(writeError); return; }
+      finish({ status: 'ok', tempPath, sha256: hash.digest('hex'), size: receivedBytes });
+    };
+
+    const abortAndCleanup = (outcome: StreamUploadResult | Error) => {
+      if (aborting || settled) return;
+      aborting = true;
+      detachRequest();
+      request.pause();
+      ws.off('finish', onWsFinish);
+      void destroyWriteStream(ws, cleanup).then(() => finish(outcome));
+    };
+
+    const onData = (chunk: Buffer) => {
+      if (aborting || ending || settled) return;
+      receivedBytes += chunk.length;
+      if (receivedBytes > maxBytes) {
+        abortAndCleanup({ status: 'too_large' });
+        return;
+      }
+      hash.update(chunk);
+      if (!ws.write(chunk)) {
+        request.pause();
+        ws.once('drain', () => { if (!aborting && !ending && !settled) request.resume(); });
+      }
+    };
+
+    const onEnd = () => {
+      if (aborting || ending || settled) return;
+      if (writeError) { abortAndCleanup(writeError); return; }
+      ending = true;
+      detachRequest();
+      ws.once('finish', onWsFinish);
+      ws.end();
+    };
+
+    const onAbort = () => abortAndCleanup({ status: 'aborted' });
+    const onClose = () => {
+      if (!aborting && !ending && !settled && !request.complete) abortAndCleanup({ status: 'aborted' });
+    };
+    const onReqError = (err: Error) => abortAndCleanup(err);
+
+    ws.on('error', (err: Error) => {
+      writeError = err;
+      if (!aborting && !settled) abortAndCleanup(err);
+    });
+
+    request.on('data', onData);
+    request.once('end', onEnd);
+    request.once('aborted', onAbort);
+    request.once('close', onClose);
+    request.once('error', onReqError);
+  });
+}
 
 // roles 为能看到、能执行这个 cmd 的角色（第 7 节的权限表）；表里“本项目”“本频道”这类范围由 cmd 自己按调用者收窄。
 // grantable 的 cmd 只给派生时被授予了它的前缀的 worker（第 8.2 节）。
@@ -248,9 +380,10 @@ function decodeSafeParam(raw: string): string | null {
 // visible 按项目所选服务收窄要凭证的程序命令（第 6.2.4 节），enabled 是命令开关（第 6.2 节），version 是所属程序的版本（第 4.3 节）。
 // 一个实例服务所有调用者：用户凭登录会话，Agent 凭 daemon 签发的令牌，都由服务端认定，不从请求内容读取。
 // 带 vnc 时 /browser/vnc/<id> 升级为二进制 WebSocket，和 /ws 一样只认同源的用户会话。
-export function createDaemon({ auth, mailbox, web, pingMs, turns, onMcpCall, onAgentTool, onSocketOpen, uiBridge, uiStore, log, peer, dynamic, enabled, disabledReason, visible = () => true, discoverScope, version = () => BUILTIN_VERSION, modelProxy, vnc, assets, revealCredential }: {
+export function createDaemon({ auth, mailbox, web, pingMs, turns, onMcpCall, onAgentTool, onSocketOpen, uiBridge, uiStore, log, peer, dynamic, enabled, disabledReason, visible = () => true, discoverScope, version = () => BUILTIN_VERSION, modelProxy, vnc, assets, maxUploadBytes, revealCredential }: {
   auth: Auth; mailbox?: Mailbox; web?: string; pingMs?: number; turns?: Pick<Turns, 'allows' | 'listed' | 'called' | 'handled'> & Partial<Pick<Turns, 'channelPosted' | 'settle' | 'settleOutbox' | 'markProgressed' | 'markWaitingApproval' | 'newQueued' | 'isSleeping'>>; onMcpCall?: (call: McpCall) => void; log?: Pick<Log, 'write'>; modelProxy?: ModelProxy;
   assets?: { store: Store; root: string };
+  maxUploadBytes?: () => number;
   revealCredential?: (id: string) => RevealedCredential | null;
   onAgentTool?: (address: string, summary: string) => void;
   onSocketOpen?: (caller: string, send: (text: string) => boolean) => void;
@@ -463,7 +596,7 @@ export function createDaemon({ auth, mailbox, web, pingMs, turns, onMcpCall, onA
   // 回复后关闭连接，不再读剩下的请求体。
   function tooLarge(response: ServerResponse, maxBytes: number) {
     response.setHeader('connection', 'close');
-    error(response, 413, 'PAYLOAD_TOO_LARGE', `请求体不能超过 ${maxBytes / 1024 / 1024} MiB`);
+    error(response, 413, 'PAYLOAD_TOO_LARGE', `请求体不能超过 ${formatUploadLimit(maxBytes)}`);
   }
 
   async function readBytes(request: IncomingMessage, response: ServerResponse, maxBytes: number) {
@@ -842,9 +975,17 @@ export function createDaemon({ auth, mailbox, web, pingMs, turns, onMcpCall, onA
       const channel = resourceChannel(store, url.searchParams.get('channel') ?? '');
       if (!channel || (mailbox && !mailbox.canRead(identity.caller, channel.id))) return invalid(response, '频道不存在');
       const name = url.searchParams.get('name') ?? '';
-      const bytes = await readBytes(request, response, MAX_UPLOAD_BYTES);
-      if (!bytes) return;
-      const asset = saveUpload(store, root, channel, name, bytes, request.headers['content-type']);
+      const limit = maxUploadBytes ? maxUploadBytes() : getMaxUploadBytes(store);
+      const streamed = await streamUploadToTemp(request, root, limit);
+      if (streamed.status === 'too_large') {
+        tooLarge(response, limit);
+        return;
+      }
+      if (streamed.status === 'aborted') {
+        if (!response.writableEnded) response.destroy();
+        return;
+      }
+      const asset = saveStreamedUpload(store, root, channel, name, streamed.tempPath, streamed.sha256, streamed.size, request.headers['content-type']);
       emitAsset(channel.id);
       return send(response, 201, asset);
     }
@@ -862,19 +1003,49 @@ export function createDaemon({ auth, mailbox, web, pingMs, turns, onMcpCall, onA
     const missing = () => error(response, 404, 'NOT_FOUND', '附件不存在');
     if (!artifact || !channel || channel.project !== artifact.project || (mailbox && !mailbox.canRead(identity.caller, channel.id))) return missing();
     const path = artifactPath(root, artifact.file);
-    let bytes: Buffer;
+    let handle;
     try {
-      if (!lstatSync(root).isDirectory() || !lstatSync(path).isFile()) return missing();
-      bytes = readFileSync(path, { flag: constants.O_RDONLY | constants.O_NOFOLLOW });
+      if (!lstatSync(root).isDirectory()) return missing();
+      handle = await openFile(path, constants.O_RDONLY | constants.O_NOFOLLOW);
     } catch (e) {
-      if (e instanceof Error && 'code' in e && (e.code === 'ENOENT' || e.code === 'ELOOP')) return missing();
+      if (e instanceof Error && 'code' in e && (e.code === 'ENOENT' || e.code === 'ELOOP' || e.code === 'ENOTDIR')) return missing();
+      throw e;
+    }
+    let size: number;
+    try {
+      const st = await handle.stat();
+      if (!st.isFile()) {
+        await handle.close();
+        return missing();
+      }
+      size = st.size;
+    } catch (e) {
+      await handle.close().catch(() => {});
       throw e;
     }
     const { kind, mime } = attachmentView(artifact);
     const disposition = kind !== 'file' && url.searchParams.get('download') !== '1' ? 'inline' : 'attachment';
     const filename = encodeURIComponent(artifact.name.toWellFormed()).replace(/['()*]/g, char => `%${char.charCodeAt(0).toString(16).toUpperCase()}`);
-    response.writeHead(200, { 'content-type': mime, 'content-disposition': `${disposition}; filename*=UTF-8''${filename}`, 'content-length': bytes.length });
-    response.end(bytes);
+    response.writeHead(200, { 'content-type': mime, 'content-disposition': `${disposition}; filename*=UTF-8''${filename}`, 'content-length': size });
+    if (size === 0) {
+      await handle.close();
+      response.end();
+      return;
+    }
+    const stream = handle.createReadStream({ start: 0, end: size - 1 });
+    const onClose = () => { stream.destroy(); };
+    response.once('close', onClose);
+    try {
+      await pipeline(stream, response);
+    } catch (e) {
+      if (!(e instanceof Error && 'code' in e && (e.code === 'ERR_STREAM_PREMATURE_CLOSE' || e.code === 'ECONNRESET' || e.code === 'EPIPE'))) {
+        if (!response.headersSent) throw e;
+        response.destroy();
+      }
+    } finally {
+      response.off('close', onClose);
+      await handle.close().catch(() => {});
+    }
   }
 
   function requireSameOriginAdmin(

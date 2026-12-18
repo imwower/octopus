@@ -9,7 +9,7 @@ import WebSocket, { WebSocketServer } from 'ws';
 import { z } from 'zod';
 import { CmdError } from '@octopus/catalog';
 import { agentAddress, locateAgent, parseAgent } from './address.ts';
-import { artifactPath, attachmentView } from './artifact.ts';
+import { artifactPath, attachmentView, DEFAULT_MAX_UPLOAD_BYTES, getMaxUploadBytes } from './artifact.ts';
 import { PEER_CONNECTOR } from './connector.ts';
 import { connectorEvent, distributeEvent, eventName, systemTypes } from './events.ts';
 import type { Register } from './index.ts';
@@ -43,8 +43,8 @@ const sign = (secret: string, input: Omit<z.infer<typeof decisionInput>, 'signat
 const eventPage = z.object({ next: z.int().nonnegative(), events: z.array(connectorEvent.pick({ payload: true }).extend({ id, type: eventName, origin_node: z.literal('local') })) });
 const artifactInput = scope.extend({ ref: key });
 const chunkSize = 48 * 1024;
-const maxArtifactSize = 64 * 1024 * 1024;
-const artifactInfo = z.object({ size: z.int().min(0).max(maxArtifactSize), mime: z.string().max(120), name: z.string().max(1024) });
+type ArtifactInfo = { size: number; mime: string; name: string };
+const artifactInfoSchema = (maxSize: number) => z.object({ size: z.int().min(0).max(maxSize), mime: z.string().max(120), name: z.string().max(1024) });
 async function readJson(response: Response): Promise<unknown> {
   if (!response.body) throw invalid();
   const reader = response.body.getReader();
@@ -141,7 +141,7 @@ function json(response: ServerResponse, status: number, value: unknown, nodeId?:
   });
   response.end(JSON.stringify(value));
 }
-function headers(info: z.infer<typeof artifactInfo>, nodeId?: string) {
+function headers(info: ArtifactInfo, nodeId?: string) {
   const mime = /^[a-z]+\/[a-z0-9.+-]+$/i.test(info.mime) && !/\b(?:html|svg\+xml|xml|javascript)$/i.test(info.mime) ? info.mime : 'application/octet-stream';
   const name = encodeURIComponent(info.name.toWellFormed()).replace(/['()*]/g, char => `%${char.charCodeAt(0).toString(16).toUpperCase()}`);
   return { 'content-type': mime, 'content-length': info.size, 'content-disposition': `attachment; filename*=UTF-8''${name}`,
@@ -152,13 +152,15 @@ type Identity = { token: NodeAccessToken; proof: string };
 type Link = { rpc: PeerRpc; identity?: Identity; host?: string; gate?: string; subscriptions: Set<string>; outbound?: true; binding?: string };
 type Binding = { app: App; endpoints: string[]; secret: string; revision: string };
 
-export function createPeer({ store, mailbox, artifacts, readSecret, cancelWork, report, emitChannelUpdated }: {
+export function createPeer({ store, mailbox, artifacts, readSecret, cancelWork, report, emitChannelUpdated, maxArtifactSize }: {
   store: Store; mailbox: Mailbox; artifacts: string;
   readSecret: (ref: { id: string; version: number }) => string | undefined;
   cancelWork: (channel: string) => void | Promise<void>;
   report: () => void;
   emitChannelUpdated?: (channel: Channel & { apps: Record<string, boolean> }) => void;
+  maxArtifactSize?: () => number;
 }) {
+  const effectiveMaxArtifactSize = () => Math.max(DEFAULT_MAX_UPLOAD_BYTES, maxArtifactSize?.() ?? getMaxUploadBytes(store));
   const runs = store.peerRuns;
   const sockets = new WebSocketServer({ noServer: true, maxPayload: PEER_MAX_FRAME });
   const links = new Set<Link>();
@@ -301,7 +303,7 @@ export function createPeer({ store, mailbox, artifacts, readSecret, cancelWork, 
       if (!authorized) throw unauthenticated();
       if (!hasProject(authorized, input.project)) throw denied();
       if (!stat.isFile()) throw missing();
-      const info = artifactInfo.safeParse({ size: stat.size, mime: attachmentView(found).mime, name: found.name });
+      const info = artifactInfoSchema(effectiveMaxArtifactSize()).safeParse({ size: stat.size, mime: attachmentView(found).mime, name: found.name });
       if (!info.success) throw new PeerError(413, 'ARTIFACT_TOO_LARGE', '制品超过传输限制');
       return { file, info: info.data };
     } catch (error) { await file.close(); throw error; }
@@ -350,7 +352,7 @@ export function createPeer({ store, mailbox, artifacts, readSecret, cancelWork, 
         return info;
       }
       case 'artifact.chunk': {
-        const input = parse(artifactInput.extend({ offset: z.int().min(0).max(maxArtifactSize) }), params);
+        const input = parse(artifactInput.extend({ offset: z.int().min(0).max(effectiveMaxArtifactSize()) }), params);
         const { file, info } = await artifact(token, input);
         try {
           const size = Math.min(chunkSize, info.size - input.offset);
@@ -783,6 +785,7 @@ export function createPeer({ store, mailbox, artifacts, readSecret, cancelWork, 
     },
     summary: (host: string) => discovered.get(host) ?? null,
     isPolling: () => timer !== undefined,
+    maxArtifactSize: effectiveMaxArtifactSize,
     start() {
       started = true;
       for (const run of runs.active()) transition(run, 'uncertain');
@@ -834,7 +837,7 @@ export function createPeer({ store, mailbox, artifacts, readSecret, cancelWork, 
         response.once('close', () => abort.abort());
         const link = await connect(app);
         if (link) {
-          const info = parse(artifactInfo, await link.rpc.call('artifact.info', params, abort.signal));
+          const info = parse(artifactInfoSchema(effectiveMaxArtifactSize()), await link.rpc.call('artifact.info', params, abort.signal));
           response.writeHead(200, headers(info));
           for (let offset = 0; offset < info.size;) {
             if (binding(host).revision !== app.revision) throw peerOffline();
@@ -851,7 +854,7 @@ export function createPeer({ store, mailbox, artifacts, readSecret, cancelWork, 
           const body = remote.body;
           const size = Number(remote.headers.get('content-length') ?? -1);
           const disposition = remote.headers.get('content-disposition')?.match(/^attachment; filename\*=UTF-8''([a-z0-9.%_!~*-]+)$/i);
-          const info = parse(artifactInfo, { size, mime: remote.headers.get('content-type') ?? '', name: disposition ? decodeURIComponent(disposition[1]) : 'artifact' });
+          const info = parse(artifactInfoSchema(effectiveMaxArtifactSize()), { size, mime: remote.headers.get('content-type') ?? '', name: disposition ? decodeURIComponent(disposition[1]) : 'artifact' });
           response.writeHead(200, headers(info));
           async function* limited() {
             let remaining = size;

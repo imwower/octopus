@@ -129,6 +129,8 @@ export function registerManageCmds(
   function removeArtifactFiles(files: readonly string[]) {
     if (!scope?.artifacts) return;
     for (const file of files) {
+      // 删除通道/项目与磁盘清理之间存在异步窗口，须同步复查引用计数，避免误删并发上传的同内容文件。
+      if (store.countArtifactsByFile(file) !== 0) continue;
       try {
         rmSync(artifactPath(scope.artifacts, file), { force: true });
       } catch {}

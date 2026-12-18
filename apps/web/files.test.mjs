@@ -5409,3 +5409,165 @@ test('Declarative Effects 静态门禁：kit.css 浅/深双块 token 对齐、ap
     assert.doesNotMatch(src, bannedRe, `${name} 不应包含禁用词`);
   }
 });
+
+test('截屏冻结动画、剥离退场幽灵、镜像根节点属性/自定义变量、动态录屏余量与 preserveTimeline 同步 main 属性', async () => {
+  // 1) capture.js 纯工具与 1 MiB 边界余量、动态超限文案
+  const ctx = vm.createContext({ window: {}, console, Math, Date, Map, Set, Array, Number, String, Boolean, URL, Promise, Blob, File });
+  vm.runInContext(read('capture.js').toString(), ctx);
+  const C = ctx.window.OCTO_CAPTURE;
+  assert.equal(C.SNAPSHOT_FREEZE_CSS, '*, *::before, *::after { animation: none !important; transition: none !important; }');
+  const oneMiB = 1 * 1024 * 1024;
+  assert.equal(C.limitMargin(oneMiB), Math.floor(oneMiB * 0.1));
+  assert.ok(oneMiB - C.limitMargin(oneMiB) > 0, '1 MiB 上限时自动停止阈值必须大于 0');
+  assert.equal(C.limitMargin(100 * 1024 * 1024), 1024 * 1024);
+  assert.equal(C.formatLimit(oneMiB), '1 MiB');
+  assert.equal(C.formatLimit(100 * 1024 * 1024), '100 MiB');
+
+  const fakeRoot = {
+    attributes: [
+      { name: 'lang', value: 'zh-CN' },
+      { name: 'data-theme', value: 'dark' },
+      { name: 'data-ui-custom', value: 'true' },
+      { name: 'data-fx-aura', value: 'aurora' },
+      { name: 'data-fx-motion', value: 'vivid' },
+      { name: 'data-other', value: 'ignored' },
+    ],
+    style: {
+      length: 3,
+      0: '--fx-aura-opacity',
+      1: '--ui-accent',
+      2: 'color',
+      getPropertyValue: k => ({ '--fx-aura-opacity': '0.85', '--ui-accent': '#123456', color: 'red' }[k] ?? ''),
+    },
+  };
+  const svgAttrs = C.svgRootAttrs(fakeRoot, 'dark');
+  assert.match(svgAttrs, /data-theme="dark"/);
+  assert.match(svgAttrs, /data-ui-custom="true"/);
+  assert.match(svgAttrs, /data-fx-aura="aurora"/);
+  assert.match(svgAttrs, /data-fx-motion="vivid"/);
+  assert.doesNotMatch(svgAttrs, /data-other=/);
+  const varsCss = C.rootCustomPropsCss(fakeRoot);
+  assert.equal(varsCss, ':root{--fx-aura-opacity:0.85;--ui-accent:#123456;}');
+
+  // 2) screenshot() 实际导出链路：验证 snapshotStyle 含动画冻结规则和 :root 变量、.is-leaving 被移除、<svg> 镜像 data-fx-*
+  let capturedSvg = '';
+  let removedLeaving = false;
+  let appendedStyleText = '';
+  const leavingNode = { remove() { removedLeaving = true; } };
+  const fakeHead = { append(el) { appendedStyleText = el.textContent; } };
+  const fakeClone = {
+    style: {},
+    querySelectorAll(sel) {
+      if (sel === '*') return [];
+      if (sel.includes('.is-leaving')) return [leavingNode];
+      return [];
+    },
+    querySelector(sel) {
+      if (sel === 'head') return fakeHead;
+      if (sel === 'body') return { style: {} };
+      return null;
+    },
+  };
+  const listeners = new Map();
+  let finishBtn = null;
+  const makeEl = tag => {
+    const el = {
+      tag, className: '', innerHTML: '', textContent: '', width: 0, height: 0, style: {}, dataset: {},
+      setAttribute() {}, removeAttribute() {}, remove() {}, focus() {},
+      classList: { add() {}, remove() {}, toggle() {} },
+      addEventListener(type, fn) {
+        if (tag === 'div') listeners.set(type, fn);
+      },
+      querySelector(sel) {
+        const cls = { add() {}, remove() {}, toggle() {} };
+        if (sel === '[data-cap="ok"]') return finishBtn;
+        if (sel === '[data-cap="undo"]') return { disabled: false, classList: cls };
+        if (sel === '.cap-bar') return { offsetWidth: 120, offsetHeight: 36, style: {}, classList: cls, getBoundingClientRect: () => ({ width: 120, height: 36 }) };
+        if (sel === '.cap-box') return { style: {}, classList: cls };
+        if (sel === '.cap-ink') return makeEl('canvas');
+        if (sel === '.cap-mask') return { style: {}, classList: cls };
+        return { style: {}, disabled: false, classList: cls, setAttribute() {}, querySelectorAll: () => [] };
+      },
+      querySelectorAll: () => [],
+      getContext: () => ({ setTransform() {}, clearRect() {}, save() {}, beginPath() {}, rect() {}, clip() {}, restore() {}, fillRect() {}, drawImage() {} }),
+      toBlob: cb => cb(new Blob(['png'], { type: 'image/png' })),
+      append() {},
+    };
+    return el;
+  };
+  const docEl = {
+    attributes: fakeRoot.attributes,
+    style: fakeRoot.style,
+    scrollLeft: 0,
+    scrollTop: 0,
+    cloneNode: () => fakeClone,
+    querySelectorAll: () => [],
+  };
+  const shotWin = {
+    innerWidth: 800,
+    innerHeight: 600,
+    devicePixelRatio: 1,
+    location: { origin: 'http://127.0.0.1:3000' },
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  const shotDoc = {
+    documentElement: docEl,
+    body: { append() {}, classList: { add() {}, remove() {} } },
+    styleSheets: [{ disabled: false, media: { mediaText: '' }, cssRules: [{ cssText: '.main.is-switching{animation:fade 180ms both}' }] }],
+    createElement: makeEl,
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  class FakeImage {
+    set src(v) {
+      capturedSvg = decodeURIComponent(String(v).replace(/^data:image\/svg\+xml;charset=utf-8,/, ''));
+    }
+    async decode() {}
+  }
+  const shotCtx = vm.createContext({
+    window: shotWin,
+    document: shotDoc,
+    getComputedStyle: () => ({ colorScheme: 'dark', fontFamily: 'sans-serif', fontSize: '14px', fontWeight: '400', lineHeight: '20px', backgroundColor: '#000', getPropertyValue: () => '#f00' }),
+    XMLSerializer: class { serializeToString() { return '<html/>'; } },
+    Image: FakeImage,
+    console, Math, Date, Map, Set, Array, Number, String, Boolean, URL, Promise, Blob, File,
+    encodeURIComponent,
+  });
+  vm.runInContext(read('capture.js').toString(), shotCtx);
+  const shotFiles = [];
+  shotCtx.window.OCTO_CAPTURE.screenshot({ onError(m) { assert.fail(m); }, onFile(f) { shotFiles.push(f); } });
+  const clickFn = listeners.get('click');
+  assert.ok(clickFn, '截屏层应绑定 click 处理');
+  await clickFn({ target: { closest: sel => (sel === '[data-cap]' ? { dataset: { cap: 'done' } } : null) } });
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(shotFiles.length, 1);
+  assert.equal(removedLeaving, true, '截图克隆应移除 .is-leaving 退场幽灵');
+  assert.ok(appendedStyleText.includes(C.SNAPSHOT_FREEZE_CSS), 'snapshotStyle 末尾应禁用动画与过渡');
+  assert.ok(appendedStyleText.includes(':root{--fx-aura-opacity:0.85;--ui-accent:#123456;}'), 'snapshotStyle 应保留根节点自定义属性');
+  assert.match(capturedSvg, /<svg[^>]*data-theme="dark"[^>]*data-ui-custom="true"[^>]*data-fx-aura="aurora"/);
+
+  // 3) canvas.js 同样在快照样式里冻结动画与移除 .is-leaving；app.js preserveTimeline 同步 <main> 属性
+  const canvasSrc = read('canvas.js').toString();
+  assert.match(canvasSrc, /animation: none !important; transition: none !important;/);
+  assert.match(canvasSrc, /querySelectorAll\('\.is-leaving'\)/);
+  const appSrc = read('app.js').toString();
+  assert.match(appSrc, /if \(preserveTimeline\) \{[\s\S]*?syncAttrs\(main, next\.parentElement\);/);
+
+  // 4) i18n 三语覆盖新增文件上传卡片与动态 MiB 提示
+  const i18nCtx = vm.createContext({ window: {} });
+  vm.runInContext(read('i18n.js').toString(), i18nCtx);
+  const L = i18nCtx.window.OCTO_I18N;
+  for (const [zh, en, ja] of [
+    ['文件上传', 'File uploads', 'ファイルアップロード'],
+    ['单文件上限', 'Max file size', 'ファイル上限'],
+    ['请输入 1 到 1024 之间的整数', 'Enter an integer between 1 and 1024', '1 から 1024 の整数を入力してください'],
+    ['单个附件不能超过 100 MiB', 'Each attachment must be 100 MiB or smaller', '添付ファイルは 1 件あたり 100 MiB までです'],
+    ['单个附件不能超过 1 MiB', 'Each attachment must be 1 MiB or smaller', '添付ファイルは 1 件あたり 1 MiB までです'],
+    ['录屏已达 100 MiB 上限，已自动停止', 'Recording reached the 100 MiB limit and stopped', '収録が 100 MiB の上限に達したため停止しました'],
+    ['录屏超过 25 MiB，未添加，请缩短后重录', 'Recording exceeds 25 MiB and was not added. Record a shorter clip.', '収録が 25 MiB を超えたため追加されませんでした。短くして録り直してください'],
+  ]) {
+    assert.equal(L.tr(zh, 'en'), en, `en: ${zh}`);
+    assert.equal(L.tr(zh, 'ja'), ja, `ja: ${zh}`);
+  }
+});

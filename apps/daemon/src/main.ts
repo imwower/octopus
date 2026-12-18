@@ -15,7 +15,7 @@ import { openAgentConfig, registerRoleCmds } from './agent-config.ts';
 import { claudeCheckRunner, openProviders, registerAccountCmds, registerHostDiscoveryCmd, discoverHostProviders } from './ai-provider.ts';
 import { openConductorAuth } from './conductor-auth.ts';
 import { registerGrantTokenCmds } from './conductor-cmds.ts';
-import { registerArtifactCmds } from './artifact.ts';
+import { DEFAULT_MAX_UPLOAD_BYTES, getMaxUploadBytes, registerArtifactCmds } from './artifact.ts';
 import { createAuth, listenRefusal, openPasswords } from './auth.ts';
 import { createBrowser } from './browser.ts';
 import { createBrowserContainers } from './browser-container.ts';
@@ -123,12 +123,14 @@ const providers = openProviders(dir);
 const modelProxy = createModelProxy({ repository: providers.repository, keys: providers.keys, providerOf: turns.provider, failureFor: turns.proxyFailure });
 const uiBridge = createUiBridge();
 const readPeerSecret = credentialReader(store, secrets, ['token']);
+const resolveMaxUploadBytes = () => getMaxUploadBytes(store);
 const peer = createPeer({ store, mailbox, artifacts, readSecret: ref => readPeerSecret(ref).secret,
   cancelWork: channel => runner.cancelChannelWork(channel), report: () => logs.write('error', 'peer', '节点协作处理失败'),
   emitChannelUpdated: channel => { daemon.emitChannelUpdated(channel); },
+  maxArtifactSize: () => Math.max(DEFAULT_MAX_UPLOAD_BYTES, resolveMaxUploadBytes()),
 });
 const daemon = createDaemon({
-  auth, mailbox, web, turns, assets: { store, root: artifacts }, revealCredential: id => revealCredential(store, secrets, id), onMcpCall, peer, log: logs, dynamic: apps.dynamic, enabled: apps.enabled, disabledReason: apps.disabledReason, visible: apps.visible, discoverScope: apps.discoverScope, version: apps.version, modelProxy, uiBridge, uiStore: store,
+  auth, mailbox, web, turns, assets: { store, root: artifacts }, maxUploadBytes: resolveMaxUploadBytes, revealCredential: id => revealCredential(store, secrets, id), onMcpCall, peer, log: logs, dynamic: apps.dynamic, enabled: apps.enabled, disabledReason: apps.disabledReason, visible: apps.visible, discoverScope: apps.discoverScope, version: apps.version, modelProxy, uiBridge, uiStore: store,
   vnc: id => browser.vnc(id),
   onAgentTool: (address, summary) => runner.tool(address, summary),
   onSocketOpen: (caller, send) => {
@@ -201,7 +203,7 @@ registerEventCmds(daemon.register, store, {
   beforeProjectSubscribe: (project, signal) => peer.seedProjectEventCursors(project, signal),
 });
 registerLogCmds(daemon.register, logs, store, undefined, { emitAlert: () => daemon.emitAlert() });
-registerSystemCmds(daemon.register, { version: process.env.OCTOPUS_VERSION || null, started_at });
+registerSystemCmds(daemon.register, { version: process.env.OCTOPUS_VERSION || null, started_at }, { store, getMaxUploadBytes: resolveMaxUploadBytes });
 runner.register(daemon.register);
 registerWorkerCmds(daemon.register, { store, mailbox, models, providers: providers.repository, config, desktops, shell, browser, daemon, apps, turns: runner });
 apps.register(daemon.register, mailbox, bindingChanged);

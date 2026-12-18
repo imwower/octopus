@@ -193,6 +193,8 @@ window.OCTO_CANVAS = (() => {
           var sCopy=scrollOffsets[si][0],sx=scrollOffsets[si][1],sy=scrollOffsets[si][2];
           for(var sc=0;sc<sCopy.children.length;sc++)sCopy.children[sc].style.translate=(-sx)+'px '+(-sy)+'px';
         }
+        var leaving=clone.querySelectorAll('.is-leaving');
+        for(var li=0;li<leaving.length;li++)leaving[li].remove();
         clone.style.width=W+'px';clone.style.height=H+'px';clone.style.overflow='hidden';
         var cssParts=[];
         for(var shi=0;shi<document.styleSheets.length;shi++){
@@ -204,6 +206,7 @@ window.OCTO_CANVAS = (() => {
           var media=sheet.media&&sheet.media.mediaText;
           cssParts.push(media&&media!=='all'?'@media '+media+'{'+css+'}':css);
         }
+        cssParts.push('*, *::before, *::after { animation: none !important; transition: none !important; }');
         var snapStyle=document.createElement('style');
         snapStyle.textContent=cssParts.join('\\n');
         (clone.querySelector('head')||clone).appendChild(snapStyle);

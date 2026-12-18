@@ -426,7 +426,7 @@ inbox 和 outbox 是同一条逻辑消息的两个视图：本机不复制两份
 - **授权范围**：`ui_capabilities(id, project, capability, scope, granted_by_msg_id, created_at, revoked_at)` 按 `(project, capability, revoked_at)` 索引。`project` 在项目范围有效；`once` 通过 `ui_versions.capability_msg_id` 关联同一审批对应的草稿及发布版本，不被新草稿隐式继承。版本状态返回 `active_capabilities`。
 - **动态 CSP**：`js` 开启 `script-src 'unsafe-inline' blob:`、`style-src-attr 'unsafe-inline'`、图片/字体/媒体 `blob:`、`sandbox allow-scripts` 和局部沙盒 `120..900px` 的有界 resize；同时批准 `runtime:wasm` 才加 `'wasm-unsafe-eval'`。`asset:<exact-origin>` 只扩展 `img-src/font-src/media-src`，`connect:<exact-origin>` 只扩展 `connect-src`。
 - **撤销与审计**：仅 user 可用 `ui.capability_list({project, include_revoked?})`（只读）和 `ui.capability_revoke({id, project?})`，撤销与审计同事务写入，提交后 `ui.version.updated` 带 `revoked_project`、`revoked_capability` 与逐版本有效能力；受影响的当前、历史预览及双缓冲帧即时销毁，按新的有效能力重载。`ui.capability.granted/denied` 按申请频道、`revoked` 按项目发布结构化事件。
-- **媒体和二进制桥**：仅登记且当前版本匹配的 frame 可请求受验证的同源 `/assets/artifact:…` 或 `/api/peers/<peer>/artifacts/<ref>?run=<run>`（代理另校验 run 归属和频道读权限）。宿主同源认证读取并拒绝重定向，不将凭证交给 frame。静态 `OCTO_SANDBOX.requestAsset(url)` 校验媒体扩展名与图片/字体 MIME，沙盒收到 `Blob` 后生成 `blob_url`，在页面离开或卸载时释放。`OCTO_SANDBOX.requestAssetBuffer(url)` 要求当前帧的 `js` 授权，以 Transferable 回传 `{buffer: ArrayBuffer, mimeType}`；允许 WASM、八位字节流、3D 和安全媒体，拒绝 HTML/SVG/XML/JS/CSS。10 MiB 上限按实际字节计数，不依赖 `Content-Length`；超限取消读取，卸载或版本切换后丢弃旧响应。
+- **媒体和二进制桥**：仅登记且当前版本匹配的 frame 可请求受验证的同源 `/assets/artifact:…` 或 `/api/peers/<peer>/artifacts/<ref>?run=<run>`（代理另校验 run 归属和频道读权限）。宿主同源认证读取并拒绝重定向，不将凭证交给 frame。静态 `OCTO_SANDBOX.requestAsset(url)` 校验媒体扩展名与图片/字体 MIME，沙盒收到 `Blob` 后生成 `blob_url`，在页面离开或卸载时释放。`OCTO_SANDBOX.requestAssetBuffer(url)` 要求当前帧的 `js` 授权，以 Transferable 回传 `{buffer: ArrayBuffer, mimeType}`；允许 WASM、八位字节流、3D 和安全媒体，拒绝 HTML/SVG/XML/JS/CSS。上限随单文件上传上限收敛且封顶 100 MiB，按实际字节计数，不依赖 `Content-Length`；超限取消读取，卸载或版本切换后丢弃旧响应。
 - `ui.manifest` 推荐一般界面用 HTML/CSS，重型 3D/粒子用单线程 WebGL2 画布加轻量 HTML HUD，按需加载 WASM 与二进制产物。不把 WebGPU、`SharedArrayBuffer` 或 Secure Context 作为局域网 HTTP 的唯一实现路径。随产品交付的离线图形运行时仍属 Batch 5C（见 [路线图](roadmap.md#下一步)）。
 ### 5.8 对话生成的动态交互 UI 与沙盒画布（Gen UI 场景 2，`canvas.*`）
 
@@ -499,9 +499,9 @@ inbox 和 outbox 是同一条逻辑消息的两个视图：本机不复制两份
 
 ### 5.9 频道附件与资源
 
-Web 用户凭 `octopus_session` 登录 Cookie 调用 `POST /assets?channel=…&name=…` 上传原始二进制（单文件上限 10 MiB，成功返回 201），存于 daemon 状态目录 `artifacts/` 内随机文件名（权限 `0600`）。`GET /assets/:ref` 需登录，`download=1` 强制下载；响应带 `X-Content-Type-Options: nosniff`、`Cache-Control: private, max-age=3600`，仅 PNG/JPEG/GIF/WebP 内联预览、WebM/MP4 内联播放（CSP `media-src 'self'`），SVG/HTML 等强制下载，不暴露宿主路径。
+Web 用户凭 `octopus_session` 登录 Cookie 调用 `POST /assets?channel=…&name=…` 流式上传原始二进制（单文件默认上限 100 MiB，支持 `OCTOPUS_MAX_UPLOAD_MB`/`OCTOPUS_MAX_UPLOAD_BYTES` 或 `system.config_update` 在 1–1024 MiB 范围内动态调整，成功返回 201），写入 daemon 状态目录 `artifacts/` 临时文件并边写边算 SHA-256，完成后原子落盘为内容寻址文件 `<sha256>`（权限 `0600`），超限或断连立即清理临时文件。`GET /assets/:ref` 需登录并流式响应，`download=1` 强制下载；响应带 `X-Content-Type-Options: nosniff`、`Cache-Control: private, max-age=3600`，仅 PNG/JPEG/GIF/WebP 内联预览、WebM/MP4 内联播放（CSP `media-src 'self'`），SVG/HTML 等强制下载，不暴露宿主路径。`artifact.get` 设 10 MiB 内联读取护栏，超过时拒绝整文件读入内存/base64 并引导改用 `/assets/:ref` 或 shell/fs 工具读取；跨节点 `peer` 产物代理同步跟随不低于 100 MiB 的当前上传上限。
 
-- 聊天截屏渲染当前页可见区（普通 HTTP 可用），截屏 PNG 与无声录屏 WebM/MP4 均走普通附件上传链路。
+- 聊天截屏渲染当前页可见区（普通 HTTP 可用），快照样式末尾冻结动画与过渡、移除退场幽灵并同步根节点主题与视觉属性，避免首帧空白；截屏 PNG 与无声录屏 WebM/MP4 均走普通附件上传链路。
 - 附件元数据 `{ref, name, mime, size, kind, source}`（`kind`: `image`/`video`/`file`，`source`: `user`/`agent`），上传响应另带 `saved_at`。`channel.post` 的 `attachments` 最多 10 个引用且去重，正文与附件至少有一项。
 - `asset.list({channel?, project?, kind?, q?, limit?, offset?})` 须提供 `channel` 或 `project`。传 `channel` 时校验频道读权限并汇总本频道画布、用户上传、`artifact.save`、`browser.screenshot` 与可见消息 HTTP(S) 链接（按 URL 去重保留最新）；仅传 `project` 时汇总该项目下全部频道（含已归档频道）的同类资源，每项附带 `channel` 与 `channel_name`。`kind` 支持 `all`/`canvas`/`image`/`file`/`link`，`limit` 默认 30 上限 100。
 

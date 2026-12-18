@@ -1,7 +1,7 @@
 // artifact.save/get/list/delete：任务产物。调用不选目标，后端是 daemon 配置的本机目录，Agent 不知道它在哪。见 docs/design.md 第 4.5、6、8 节。
 // M1 第 7 步先内置在 daemon 里，独立运行等第 6 步的程序协议。
 import { randomBytes } from 'node:crypto';
-import { constants, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { closeSync, constants, fstatSync, linkSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { extname, join } from 'node:path';
 import { z } from 'zod';
 import { CmdError } from '@octopus/catalog';
@@ -23,7 +23,59 @@ function view({ ref, project, channel, name, size, saved_by, saved_at }: Artifac
   return { ref, project, channel, name, size, saved_by, saved_at };
 }
 
-export const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
+export const MIN_UPLOAD_MB = 1;
+export const DEFAULT_MAX_UPLOAD_MB = 100;
+export const MAX_UPLOAD_MB_CAP = 1024;
+export const MIN_UPLOAD_BYTES = MIN_UPLOAD_MB * 1024 * 1024;
+export const DEFAULT_MAX_UPLOAD_BYTES = DEFAULT_MAX_UPLOAD_MB * 1024 * 1024;
+export const MAX_UPLOAD_BYTES_CAP = MAX_UPLOAD_MB_CAP * 1024 * 1024;
+export const MAX_UPLOAD_BYTES = DEFAULT_MAX_UPLOAD_BYTES;
+export const MAX_INLINE_ARTIFACT_GET_BYTES = 10 * 1024 * 1024;
+export const UPLOAD_LIMIT_META_KEY = 'system.max_upload_bytes';
+
+export function clampUploadBytes(bytes: number): number {
+  return Math.min(MAX_UPLOAD_BYTES_CAP, Math.max(MIN_UPLOAD_BYTES, Math.round(bytes)));
+}
+
+export function parseMaxUploadBytes(raw: string | number | null | undefined, unit: 'bytes' | 'mb' = 'bytes'): number | undefined {
+  if (raw === null || raw === undefined) return undefined;
+  const textVal = typeof raw === 'string' ? raw.trim() : String(raw);
+  if (!textVal) return undefined;
+  const num = Number(textVal);
+  if (!Number.isFinite(num) || num <= 0) return undefined;
+  const bytes = unit === 'mb' ? num * 1024 * 1024 : num;
+  return clampUploadBytes(bytes);
+}
+
+export function resolveMaxUploadBytes(env: NodeJS.ProcessEnv = process.env, stored?: string | number | null): number {
+  const fromStore = parseMaxUploadBytes(stored, 'bytes');
+  if (fromStore !== undefined) return fromStore;
+  const fromMb = parseMaxUploadBytes(env.OCTOPUS_MAX_UPLOAD_MB, 'mb');
+  if (fromMb !== undefined) return fromMb;
+  const fromBytes = parseMaxUploadBytes(env.OCTOPUS_MAX_UPLOAD_BYTES, 'bytes');
+  if (fromBytes !== undefined) return fromBytes;
+  return DEFAULT_MAX_UPLOAD_BYTES;
+}
+
+export function getMaxUploadBytes(store?: Pick<Store, 'getMeta'>, env: NodeJS.ProcessEnv = process.env): number {
+  return resolveMaxUploadBytes(env, store?.getMeta(UPLOAD_LIMIT_META_KEY));
+}
+
+export function setMaxUploadMb(store: Pick<Store, 'setMeta'>, mb: number): number {
+  if (!Number.isInteger(mb) || mb < MIN_UPLOAD_MB || mb > MAX_UPLOAD_MB_CAP) {
+    throw new CmdError('INVALID_ARGUMENTS', `上传上限须为 ${MIN_UPLOAD_MB} 到 ${MAX_UPLOAD_MB_CAP} MiB 的整数`);
+  }
+  const bytes = mb * 1024 * 1024;
+  store.setMeta(UPLOAD_LIMIT_META_KEY, String(bytes));
+  return bytes;
+}
+
+export function formatUploadLimit(bytes: number): string {
+  const mib = bytes / (1024 * 1024);
+  if (Number.isInteger(mib)) return `${mib} MiB`;
+  if (mib >= 1) return `${Number(mib.toFixed(1))} MiB`;
+  return `${Math.max(1, Math.round(bytes / 1024))} KiB`;
+}
 // 可内联展示的类型：位图预览，webm/mp4 视频（聊天控制栏录屏）用 <video> 播放；其余一律按二进制强制下载。
 const inlineMime = new Map([
   ['.png', 'image/png'], ['.jpg', 'image/jpeg'], ['.jpeg', 'image/jpeg'], ['.gif', 'image/gif'], ['.webp', 'image/webp'],
@@ -56,13 +108,66 @@ export function resourceChannel(store: Pick<Store, 'getChannel' | 'getProject'>,
 }
 
 export function artifactPath(root: string, file: string) {
-  if (!/^[a-f0-9]{16}$/.test(file)) throw new Error('产物存储文件名无效');
+  if (!/^(?:[a-f0-9]{16}|[a-f0-9]{64})$/.test(file)) throw new Error('产物存储文件名无效');
   return join(root, file);
 }
 
+function sanitizeUploadName(name: string) {
+  return Array.from(name.replace(/[\\/\p{Cc}]/gu, '').trim().toWellFormed()).slice(0, 255).join('') || 'file';
+}
+
 export function saveUpload(store: Store, root: string, channel: { id: string; project: string }, name: string, data: Buffer, declared?: string) {
-  const clean = Array.from(name.replace(/[\\/\p{Cc}]/gu, '').trim().toWellFormed()).slice(0, 255).join('') || 'file';
+  const clean = sanitizeUploadName(name);
   const artifact = persist(store, root, { channel: channel.id, project: channel.project, saved_by: 'user', source: 'user', name: clean, mime: safeMime(clean, declared), saved_at: new Date().toISOString() }, data);
+  return { ...attachmentView(artifact), saved_at: artifact.saved_at };
+}
+
+export function saveStreamedUpload(
+  store: Store,
+  root: string,
+  channel: { id: string; project: string },
+  name: string,
+  tempPath: string,
+  sha256: string,
+  size: number,
+  declared?: string,
+) {
+  const clean = sanitizeUploadName(name);
+  ensurePrivateDir(root);
+  const target = artifactPath(root, sha256);
+  let existed = false;
+  try {
+    linkSync(tempPath, target);
+  } catch (e) {
+    if (e instanceof Error && 'code' in e && e.code === 'EEXIST') {
+      existed = true;
+    } else {
+      rmSync(tempPath, { force: true });
+      throw e;
+    }
+  } finally {
+    rmSync(tempPath, { force: true });
+  }
+  const suffix = randomBytes(8).toString('hex');
+  const artifact: Artifact = {
+    ref: `artifact:${clean}/${suffix}`,
+    file: sha256,
+    project: channel.project,
+    channel: channel.id,
+    name: clean,
+    size,
+    saved_by: 'user',
+    saved_at: new Date().toISOString(),
+    source: 'user',
+    mime: safeMime(clean, declared),
+    message_id: null,
+  };
+  try {
+    store.addArtifact(artifact);
+  } catch (error) {
+    if (!existed && store.countArtifactsByFile(sha256) === 0) rmSync(target, { force: true });
+    throw error;
+  }
   return { ...attachmentView(artifact), saved_at: artifact.saved_at };
 }
 
@@ -226,7 +331,22 @@ export function registerArtifactCmds(add: Register, store: Store, root: string, 
         const me = callerOf(store, caller);
         if (me !== 'user' && artifact.channel !== me.channel) throw new CmdError('INVALID_ARGUMENTS', `artifact 不存在：${ref}`);
       }
-      const data = readFileSync(artifactPath(root, artifact.file), { flag: constants.O_RDONLY | constants.O_NOFOLLOW });
+      const limitMiB = MAX_INLINE_ARTIFACT_GET_BYTES / (1024 * 1024);
+      const inlineTooLarge = (actualSize: number) => new CmdError(
+        'INVALID_ARGUMENTS',
+        `产物 ${ref} 体积为 ${formatUploadLimit(actualSize)}，超过 artifact.get 的 ${limitMiB} MiB 内联读取上限，请改用 /assets/${encodeURIComponent(ref)} 下载或通过 shell/fs 工具读取`,
+      );
+      if (artifact.size > MAX_INLINE_ARTIFACT_GET_BYTES) throw inlineTooLarge(artifact.size);
+      const fd = openSync(artifactPath(root, artifact.file), constants.O_RDONLY | constants.O_NOFOLLOW);
+      let data: Buffer;
+      try {
+        const st = fstatSync(fd);
+        if (!st.isFile()) throw new CmdError('INVALID_ARGUMENTS', `artifact 不存在：${ref}`);
+        if (st.size > MAX_INLINE_ARTIFACT_GET_BYTES) throw inlineTooLarge(st.size);
+        data = readFileSync(fd);
+      } finally {
+        closeSync(fd);
+      }
       let content: string;
       if (encoding === 'base64') content = data.toString('base64');
       else {
@@ -267,9 +387,9 @@ export function registerArtifactCmds(add: Register, store: Store, root: string, 
     roles: ['main'], risk: 'internal',
     execute({ ref }, { caller }) {
       const artifact = owned(ref, projectOf(caller, undefined));
-      // 先删记录：中途失败最多留下没人引用的文件。
+      // 先删记录：中途失败最多留下没人引用的文件；内容寻址文件仅在无其他引用时删除。
       store.deleteArtifact(ref);
-      rmSync(artifactPath(root, artifact.file), { force: true });
+      if (store.countArtifactsByFile(artifact.file) === 0) rmSync(artifactPath(root, artifact.file), { force: true });
       return { deleted: ref };
     },
   });
