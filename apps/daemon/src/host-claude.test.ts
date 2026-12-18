@@ -50,6 +50,10 @@ const report = (prompt, workerPid) => fs.writeFileSync(__dirname + '/report.json
     if (prompt === 'hang-with-session') {
       console.log(JSON.stringify({ type: 'system', subtype: 'init', session_id: 'early-sid-123' }));
     }
+    if (prompt === 'hang-with-usage') {
+      console.log(JSON.stringify({ type: 'stream_event', event: { type: 'message_start', message: { id: 'msg_1', usage: { input_tokens: 42 } } } }));
+      console.log(JSON.stringify({ type: 'stream_event', event: { type: 'message_delta', usage: { output_tokens: 13 } } }));
+    }
     const worker = spawn(process.execPath, ['-e', 'process.on("SIGTERM", () => {}); console.log("worker ready"); setInterval(() => {}, 1000)']);
     worker.stdout.once('data', () => { report(prompt, worker.pid); console.log('ready'); });
     setInterval(() => {}, 1000);
@@ -84,6 +88,12 @@ const report = (prompt, workerPid) => fs.writeFileSync(__dirname + '/report.json
     console.log(JSON.stringify({ type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'text_delta', text: '你好' } } }));
     console.log(JSON.stringify({ type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'text_delta', text: '世界' } } }));
     console.log(JSON.stringify({ type: 'result', is_error: false, subtype: 'success', result: '你好世界', usage: { input_tokens: 5 } }));
+    return;
+  }
+  if (prompt === 'stream-zero-final-usage') {
+    console.log(JSON.stringify({ type: 'stream_event', event: { type: 'message_start', message: { id: 'msg_1', usage: { input_tokens: 80 } } } }));
+    console.log(JSON.stringify({ type: 'stream_event', event: { type: 'message_delta', usage: { output_tokens: 20 } } }));
+    console.log(JSON.stringify({ type: 'result', is_error: false, subtype: 'success', result: 'OK', usage: { input_tokens: 0, output_tokens: 0 } }));
     return;
   }
   console.log('activity');
@@ -306,4 +316,36 @@ test('createTailBuffer 按累计字节数裁剪尾部，兼容小块队列压缩
   assert.equal(buf.text(), 'fghijklmno');
   buf.add(Buffer.from('XYZ'));
   assert.equal(buf.text(), 'ijklmnoXYZ');
+});
+
+test('Claude 运行器触发 onReady 并在中途终止前捕获 stream_event 用量', async t => {
+  const f = await fixture(t, oauth);
+  let readyCalls = 0;
+  const usages: Record<string, unknown>[] = [];
+  const abort = new AbortController();
+  const running = f.runtime.start(f.turn({
+    model: 'hang',
+    prompt: 'hang-with-usage',
+    signal: abort.signal,
+    onReady: () => { readyCalls++; },
+    onUsage: u => {
+      usages.push(u);
+      if (u.output_tokens === 13) abort.abort(new Error('mid-turn stop'));
+    },
+  }));
+  const exit = await running;
+  assert.equal(readyCalls, 1);
+  assert.equal(exit.code, null);
+  assert.deepEqual(usages.at(-1), { input_tokens: 42, output_tokens: 13 });
+});
+
+test('终态 result.usage 全为 0 时不覆盖此前已上报的正数步骤用量', async t => {
+  const f = await fixture(t, oauth);
+  const usages: Record<string, unknown>[] = [];
+  const exit = await f.runtime.start(f.turn({
+    prompt: 'stream-zero-final-usage',
+    onUsage: u => usages.push(u),
+  }));
+  assert.equal(exit.code, 0);
+  assert.deepEqual(usages.at(-1), { input_tokens: 80, output_tokens: 20 });
 });

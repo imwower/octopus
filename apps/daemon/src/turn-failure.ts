@@ -30,7 +30,7 @@ export function classifyError(text: string): PauseCode | undefined {
   if (/unauthorized|authentication[_ -]error|auth_required|invalid[_ -]api[_ -]key|not logged in|please (?:log|sign) in|\b401\b/i.test(text)) return 'auth_required';
   if (/unrecognized[_ -]model|modelNotFound|model[_ -]not[_ -]found|unknown model|invalid model|model.{0,80}(?:does not exist|not supported|not found)|unsupported model/i.test(text)) return 'model_unrecognized';
   if (/rate[_ -]limit|too many requests|\b429\b/i.test(text)) return 'rate_limited';
-  if (/upstream_unavailable|econnrefused|enotfound|fetch failed|unable to connect|connection (?:refused|failed)/i.test(text)) return 'proxy_unreachable';
+  if (/upstream_unavailable|econnrefused|econnreset|enotfound|etimedout|ehostunreach|enetunreach|eai_again|und_err_(?:connect|headers)_timeout|fetch failed|unable to connect|failed to connect|could not connect|cannot connect|socket hang up|network error|connect(?:ion)? (?:refused|failed|reset|timed ?out|error)|无法连接模型服务/i.test(text)) return 'proxy_unreachable';
   return undefined;
 }
 
@@ -65,15 +65,21 @@ export function classifyResult(stdout: string): PauseCode | undefined {
 }
 
 // Protocol diagnostics can echo credentials. Retain only known classifications, never raw text.
-export function protocolFailure(error: unknown): PauseCode | undefined {
+function walkProtocolFailure(error: unknown, seen: Set<object>, depth: number): PauseCode | undefined {
   if (typeof error === 'string') return classifyError(error);
   if (!error || typeof error !== 'object') return undefined;
-  for (const key of ['message', 'additionalDetails', 'codexErrorInfo', 'data', 'type', 'code'] as const) {
+  if (depth > 8 || seen.has(error)) return undefined;
+  seen.add(error);
+  for (const key of ['message', 'additionalDetails', 'codexErrorInfo', 'data', 'type', 'code', 'cause'] as const) {
     if (!(key in error)) continue;
     const value = Reflect.get(error, key);
-    const reason = typeof value === 'object' && value !== null ? Object.keys(value).map(classifyError).find(Boolean) ?? protocolFailure(value)
-      : typeof value === 'number' ? (value >= 400 && value <= 599 ? classifyStatus(value) : undefined) : protocolFailure(value);
+    const reason = typeof value === 'object' && value !== null ? Object.keys(value).map(classifyError).find(Boolean) ?? walkProtocolFailure(value, seen, depth + 1)
+      : typeof value === 'number' ? (value >= 400 && value <= 599 ? classifyStatus(value) : undefined) : walkProtocolFailure(value, seen, depth + 1);
     if (reason) return reason;
   }
   return undefined;
+}
+
+export function protocolFailure(error: unknown): PauseCode | undefined {
+  return walkProtocolFailure(error, new Set<object>(), 0);
 }

@@ -26,9 +26,10 @@ function fail(response: ServerResponse, status: number, code: string, message: s
 }
 
 export type ProxyFailure = { kind: 'connection' | 'http'; status?: number; code: PauseCode; summary: string };
+export const DEFAULT_CONNECT_TIMEOUT_MS = 30_000;
 
 // providerOf 给出调用者这一轮用的提供商；不在轮内时为 undefined。
-export function createModelProxy({ repository, keys, providerOf, failureFor }: { repository: Pick<ProviderRepository, 'get'>; keys: Pick<ProviderKeys, 'read'>; providerOf: (caller: string) => string | undefined; failureFor?: (caller: string) => ((failure: ProxyFailure | undefined) => void) | undefined }): ModelProxy {
+export function createModelProxy({ repository, keys, providerOf, failureFor, connectTimeoutMs = DEFAULT_CONNECT_TIMEOUT_MS }: { repository: Pick<ProviderRepository, 'get'>; keys: Pick<ProviderKeys, 'read'>; providerOf: (caller: string) => string | undefined; failureFor?: (caller: string) => ((failure: ProxyFailure | undefined) => void) | undefined; connectTimeoutMs?: number }): ModelProxy {
   return async (caller, path, request, response, signal) => {
     const rest = path.slice(MODEL_PROXY_PREFIX.length);
     const slash = rest.search(/[/?]/);
@@ -49,6 +50,10 @@ export function createModelProxy({ repository, keys, providerOf, failureFor }: {
     const bodyless = request.method === 'GET' || request.method === 'HEAD';
     let upstream: Response;
     const stopped = signal ? AbortSignal.any([signal, aborted.signal]) : aborted.signal;
+    // 仅限建连与等待首响应头阶段；拿到响应头后立即清除，不截断长流式正文。
+    const connectAbort = new AbortController();
+    const connectTimer = connectTimeoutMs > 0 ? setTimeout(() => connectAbort.abort(new Error('CONNECT_TIMEOUT')), connectTimeoutMs) : undefined;
+    connectTimer?.unref();
     try {
       // key 不能作头的值时，异常信息里带着 key，所以也在这里捕获。
       const secret = keys.read(id);
@@ -57,14 +62,17 @@ export function createModelProxy({ repository, keys, providerOf, failureFor }: {
       upstream = await fetch(target, {
         method: request.method, headers, redirect: 'manual',
         body: bodyless ? undefined : Readable.toWeb(request), duplex: 'half',
-        signal: stopped,
+        signal: AbortSignal.any([stopped, connectAbort.signal]),
       });
     } catch (e) {
       if (stopped.aborted) return void response.destroy();
       // 不记地址和内容：错误信息只留类型。
       failed('connection', 'proxy_unreachable');
-      console.error(`模型代理连不上 ${id}：${e instanceof Error ? e.name : typeof e}`);
+      const reason = connectAbort.signal.aborted ? 'ConnectTimeout' : (e instanceof Error ? e.name : typeof e);
+      console.error(`模型代理连不上 ${id}：${reason}`);
       return fail(response, 502, 'UPSTREAM_UNAVAILABLE', '连不上 AI 提供商');
+    } finally {
+      clearTimeout(connectTimer);
     }
     if (upstream.ok) record?.(undefined);
     else failed('http', classifyStatus(upstream.status) ?? 'start_failed', upstream.status);

@@ -1349,6 +1349,10 @@ test('Slice A：outbox.send 支持 chat->main 附带 receipt 回执与 main->cha
   assert.equal(receiptRow?.from, 'chat.ch1.local');
   assert.equal(receiptRow?.to, 'channel');
   assert.equal(receiptRow?.body, '收到，马上处理。');
+  assert.equal(receiptRow?.chain_id, fwd.chain_id);
+  assert.equal(w.store.get(fwd.id)?.receipt_id, fwd.receipt_id);
+  const mainInbox = z.object({ messages: z.array(z.object({ id: z.number(), receipt_sent: z.boolean().optional() })) }).parse(ok(await main('inbox.claim', {})));
+  assert.equal(mainInbox.messages.find(m => m.id === fwd.id)?.receipt_sent, true);
 
   // 非 chat->main 传 receipt 被拒
   assert.equal(failed(await main('outbox.send', { to: 'chat.ch1.local', body: 'x', receipt: 'y' })).code, 'FORBIDDEN');
@@ -1461,4 +1465,66 @@ test('禁用 schedules 后后台 tick 仅推进 next_run_at 不触发、run_now 
   const afterWithdraw = z.object({ runs: z.array(z.object({ status: z.string(), summary: z.string().nullable() })) }).parse(ok(await user('schedule.get', { project_id: 'p1', id: created.schedule.id })));
   assert.equal(afterWithdraw.runs[0]?.status, 'failed');
   assert.equal(afterWithdraw.runs[0]?.summary, '来源应用不可用');
+});
+
+test('channel.post 与 outbox.send passthrough/receipt 正确传递 chain_id 与 reply_to', async t => {
+  let activeChains: string[] | undefined;
+  const w = world(t, { turns: { chains: () => activeChains, trigger: () => undefined, messageIds: () => undefined } });
+  const user = w.as('user:admin');
+  const chat = w.as('chat.ch1.local');
+  const main = w.as('main.ch1.local');
+
+  // user 发两条不同链路的消息
+  const u1 = z.object({ id: z.number(), chain_id: z.string() }).parse(ok(await user('channel.post', { channel: 'ch1', body: '任务一' })));
+  const u2 = z.object({ id: z.number(), chain_id: z.string() }).parse(ok(await user('channel.post', { channel: 'ch1', body: '任务二' })));
+  // user 不允许显式指定 chain_id
+  assert.equal(failed(await user('channel.post', { channel: 'ch1', body: '非法', chain_id: u1.chain_id })).code, 'INVALID_ARGUMENTS');
+
+  // 1) chat 显式指定有效 chain_id
+  const explicit = z.object({ id: z.number(), chain_id: z.string().nullable() }).parse(ok(await chat('channel.post', { channel: 'ch1', body: '显式链回复', chain_id: u1.chain_id })));
+  assert.equal(explicit.chain_id, u1.chain_id);
+  // chat 指定不存在的 chain_id 被拒
+  assert.equal(failed(await chat('channel.post', { channel: 'ch1', body: '坏链', chain_id: 'no-such-chain' })).code, 'INVALID_ARGUMENTS');
+
+  // 2) chat 省略 chain_id 但传 reply_to：继承 reply_to 的 chain_id
+  activeChains = [u1.chain_id, u2.chain_id];
+  const byReply = z.object({ id: z.number(), chain_id: z.string().nullable(), reply_to: z.number().nullable() }).parse(ok(await chat('channel.post', { channel: 'ch1', body: '按引用继承', reply_to: u2.id })));
+  assert.equal(byReply.chain_id, u2.chain_id);
+  assert.equal(byReply.reply_to, u2.id);
+
+  // 3) 混链且无 reply_to / chain_id：记 null
+  const mixed = z.object({ id: z.number(), chain_id: z.string().nullable() }).parse(ok(await chat('channel.post', { channel: 'ch1', body: '混链回复' })));
+  assert.equal(mixed.chain_id, null);
+
+  // 4) 单链轮次省略 chain_id / reply_to：继承本轮单一非空 chain_id
+  activeChains = [u1.chain_id];
+  const single = z.object({ id: z.number(), chain_id: z.string().nullable() }).parse(ok(await chat('channel.post', { channel: 'ch1', body: '单链回复' })));
+  assert.equal(single.chain_id, u1.chain_id);
+
+  // 5) outbox.send receipt 与 passthrough 写入本链 chain_id 与 reply_to
+  const fwd = z.object({ id: z.number(), chain_id: z.string(), receipt_id: z.number() }).parse(ok(await chat('outbox.send', {
+    to: 'main.ch1.local', body: '转交任务一', receipt: '收到任务一',
+  })));
+  assert.equal(w.store.get(fwd.receipt_id)?.chain_id, u1.chain_id);
+  assert.equal(w.store.get(fwd.receipt_id)?.reply_to, u1.id);
+
+  const pass = z.object({ id: z.number(), delivered_id: z.number() }).parse(ok(await main('outbox.send', {
+    to: 'chat.ch1.local', body: '任务一已完成', passthrough: true,
+  })));
+  assert.equal(w.store.get(pass.delivered_id)?.chain_id, u1.chain_id);
+  assert.equal(w.store.get(pass.delivered_id)?.reply_to, u1.id);
+
+  const passExplicit = z.object({ id: z.number(), delivered_id: z.number() }).parse(ok(await main('outbox.send', {
+    to: 'chat.ch1.local', body: '带显式内部引用直通', passthrough: true, reply_to: fwd.id,
+  })));
+  assert.equal(w.store.get(passExplicit.delivered_id)?.chain_id, u1.chain_id);
+  assert.equal(w.store.get(passExplicit.delivered_id)?.reply_to, u1.id);
+  assert.equal(w.store.get(passExplicit.id)?.reply_to, fwd.id);
+
+  const passTimelineReply = z.object({ id: z.number(), delivered_id: z.number() }).parse(ok(await main('outbox.send', {
+    to: 'chat.ch1.local', body: '带频道时间线引用直通', passthrough: true, reply_to: explicit.id,
+  })));
+  assert.equal(w.store.get(passTimelineReply.delivered_id)?.chain_id, u1.chain_id);
+  assert.equal(w.store.get(passTimelineReply.delivered_id)?.reply_to, explicit.id);
+  assert.equal(w.store.get(passTimelineReply.id)?.reply_to, explicit.id);
 });

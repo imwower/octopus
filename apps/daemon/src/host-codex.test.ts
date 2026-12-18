@@ -416,3 +416,18 @@ test('P0 回归：session_id 变化时清理旧映射与热进程并开启新会
   const methods = (await rows()).map(row => row.method).filter(m => m === 'thread/start' || m === 'thread/resume');
   assert.deepEqual(methods, ['thread/start', 'thread/start']);
 });
+
+test('Codex stdio 在 turn/start 前触发 onReady 并通过 onUsage 上报 token 用量', async t => {
+  const { runtime, turn } = await codexFixture(t, fake);
+  let readyCount = 0;
+  const usages: Record<string, unknown>[] = [];
+  const exit = await runtime.start({
+    ...turn,
+    onReady: () => { readyCount++; },
+    onUsage: u => usages.push(u),
+  });
+  assert.equal(exit.code, 0);
+  assert.equal(readyCount, 1);
+  assert.ok(usages.length >= 1);
+  assert.deepEqual(usages.at(-1), JSON.parse(exit.stdout).usage);
+});

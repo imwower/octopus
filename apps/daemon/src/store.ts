@@ -5,7 +5,7 @@ import { pauseCode } from './turn-failure.ts';
 import { createHash, randomBytes } from 'node:crypto';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import { z } from 'zod';
-import { agentAddress } from './address.ts';
+import { agentAddress, parseAgent } from './address.ts';
 import { openEvents } from './events.ts';
 import { openSchedules } from './schedule-store.ts';
 import { openNodeTokens } from './node-tokens.ts';
@@ -62,6 +62,8 @@ const rowSchema = z.object({
   origin: z.enum(origins).nullable(),
   // 被回复的消息 id，只是关联，不替代 chain_id 的路由与权限（第 5.2 节）
   reply_to: z.number().nullable(),
+  // chat 转交 main 时附带的频道回执消息 id，用于通知 main 已发送回执、避免重复空确认
+  receipt_id: z.number().nullable(),
   // 事件类型和事件对象（如 agent:<地址>），只由控制面写入
   event_type: z.string().nullable(),
   event_object: z.string().nullable(),
@@ -133,6 +135,13 @@ const turnSchema = z.object({
   address: z.string(),
   message_ids: z.string().transform(text => z.array(z.number()).parse(JSON.parse(text))),
   started_at: z.string(),
+  provider_id: z.string().nullable(),
+  model: z.string().nullable(),
+  effort: z.string().nullable(),
+  // 进程启动/会话续接完成、即将送出本轮提示的时间
+  ready_at: z.string().nullable(),
+  // 收到首个非空文本增量的时间（所有角色均记录）
+  first_delta_at: z.string().nullable(),
   // 第一个 tools/call 的时间：不为空说明这一轮开始输出了
   first_call_at: z.string().nullable(),
   finished_at: z.string().nullable(),
@@ -449,10 +458,48 @@ export type Turn = z.output<typeof turnSchema>;
 export type TurnEnd = Pick<Turn, 'finished_at' | 'outcome' | 'usage' | 'error'>;
 export interface ChainAgentStats {
   address: string;
+  role: string | null;
+  provider_id: string | null;
+  model: string | null;
+  effort: string | null;
   turns: number;
   completed_turns: number;
   input_tokens: number | null;
   output_tokens: number | null;
+  ready_ms: number | null;
+  first_delta_ms: number | null;
+  first_call_ms: number | null;
+  duration_ms: number | null;
+}
+export interface ChainRoleStats {
+  role: string;
+  turns: number;
+  completed_turns: number;
+  input_tokens: number | null;
+  output_tokens: number | null;
+  ready_ms: number | null;
+  first_delta_ms: number | null;
+  first_call_ms: number | null;
+  duration_ms: number | null;
+}
+export interface ChainTurnStats {
+  id: number;
+  address: string;
+  role: string | null;
+  provider_id: string | null;
+  model: string | null;
+  effort: string | null;
+  started_at: string;
+  ready_at: string | null;
+  first_delta_at: string | null;
+  first_call_at: string | null;
+  finished_at: string | null;
+  outcome: Turn['outcome'];
+  ready_ms: number | null;
+  first_delta_ms: number | null;
+  first_call_ms: number | null;
+  duration_ms: number | null;
+  usage: Record<string, unknown> | null;
 }
 export interface ChainStats {
   chain_id: string;
@@ -462,11 +509,14 @@ export interface ChainStats {
   input_tokens: number | null;
   output_tokens: number | null;
   turns_with_usage: number;
+  duration_ms: number | null;
   by_agent: ChainAgentStats[];
+  by_role: ChainRoleStats[];
+  turn_details: ChainTurnStats[];
 }
 export type Artifact = z.output<typeof artifactSchema>;
 type CallFields = 'cmd' | 'target' | 'state' | 'authorization' | 'credential_id' | 'credential_version' | 'outcome' | 'finished_at' | 'replay';
-type OptionalFields = 'attachments' | CallFields | 'origin' | 'reply_to' | 'event_type' | 'event_object' | 'ui' | 'ui_answer' | 'ui_response' | 'canvas' | 'peer_run_id';
+type OptionalFields = 'attachments' | CallFields | 'origin' | 'reply_to' | 'receipt_id' | 'event_type' | 'event_object' | 'ui' | 'ui_answer' | 'ui_response' | 'canvas' | 'peer_run_id';
 export type NewRow = Omit<Row, 'id' | 'claimed_at' | 'pause' | OptionalFields> & Partial<Pick<Row, OptionalFields>> & { pause?: PauseNotice };
 export type Change = Partial<Pick<Row, 'status' | 'claimed_at' | 'body' | 'state' | 'authorization' | 'credential_version' | 'outcome' | 'finished_at' | 'replay'>>;
 // project 为调用者所在项目，user 查不属于项目的全局记录时为 null；带 self 时为 worker、chat 的范围：本频道的时间线（hops 为 0 的消息和系统通知，第 5 节），calls 为 true 时加上本频道的执行记录，再加上自己收发的信箱消息（第 5.1 节）。
@@ -500,10 +550,16 @@ const COLUMN_MIGRATIONS: readonly [string, string, string][] = [
   ['agent_sleep', 'chain_id', 'TEXT'],
   ['agent_sleep', 'peer_run_id', 'TEXT'],
   ['messages', 'peer_run_id', 'TEXT'],
+  ['messages', 'receipt_id', 'INTEGER'],
   ['messages', 'ui', 'TEXT'],
   ['messages', 'ui_answer', 'TEXT'],
   ['messages', 'ui_response', 'TEXT'],
   ['messages', 'canvas', 'TEXT'],
+  ['agent_turns', 'provider_id', 'TEXT'],
+  ['agent_turns', 'model', 'TEXT'],
+  ['agent_turns', 'effort', 'TEXT'],
+  ['agent_turns', 'ready_at', 'TEXT'],
+  ['agent_turns', 'first_delta_at', 'TEXT'],
   ['connector_cmds', 'canvas_readable', 'INTEGER NOT NULL DEFAULT 0'],
   ['ui_versions', 'discarded_at', 'TEXT'],
   ['ui_versions', 'source_project', 'TEXT'],
@@ -587,6 +643,7 @@ CREATE TABLE IF NOT EXISTS messages (
   replay TEXT,
   origin TEXT,
   reply_to INTEGER,
+  receipt_id INTEGER,
   event_type TEXT,
   event_object TEXT,
   pause TEXT,
@@ -655,6 +712,11 @@ CREATE TABLE IF NOT EXISTS agent_turns (
   address TEXT NOT NULL,
   message_ids TEXT NOT NULL,
   started_at TEXT NOT NULL,
+  provider_id TEXT,
+  model TEXT,
+  effort TEXT,
+  ready_at TEXT,
+  first_delta_at TEXT,
   first_call_at TEXT,
   finished_at TEXT,
   outcome TEXT,
@@ -865,6 +927,7 @@ function mapRow(raw: unknown): Row {
     replay: typeof r.replay === 'string' ? r.replay : null,
     origin: r.origin as Row['origin'],
     reply_to: r.reply_to as number | null,
+    receipt_id: (r.receipt_id as number | null) ?? null,
     event_type: r.event_type as string | null,
     event_object: r.event_object as string | null,
     pause: typeof pauseRaw === 'string' ? pauseNotice.parse(JSON.parse(pauseRaw)) : null,
@@ -1071,6 +1134,9 @@ export function openStore(path: string) {
     lastTurn: db.prepare('SELECT * FROM agent_turns WHERE address = ? ORDER BY id DESC LIMIT 1'),
     lastTurnWith: db.prepare('SELECT * FROM agent_turns WHERE address = ? AND outcome = ? ORDER BY id DESC LIMIT 1'),
     turnsSinceCompleted: db.prepare(`SELECT * FROM agent_turns WHERE address = ? AND id > COALESCE((SELECT MAX(id) FROM agent_turns WHERE address = ? AND outcome = 'completed'), 0) ORDER BY id`),
+    setTurnMeta: db.prepare('UPDATE agent_turns SET provider_id = ?, model = ?, effort = ? WHERE id = ? AND finished_at IS NULL'),
+    markReady: db.prepare('UPDATE agent_turns SET ready_at = ? WHERE id = ? AND ready_at IS NULL'),
+    markFirstDelta: db.prepare('UPDATE agent_turns SET first_delta_at = ? WHERE id = ? AND first_delta_at IS NULL'),
     markFirstCall: db.prepare('UPDATE agent_turns SET first_call_at = ? WHERE id = ? AND first_call_at IS NULL'),
     updateTurnMessages: db.prepare('UPDATE agent_turns SET message_ids = ? WHERE id = ? AND finished_at IS NULL'),
     finishTurn: db.prepare('UPDATE agent_turns SET finished_at = ?, outcome = ?, usage = ?, error = ? WHERE id = ? AND finished_at IS NULL'),
@@ -1853,6 +1919,15 @@ export function openStore(path: string) {
     turnsSinceCompleted(address: string): Turn[] {
       return statements.turnsSinceCompleted.all(address, address).map(turn);
     },
+    setTurnMeta(id: number, meta: { provider_id: string | null; model: string | null; effort: string | null }) {
+      statements.setTurnMeta.run(meta.provider_id, meta.model, meta.effort, id);
+    },
+    markReady(id: number, at: string) {
+      statements.markReady.run(at, id);
+    },
+    markFirstDelta(id: number, at: string) {
+      statements.markFirstDelta.run(at, id);
+    },
     markFirstCall(id: number, at: string) {
       statements.markFirstCall.run(at, id);
     },
@@ -1872,7 +1947,7 @@ export function openStore(path: string) {
         if (minCreatedAt === null || r.created_at < minCreatedAt) minCreatedAt = r.created_at;
         if (r.channel) channels.add(r.channel);
         if (r.from && !r.from.startsWith('user:') && r.from !== 'daemon' && r.from !== 'system') addresses.add(r.from);
-        if (r.to && !r.to.startsWith('user:') && r.to !== 'daemon' && r.to !== 'system' && !r.to.startsWith('channel:')) addresses.add(r.to);
+        if (r.to && !r.to.startsWith('user:') && r.to !== 'daemon' && r.to !== 'system' && r.to !== 'channel' && !r.to.startsWith('channel:')) addresses.add(r.to);
       }
       if (prefilteredRows === undefined) {
         for (const ch of channels) {
@@ -1898,6 +1973,51 @@ export function openStore(path: string) {
         }
         return null;
       };
+      const diffMs = (start: string, end: string | null): number | null => {
+        if (end === null) return null;
+        const s = Date.parse(start);
+        const e = Date.parse(end);
+        if (!Number.isFinite(s) || !Number.isFinite(e)) return null;
+        return Math.max(0, e - s);
+      };
+      type TimingAgg = {
+        turns: number;
+        completed_turns: number;
+        inputSum: number;
+        hasInput: boolean;
+        outputSum: number;
+        hasOutput: boolean;
+        readySum: number;
+        hasReady: boolean;
+        firstDeltaSum: number;
+        hasFirstDelta: boolean;
+        firstCallSum: number;
+        hasFirstCall: boolean;
+        durationSum: number;
+        hasDuration: boolean;
+      };
+      const newTimingAgg = (): TimingAgg => ({
+        turns: 0,
+        completed_turns: 0,
+        inputSum: 0,
+        hasInput: false,
+        outputSum: 0,
+        hasOutput: false,
+        readySum: 0,
+        hasReady: false,
+        firstDeltaSum: 0,
+        hasFirstDelta: false,
+        firstCallSum: 0,
+        hasFirstCall: false,
+        durationSum: 0,
+        hasDuration: false,
+      });
+      const addTiming = (agg: TimingAgg, readyMs: number | null, firstDeltaMs: number | null, firstCallMs: number | null, durationMs: number | null) => {
+        if (readyMs !== null) { agg.readySum += readyMs; agg.hasReady = true; }
+        if (firstDeltaMs !== null) { agg.firstDeltaSum += firstDeltaMs; agg.hasFirstDelta = true; }
+        if (firstCallMs !== null) { agg.firstCallSum += firstCallMs; agg.hasFirstCall = true; }
+        if (durationMs !== null) { agg.durationSum += durationMs; agg.hasDuration = true; }
+      };
       let completed_turns = 0;
       let modelTurnsSum = 0;
       let hasModelTurns = false;
@@ -1905,55 +2025,136 @@ export function openStore(path: string) {
       let hasInput = false;
       let outputSum = 0;
       let hasOutput = false;
+      let durationSum = 0;
+      let hasDuration = false;
       let turns_with_usage = 0;
-      const byAgentMap = new Map<string, { turns: number; completed_turns: number; inputSum: number; hasInput: boolean; outputSum: number; hasOutput: boolean }>();
+      const byAgentMap = new Map<string, TimingAgg & { role: string | null; provider_id: string | null; model: string | null; effort: string | null }>();
+      const byRoleMap = new Map<string, TimingAgg>();
+      const turn_details: ChainTurnStats[] = [];
 
       for (const t of matchingTurns) {
         if (t.outcome === 'completed') completed_turns++;
+        const role = parseAgent(t.address)?.role ?? null;
         let entry = byAgentMap.get(t.address);
         if (!entry) {
-          entry = { turns: 0, completed_turns: 0, inputSum: 0, hasInput: false, outputSum: 0, hasOutput: false };
+          entry = { ...newTimingAgg(), role, provider_id: null, model: null, effort: null };
           byAgentMap.set(t.address, entry);
         }
         entry.turns++;
         if (t.outcome === 'completed') entry.completed_turns++;
+        if (t.provider_id !== null) entry.provider_id = t.provider_id;
+        if (t.model !== null) entry.model = t.model;
+        if (t.effort !== null) entry.effort = t.effort;
+
+        const roleKey = role ?? 'unknown';
+        let roleEntry = byRoleMap.get(roleKey);
+        if (!roleEntry) {
+          roleEntry = newTimingAgg();
+          byRoleMap.set(roleKey, roleEntry);
+        }
+        roleEntry.turns++;
+        if (t.outcome === 'completed') roleEntry.completed_turns++;
+
+        const ready_ms = diffMs(t.started_at, t.ready_at);
+        const first_delta_ms = diffMs(t.started_at, t.first_delta_at);
+        const first_call_ms = diffMs(t.started_at, t.first_call_at);
+        const duration_ms = diffMs(t.started_at, t.finished_at);
+        if (duration_ms !== null) {
+          durationSum += duration_ms;
+          hasDuration = true;
+        }
+        addTiming(entry, ready_ms, first_delta_ms, first_call_ms, duration_ms);
+        addTiming(roleEntry, ready_ms, first_delta_ms, first_call_ms, duration_ms);
+
+        let parsedUsage: Record<string, unknown> | null = null;
         if (t.usage) {
           let parsed: unknown;
           try { parsed = JSON.parse(t.usage); } catch { parsed = null; }
-          if (parsed && typeof parsed === 'object') {
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
             const rec = parsed as Record<string, unknown>;
             const nt = numField(rec, 'num_turns');
             if (nt !== null && nt > 0) {
               modelTurnsSum += nt;
               hasModelTurns = true;
             }
-            const u = rec.usage && typeof rec.usage === 'object' ? (rec.usage as Record<string, unknown>) : rec;
-            const inp = numField(u, 'input_tokens', 'inputTokens');
-            const out = numField(u, 'output_tokens', 'outputTokens');
+            const u = rec.usage && typeof rec.usage === 'object' && !Array.isArray(rec.usage)
+              ? (rec.usage as Record<string, unknown>)
+              : rec;
+            if (Object.keys(u).length > 0 && (rec.usage === undefined || (rec.usage && typeof rec.usage === 'object'))) {
+              parsedUsage = rec.usage && typeof rec.usage === 'object' && !Array.isArray(rec.usage)
+                ? (rec.usage as Record<string, unknown>)
+                : rec;
+            }
+            const inp = numField(u, 'input_tokens', 'inputTokens', 'prompt_tokens', 'promptTokens');
+            const out = numField(u, 'output_tokens', 'outputTokens', 'completion_tokens', 'completionTokens');
             if (inp !== null) {
               inputSum += inp;
               hasInput = true;
               entry.inputSum += inp;
               entry.hasInput = true;
+              roleEntry.inputSum += inp;
+              roleEntry.hasInput = true;
             }
             if (out !== null) {
               outputSum += out;
               hasOutput = true;
               entry.outputSum += out;
               entry.hasOutput = true;
+              roleEntry.outputSum += out;
+              roleEntry.hasOutput = true;
             }
             if (inp !== null || out !== null) turns_with_usage++;
           }
         }
+        turn_details.push({
+          id: t.id,
+          address: t.address,
+          role,
+          provider_id: t.provider_id,
+          model: t.model,
+          effort: t.effort,
+          started_at: t.started_at,
+          ready_at: t.ready_at,
+          first_delta_at: t.first_delta_at,
+          first_call_at: t.first_call_at,
+          finished_at: t.finished_at,
+          outcome: t.outcome,
+          ready_ms,
+          first_delta_ms,
+          first_call_ms,
+          duration_ms,
+          usage: parsedUsage,
+        });
       }
       const by_agent: ChainAgentStats[] = [...byAgentMap.entries()]
         .sort(([a], [b]) => a.localeCompare(b))
         .map(([address, e]) => ({
           address,
+          role: e.role,
+          provider_id: e.provider_id,
+          model: e.model,
+          effort: e.effort,
           turns: e.turns,
           completed_turns: e.completed_turns,
           input_tokens: e.hasInput ? e.inputSum : null,
           output_tokens: e.hasOutput ? e.outputSum : null,
+          ready_ms: e.hasReady ? e.readySum : null,
+          first_delta_ms: e.hasFirstDelta ? e.firstDeltaSum : null,
+          first_call_ms: e.hasFirstCall ? e.firstCallSum : null,
+          duration_ms: e.hasDuration ? e.durationSum : null,
+        }));
+      const by_role: ChainRoleStats[] = [...byRoleMap.entries()]
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([role, e]) => ({
+          role,
+          turns: e.turns,
+          completed_turns: e.completed_turns,
+          input_tokens: e.hasInput ? e.inputSum : null,
+          output_tokens: e.hasOutput ? e.outputSum : null,
+          ready_ms: e.hasReady ? e.readySum : null,
+          first_delta_ms: e.hasFirstDelta ? e.firstDeltaSum : null,
+          first_call_ms: e.hasFirstCall ? e.firstCallSum : null,
+          duration_ms: e.hasDuration ? e.durationSum : null,
         }));
       return {
         chain_id,
@@ -1963,7 +2164,10 @@ export function openStore(path: string) {
         input_tokens: hasInput ? inputSum : null,
         output_tokens: hasOutput ? outputSum : null,
         turns_with_usage,
+        duration_ms: hasDuration ? durationSum : null,
         by_agent,
+        by_role,
+        turn_details,
       };
     },
     search(scope: Scope, filter: Filter, { limit, offset, order, count = true }: { limit: number; offset: number; order: 'asc' | 'desc'; count?: boolean }): { rows: Row[]; total: number; has_more: boolean } {

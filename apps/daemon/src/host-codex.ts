@@ -80,7 +80,10 @@ export function createHostCodexRuntime(options: HostCliOptions): RunnerContainer
     let usage: Record<string, unknown> | undefined;
     rpc.on('thread/tokenUsage/updated', params => {
       if (turnStarted && !completed && isRecord(params) && params.threadId === threadId && (activeTurnId ? params.turnId === activeTurnId : priorTurnId === undefined || params.turnId !== priorTurnId)
-        && isRecord(params.tokenUsage) && isRecord(params.tokenUsage.last)) usage = params.tokenUsage.last;
+        && isRecord(params.tokenUsage) && isRecord(params.tokenUsage.last)) {
+        usage = params.tokenUsage.last;
+        turn.onUsage?.(usage);
+      }
     });
     const itemPhases = new Map<string, string>();
     let activeMessageId: string | undefined;
@@ -172,6 +175,7 @@ export function createHostCodexRuntime(options: HostCliOptions): RunnerContainer
     try {
       // Cancellation during turn/start waits for the turn ID, with the shared force-stop deadline.
       interrupt(() => {});
+      turn.onReady?.();
       turnStarted = true;
       const started = await request<{ turn: { id: string } }>('turn/start', {
         ...(turn.disableBuiltinTools ? { sandboxPolicy: { type: 'readOnly', networkAccess: false }, approvalPolicy: 'never' } : {}),
@@ -581,7 +585,7 @@ export function createHostCliRuntime(
           }
         } catch (error) {
           if (!signal.aborted && !cancelled) console.error(`宿主机 ${cli} 轮次失败：${error instanceof Error ? error.name : typeof error}`);
-          const diagnostic = !cancelled && !timedOut && error instanceof JsonRpcError ? protocolFailure(error) : undefined;
+          const diagnostic = !cancelled && !timedOut ? protocolFailure(error) : undefined;
           const failure = hostTurnResult(cli, cancelled ? 'interrupted' : timedOut ? 'timeout' : 'failed', 0, undefined, diagnostic);
           return proc?.connected || cancelled || timedOut ? failure : { ...failure, code: null };
         } finally {
