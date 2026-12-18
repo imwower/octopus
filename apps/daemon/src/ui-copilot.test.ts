@@ -8,6 +8,7 @@ import { request } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Duplex } from 'node:stream';
+import { CmdError } from '@octopus/catalog';
 import { createAuth, openPasswords } from './auth.ts';
 import { registerEventCmds } from './events.ts';
 import { createDaemon } from './index.ts';
@@ -483,6 +484,16 @@ test('UiBridge 单元测试：多标签页选路、超时清理、断连快速�
   bridge.onMessage('c-a1', JSON.stringify({ type: 'ui.hello', session_id: 's-a1', route: '#channel', rev: 1, focused: false }));
   bridge.onMessage('c-a2', JSON.stringify({ type: 'ui.hello', session_id: 's-a2', route: '#system', rev: 3, focused: true }));
   bridge.onMessage('c-b1', JSON.stringify({ type: 'ui.hello', session_id: 's-b1', route: '#approvals', rev: 2, focused: true }));
+
+  // 0. ui.hello 握手后定向回推当前控制权状态（默认 agent）
+  assert.equal(aliceTab1Frames.length, 1);
+  assert.equal(aliceTab2Frames.length, 1);
+  assert.equal(bobFrames.length, 1);
+  assert.equal((JSON.parse(aliceTab1Frames[0]) as { type: string; owner: string }).type, 'ui.control.updated');
+  assert.equal((JSON.parse(aliceTab1Frames[0]) as { type: string; owner: string }).owner, 'agent');
+  aliceTab1Frames.length = 0;
+  aliceTab2Frames.length = 0;
+  bobFrames.length = 0;
 
   // 1. 推送 presence 只到 Alice，Bob 绝不收到
   bridge.emitPresence('user:alice', { agent: 'chat.ch1.local', role: 'chat', channel_id: 'ch1', state: 'acting', target: 'nav.system' });
@@ -2705,4 +2716,455 @@ test('Stage 2：ui.manifest 一致性（含 source_kind、scope、presets、移�
   assert.ok('result' in resetRes);
   assert.equal((resetRes.result as { active_preset_id: string | null }).active_preset_id, null);
   assert.equal(store.getUiState(user).active_preset_id, null);
+});
+
+test('Live Control：ui.control 接管/交还广播、重连同步、断连自动释放、USER_TAKEN_OVER 拦截与全量遥测字段', async t => {
+  const { store, bridge, daemon } = await setupEnv(t);
+  const user = 'user:admin';
+  const chat = 'chat.ch1.local';
+  const tab1Frames: Record<string, unknown>[] = [];
+  const tab2Frames: Record<string, unknown>[] = [];
+  const bobFrames: Record<string, unknown>[] = [];
+
+  // 绑定 ch1 用户归属
+  assert.ok('result' in await daemon.catalog.execute({ name: 'channel.post', arguments: { channel: 'ch1', body: '开启界面实时控制' } }, user));
+
+  bridge.onConnect('conn-1', user, text => { tab1Frames.push(JSON.parse(text)); return true; });
+  bridge.onConnect('conn-2', user, text => { tab2Frames.push(JSON.parse(text)); return true; });
+  bridge.onConnect('conn-bob', 'user:bob', text => { bobFrames.push(JSON.parse(text)); return true; });
+
+  bridge.onMessage('conn-1', JSON.stringify({ type: 'ui.hello', session_id: 'sess-1', route: '#channel/ch1', rev: 2, focused: true }));
+  bridge.onMessage('conn-2', JSON.stringify({ type: 'ui.hello', session_id: 'sess-2', route: '#channel/ch1', rev: 2, focused: false }));
+  assert.equal(bridge.isUserTakenOver(user), false);
+  assert.equal(bridge.getControlState(user).owner, 'agent');
+  assert.equal(tab1Frames[0].type, 'ui.control.updated');
+  assert.equal(tab1Frames[0].owner, 'agent');
+  tab1Frames.length = 0;
+  tab2Frames.length = 0;
+
+  // 1. 用户发送 ui.control (owner: 'user') -> 广播 ui.control.updated + ui.presence(idle, taken_over)，严格按用户隔离
+  bridge.onMessage('conn-1', JSON.stringify({ type: 'ui.control', session_id: 'sess-1', owner: 'user', channel_id: 'ch1' }));
+  assert.equal(bridge.isUserTakenOver(user), true);
+  assert.equal(bridge.isUserTakenOver('user:bob'), false);
+  assert.deepEqual(bridge.getControlState(user).owner, 'user');
+  assert.equal(bridge.getControlState(user).session_id, 'sess-1');
+  assert.equal(bridge.getControlState(user).channel_id, 'ch1');
+  assert.equal(bobFrames.length, 0);
+
+  for (const frames of [tab1Frames, tab2Frames]) {
+    const ctrl = frames.find(f => f.type === 'ui.control.updated');
+    const idle = frames.find(f => f.type === 'ui.presence');
+    assert.ok(ctrl, '应广播 ui.control.updated');
+    assert.equal(ctrl.owner, 'user');
+    assert.equal(ctrl.session_id, 'sess-1');
+    assert.equal(ctrl.channel_id, 'ch1');
+    assert.equal(typeof ctrl.at, 'string');
+    assert.ok(idle, '应立即下发 idle ui.presence');
+    assert.equal(idle.state, 'idle');
+    assert.equal(idle.phase, 'idle');
+    assert.equal(idle.reason, 'taken_over');
+    assert.equal(idle.channel_id, 'ch1');
+    assert.equal(typeof idle.at, 'string');
+  }
+  tab1Frames.length = 0;
+  tab2Frames.length = 0;
+
+  // 2. 新开/重连标签页发送 ui.hello 时立即同步当前 owner='user'
+  const tab3Frames: Record<string, unknown>[] = [];
+  bridge.onConnect('conn-3', user, text => { tab3Frames.push(JSON.parse(text)); return true; });
+  bridge.onMessage('conn-3', JSON.stringify({ type: 'ui.hello', session_id: 'sess-3', route: '#channel/ch1', rev: 2, focused: false }));
+  assert.equal(tab3Frames.length, 1);
+  assert.equal(tab3Frames[0].type, 'ui.control.updated');
+  assert.equal(tab3Frames[0].owner, 'user');
+  assert.equal(tab3Frames[0].session_id, 'sess-1');
+  bridge.onDisconnect('conn-3');
+
+  // 3. 接管期间：Agent 发起的 ui.navigate / ui.act / ui.draft_save 全部以 CONFLICT + USER_TAKEN_OVER 拒绝，且零副作用
+  const navBlocked = await daemon.catalog.execute({ name: 'ui.navigate', arguments: { route: '#system', label: '切去系统页' } }, chat);
+  assert.ok('error' in navBlocked);
+  assert.equal(navBlocked.error.code, 'CONFLICT');
+  assert.match(navBlocked.error.message, /USER_TAKEN_OVER/);
+
+  const actBlocked = await daemon.catalog.execute({ name: 'ui.act', arguments: { target: 'filter.keyword', action: 'fill', value: 'x', base_rev: 2 } }, chat);
+  assert.ok('error' in actBlocked);
+  assert.equal(actBlocked.error.code, 'CONFLICT');
+  assert.match(actBlocked.error.message, /USER_TAKEN_OVER/);
+
+  const draftBlocked = await daemon.catalog.execute({
+    name: 'ui.draft_save',
+    arguments: { title: '被拦截草稿', summary: '不应落库', spec: { version: 1, theme: { mode: 'dark' } } },
+  }, chat);
+  assert.ok('error' in draftBlocked);
+  assert.equal(draftBlocked.error.code, 'CONFLICT');
+  assert.match(draftBlocked.error.message, /USER_TAKEN_OVER/);
+  assert.equal(store.getUiState(user).draft, null, 'USER_TAKEN_OVER 时不得保存草稿');
+  assert.equal(tab1Frames.length, 0, 'USER_TAKEN_OVER 时不得推送 ui.presence 或 ui.rpc');
+
+  // 4. 接管期间：只读命令（ui.manifest / ui.snapshot / ui.version_list）与用户自主命令（ui.draft_save / ui.version_discard）继续放行
+  const manifestOk = await daemon.catalog.execute({ name: 'ui.manifest', arguments: {} }, chat);
+  assert.ok('result' in manifestOk);
+  assert.equal(tab1Frames.filter(f => f.type === 'ui.presence').length, 0, '接管期间 ui.manifest 不应广播生成态光标');
+
+  const verListOk = await daemon.catalog.execute({ name: 'ui.version_list', arguments: {} }, chat);
+  assert.ok('result' in verListOk);
+
+  const snapCall = daemon.catalog.execute({ name: 'ui.snapshot', arguments: {} }, chat);
+  const snapRpc = tab1Frames.find(f => f.type === 'ui.rpc') as { rpc_id: string; method: string } | undefined;
+  assert.ok(snapRpc);
+  assert.equal(snapRpc.method, 'ui.snapshot');
+  bridge.onMessage('conn-1', JSON.stringify({ type: 'ui.rpc.result', rpc_id: snapRpc.rpc_id, ok: true, result: { route: '#channel/ch1', rev: 2 } }));
+  const snapRes = await snapCall;
+  assert.ok('result' in snapRes);
+
+  const userDraftOk = await daemon.catalog.execute({
+    name: 'ui.draft_save',
+    arguments: { title: '用户自建草稿', summary: '接管期间用户可自由操作', spec: { version: 1, theme: { mode: 'dark' } } },
+  }, user);
+  assert.ok('result' in userDraftOk);
+  const userDiscardOk = await daemon.catalog.execute({ name: 'ui.version_discard', arguments: {} }, user);
+  assert.ok('result' in userDiscardOk);
+  tab1Frames.length = 0;
+  tab2Frames.length = 0;
+
+  // 5. 从另一标签页（conn-2）交还控制权（owner: 'agent'）后立即恢复 Agent 操作，并校验全量遥测字段
+  bridge.onMessage('conn-2', JSON.stringify({ type: 'ui.control', session_id: 'sess-2', owner: 'agent', channel_id: 'ch1' }));
+  assert.equal(bridge.isUserTakenOver(user), false);
+  const handbackFrame = tab1Frames.find(f => f.type === 'ui.control.updated');
+  assert.ok(handbackFrame);
+  assert.equal(handbackFrame.owner, 'agent');
+  tab1Frames.length = 0;
+
+  const navOkCall = daemon.catalog.execute({ name: 'ui.navigate', arguments: { route: '#system', label: '打开系统页' } }, chat);
+  const navPresence = tab1Frames.find(f => f.type === 'ui.presence');
+  assert.ok(navPresence);
+  assert.equal(navPresence.state, 'navigating');
+  assert.equal(navPresence.action, 'navigate');
+  assert.equal(navPresence.route, '#system');
+  assert.equal(navPresence.label, '打开系统页');
+  assert.equal(typeof navPresence.at, 'string');
+  const navRpc = tab1Frames.find(f => f.type === 'ui.rpc') as { rpc_id: string };
+  bridge.onMessage('conn-1', JSON.stringify({ type: 'ui.rpc.result', rpc_id: navRpc.rpc_id, ok: true, result: { route: '#system', rev: 3 } }));
+  assert.ok('result' in await navOkCall);
+  tab1Frames.length = 0;
+
+  const actOkCall = daemon.catalog.execute({ name: 'ui.act', arguments: { target: 'filter.keyword', action: 'fill', value: 'err', base_rev: 3 } }, chat);
+  const actPresence = tab1Frames.find(f => f.type === 'ui.presence');
+  assert.ok(actPresence);
+  assert.equal(actPresence.state, 'acting');
+  assert.equal(actPresence.action, 'fill');
+  assert.equal(actPresence.target, 'filter.keyword');
+  assert.equal(typeof actPresence.at, 'string');
+  const actRpc = tab1Frames.find(f => f.type === 'ui.rpc') as { rpc_id: string };
+  bridge.onMessage('conn-1', JSON.stringify({ type: 'ui.rpc.result', rpc_id: actRpc.rpc_id, ok: true, result: { ok: true, rev: 4 } }));
+  assert.ok('result' in await actOkCall);
+  tab1Frames.length = 0;
+
+  const draftOk = await daemon.catalog.execute({
+    name: 'ui.draft_save',
+    arguments: { title: '暗夜主题', summary: '恢复控制后保存', stage: 'theme', target: 'theme', spec: { version: 1, theme: { mode: 'dark' } } },
+  }, chat);
+  assert.ok('result' in draftOk);
+  const draftPresence = tab1Frames.find(f => f.type === 'ui.presence');
+  assert.ok(draftPresence);
+  assert.equal(draftPresence.state, 'generating');
+  assert.equal(draftPresence.phase, 'generating');
+  assert.equal(draftPresence.action, 'draft_save');
+  assert.equal(draftPresence.stage, 'theme');
+  assert.equal(draftPresence.target, 'theme');
+  assert.equal(draftPresence.rev, 1);
+  assert.equal(typeof draftPresence.at, 'string');
+  tab1Frames.length = 0;
+
+  const confirmOk = await daemon.catalog.execute({
+    name: 'ui.confirm',
+    arguments: { title: '发布主题', summary: '确认保存新版 UI', target: 'theme', confirm_action: 'ui.version_publish' },
+  }, chat);
+  assert.ok('result' in confirmOk);
+  const confirmPresence = tab1Frames.find(f => f.type === 'ui.presence');
+  assert.ok(confirmPresence);
+  assert.equal(confirmPresence.state, 'confirming');
+  assert.equal(confirmPresence.action, 'confirm');
+  assert.equal(confirmPresence.target, 'theme');
+  assert.equal(confirmPresence.label, '发布主题');
+  assert.equal(typeof confirmPresence.at, 'string');
+  tab1Frames.length = 0;
+
+  // 6. 持有接管的标签页断开时自动释放控制权并广播给剩余标签页
+  bridge.onMessage('conn-1', JSON.stringify({ type: 'ui.control', session_id: 'sess-1', owner: 'user', channel_id: 'ch1' }));
+  assert.equal(bridge.isUserTakenOver(user), true);
+  tab2Frames.length = 0;
+  bridge.onDisconnect('conn-1');
+  assert.equal(bridge.isUserTakenOver(user), false, '接管标签页断开后应自动释放控制权');
+  const autoRelease = tab2Frames.find(f => f.type === 'ui.control.updated');
+  assert.ok(autoRelease, '应向剩余标签页广播自动交还');
+  assert.equal(autoRelease.owner, 'agent');
+  tab2Frames.length = 0;
+
+  // 7. clearPresence 下发带 reason 与 agent/role 的 idle 帧
+  bridge.clearPresence({ user_id: user, channel_id: 'ch1', agent: chat, role: 'chat', reason: 'done' });
+  const cleared = tab2Frames.find(f => f.type === 'ui.presence');
+  assert.ok(cleared);
+  assert.equal(cleared.state, 'idle');
+  assert.equal(cleared.phase, 'idle');
+  assert.equal(cleared.channel_id, 'ch1');
+  assert.equal(cleared.agent, chat);
+  assert.equal(cleared.role, 'chat');
+  assert.equal(cleared.reason, 'done');
+  assert.equal(typeof cleared.at, 'string');
+});
+
+test('Live Control 回归：跨标签页 ui.control(owner=user) 立即拒绝在途 ui.act/ui.navigate，不阻断 ui.snapshot 与他人 RPC', async () => {
+  const bridge = createUiBridge();
+  const aliceTab1Frames: Record<string, unknown>[] = [];
+  const aliceTab2Frames: Record<string, unknown>[] = [];
+  const bobFrames: Record<string, unknown>[] = [];
+
+  bridge.onConnect('alice-1', 'user:alice', text => { aliceTab1Frames.push(JSON.parse(text)); return true; });
+  bridge.onConnect('alice-2', 'user:alice', text => { aliceTab2Frames.push(JSON.parse(text)); return true; });
+  bridge.onConnect('bob-1', 'user:bob', text => { bobFrames.push(JSON.parse(text)); return true; });
+
+  bridge.onMessage('alice-1', JSON.stringify({ type: 'ui.hello', session_id: 's-a1', route: '#channel', rev: 1, focused: true }));
+  bridge.onMessage('alice-2', JSON.stringify({ type: 'ui.hello', session_id: 's-a2', route: '#channel', rev: 1, focused: false }));
+  bridge.onMessage('bob-1', JSON.stringify({ type: 'ui.hello', session_id: 's-b1', route: '#channel', rev: 1, focused: true }));
+  aliceTab1Frames.length = 0;
+  aliceTab2Frames.length = 0;
+  bobFrames.length = 0;
+
+  const actRpc = bridge.callClient('user:alice', 'ui.act', { target: 'btn-1', action: 'click' }, 5000);
+  const navRpc = bridge.callClient('user:alice', 'ui.navigate', { route: '#rules' }, 5000);
+  const snapRpc = bridge.callClient('user:alice', 'ui.snapshot', { include_elements: true }, 5000);
+  const bobActRpc = bridge.callClient('user:bob', 'ui.act', { target: 'btn-2', action: 'click' }, 5000);
+
+  const snapFrame = aliceTab1Frames.find(f => f.type === 'ui.rpc' && f.method === 'ui.snapshot');
+  const bobActFrame = bobFrames.find(f => f.type === 'ui.rpc' && f.method === 'ui.act');
+  assert.ok(snapFrame && typeof snapFrame.rpc_id === 'string');
+  assert.ok(bobActFrame && typeof bobActFrame.rpc_id === 'string');
+
+  // 另一标签页 alice-2 发起接管 -> 立即拒绝 user:alice 在途写 RPC，不中断只读 snapshot 与 bob 的写入
+  bridge.onMessage('alice-2', JSON.stringify({ type: 'ui.control', session_id: 's-a2', owner: 'user', channel_id: 'ch1' }));
+
+  await assert.rejects(actRpc, err => err instanceof CmdError && err.code === 'CONFLICT' && /USER_TAKEN_OVER/.test(err.message));
+  await assert.rejects(navRpc, err => err instanceof CmdError && err.code === 'CONFLICT' && /USER_TAKEN_OVER/.test(err.message));
+
+  bridge.onMessage('alice-1', JSON.stringify({ type: 'ui.rpc.result', rpc_id: snapFrame.rpc_id, ok: true, result: { route: '#channel', rev: 1 } }));
+  bridge.onMessage('bob-1', JSON.stringify({ type: 'ui.rpc.result', rpc_id: bobActFrame.rpc_id, ok: true, result: { ok: true } }));
+
+  assert.deepEqual(await snapRpc, { route: '#channel', rev: 1 });
+  assert.deepEqual(await bobActRpc, { ok: true });
+});
+
+test('Declarative Effects：theme.effects 校验、merge 深度合并与 null 重置、预设继承、非法值拦截与 ui.manifest 暴露', () => {
+  // 1. 合法完整 theme.effects（含 hex/rgb/rgba/hsl/oklch/color-mix）通过校验
+  const validSpec = validateSystemUiSpec({
+    version: 1,
+    theme: {
+      mode: 'dark',
+      surface: 'glass',
+      effects: {
+        glass_opacity: 0.78,
+        glass_blur: 20,
+        scrim_color: 'color-mix(in srgb, #0f172a 80%, transparent)',
+        scrim_opacity: 0.55,
+        aura_style: 'neon',
+        aura_opacity: 0.85,
+        aura_colors: ['#38bdf8', 'oklch(0.68 0.22 295)', 'rgba(236, 72, 153, 0.9)'],
+        backdrop_effect: 'aurora-mesh',
+        backdrop_opacity: 0.32,
+        motion_intensity: 'vivid',
+      },
+    },
+    presets: [
+      {
+        id: 'prism_focus',
+        label: '棱镜专注',
+        theme: {
+          effects: {
+            aura_style: 'prism',
+            backdrop_effect: 'grid-glow',
+          },
+        },
+      },
+    ],
+  });
+  assert.equal(validSpec.theme?.effects?.aura_style, 'neon');
+  assert.equal(validSpec.theme?.effects?.glass_blur, 20);
+  assert.deepEqual(validSpec.theme?.effects?.aura_colors, ['#38bdf8', 'oklch(0.68 0.22 295)', 'rgba(236, 72, 153, 0.9)']);
+
+  // 2. resolveEffectiveSystemUiSpec 深度合并预设 effects，保留基础未覆盖子字段
+  const effective = resolveEffectiveSystemUiSpec(validSpec, 'prism_focus');
+  assert.equal(effective?.theme?.effects?.aura_style, 'prism');
+  assert.equal(effective?.theme?.effects?.backdrop_effect, 'grid-glow');
+  assert.equal(effective?.theme?.effects?.glass_opacity, 0.78, '未覆盖的基础 glass_opacity 保留');
+  assert.equal(effective?.theme?.effects?.scrim_opacity, 0.55, '未覆盖的基础 scrim_opacity 保留');
+
+  // 3. 非法色值注入、越界数值、非法枚举与 tokens 绕过 --fx-* 均以 INVALID_ARGUMENTS 拒绝
+  const invalidCases: Array<[string, Record<string, unknown>]> = [
+    ['url 注入', { scrim_color: 'url(https://evil.example/x.png)' }],
+    ['var 注入', { scrim_color: 'var(--bg)' }],
+    ['expression 注入', { scrim_color: 'expression(alert(1))' }],
+    ['分号注入', { scrim_color: '#0f172a; background: red' }],
+    ['花括号注入', { scrim_color: '#0f172a { color: red }' }],
+    ['超长色值', { scrim_color: `rgb(${'1'.repeat(75)}, 0, 0)` }],
+    ['glass_opacity 过低', { glass_opacity: 0.1 }],
+    ['glass_opacity 过高', { glass_opacity: 1.0 }],
+    ['glass_blur 越界', { glass_blur: 48 }],
+    ['scrim_opacity 越界', { scrim_opacity: 0.95 }],
+    ['aura_opacity 越界', { aura_opacity: 0.05 }],
+    ['backdrop_opacity 越界', { backdrop_opacity: 0.8 }],
+    ['非法 aura_style', { aura_style: 'laser' }],
+    ['非法 backdrop_effect', { backdrop_effect: 'matrix-rain' }],
+    ['非法 motion_intensity', { motion_intensity: 'hyper' }],
+    ['空 aura_colors', { aura_colors: [] }],
+    ['超过 3 色 aura_colors', { aura_colors: ['#111', '#222', '#333', '#444'] }],
+    ['aura_colors 含非法色值', { aura_colors: ['#38bdf8', 'javascript:alert(1)'] }],
+  ];
+  for (const [label, effects] of invalidCases) {
+    assert.throws(
+      () => validateSystemUiSpec({ version: 1, theme: { effects } }),
+      (err: unknown) => err instanceof CmdError && err.code === 'INVALID_ARGUMENTS',
+      `应拒绝非法 theme.effects：${label}`,
+    );
+  }
+  assert.throws(
+    () => validateSystemUiSpec({ version: 1, theme: { tokens: { '--fx-glass-opacity': '0.01' } } }),
+    (err: unknown) => err instanceof CmdError && err.code === 'INVALID_ARGUMENTS',
+    'theme.tokens 禁止直接设置 --fx-* 绕过安全钳制',
+  );
+
+  // 4. ui.manifest 暴露 effects_schema
+  const manifest = buildUiManifest();
+  assert.equal(manifest.effects_schema.path, 'theme.effects');
+  assert.deepEqual(manifest.effects_schema.fields.aura_style.values, ['aurora', 'neon', 'pulse', 'prism', 'minimal', 'none']);
+  assert.deepEqual(manifest.effects_schema.fields.backdrop_effect.values, ['none', 'aurora-mesh', 'grid-glow', 'spotlight', 'vignette']);
+  assert.deepEqual(manifest.effects_schema.fields.motion_intensity.values, ['calm', 'normal', 'vivid']);
+  assert.equal(manifest.effects_schema.fields.glass_opacity.min, 0.45);
+  assert.equal(manifest.effects_schema.fields.glass_opacity.max, 0.98);
+});
+
+test('Declarative Effects 端到端：ui.draft_save merge/null 重置、ui.preset_apply/reset/discard 与单步 presence fx 透传', async t => {
+  const { store, bridge, daemon } = await setupEnv(t);
+  const { catalog } = daemon;
+  const user = 'user:admin';
+  const chat = 'chat.ch1.local';
+  assert.ok('result' in await catalog.execute({ name: 'channel.post', arguments: { channel: 'ch1', body: '调整视觉特效' } }, user));
+
+  const frames: Record<string, unknown>[] = [];
+  bridge.onConnect('conn-fx', user, text => { frames.push(JSON.parse(text)); return true; });
+  bridge.onMessage('conn-fx', JSON.stringify({ type: 'ui.hello', session_id: 's-fx', route: '#channel/ch1', rev: 1, focused: true }));
+  frames.length = 0;
+
+  // 1. 首次 ui.draft_save 保存 effects 并带单步 fx 透传至 ui.presence
+  const save1 = await catalog.execute({
+    name: 'ui.draft_save',
+    arguments: {
+      title: '赛博玻璃',
+      summary: '开启玻璃与霓虹光效',
+      stage: 'theme',
+      fx: { aura_style: 'prism', aura_opacity: 0.9, aura_colors: ['#38bdf8', '#a855f7'] },
+      spec: {
+        version: 1,
+        theme: {
+          mode: 'dark',
+          effects: {
+            glass_opacity: 0.72,
+            glass_blur: 22,
+            scrim_color: '#0f172a',
+            scrim_opacity: 0.6,
+            aura_style: 'neon',
+            aura_opacity: 0.8,
+            backdrop_effect: 'aurora-mesh',
+            backdrop_opacity: 0.3,
+            motion_intensity: 'vivid',
+          },
+        },
+        presets: [
+          { id: 'calm', label: '沉静', theme: { effects: { aura_style: 'minimal', motion_intensity: 'calm' } } },
+        ],
+      },
+    },
+  }, chat);
+  assert.ok('result' in save1);
+  const draftPresence = frames.find(f => f.type === 'ui.presence');
+  assert.ok(draftPresence);
+  assert.deepEqual(draftPresence.fx, { aura_style: 'prism', aura_opacity: 0.9, aura_colors: ['#38bdf8', '#a855f7'] });
+  frames.length = 0;
+
+  // 2. merge: true 增量更新部分子字段并用 null 清除 scrim_color，保留未触碰子字段
+  const save2 = await catalog.execute({
+    name: 'ui.draft_save',
+    arguments: {
+      title: '赛博玻璃 v2',
+      summary: '调整模糊度并清除蒙板色',
+      merge: true,
+      spec: {
+        theme: {
+          effects: {
+            glass_blur: 14,
+            scrim_color: null,
+          },
+        },
+      },
+    },
+  }, chat);
+  assert.ok('result' in save2);
+  const afterMerge = store.getUiState(user).draft?.spec as { theme?: { effects?: Record<string, unknown> } };
+  assert.equal(afterMerge.theme?.effects?.glass_blur, 14);
+  assert.equal(afterMerge.theme?.effects?.glass_opacity, 0.72, '未修改子字段保留');
+  assert.equal('scrim_color' in (afterMerge.theme?.effects ?? {}), false, 'null 应清除该子字段回默认');
+  frames.length = 0;
+
+  // 3. ui.preset_apply 切换预设，ui.version_discard 清除草稿
+  const appliedPreset = await catalog.execute({ name: 'ui.preset_apply', arguments: { preset_id: 'calm' } }, user);
+  assert.ok('result' in appliedPreset);
+  assert.equal(store.getUiState(user).active_preset_id, 'calm');
+  const discarded = await catalog.execute({ name: 'ui.version_discard', arguments: {} }, user);
+  assert.ok('result' in discarded);
+  assert.equal(store.getUiState(user).draft, null);
+  assert.equal(store.getUiState(user).active_preset_id, null);
+  frames.length = 0;
+
+  // 4. ui.navigate / ui.act / ui.confirm 携带合法 fx 透传至 ui.presence，非法 fx 拒绝
+  const navPromise = catalog.execute({
+    name: 'ui.navigate',
+    arguments: { route: '#rules', fx: { aura_style: 'pulse', aura_opacity: 0.75, aura_colors: ['#22d3ee'] } },
+  }, chat);
+  const navRpc = frames.find(f => f.type === 'ui.rpc' && f.method === 'ui.navigate');
+  const navPresence = frames.find(f => f.type === 'ui.presence' && f.state === 'navigating');
+  assert.ok(navRpc && typeof navRpc.rpc_id === 'string');
+  assert.deepEqual(navPresence?.fx, { aura_style: 'pulse', aura_opacity: 0.75, aura_colors: ['#22d3ee'] });
+  bridge.onMessage('conn-fx', JSON.stringify({ type: 'ui.rpc.result', rpc_id: navRpc.rpc_id, ok: true, result: { route: '#rules', rev: 2 } }));
+  assert.ok('result' in await navPromise);
+  frames.length = 0;
+
+  const actPromise = catalog.execute({
+    name: 'ui.act',
+    arguments: { target: 'filter-input', action: 'focus', base_rev: 2, fx: { aura_style: 'neon', aura_colors: ['#f43f5e', '#fb923c'] } },
+  }, chat);
+  const actRpc = frames.find(f => f.type === 'ui.rpc' && f.method === 'ui.act');
+  const actPresence = frames.find(f => f.type === 'ui.presence' && f.state === 'acting');
+  assert.ok(actRpc && typeof actRpc.rpc_id === 'string');
+  assert.deepEqual(actPresence?.fx, { aura_style: 'neon', aura_colors: ['#f43f5e', '#fb923c'] });
+  bridge.onMessage('conn-fx', JSON.stringify({ type: 'ui.rpc.result', rpc_id: actRpc.rpc_id, ok: true, result: { ok: true, rev: 3 } }));
+  assert.ok('result' in await actPromise);
+  frames.length = 0;
+
+  const confirmRes = await catalog.execute({
+    name: 'ui.confirm',
+    arguments: { title: '确认视觉方案', summary: '发布新视觉特效', fx: { aura_style: 'minimal', aura_opacity: 0.6 } },
+  }, chat);
+  assert.ok('result' in confirmRes);
+  const confirmPresence = frames.find(f => f.type === 'ui.presence' && f.state === 'confirming');
+  assert.deepEqual(confirmPresence?.fx, { aura_style: 'minimal', aura_opacity: 0.6 });
+
+  const badFxNav = await catalog.execute({
+    name: 'ui.navigate',
+    arguments: { route: '#rules', fx: { aura_colors: ['url(https://evil.test/a.png)'] } },
+  }, chat);
+  assert.ok('error' in badFxNav && badFxNav.error.code === 'INVALID_ARGUMENTS');
+
+  const badFxAct = await catalog.execute({
+    name: 'ui.act',
+    arguments: { target: 'filter-input', action: 'focus', base_rev: 3, fx: { aura_opacity: 0.01 } },
+  }, chat);
+  assert.ok('error' in badFxAct && badFxAct.error.code === 'INVALID_ARGUMENTS');
 });

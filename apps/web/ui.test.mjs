@@ -1,8 +1,12 @@
 // apps/web/ui.js：设置各页共用的字段、服务凭证规则和模型选项。
 import test from 'node:test';
+import { readFileSync } from 'node:fs';
+import vm from 'node:vm';
 import { browsersPages } from './pages/browsers.js';
 import { activityPanel } from './pages/activity.js';
 import { credentialPages } from './pages/credentials.js';
+import { approvalPages } from './pages/approvals.js';
+import { accountPages } from './pages/accounts.js';
 import assert from 'node:assert/strict';
 import { esc, dutyHtml, field, appFieldLabel, acceptsAppCredential, opHtml, modelOptions, modelLabel, modelChecks, toggleModel } from './ui.js';
 
@@ -877,4 +881,560 @@ test('CLI 编辑弹窗：刷新与保存保留用户勾选增量，合并服务�
   mod.acts['prov-save']();
   await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(submitted[2].args.disabled_models, []);
+});
+
+test('实时控制胶囊拖拽与视口边界钳制（桌面 / 640px / 300px）及画布热更新闪烁标记', () => {
+  const winListeners = new Map();
+  let pillRect = { left: 400, top: 720, width: 480, height: 52 };
+  const win = {
+    innerWidth: 1280,
+    innerHeight: 800,
+    addEventListener(type, fn) {
+      const list = winListeners.get(type) || [];
+      list.push(fn);
+      winListeners.set(type, list);
+    },
+    dispatch(type, ev) {
+      for (const fn of [...(winListeners.get(type) || [])]) fn(ev);
+    },
+  };
+  function mkEl(tag) {
+    const cls = new Set();
+    const attrs = new Map();
+    const styles = new Map();
+    const listeners = new Map();
+    const children = [];
+    const el = {
+      tagName: tag.toUpperCase(),
+      id: '',
+      dataset: {},
+      children,
+      parentNode: null,
+      isConnected: true,
+      inert: false,
+      textContent: '',
+      innerHTML: '',
+      get firstChild() { return children[0] || null; },
+      classList: {
+        add: (...cs) => cs.forEach(c => cls.add(c)),
+        remove: (...cs) => cs.forEach(c => cls.delete(c)),
+        contains: c => cls.has(c),
+        toggle: (c, f) => { const on = f === undefined ? !cls.has(c) : Boolean(f); if (on) cls.add(c); else cls.delete(c); return on; },
+      },
+      style: {
+        setProperty: (k, v) => { styles.set(k, String(v)); },
+        getPropertyValue: k => styles.get(k) || '',
+      },
+      setAttribute: (k, v) => { attrs.set(k, String(v)); },
+      getAttribute: k => attrs.get(k) ?? null,
+      removeAttribute: k => { attrs.delete(k); },
+      appendChild(c) { c.parentNode = el; children.push(c); return c; },
+      insertBefore(c, r) { c.parentNode = el; const i = children.indexOf(r); if (i >= 0) children.splice(i, 0, c); else children.push(c); return c; },
+      addEventListener(t, fn) { const l = listeners.get(t) || []; l.push(fn); listeners.set(t, l); },
+      dispatch(t, ev) { for (const fn of [...(listeners.get(t) || [])]) fn(ev); },
+      getBoundingClientRect: () => pillRect,
+      querySelector: () => null,
+    };
+    return el;
+  }
+  const body = mkEl('body');
+  const doc = {
+    body,
+    documentElement: { lang: 'zh-CN' },
+    createElement: mkEl,
+    getElementById(id) {
+      for (const c of body.children) {
+        if (c.id === id) return c;
+        for (const s of c.children) if (s.id === id) return s;
+      }
+      return null;
+    },
+  };
+  const ctx = vm.createContext({ window: win, document: doc, setTimeout, clearTimeout });
+  vm.runInContext(readFileSync(new URL('./copilot.js', import.meta.url), 'utf8'), ctx);
+  vm.runInContext(readFileSync(new URL('./canvas.js', import.meta.url), 'utf8'), ctx);
+  const live = ctx.window.OCTO_COPILOT.createLiveControl({ doc, win });
+  live.onPresence({ agent: 'chat.ch1', role: 'chat', channel_id: 'ch1', state: 'acting', label: '拖拽测试' });
+  const pill = doc.getElementById('copilot-live-pill');
+  const gripTarget = { closest: s => (s === '[data-live-pill-grip]' ? gripTarget : null) };
+
+  // 1. 桌面拖出极右极上边缘应钳制在视口安全边界内
+  pill.dispatch('pointerdown', { button: 0, pointerId: 1, clientX: 600, clientY: 740, target: gripTarget, preventDefault() {} });
+  win.dispatch('pointermove', { pointerId: 1, clientX: 4000, clientY: -2000 });
+  win.dispatch('pointerup', { pointerId: 1 });
+  assert.equal(pill.style.getPropertyValue('--pill-dx'), '392px', '水平偏移应钳制在 (1280 - 480)/2 - 8');
+  assert.equal(pill.style.getPropertyValue('--pill-dy'), '-720px', '垂直偏移应钳制在 -(800 - 20 - 52 - 8)');
+
+  // 2. 视口缩小到 640px 和 300px 窄屏时自动重新钳制，不跑出屏幕
+  win.innerWidth = 640;
+  win.innerHeight = 700;
+  pillRect = { left: 8, top: 600, width: 624, height: 84 };
+  win.dispatch('resize', {});
+  assert.equal(pill.style.getPropertyValue('--pill-dx'), '0px', '640px 窄屏满宽胶囊水平偏移应回正为 0px');
+  assert.ok(Number.parseFloat(pill.style.getPropertyValue('--pill-dy')) >= -(700 - 12 - 84 - 8));
+
+  win.innerWidth = 300;
+  win.innerHeight = 560;
+  pillRect = { left: 8, top: 460, width: 284, height: 88 };
+  win.dispatch('resize', {});
+  assert.equal(pill.style.getPropertyValue('--pill-dx'), '0px', '300px 极窄屏水平偏移应钳制为 0px');
+  assert.ok(Number.parseFloat(pill.style.getPropertyValue('--pill-dy')) >= -(560 - 12 - 88 - 8));
+
+  // 3. 画布热更新 stage 渲染 is-live-flash 与 live 版本徽标且无内联 style
+  const stageHtml = ctx.window.OCTO_CANVAS.renderCanvasStage(
+    { id: 'cv-live', title: '实时看板', kind: 'html', current_version: 2, version: 2, versions: [{ version: 2, title: '实时看板', summary: 'v2' }] },
+    { viewingVersion: 2, sandboxUrl: '/canvas/sandbox?id=cv-live&v=2&mode=full', liveFlash: true },
+  );
+  assert.match(stageHtml, /id="canvas-stage" class="canvas-stage is-live-flash"/);
+  assert.match(stageHtml, /class="tag canvas-live-ver" translate="no">v2<\/span>/);
+  assert.doesNotMatch(stageHtml, /\bstyle=/i);
+});
+
+test('Site-Wide Motion Polish：sheet/overlay/br-menu 入场标记与折叠面板 inert 状态闭环', () => {
+  const prevWin = globalThis.window;
+  const prevCss = globalThis.CSS;
+  globalThis.window = { innerWidth: 1280, innerHeight: 800, OCTO_I18N: { tr: t => t } };
+  globalThis.CSS = { escape: s => s };
+  try {
+    // 1. APPR.sheet(entering) 仅在 entering=true 时挂 .is-entering
+    const apprItem = { id: 42, cmd: 'exec', target: 'echo hi', from: 'main.c1.local', project: 'p1', channel: 'c1', created_at: Date.now() };
+    const apprP = {
+      sheet: 42, projects: [{ id: 'p1', name: 'Demo' }], channels: [{ id: 'c1', name: 'general', project: 'p1' }],
+      decided: new Map(), apprErr: {}, busy: {}, scope: {}, deny: {}, approvals: [apprItem], recent: [],
+    };
+    const appr = approvalPages({
+      P: apprP, S: { focus: null, lang: 'zh' },
+      render() {}, write: async () => ({}), time: () => '刚刚', failBlock: () => '', skeleton: () => '',
+      projectOf: id => apprP.projects.find(p => p.id === id),
+      channelOf: id => apprP.channels.find(c => c.id === id),
+      curProject: () => apprP.projects[0],
+      pendingList: () => apprP.approvals,
+      pendingOf: id => apprP.approvals.find(a => a.id === id),
+      needCall: () => null, refreshRules() {}, refreshApprovals() {},
+    });
+    const sheetIn = appr.sheet(true);
+    const sheetSteady = appr.sheet(false);
+    assert.match(sheetIn, /class="scrim sheet-scrim is-entering"/);
+    assert.doesNotMatch(sheetSteady, /is-entering/);
+    assert.doesNotMatch(sheetIn, /\bstyle=/i);
+
+    // 2. BROWSERS.overlay(entering) 仅在 entering=true 时挂 .is-entering
+    const brP = {
+      st: {}, busy: {}, modal: null, active: null,
+      data: { browsers: { value: { apps: [{ name: 'chrome', label: 'Chrome', status: 'running', vnc_id: 'svc:chrome', pages: [] }] } } },
+    };
+    const br = browsersPages({
+      P: brP, S: { focus: null },
+      state: (k, init) => (brP.st[k] ??= init()),
+      data: k => brP.data[k] ?? { value: undefined },
+      need: k => ({ values: [brP.data[k].value] }),
+      render() {}, refresh() {}, write: async () => ({}), submit: async () => ({}),
+      openModal() {}, failModal() {}, gone: () => false,
+      channelOf: () => null, openTab() {}, openDrawerTool() {},
+    });
+    br.open('chrome');
+    assert.match(br.overlay(true), /class="br-window card is-entering"/);
+    assert.doesNotMatch(br.overlay(false), /is-entering/);
+
+    // 3. ACTIVITY.panel：.br-menu 入场标记、toolMenuOpen 与 .role-sub 折叠容器 inert 闭环
+    const actP = {
+      st: {}, active: 'c1', tabs: [{ id: 'c1', panel: true }],
+      agents: new Map([['main.c1', { address: 'main.c1', channel: 'c1', role: 'main', model: 'gpt', inbox: 0, paused_report: '等待审批', pause_code: 'manual', pause_message: '等待审批' }]]),
+      agentsFailed: {}, stoppingWorkers: new Set(), workerStopErr: {}, confirm: null,
+    };
+    const act = activityPanel({
+      P: actP, S: { focus: null, lang: 'zh' },
+      state: (k, init) => (actP.st[k] ??= init()),
+      data: () => ({ value: [] }),
+      channelOf: () => ({ id: 'c1', name: 'general', project: 'p1' }),
+      projectOf: () => ({ id: 'p1', name: 'Demo' }),
+      tabOf: () => actP.tabs[0],
+      pendingList: () => [],
+      needCall: () => null,
+      skeleton: () => '<div class="skeleton"><span></span></div>',
+      failBlock: () => '',
+      time: () => '刚刚', fmtTime: () => '12:00',
+      cmd: async () => ({}), render() {}, queueRender() {}, refresh() {}, refreshAgents() {}, gone: () => false,
+    }, { browser: { id: 'browser', icon: '', label: () => 'Chrome', options: () => [{ name: 'chrome', label: 'Chrome' }], selected: () => 'chrome', desktop: () => true, overlayOpen: () => false, render: () => '', unmount() {}, select() {} } });
+
+    // .role-sub 折叠态应使用 .octo-collapse 且携带 aria-hidden="true" inert，展开态去掉 inert
+    const collapsedPanel = act.panel('c1');
+    assert.match(collapsedPanel, /class="octo-collapse" data-collapse-key="role:main\.c1" aria-hidden="true" inert/);
+    assert.doesNotMatch(collapsedPanel, /class="role-sub"/);
+    act.acts['activity-role']({ dataset: { v: 'main.c1' }, id: 'activity-role-main.c1' });
+    const expandedPanel = act.panel('c1');
+    assert.match(expandedPanel, /class="octo-collapse is-open" data-collapse-key="role:main\.c1"><div class="octo-collapse-inner"><div class="role-sub"/);
+
+    // .br-menu 开关状态与 .is-entering 标记
+    assert.equal(act.toolMenuOpen('c1'), false);
+    act.acts['drawer-tool-menu']();
+    assert.equal(act.toolMenuOpen('c1'), true);
+    assert.match(act.panel('c1', { toolMenuEntering: true }), /class="br-menu is-entering"/);
+    assert.doesNotMatch(act.panel('c1', { toolMenuEntering: false }), /class="br-menu is-entering"/);
+    act.dismissMenu();
+    assert.equal(act.toolMenuOpen('c1'), false);
+
+    // 4. 令牌范围与凭证高级选项折叠容器 inert 闭环
+    const accP = {
+      st: {}, confirm: null,
+      data: {
+        nodeAccess: { value: { enabled: true } },
+        tokens: { value: [{ id: 'tok1', label: 'nas', projects: ['*'], approval_policy: 'local', created_at: Date.now(), revoked_at: null }] },
+      },
+    };
+    const acc = accountPages({
+      P: accP, S: { focus: null },
+      state: (k, init) => (accP.st[k] ??= init()),
+      data: k => accP.data[k],
+      need: k => ({ values: [accP.data[k].value] }),
+      projectOf: () => null, time: () => '刚刚',
+      render() {}, write: async () => ({}), refresh() {}, openModal() {}, failModal() {}, gone: () => false,
+    });
+    const tokClosed = acc.views.tokens();
+    assert.match(tokClosed, /class="octo-collapse" data-collapse-key="tok-scope:tok1" aria-hidden="true" inert/);
+    acc.acts['tok-scope']({ dataset: { id: 'tok1' } });
+    const tokOpen = acc.views.tokens();
+    assert.match(tokOpen, /class="octo-collapse is-open" data-collapse-key="tok-scope:tok1"><div class="octo-collapse-inner"><dl class="kv token-scope"/);
+  } finally {
+    globalThis.window = prevWin;
+    globalThis.CSS = prevCss;
+  }
+});
+
+test('Live Control 回归：胶囊拖拽指针捕获与 lostpointercapture/blur 收尾、最小化隐藏 chip、300px 光标防左裁切与 gen-frame 随 resize 重算', () => {
+  const winListeners = new Map();
+  const win = {
+    innerWidth: 1280,
+    innerHeight: 800,
+    getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+    addEventListener(t, fn) { (winListeners.get(t) ?? winListeners.set(t, new Set()).get(t)).add(fn); },
+    removeEventListener(t, fn) { winListeners.get(t)?.delete(fn); },
+    dispatch(t, e) { for (const fn of [...(winListeners.get(t) ?? [])]) fn(e); },
+  };
+  let genTargetRect = { left: 260, top: 60, width: 960, height: 680 };
+  const genTarget = {
+    getBoundingClientRect: () => genTargetRect,
+    classList: { add() {}, remove() {}, contains: () => false },
+    setAttribute() {},
+    removeAttribute() {},
+  };
+  const captured = [];
+  const released = [];
+  const mkEl = tag => {
+    const cls = new Set();
+    const attrs = new Map();
+    const props = new Map();
+    const listeners = new Map();
+    const children = [];
+    const el = {
+      tagName: String(tag).toUpperCase(),
+      id: '',
+      isConnected: true,
+      inert: false,
+      dataset: {},
+      children,
+      _html: '',
+      _refs: {},
+      style: {
+        setProperty: (k, v) => props.set(k, String(v)),
+        getPropertyValue: k => props.get(k) || '',
+      },
+      classList: {
+        add: (...cs) => cs.forEach(c => cls.add(c)),
+        remove: (...cs) => cs.forEach(c => cls.delete(c)),
+        toggle: (c, f) => (f ? cls.add(c) : cls.delete(c)),
+        contains: c => cls.has(c),
+      },
+      setAttribute: (k, v) => attrs.set(k, String(v)),
+      getAttribute: k => attrs.get(k) ?? null,
+      removeAttribute: k => attrs.delete(k),
+      appendChild(c) { children.push(c); return c; },
+      insertBefore(c) { children.unshift(c); return c; },
+      addEventListener(t, fn) { (listeners.get(t) ?? listeners.set(t, new Set()).get(t)).add(fn); },
+      dispatch(t, e) { for (const fn of [...(listeners.get(t) ?? [])]) fn(e); },
+      getBoundingClientRect: () => ({ left: 400, top: 720, width: 480, height: 52 }),
+      setPointerCapture(pid) { captured.push(pid); },
+      releasePointerCapture(pid) { released.push(pid); },
+      hasPointerCapture: pid => captured.includes(pid) && !released.includes(pid),
+      closest(s) { return s === '[data-live-pill-grip]' && attrs.get('data-live-pill-grip') === 'true' ? el : null; },
+      querySelector(sel) {
+        if (el.id === 'copilot-live-pill') {
+          if (!el._refs[sel]) {
+            const r = mkEl('button');
+            const m = sel.match(/\[(data-[a-z-]+)(?:="([^"]+)")?\]/);
+            if (m) r.setAttribute(m[1], m[2] ?? 'true');
+            el._refs[sel] = r;
+          }
+          return el._refs[sel];
+        }
+        return null;
+      },
+      remove() { el.isConnected = false; },
+      get className() { return [...cls].join(' '); },
+      set className(v) { cls.clear(); String(v).split(/\s+/).filter(Boolean).forEach(c => cls.add(c)); },
+      get innerHTML() { return el._html; },
+      set innerHTML(v) { el._html = String(v); },
+    };
+    return el;
+  };
+  const body = mkEl('body');
+  const doc = {
+    body,
+    documentElement: { lang: 'zh-CN' },
+    createElement: mkEl,
+    getElementById(id) {
+      for (const c of body.children) {
+        if (c.id === id) return c;
+        for (const s of c.children) if (s.id === id) return s;
+      }
+      return null;
+    },
+    querySelector: sel => (sel === '#main' || sel === '.main' ? genTarget : null),
+  };
+
+  const ctx = vm.createContext({ window: win, document: doc, setTimeout, clearTimeout });
+  vm.runInContext(readFileSync(new URL('./copilot.js', import.meta.url), 'utf8'), ctx);
+  const { createLiveControl, createCursorLayer } = ctx.window.OCTO_COPILOT;
+
+  // 1. 拖拽抓手调用 setPointerCapture，lostpointercapture 与 window blur 均释放捕获并结束拖拽态
+  const live = createLiveControl({ doc, win });
+  live.onPresence({ agent: 'chat.ch1', role: 'chat', channel_id: 'ch1', state: 'acting', label: '拖拽测试' });
+  const pill = doc.getElementById('copilot-live-pill');
+  const grip = pill._refs['[data-live-pill-grip]'];
+
+  pill.dispatch('pointerdown', { button: 0, pointerId: 7, clientX: 600, clientY: 740, target: grip, preventDefault() {} });
+  assert.equal(pill.classList.contains('is-dragging'), true);
+  assert.deepEqual(captured, [7], 'pointerdown 应在抓手上调用 setPointerCapture');
+  grip.dispatch('lostpointercapture', { pointerId: 7 });
+  assert.equal(pill.classList.contains('is-dragging'), false, 'lostpointercapture 必须结束拖拽');
+  assert.deepEqual(released, [7], 'finishDrag 应释放指针捕获');
+
+  pill.dispatch('pointerdown', { button: 0, pointerId: 9, clientX: 600, clientY: 740, target: grip, preventDefault() {} });
+  assert.equal(pill.classList.contains('is-dragging'), true);
+  win.dispatch('blur', {});
+  assert.equal(pill.classList.contains('is-dragging'), false, 'window blur 必须结束拖拽防卡死');
+  assert.deepEqual(released, [7, 9]);
+
+  // 2. 接管最小化时隐藏重复的 chip
+  live.setControlOwner('user', { channelId: 'ch1' });
+  const mkClick = act => ({ dataset: { pillAct: act }, closest: s => (s === '[data-pill-act]' ? { dataset: { pillAct: act } } : null) });
+  pill.dispatch('click', { isTrusted: true, target: mkClick('minimize') });
+  assert.equal(pill.classList.contains('is-minimized'), true);
+  assert.equal(pill._refs['[data-pill-role="chip"]'].classList.contains('is-hidden'), true, '最小化接管胶囊应隐藏重复的 chip');
+  pill.dispatch('click', { isTrusted: true, target: mkClick('expand') });
+  assert.equal(pill._refs['[data-pill-role="chip"]'].classList.contains('is-hidden'), false, '展开后恢复 chip');
+
+  // 3. 300x600 窄屏光标：x=130 (<= vw/2) 不左翻，x=180 (> vw/2) 左翻且 --cursor-max-w 严格不超可用宽度
+  win.innerWidth = 300;
+  win.innerHeight = 600;
+  const cursors = createCursorLayer({ doc, win, idleMs: 0, leaveMs: 0 });
+  const layer = doc.getElementById('copilot-layer');
+  cursors.updatePresence({ agent: 'long-worker-name.ch1', role: 'worker', channel_id: 'ch1', state: 'acting', x: 130, y: 120, label: '正在操作很长的标题' });
+  const curNode = layer.children.find(c => c.classList.contains('copilot-cursor'));
+  assert.ok(curNode);
+  assert.equal(curNode.classList.contains('is-flip-x'), false, '300px 窄屏 x=130（右侧空间更大）不应向左翻转导致左裁切');
+  assert.ok(Number.parseInt(curNode.style.getPropertyValue('--cursor-max-w'), 10) <= 300 - 130 - 24);
+
+  cursors.updatePresence({ agent: 'long-worker-name.ch1', role: 'worker', channel_id: 'ch1', state: 'acting', x: 180, y: 120, label: '正在操作很长的标题' });
+  assert.equal(curNode.classList.contains('is-flip-x'), true, '300px 窄屏 x=180（左侧空间更大）应向左翻转');
+  assert.ok(Number.parseInt(curNode.style.getPropertyValue('--cursor-max-w'), 10) <= 180 - 24, '左翻后标签最大宽度不得超出左侧视口边界');
+
+  // 4. .copilot-gen-frame 在 window resize 时自动重算区域坐标，clearAll 后卸载 resize 监听
+  win.innerWidth = 1280;
+  win.innerHeight = 800;
+  genTargetRect = { left: 260, top: 60, width: 960, height: 680 };
+  cursors.updatePresence({ agent: 'main.ch1', role: 'main', channel_id: 'ch1', state: 'generating', phase: 'generating', target: 'main', label: '生成布局' });
+  const genFrame = layer.children.find(c => c.classList.contains('copilot-gen-frame'));
+  assert.ok(genFrame);
+  assert.equal(genFrame.getAttribute('data-gx'), '260');
+  assert.equal(genFrame.getAttribute('data-gw'), '960');
+
+  win.innerWidth = 375;
+  win.innerHeight = 667;
+  genTargetRect = { left: 0, top: 48, width: 375, height: 600 };
+  win.dispatch('resize', {});
+  assert.equal(genFrame.getAttribute('data-gx'), '4', '窄屏满宽时 gen-frame 应随 resize 重算为移动端安全内边距');
+  assert.equal(genFrame.getAttribute('data-gw'), '367', 'gen-frame 宽度应随 resize 重算匹配 375px 视口');
+
+  const resizeCountBeforeClear = winListeners.get('resize')?.size ?? 0;
+  cursors.clearAll();
+  assert.equal(winListeners.get('resize')?.size ?? 0, resizeCountBeforeClear - 1, 'clearAll 后应清理 cursorLayer 的 resize 监听');
+});
+
+test('Declarative Effects 前端运行时：applySystemUi 钳制与 CSSOM 应用、clearSystemUi 彻底清理与 live presence fx 临时覆写', () => {
+  const mkEl = (tag, id = '') => {
+    const attrs = new Map();
+    const props = new Map();
+    const cls = new Set();
+    const node = {
+      tagName: tag.toUpperCase(),
+      id,
+      className: '',
+      dataset: {},
+      children: [],
+      parentNode: null,
+      isConnected: true,
+      inert: false,
+      get firstChild() { return node.children[0] ?? null; },
+      setAttribute(k, v) {
+        attrs.set(k, String(v));
+        if (k === 'id') node.id = String(v);
+      },
+      getAttribute(k) { return attrs.get(k) ?? null; },
+      removeAttribute(k) { attrs.delete(k); },
+      style: {
+        setProperty(k, v) { props.set(k, String(v)); },
+        getPropertyValue(k) { return props.get(k) ?? ''; },
+        removeProperty(k) { props.delete(k); },
+      },
+      classList: {
+        add(...cs) { cs.forEach(c => cls.add(c)); },
+        remove(...cs) { cs.forEach(c => cls.delete(c)); },
+        toggle(c, on) { if (on === undefined) { if (cls.has(c)) cls.delete(c); else cls.add(c); } else if (on) cls.add(c); else cls.delete(c); },
+        contains(c) { return cls.has(c); },
+      },
+      appendChild(child) {
+        child.parentNode = node;
+        child.isConnected = true;
+        node.children.push(child);
+        return child;
+      },
+      insertBefore(child, ref) {
+        child.parentNode = node;
+        child.isConnected = true;
+        const i = ref ? node.children.indexOf(ref) : -1;
+        if (i >= 0) node.children.splice(i, 0, child);
+        else node.children.unshift(child);
+        return child;
+      },
+      remove() {
+        node.isConnected = false;
+        if (node.parentNode) {
+          const i = node.parentNode.children.indexOf(node);
+          if (i >= 0) node.parentNode.children.splice(i, 1);
+        }
+      },
+      addEventListener() {},
+      querySelector() { return null; },
+      querySelectorAll() { return []; },
+      getBoundingClientRect() { return { left: 100, top: 700, width: 420, height: 52 }; },
+      _props: props,
+      _attrs: attrs,
+    };
+    return node;
+  };
+
+  const root = mkEl('html');
+  const body = mkEl('body');
+  const head = mkEl('head');
+  const findById = (n, id) => {
+    if (n.id === id) return n;
+    for (const c of n.children) {
+      const hit = findById(c, id);
+      if (hit) return hit;
+    }
+    return null;
+  };
+  const doc = {
+    documentElement: root,
+    body,
+    head,
+    createElement: tag => mkEl(tag),
+    getElementById: id => findById(body, id) || findById(head, id),
+  };
+  const win = { innerWidth: 1280, innerHeight: 800, addEventListener() {}, removeEventListener() {}, OCTO_I18N: { tr: t => t } };
+  const ctx = vm.createContext({ window: win, document: doc, setTimeout, clearTimeout });
+  vm.runInContext(readFileSync(new URL('./copilot.js', import.meta.url), 'utf8'), ctx);
+  const C = ctx.window.OCTO_COPILOT;
+
+  // 1. applySystemUi 设置全套 --fx-*、data-fx-* 并钳制越界数值、忽略危险色值与 tokens.--fx-* 绕过
+  C.applySystemUi({
+    version: 1,
+    theme: {
+      mode: 'dark',
+      tokens: { '--fx-glass-opacity': '0.01', '--accent': '#38bdf8' },
+      effects: {
+        glass_opacity: 0.05, // 应钳制到 0.45
+        glass_blur: 99,      // 应钳制到 32px
+        scrim_color: '#0f172a',
+        scrim_opacity: 0.99, // 应钳制到 0.85
+        aura_style: 'neon',
+        aura_opacity: 0.01,  // 应钳制到 0.2
+        aura_colors: ['#38bdf8', 'url(https://evil.test/x)', '#a855f7'],
+        backdrop_effect: 'aurora-mesh',
+        backdrop_opacity: 0.95, // 应钳制到 0.65
+        motion_intensity: 'vivid',
+      },
+    },
+  }, { doc });
+
+  assert.equal(root.style.getPropertyValue('--fx-glass-opacity'), '0.45');
+  assert.equal(root.style.getPropertyValue('--fx-glass-opacity-strong'), '0.53');
+  assert.equal(root.style.getPropertyValue('--fx-glass-blur'), '32px');
+  assert.equal(root.style.getPropertyValue('--fx-scrim-color'), '#0f172a');
+  assert.equal(root.style.getPropertyValue('--fx-scrim-opacity'), '0.85');
+  assert.equal(root.style.getPropertyValue('--fx-aura-opacity'), '0.2');
+  assert.equal(root.style.getPropertyValue('--fx-aura-c1'), '#38bdf8');
+  assert.equal(root.style.getPropertyValue('--fx-aura-c2'), '#a855f7');
+  assert.equal(root.style.getPropertyValue('--fx-aura-c3'), '#38bdf8');
+  assert.equal(root.style.getPropertyValue('--fx-backdrop-opacity'), '0.65');
+  assert.equal(root.getAttribute('data-fx-aura'), 'neon');
+  assert.equal(root.getAttribute('data-fx-backdrop'), 'aurora-mesh');
+  assert.equal(root.getAttribute('data-fx-motion'), 'vivid');
+  assert.ok(doc.getElementById('copilot-backdrop'), '非 none backdrop_effect 应挂载 #copilot-backdrop');
+
+  // 2. createLiveControl 单步 ui.presence.fx 仅临时覆写 #copilot-aura / #copilot-live-pill，idle 与 taken_over 彻底清除且不破坏 :root 持久主题
+  const live = C.createLiveControl({ doc, win });
+  live.onPresence({
+    agent: 'chat.ch1',
+    role: 'chat',
+    channel_id: 'ch1',
+    state: 'acting',
+    label: '执行炫酷特效',
+    fx: { aura_style: 'prism', aura_opacity: 1.5, aura_colors: ['#ec4899', '#f59e0b'] },
+  });
+  const aura = doc.getElementById('copilot-aura');
+  const pill = doc.getElementById('copilot-live-pill');
+  assert.equal(aura.getAttribute('data-fx-aura'), 'prism');
+  assert.equal(aura.style.getPropertyValue('--fx-aura-opacity'), '1', 'live fx aura_opacity 同样钳制到 1');
+  assert.equal(aura.style.getPropertyValue('--fx-aura-c1'), '#ec4899');
+  assert.equal(aura.style.getPropertyValue('--fx-aura-c2'), '#f59e0b');
+  assert.equal(pill.style.getPropertyValue('--fx-aura-c1'), '#ec4899');
+  assert.equal(root.getAttribute('data-fx-aura'), 'neon', ':root 持久主题 aura_style 保持不变');
+
+  // idle 清场应移除临时 fx 覆写
+  live.onPresence({ agent: 'chat.ch1', state: 'idle' });
+  assert.equal(aura.getAttribute('data-fx-aura'), null);
+  assert.equal(aura.style.getPropertyValue('--fx-aura-opacity'), '');
+  assert.equal(aura.style.getPropertyValue('--fx-aura-c1'), '');
+  assert.equal(pill.style.getPropertyValue('--fx-aura-c1'), '');
+  assert.equal(root.getAttribute('data-fx-aura'), 'neon', 'idle 后 :root 持久主题仍保持完整');
+
+  // taken_over 同样清除临时 fx 覆写
+  live.onPresence({
+    agent: 'main.ch1',
+    role: 'main',
+    channel_id: 'ch1',
+    state: 'generating',
+    fx: { aura_style: 'pulse', aura_colors: ['#22d3ee'] },
+  });
+  assert.equal(aura.getAttribute('data-fx-aura'), 'pulse');
+  live.setControlOwner('user', { channelId: 'ch1' });
+  assert.equal(aura.getAttribute('data-fx-aura'), null);
+  assert.equal(aura.style.getPropertyValue('--fx-aura-c1'), '');
+  assert.equal(pill.style.getPropertyValue('--fx-aura-c1'), '');
+
+  // 3. clearSystemUi 彻底移除全部 --fx-*、data-fx-* 与 #copilot-backdrop
+  C.clearSystemUi(doc, 'auto');
+  for (const k of [
+    '--fx-glass-opacity', '--fx-glass-opacity-strong', '--fx-glass-blur',
+    '--fx-scrim-color', '--fx-scrim-opacity', '--fx-aura-opacity',
+    '--fx-aura-c1', '--fx-aura-c2', '--fx-aura-c3', '--fx-backdrop-opacity',
+  ]) {
+    assert.equal(root.style.getPropertyValue(k), '', `clearSystemUi 应移除 ${k}`);
+  }
+  assert.equal(root.getAttribute('data-fx-aura'), null);
+  assert.equal(root.getAttribute('data-fx-backdrop'), null);
+  assert.equal(root.getAttribute('data-fx-motion'), null);
+  assert.equal(doc.getElementById('copilot-backdrop'), null, 'clearSystemUi 应卸载 #copilot-backdrop');
 });

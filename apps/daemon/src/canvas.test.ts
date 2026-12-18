@@ -130,7 +130,7 @@ async function setupEnv(t: import('node:test').TestContext, opts?: { denyChannel
   const uiBridge = createUiBridge();
   const daemon = createDaemon({ auth, mailbox, uiBridge, uiStore: store, assets: { store, root: dir } });
   registerUiCopilotCmds(daemon.register, { store, mailbox, bridge: uiBridge, now: clock });
-  registerCanvasCmds(daemon.register, { store, mailbox, emitCanvas: daemon.emitCanvas, now: clock });
+  registerCanvasCmds(daemon.register, { store, mailbox, emitCanvas: daemon.emitCanvas, uiBridge, now: clock });
 
   daemon.server.listen(0, '127.0.0.1');
   await once(daemon.server, 'listening');
@@ -174,7 +174,7 @@ async function setupEnv(t: import('node:test').TestContext, opts?: { denyChannel
 
   const httpGet = (path: string, headers: Record<string, string> = {}) => httpRequest('GET', path, undefined, headers);
 
-  return { dir, store, daemon, port, cookie, chatToken, httpGet, httpRequest };
+  return { dir, store, daemon, uiBridge, port, cookie, chatToken, httpGet, httpRequest };
 }
 
 test('canvas.create / update / list / get / rollback 全生命周期与幂等回滚', async t => {
@@ -1721,4 +1721,65 @@ test('P1 #4：已归档频道的画布拒绝创建、更新、回滚与固定，
   assert.ok('result' in listed);
   const got = await env.daemon.catalog.execute({ name: 'canvas.get', arguments: { canvas_id: canvasId, version: 1 } }, user);
   assert.ok('result' in got);
+});
+
+test('Live Control：canvas.create 与 canvas.update 实时广播 ui.presence 遥测且不被宿主接管阻塞', async t => {
+  const env = await setupEnv(t, { denyChannelForUser: 'ch2' });
+  const chatCh1 = agentAddress('chat', 'ch1');
+  const chatCh2 = agentAddress('chat', 'ch2');
+  const adminFrames: Record<string, unknown>[] = [];
+  env.uiBridge.onConnect('conn-admin', 'user:admin', text => { adminFrames.push(JSON.parse(text)); return true; });
+  env.uiBridge.onMessage('conn-admin', JSON.stringify({ type: 'ui.hello', session_id: 'sess-canvas', route: '#channel/ch1', rev: 1, focused: true }));
+
+  // 用户接管宿主界面后，画布生成仍应放行并照常推送 live presence 遥测
+  env.uiBridge.onMessage('conn-admin', JSON.stringify({ type: 'ui.control', session_id: 'sess-canvas', owner: 'user', channel_id: 'ch1' }));
+  assert.equal(env.uiBridge.isUserTakenOver('user:admin'), true);
+  adminFrames.length = 0;
+
+  const created = await env.daemon.catalog.execute({
+    name: 'canvas.create',
+    arguments: { title: '销售大盘', summary: '初始版本', kind: 'html', html: '<div>v1</div>' },
+  }, chatCh1);
+  assert.ok('result' in created);
+  const canvasId = (created.result as { canvas: { id: string } }).canvas.id;
+  const createPresence = adminFrames.find(f => f.type === 'ui.presence');
+  assert.ok(createPresence, 'canvas.create 应向可读在线用户推送 ui.presence');
+  assert.equal(createPresence.state, 'generating');
+  assert.equal(createPresence.phase, 'generating');
+  assert.equal(createPresence.action, 'canvas_create');
+  assert.equal(createPresence.target, 'canvas');
+  assert.equal(createPresence.canvas_id, canvasId);
+  assert.equal(createPresence.rev, 1);
+  assert.equal(createPresence.label, '销售大盘');
+  assert.equal(createPresence.channel_id, 'ch1');
+  assert.equal(createPresence.agent, chatCh1);
+  assert.equal(createPresence.role, 'chat');
+  assert.equal(typeof createPresence.at, 'string');
+  adminFrames.length = 0;
+
+  const updated = await env.daemon.catalog.execute({
+    name: 'canvas.update',
+    arguments: { canvas_id: canvasId, title: '销售大盘 v2', summary: '补齐同比曲线', html: '<div>v2</div>' },
+  }, chatCh1);
+  assert.ok('result' in updated);
+  const updatePresence = adminFrames.find(f => f.type === 'ui.presence');
+  assert.ok(updatePresence, 'canvas.update 应向可读在线用户推送 ui.presence');
+  assert.equal(updatePresence.state, 'generating');
+  assert.equal(updatePresence.phase, 'generating');
+  assert.equal(updatePresence.action, 'canvas_update');
+  assert.equal(updatePresence.target, 'canvas');
+  assert.equal(updatePresence.canvas_id, canvasId);
+  assert.equal(updatePresence.rev, 2);
+  assert.equal(updatePresence.label, '销售大盘 v2');
+  assert.equal(updatePresence.channel_id, 'ch1');
+  assert.equal(typeof updatePresence.at, 'string');
+  adminFrames.length = 0;
+
+  // 权限隔离：用户无权读取 ch2 时，ch2 的画布生成不向该用户推送 ui.presence
+  const ch2Created = await env.daemon.catalog.execute({
+    name: 'canvas.create',
+    arguments: { title: '私有频道画布', html: '<div>secret</div>' },
+  }, chatCh2);
+  assert.ok('result' in ch2Created);
+  assert.equal(adminFrames.filter(f => f.type === 'ui.presence').length, 0, '无权读频道时不得泄漏画布 presence');
 });

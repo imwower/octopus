@@ -479,6 +479,7 @@ window.OCTO_CANVAS = (() => {
     srcdoc = null,
     toast = '',
     entering = false,
+    liveFlash = false,
     grants = [],
     grantsOpen = false,
     pinned = undefined,
@@ -534,13 +535,14 @@ window.OCTO_CANVAS = (() => {
       bodyHtml = `<iframe class="canvas-frame is-full" sandbox="allow-scripts" referrerpolicy="no-referrer" title="${esc(title)}" data-canvas-frame="full" data-canvas-id="${esc(id)}" data-canvas-version="${ver}"${srcAttr}></iframe>`;
     }
 
-    return `<section id="canvas-stage" class="canvas-stage${entering ? ' is-entering' : ''}" data-canvas-id="${esc(id)}" data-canvas-version="${ver}" aria-label="画布">
+    return `<section id="canvas-stage" class="canvas-stage${entering ? ' is-entering' : ''}${liveFlash ? ' is-live-flash' : ''}" data-canvas-id="${esc(id)}" data-canvas-version="${ver}" aria-label="画布">
       <header class="canvas-stage-head">
         <div class="canvas-stage-left">
           <button type="button" class="icon" data-act="canvas-close" aria-label="关闭画布" title="关闭画布">${ICONS.back}</button>
           <div class="canvas-stage-meta">
             <div class="canvas-stage-title-row">
               <h2 class="canvas-stage-title ellip"${customTitle ? ' translate="no"' : ''}>${esc(title)}</h2>
+              <span class="tag canvas-live-ver" translate="no">v${ver}</span>
               <span class="tag" translate="no">${kind}</span>
             </div>
           </div>

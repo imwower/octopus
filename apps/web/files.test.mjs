@@ -4780,3 +4780,632 @@ test('令牌自动刷新：ZH/EN/JA 三语术语对齐且前端源码无禁用�
     assert.doesNotMatch(read(file).toString(), forbidden, `apps/web/${file} 不应包含非统一旧术语`);
   }
 });
+
+test('Gen UI Live Control：主题暗色 token 对齐、三语翻译完整、无禁词且静态安全合规', () => {
+  const kit = read('kit.css').toString();
+  const rootBlock = kit.match(/:root\s*\{([\s\S]*?)\n\}/)?.[1] ?? '';
+  const mediaDarkBlock = kit.match(/@media\s*\(prefers-color-scheme:\s*dark\)\s*\{\s*:root:not\(\[data-theme="light"\]\)\s*\{([\s\S]*?)\n\s*\}\s*\n\}/)?.[1] ?? '';
+  const attrDarkBlock = kit.match(/:root\[data-theme="dark"\]\s*\{([\s\S]*?)\n\}/)?.[1] ?? '';
+  assert.ok(rootBlock && mediaDarkBlock && attrDarkBlock, 'kit.css 应同时包含浅色与两段深色主题块');
+  const requiredTokens = [
+    '--cursor-bubble-bg', '--cursor-bubble-border', '--cursor-bubble-ink',
+    '--aura-act', '--aura-act-2', '--aura-gen-1', '--aura-gen-2', '--aura-gen-3',
+    '--aura-confirm', '--aura-confirm-2', '--aura-draft', '--aura-edge-opacity', '--aura-beam-opacity',
+    '--pill-bg', '--pill-bg-hover', '--pill-border', '--pill-highlight', '--pill-ink', '--pill-muted',
+    '--pill-chip-bg', '--pill-chip-border', '--pill-btn-bg', '--pill-btn-hover',
+    '--pill-btn-primary-bg', '--pill-btn-primary-ink', '--pill-danger-bg', '--pill-danger-border', '--pill-danger-ink', '--pill-shadow',
+  ];
+  const extractToken = (block, name) => block.match(new RegExp(`${name}\\s*:\\s*([^;]+);`))?.[1]?.trim() ?? null;
+  for (const tok of requiredTokens) {
+    const lightVal = extractToken(rootBlock, tok);
+    const mediaVal = extractToken(mediaDarkBlock, tok);
+    const attrVal = extractToken(attrDarkBlock, tok);
+    assert.ok(lightVal, `kit.css :root 缺少 ${tok}`);
+    assert.ok(mediaVal, `kit.css @media dark 缺少 ${tok}`);
+    assert.ok(attrVal, `kit.css [data-theme="dark"] 缺少 ${tok}`);
+    assert.equal(mediaVal, attrVal, `两段深色块的 ${tok} 必须完全一致`);
+  }
+
+  const ctx = vm.createContext({ window: {}, console });
+  vm.runInContext(read('i18n.js').toString(), ctx);
+  const { tr } = ctx.window.OCTO_I18N;
+  const i18nCases = [
+    ['实时控制', 'Live control', 'ライブ制御'],
+    ['拖动控制条', 'Drag control bar', 'コントロールバーを移動'],
+    ['接管', 'Take over', '引き継ぐ'],
+    ['交还', 'Hand back', '戻す'],
+    ['停止', 'Stop', '停止'],
+    ['发布', 'Publish', '公開'],
+    ['放弃', 'Discard', '破棄'],
+    ['详情', 'Details', '詳細'],
+    ['Agent 正在操控', 'Agent controlling', 'エージェント操作中'],
+    ['正在生成界面', 'Generating UI', 'UI を生成中'],
+    ['等待确认', 'Awaiting confirmation', '確認待ち'],
+    ['已接管', 'Taken over', '引き継ぎ済み'],
+    ['已接管界面', 'UI control taken over', 'UI を引き継ぎ済み'],
+    ['后台运行中', 'Running in background', 'バックグラウンド実行中'],
+    ['草稿就绪', 'Draft ready', '下書き準備完了'],
+    ['界面草稿实时更新', 'UI draft updated live', 'UI 下書きをリアルタイム更新'],
+    ['画布已更新', 'Canvas updated', 'キャンバスを更新しました'],
+    ['正在点击…', 'Clicking…', 'クリック中…'],
+    ['正在填写…', 'Typing…', '入力中…'],
+    ['正在切换页面…', 'Navigating…', 'ページ移動中…'],
+    ['正在更新画布…', 'Updating canvas…', 'キャンバスを更新中…'],
+    ['正在生成界面…', 'Generating UI…', 'UI を生成中…'],
+    ['界面草稿 rev 4 已实时生效', 'UI draft rev 4 live', 'UI 下書き rev 4 がリアルタイム反映中'],
+    ['正在生成界面… · rev 3', 'Generating UI… · rev 3', 'UI を生成中… · rev 3'],
+  ];
+  for (const [zh, en, ja] of i18nCases) {
+    assert.equal(tr(zh, 'en'), en, `en: ${zh}`);
+    assert.equal(tr(zh, 'ja'), ja, `ja: ${zh}`);
+  }
+  const bannedCopy = new RegExp(`${String.fromCodePoint(0x5171, 0x9a7e)}|${String.fromCodePoint(0x60ac, 0x6d6e, 0x6a21, 0x5f0f)}`);
+  for (const file of ['copilot.js', 'canvas.js', 'i18n.js', 'kit.css', 'app.css']) {
+    assert.doesNotMatch(read(file).toString(), bannedCopy, `apps/web/${file} 不应包含禁用文案`);
+  }
+});
+
+test('Gen UI Live Control：氛围光状态、即时清场、四源实时播报条、DOM 保活与草稿态切换', () => {
+  let nowMs = 10_000;
+  let nextIntervalId = 1;
+  const intervals = new Map();
+  const timeouts = new Map();
+  let nextTimeoutId = 1;
+
+  function makeNode(tag) {
+    const classes = new Set();
+    const attrs = new Map();
+    const styles = new Map();
+    const listeners = new Map();
+    const children = [];
+    const node = {
+      tagName: tag.toUpperCase(),
+      id: '',
+      dataset: {},
+      children,
+      parentNode: null,
+      isConnected: true,
+      inert: false,
+      disabled: false,
+      textContent: '',
+      _innerHTML: '',
+      get firstChild() { return children[0] || null; },
+      get className() { return [...classes].join(' '); },
+      set className(v) {
+        classes.clear();
+        String(v || '').split(/\s+/).filter(Boolean).forEach(c => classes.add(c));
+      },
+      classList: {
+        add: (...cs) => cs.forEach(c => classes.add(c)),
+        remove: (...cs) => cs.forEach(c => classes.delete(c)),
+        contains: c => classes.has(c),
+        toggle(c, force) {
+          const on = force === undefined ? !classes.has(c) : Boolean(force);
+          if (on) classes.add(c); else classes.delete(c);
+          return on;
+        },
+      },
+      style: {
+        setProperty: (k, v) => { styles.set(k, String(v)); },
+        getPropertyValue: k => styles.get(k) || '',
+      },
+      setAttribute(k, v) {
+        attrs.set(k, String(v));
+        if (k.startsWith('data-')) {
+          const dk = k.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+          node.dataset[dk] = String(v);
+        }
+      },
+      getAttribute: k => attrs.get(k) ?? null,
+      removeAttribute(k) { attrs.delete(k); },
+      appendChild(child) {
+        child.parentNode = node;
+        child.isConnected = true;
+        children.push(child);
+        return child;
+      },
+      insertBefore(child, ref) {
+        child.parentNode = node;
+        child.isConnected = true;
+        const i = children.indexOf(ref);
+        if (i >= 0) children.splice(i, 0, child);
+        else children.push(child);
+        return child;
+      },
+      remove() {
+        node.isConnected = false;
+        if (node.parentNode) {
+          const i = node.parentNode.children.indexOf(node);
+          if (i >= 0) node.parentNode.children.splice(i, 1);
+          node.parentNode = null;
+        }
+      },
+      addEventListener(type, fn) {
+        const list = listeners.get(type) || [];
+        list.push(fn);
+        listeners.set(type, list);
+      },
+      dispatch(type, ev = {}) {
+        for (const fn of [...(listeners.get(type) || [])]) fn(ev);
+      },
+      getBoundingClientRect: () => ({ left: 360, top: 720, width: 520, height: 52 }),
+      get innerHTML() { return node._innerHTML; },
+      set innerHTML(html) {
+        node._innerHTML = String(html);
+        if (node.id === 'copilot-live-pill') {
+          node._refs = {
+            '[data-live-pill-grip]': (() => { const b = makeNode('button'); b.setAttribute('data-live-pill-grip', 'true'); return b; })(),
+            '[data-pill-role="title"]': (() => { const s = makeNode('span'); s.setAttribute('data-pill-role', 'title'); return s; })(),
+            '[data-pill-role="chip"]': (() => { const s = makeNode('span'); s.setAttribute('data-pill-role', 'chip'); return s; })(),
+            '[data-pill-role="timer"]': (() => { const s = makeNode('span'); s.setAttribute('data-pill-role', 'timer'); return s; })(),
+            '[data-pill-role="ticker"]': (() => { const s = makeNode('div'); s.setAttribute('data-pill-role', 'ticker'); return s; })(),
+            '[data-pill-role="ticker-text"]': (() => { const s = makeNode('span'); s.setAttribute('data-pill-role', 'ticker-text'); return s; })(),
+            '[data-pill-role="badge"]': (() => { const s = makeNode('span'); s.setAttribute('data-pill-role', 'badge'); return s; })(),
+            '[data-pill-act="take-over"]': (() => { const b = makeNode('button'); b.setAttribute('data-pill-act', 'take-over'); return b; })(),
+            '[data-pill-act="stop"]': (() => { const b = makeNode('button'); b.setAttribute('data-pill-act', 'stop'); return b; })(),
+            '[data-pill-act="hand-back"]': (() => { const b = makeNode('button'); b.setAttribute('data-pill-act', 'hand-back'); return b; })(),
+            '[data-pill-act="minimize"]': (() => { const b = makeNode('button'); b.setAttribute('data-pill-act', 'minimize'); return b; })(),
+            '[data-pill-act="expand"]': (() => { const b = makeNode('button'); b.setAttribute('data-pill-act', 'expand'); return b; })(),
+            '[data-pill-act="draft-publish"]': (() => { const b = makeNode('button'); b.setAttribute('data-pill-act', 'draft-publish'); return b; })(),
+            '[data-pill-act="draft-discard"]': (() => { const b = makeNode('button'); b.setAttribute('data-pill-act', 'draft-discard'); return b; })(),
+            'button[data-pill-act="dock"]': (() => { const b = makeNode('button'); b.setAttribute('data-pill-act', 'dock'); return b; })(),
+          };
+        } else if (node._innerHTML.includes('copilot-cursor-tag')) {
+          node._tagEl = makeNode('span');
+          node._labelEl = makeNode('span');
+          node._labelEl.className = 'copilot-cursor-act copilot-cursor-label is-hidden';
+        }
+      },
+      querySelector(sel) {
+        if (node._refs && sel in node._refs) return node._refs[sel];
+        if (sel === '.copilot-cursor-tag') return node._tagEl || null;
+        if (sel === '.copilot-cursor-label') return node._labelEl || null;
+        return null;
+      },
+    };
+    return node;
+  }
+
+  const body = makeNode('body');
+  const sideEl = makeNode('aside');
+  sideEl.id = 'side';
+  sideEl.getBoundingClientRect = () => ({ left: 0, top: 0, width: 240, height: 800 });
+  const fakeDoc = {
+    body,
+    documentElement: { lang: 'zh-CN' },
+    createElement: makeNode,
+    getElementById(id) {
+      for (const child of body.children) {
+        if (child.id === id) return child;
+        for (const sub of child.children) if (sub.id === id) return sub;
+      }
+      return null;
+    },
+    querySelector: sel => (sel === '#side' || sel === '.sidebar' ? sideEl : null),
+  };
+  const winListeners = new Map();
+  const fakeWin = {
+    innerWidth: 1280,
+    innerHeight: 800,
+    getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+    addEventListener(type, fn) {
+      const list = winListeners.get(type) || [];
+      list.push(fn);
+      winListeners.set(type, list);
+    },
+  };
+  const ctx = vm.createContext({
+    window: fakeWin,
+    document: fakeDoc,
+    setTimeout: (fn, ms) => { const id = nextTimeoutId++; timeouts.set(id, { fn, ms }); return id; },
+    clearTimeout: id => { timeouts.delete(id); },
+  });
+  vm.runInContext(read('i18n.js').toString(), ctx);
+  vm.runInContext(read('copilot.js').toString(), ctx);
+  const C = ctx.window.OCTO_COPILOT;
+
+  const events = [];
+  const cursors = C.createCursorLayer({ doc: fakeDoc, win: fakeWin, idleMs: 5000, leaveMs: 0 });
+  const live = C.createLiveControl({
+    doc: fakeDoc,
+    win: fakeWin,
+    now: () => nowMs,
+    setIntervalFn: (fn, ms) => { const id = nextIntervalId++; intervals.set(id, { fn, ms }); return id; },
+    clearIntervalFn: id => { intervals.delete(id); },
+    onTakeOver: ch => events.push(['take-over', ch]),
+    onHandBack: ch => events.push(['hand-back', ch]),
+    onStop: ch => events.push(['stop', ch]),
+    onToggleDock: ch => events.push(['dock', ch]),
+    onPublishDraft: () => events.push(['publish']),
+    onDiscardDraft: () => events.push(['discard']),
+  });
+
+  // 1. 氛围光按 presence 状态切换与优先级（confirming > generating > acting），且计时器按秒递增
+  live.onPresence({ agent: 'chat.ch1', role: 'chat', channel_id: 'ch1', state: 'acting', action: 'click', label: '点击保存' }, { channelName: 'default' });
+  const auraEl = fakeDoc.getElementById('copilot-aura');
+  const pillEl = fakeDoc.getElementById('copilot-live-pill');
+  assert.ok(auraEl && pillEl, '激活后应挂载 #copilot-aura 与 #copilot-live-pill');
+  assert.doesNotMatch(pillEl.innerHTML, /\bstyle=/i, '实时控制胶囊不得包含内联 style=');
+  assert.equal(auraEl.classList.contains('is-acting'), true);
+  assert.equal(pillEl.classList.contains('is-active'), true);
+  const initialTitleRef = pillEl._refs['[data-pill-role="title"]'];
+  const initialTickerRef = pillEl._refs['[data-pill-role="ticker-text"]'];
+  assert.equal(initialTitleRef.textContent, '# default · chat');
+  assert.equal(initialTickerRef.textContent, '点击保存');
+
+  nowMs += 3000;
+  for (const it of intervals.values()) it.fn();
+  assert.equal(pillEl._refs['[data-pill-role="timer"]'].textContent, '00:03');
+
+  // 2. 四源播报更新（generating -> agent.activity -> ui.version.updated -> canvas.updated）均原地 patch，不重建 DOM
+  cursors.updatePresence({ agent: 'main.ch1', role: 'main', channel_id: 'ch1', state: 'generating', phase: 'generating', target: 'sidebar', label: '更新侧栏', rev: 3 });
+  live.onPresence({ agent: 'main.ch1', role: 'main', channel_id: 'ch1', state: 'generating', phase: 'generating', target: 'sidebar', label: '更新侧栏', rev: 3 }, { channelName: 'default' });
+  assert.equal(auraEl.classList.contains('is-generating'), true);
+  assert.equal(pillEl._refs['[data-pill-role="badge"]'].textContent, 'rev 3');
+
+  cursors.flashGenFrames();
+  const layerEl = fakeDoc.getElementById('copilot-layer');
+  const genFrame = layerEl.children.find(c => c.classList.contains('copilot-gen-frame'));
+  assert.ok(genFrame && genFrame.classList.contains('is-live-flash'), '新 draft_rev 应触发 .copilot-gen-frame.is-live-flash');
+
+  live.onActivity({ channel: 'ch1', address: 'w1.ch1', role: 'worker', kind: 'tool', summary: 'ui.draft_save' });
+  assert.equal(pillEl._refs['[data-pill-role="ticker-text"]'].textContent, 'w1 · ui.draft_save');
+
+  live.onVersionUpdated({ state: { draft: { id: 'd1', rev: 4, title: '深蓝主题', summary: '增量更新' } }, draft_rev: 4 });
+  assert.equal(pillEl._refs['[data-pill-role="badge"]'].textContent, 'rev 4');
+
+  live.onCanvasUpdated({ canvas_id: 'cv1', version: 2, title: '指标面板' });
+  assert.equal(pillEl._refs['[data-pill-role="badge"]'].textContent, 'v2');
+  assert.match(pillEl._refs['[data-pill-role="ticker-text"]'].textContent, /指标面板/);
+  assert.equal(pillEl._refs['[data-pill-role="title"]'], initialTitleRef, '四源更新不得重建内部 DOM');
+  assert.equal(pillEl._refs['[data-pill-role="ticker-text"]'], initialTickerRef);
+
+  // confirming 优先级高于 generating
+  live.onPresence({ agent: 'chat.ch1', role: 'chat', channel_id: 'ch1', state: 'confirming', label: '确认发布' });
+  assert.equal(auraEl.classList.contains('is-confirming'), true);
+
+  // 3. 逐 Agent idle 与频道级 idle（无 agent 字段）即时清场，并自动变形为草稿就绪条
+  cursors.updatePresence({ agent: 'main.ch1', state: 'idle', reason: 'done' });
+  assert.equal(cursors.listActive().length, 0);
+  cursors.updatePresence({ agent: 'chat.ch1', role: 'chat', channel_id: 'ch1', state: 'acting', label: '操作中' });
+  cursors.updatePresence({ agent: 'chat.ch2', role: 'chat', channel_id: 'ch2', state: 'acting', label: '另一频道' });
+  cursors.updatePresence({ state: 'idle', channel_id: 'ch1', reason: 'interrupted' });
+  assert.deepEqual(Array.from(cursors.listActive(), a => a.agent), ['chat.ch2'], '按频道清场只清理对应频道光标');
+  cursors.updatePresence({ state: 'idle', reason: 'taken_over' });
+  assert.equal(cursors.listActive().length, 0, '无 channel_id 时应清理全部光标');
+
+  live.onPresence({ state: 'idle', channel_id: 'ch1', reason: 'interrupted' });
+  assert.equal(auraEl.classList.contains('is-idle'), true, '全员 idle 后氛围光立即退场');
+  assert.equal(pillEl.classList.contains('is-draft'), true, '存在草稿且 Agent 空闲时胶囊自动变形为草稿就绪条');
+  assert.equal(pillEl._refs['[data-pill-role="title"]'].textContent, '界面草稿 rev 4 已实时生效');
+  assert.equal(pillEl._refs['[data-pill-act="draft-publish"]'].classList.contains('is-hidden'), false);
+  assert.equal(pillEl._refs['[data-pill-act="draft-discard"]'].classList.contains('is-hidden'), false);
+
+  // 非真人合成点击不触发发布/放弃，真人点击触发
+  const mkClickTarget = act => ({ dataset: { pillAct: act }, closest: s => (s === '[data-pill-act]' ? { dataset: { pillAct: act } } : null) });
+  pillEl.dispatch('click', { isTrusted: false, target: mkClickTarget('draft-publish') });
+  assert.deepEqual(events, []);
+  pillEl.dispatch('click', { isTrusted: true, target: mkClickTarget('draft-publish') });
+  pillEl.dispatch('click', { isTrusted: true, target: mkClickTarget('draft-discard') });
+  assert.deepEqual(events, [['publish'], ['discard']]);
+
+  // 4. 接管态抑制光标、关闭氛围光并支持最小化/展开
+  cursors.setSuppressed(true);
+  cursors.updatePresence({ agent: 'chat.ch1', role: 'chat', channel_id: 'ch1', state: 'acting', label: '应被抑制' });
+  assert.equal(cursors.listActive().length, 0, '接管期间应抑制新光标渲染');
+  live.setControlOwner('user', { channelId: 'ch1' });
+  assert.equal(auraEl.classList.contains('is-taken-over'), true);
+  assert.equal(pillEl.classList.contains('is-taken-over'), true);
+  pillEl.dispatch('click', { isTrusted: true, target: mkClickTarget('minimize') });
+  assert.equal(pillEl.classList.contains('is-minimized'), true);
+  pillEl.dispatch('click', { isTrusted: true, target: mkClickTarget('expand') });
+  assert.equal(pillEl.classList.contains('is-minimized'), false);
+  pillEl.dispatch('click', { isTrusted: true, target: mkClickTarget('hand-back') });
+  assert.deepEqual(events.at(-1), ['hand-back', 'ch1']);
+});
+
+test('Site-Wide Motion Polish：骨架暗色 token 对齐、退场幽灵、tl-appr.is-new、侧栏 inert 与滑动指示器零尺寸回退', () => {
+  const kit = read('kit.css').toString();
+  const appCss = read('app.css').toString();
+  const appJs = read('app.js').toString();
+
+  // 1. 骨架流光语义 token 在浅色与两段暗色块中完整对齐，且 app.css 不含 display:none 收起桌面侧栏
+  const rootBlock = kit.match(/:root\s*\{([\s\S]*?)\n\}/)?.[1] ?? '';
+  const mediaDarkBlock = kit.match(/@media\s*\(prefers-color-scheme:\s*dark\)\s*\{\s*:root:not\(\[data-theme="light"\]\)\s*\{([\s\S]*?)\n\s*\}\s*\n\}/)?.[1] ?? '';
+  const attrDarkBlock = kit.match(/:root\[data-theme="dark"\]\s*\{([\s\S]*?)\n\}/)?.[1] ?? '';
+  const extractToken = (block, name) => block.match(new RegExp(`${name}\\s*:\\s*([^;]+);`))?.[1]?.trim() ?? null;
+  for (const tok of ['--skel-base', '--skel-shine']) {
+    const lightVal = extractToken(rootBlock, tok);
+    const mediaVal = extractToken(mediaDarkBlock, tok);
+    const attrVal = extractToken(attrDarkBlock, tok);
+    assert.ok(lightVal, `kit.css :root 缺少 ${tok}`);
+    assert.ok(mediaVal, `kit.css @media dark 缺少 ${tok}`);
+    assert.ok(attrVal, `kit.css [data-theme="dark"] 缺少 ${tok}`);
+    assert.equal(mediaVal, attrVal, `两段深色块的 ${tok} 必须完全一致`);
+  }
+  assert.doesNotMatch(appCss, /\.side-off\s*>\s*\.side\s*\{\s*display:\s*none/, '桌面收起侧栏应使用平滑过渡而非 display:none');
+  assert.match(appCss, /@keyframes octo-panel-out/);
+  assert.match(appCss, /@keyframes octo-side-out/);
+  assert.match(appCss, /@keyframes octo-shimmer/);
+
+  // 2. app.js：.tl-appr 携带 data-mark，patchTimeline 对新增 .tl-appr 挂 .is-new 且不重复播放旧卡片
+  assert.match(appJs, /class="tl-appr\$\{compact \? ' has-compact' : ''\}" data-mark="\$\{row\.id\}"/);
+  const fnMatch = appJs.match(/function patchTimeline\(oldScroll, nextScroll\) \{[\s\S]*?\n\}\n/);
+  assert.ok(fnMatch);
+  const patchTimeline = new Function(`${fnMatch[0]}; return patchTimeline;`)();
+  const makeNode = (clsName, mark, html) => {
+    const cls = new Set([clsName]);
+    const n = {
+      dataset: { mark },
+      outerHTML: html,
+      classList: { contains: c => cls.has(c), add: c => cls.add(c), remove: c => cls.delete(c) },
+      querySelectorAll: () => [],
+      addEventListener() {},
+      remove() { const i = n.parentNode.children.indexOf(n); if (i >= 0) n.parentNode.children.splice(i, 1); },
+    };
+    return n;
+  };
+  const makeWrap = items => {
+    const tl = {
+      classList: { contains: c => c === 'tl' },
+      children: [...items],
+      get childNodes() { return tl.children; },
+      get firstChild() { return tl.children[0] ?? null; },
+      insertBefore(node, ref) {
+        const cur = tl.children.indexOf(node);
+        if (cur >= 0) tl.children.splice(cur, 1);
+        const at = ref ? tl.children.indexOf(ref) : tl.children.length;
+        tl.children.splice(at < 0 ? tl.children.length : at, 0, node);
+        node.parentNode = tl;
+      },
+    };
+    items.forEach(it => { it.parentNode = tl; });
+    return { firstElementChild: tl, replaceChildren() {} };
+  };
+  const oldAppr = makeNode('tl-appr', '10', '<div class="tl-appr" data-mark="10">old</div>');
+  const oldWrap = makeWrap([oldAppr]);
+  const nextApprOld = makeNode('tl-appr', '10', '<div class="tl-appr" data-mark="10">old</div>');
+  const nextApprNew = makeNode('tl-appr', '11', '<div class="tl-appr" data-mark="11">new</div>');
+  patchTimeline(oldWrap, makeWrap([nextApprOld, nextApprNew]), { seenMarks: new Set(['10']), animateNew: true });
+  assert.equal(oldAppr.classList.contains('is-new'), false, '已有 .tl-appr 不应重播 .is-new');
+  assert.equal(nextApprNew.classList.contains('is-new'), true, '新增 .tl-appr 应挂 .is-new');
+
+  // 3. app.js：退场幽灵覆盖 sheet/panel/drawer/br-menu/br-window/settings-nav，桌面收起侧栏同步 inert
+  assert.match(appJs, /if \(sheetClosing\) spawnExitGhost\(\$\('\.sheet-scrim'\)\);/);
+  assert.match(appJs, /if \(panelClosing\) spawnExitGhost\(\$\('\.panel'\)\);/);
+  assert.match(appJs, /if \(brMenuClosing\) spawnExitGhost\(\$\('\.drawer-tools \.br-menu'\)\);/);
+  assert.match(appJs, /if \(brOverlayClosing\) spawnExitGhost\(\$\('\.br-window'\)\);/);
+  assert.match(appJs, /if \(sideEl\) sideEl\.inert = Boolean\(P\.sideCollapsed && !P\.drawer\);/);
+
+  // 4. syncSlidingIndicators：getBoundingClientRect 为 0 时优雅回退静态样式，有几何尺寸时通过 CSSOM 写入偏移并平滑激活
+  const indMatch = appJs.match(/function indicatorKey\(box, idx\) \{[\s\S]*?\nfunction scheduleIndicatorSync\(\)/);
+  assert.ok(indMatch);
+  const rafQueue = [];
+  const syncIndicators = new Function(
+    'P', 'genShell', 'prevIndicatorRects', 'prefersReducedMotion', 'requestAnimationFrame', '$',
+    `${indMatch[0].replace(/\nfunction scheduleIndicatorSync\(\)$/, '')}\nreturn syncSlidingIndicators;`,
+  );
+  const prevRects = new Map();
+  const runSync = syncIndicators({ view: 'channel' }, null, prevRects, () => false, fn => rafQueue.push(fn), () => null);
+  const mkBox = (baseClasses, activeRect, boxRect = { left: 10, top: 0, width: 300, height: 36 }) => {
+    const cls = new Set(baseClasses);
+    const props = new Map();
+    const active = { getBoundingClientRect: () => activeRect, id: 'tab-1', dataset: {} };
+    return {
+      isConnected: true,
+      scrollLeft: 0,
+      clientLeft: 0,
+      clientTop: 0,
+      offsetWidth: boxRect.width,
+      classList: {
+        contains: c => cls.has(c),
+        add: (...cs) => cs.forEach(c => cls.add(c)),
+        remove: (...cs) => cs.forEach(c => cls.delete(c)),
+      },
+      style: {
+        setProperty: (k, v) => props.set(k, String(v)),
+        getPropertyValue: k => props.get(k) || '',
+      },
+      getAttribute: () => '',
+      getBoundingClientRect: () => boxRect,
+      querySelector: () => active,
+      querySelectorAll: () => [active],
+      _props: props,
+    };
+  };
+  const zeroBox = mkBox(['seg'], { left: 0, top: 0, width: 0, height: 0 });
+  runSync({ querySelectorAll: () => [zeroBox] });
+  assert.equal(zeroBox.classList.contains('has-ind'), false, 'rect 为 0 时不应激活滑动指示器');
+  assert.equal(zeroBox.classList.contains('is-ind-ready'), false);
+  assert.equal(zeroBox._props.size, 0);
+
+  const realBox = mkBox(['tabs'], { left: 50, top: 0, width: 100, height: 32 }, { left: 10, top: 0, width: 400, height: 46 });
+  runSync({ querySelectorAll: () => [realBox] });
+  assert.equal(realBox.classList.contains('has-ind'), true, '有效 rect 应激活 .has-ind');
+  assert.equal(realBox.style.getPropertyValue('--ind-x'), '50px');
+  assert.equal(realBox.style.getPropertyValue('--ind-w'), '80px');
+  assert.equal(realBox.classList.contains('is-ind-ready'), false, '首帧挂载前不应直接过渡，避免从 0 飞入');
+  while (rafQueue.length) rafQueue.shift()();
+  assert.equal(realBox.classList.contains('is-ind-ready'), true, '下一帧启用弹簧过渡');
+});
+
+test('Live Control 回归：host-safe 级联、最小化去重 chip、matchesPresenceChannel、stripGhostAttrs/readModal 与 .main ResizeObserver', () => {
+  const appCss = read('app.css').toString();
+  const appJs = read('app.js').toString();
+  const copilotSrc = read('copilot.js').toString();
+
+  // 1. [data-ui-host-safe="true"] 排除 .copilot-aura 与 .copilot-live-pill，且隐藏/idle 态有 !important 护栏
+  assert.match(
+    appCss,
+    /\[data-ui-host-safe="true"\]:not\(\.copilot-aura\):not\(\.copilot-live-pill\),\s*\[data-ui-escape="true"\]/,
+    'host-safe 规则必须排除 .copilot-aura 与 .copilot-live-pill，防止锁死 opacity:1/visibility:visible',
+  );
+  assert.match(
+    appCss,
+    /\.copilot-aura\.is-idle,\s*\.copilot-aura\.is-taken-over\s*\{[^}]*opacity:\s*0\s*!important;[^}]*visibility:\s*hidden\s*!important;/s,
+  );
+  assert.match(
+    appCss,
+    /\.copilot-live-pill\.is-hidden\s*\{[^}]*opacity:\s*0\s*!important;[^}]*visibility:\s*hidden\s*!important;/s,
+  );
+  assert.match(appCss, /\.copilot-live-pill\.is-minimized\s+\.copilot-pill-chip\b/);
+
+  // 2. matchesPresenceChannel 不再因 channel_id 为空误删无关 presence
+  const ctx = vm.createContext({ window: {}, document: {}, setTimeout, clearTimeout });
+  ctx.window = ctx;
+  vm.runInContext(copilotSrc, ctx);
+  const { createCursorLayer, createLiveControl } = ctx.OCTO_COPILOT;
+  const bodyChildren = [];
+  const mkNode = tag => {
+    const cls = new Set();
+    const attrs = new Map();
+    const children = [];
+    const node = {
+      tagName: String(tag).toUpperCase(),
+      id: '',
+      isConnected: true,
+      dataset: {},
+      children,
+      _html: '',
+      style: { setProperty() {}, getPropertyValue: () => '' },
+      classList: {
+        add: (...cs) => cs.forEach(c => cls.add(c)),
+        remove: (...cs) => cs.forEach(c => cls.delete(c)),
+        toggle: (c, f) => (f ? cls.add(c) : cls.delete(c)),
+        contains: c => cls.has(c),
+      },
+      setAttribute: (k, v) => attrs.set(k, String(v)),
+      getAttribute: k => attrs.get(k) ?? null,
+      removeAttribute: k => attrs.delete(k),
+      appendChild(c) { children.push(c); return c; },
+      insertBefore(c) { children.unshift(c); return c; },
+      addEventListener() {},
+      querySelector: () => null,
+      remove() { this.isConnected = false; },
+      get className() { return [...cls].join(' '); },
+      set className(v) { cls.clear(); String(v).split(/\s+/).filter(Boolean).forEach(c => cls.add(c)); },
+      get innerHTML() { return this._html; },
+      set innerHTML(v) { this._html = String(v); },
+    };
+    return node;
+  };
+  const doc = {
+    documentElement: { lang: 'zh-CN' },
+    body: {
+      children: bodyChildren,
+      appendChild(el) { bodyChildren.push(el); return el; },
+    },
+    createElement: mkNode,
+    getElementById: id => {
+      for (const c of bodyChildren) {
+        if (c.id === id) return c;
+        for (const s of c.children) if (s.id === id) return s;
+      }
+      return null;
+    },
+    querySelector: () => null,
+  };
+  const win = { innerWidth: 1280, innerHeight: 800, addEventListener() {}, removeEventListener() {} };
+  const cursors = createCursorLayer({ doc, win, idleMs: 0, leaveMs: 0 });
+  cursors.updatePresence({ agent: 'orphan-agent', role: 'chat', channel_id: null, state: 'acting', label: '无频道归属' });
+  cursors.updatePresence({ agent: 'chat.ch1', role: 'chat', channel_id: 'ch1', state: 'acting', label: '频道 1' });
+  cursors.updatePresence({ state: 'idle', channel_id: 'ch1', reason: 'interrupted' });
+  assert.deepEqual(
+    Array.from(cursors.listActive(), a => a.agent),
+    ['orphan-agent'],
+    '按 ch1 清场不得误删 channel_id=null 且地址不属 ch1 的 presence',
+  );
+  const live = createLiveControl({ doc, win });
+  live.onPresence({ agent: 'orphan-agent', role: 'chat', channel_id: null, state: 'acting', label: '无频道归属' });
+  live.onPresence({ agent: 'w1.ch1', role: 'worker', channel_id: 'ch1', state: 'generating', label: '生成中' });
+  assert.equal(live.getActiveAgent()?.role, 'worker', 'getActiveAgent 应返回当前驱动胶囊的高优先级 worker');
+  live.onPresence({ state: 'idle', channel_id: 'ch1', reason: 'interrupted' });
+  assert.deepEqual(
+    Array.from(live.listActive(), p => p.agent),
+    ['orphan-agent'],
+    'liveControl 按 ch1 清场同样不得误删 channel_id=null 的无关 presence',
+  );
+
+  // 3. stripGhostAttrs 清除 data-field/data-act/name，readModal 跳过 .is-leaving
+  const stripMatch = appJs.match(/function stripGhostAttrs\(node\) \{[\s\S]*?\n\}/);
+  const readModalMatch = appJs.match(/function readModal\(\) \{[\s\S]*?\n\}/);
+  assert.ok(stripMatch && readModalMatch);
+  const stripGhostAttrs = new Function(`${stripMatch[0]}; return stripGhostAttrs;`)();
+  const mkAttrNode = (initAttrs, children = []) => {
+    const map = new Map(Object.entries(initAttrs));
+    return {
+      nodeType: 1,
+      children,
+      removeAttribute: k => map.delete(k),
+      hasAttribute: k => map.has(k),
+    };
+  };
+  const childInput = mkAttrNode({ id: 'f-name', 'data-field': 'chname', 'data-act': 'submit', name: 'group1', role: 'textbox' });
+  const ghostModal = mkAttrNode({ id: 'm1', role: 'dialog', 'aria-modal': 'true', 'data-act': 'scrim' }, [childInput]);
+  stripGhostAttrs(ghostModal);
+  for (const attr of ['id', 'role', 'aria-modal', 'data-field', 'data-act', 'name']) {
+    assert.equal(ghostModal.hasAttribute(attr), false, `ghost 根节点应移除 ${attr}`);
+    assert.equal(childInput.hasAttribute(attr), false, `ghost 子节点应移除 ${attr}`);
+  }
+  const fakeModalState = { modal: { form: {} } };
+  const ghostField = { dataset: { field: 'chname' }, value: 'stale-ghost', closest: s => (s === '.is-leaving' ? {} : null) };
+  const liveField = { dataset: { field: 'chname' }, value: 'fresh-value', closest: () => null };
+  const readModal = new Function('document', 'P', `${readModalMatch[0]}; readModal();`);
+  readModal({ querySelectorAll: () => [liveField, ghostField] }, fakeModalState);
+  assert.equal(fakeModalState.modal.form.chname, 'fresh-value', 'readModal 必须跳过 .is-leaving 退场幽灵字段');
+
+  // 4. syncIndicatorObserver 监听 .main 且对 grid-template-columns transitionend 与 ACTIVITY.resize 同步指示器
+  assert.match(appJs, /const target = containerRoot\.querySelector\?\.\('\.main'\) \|\| containerRoot;/);
+  assert.match(appJs, /e\.propertyName === 'grid-template-columns'/);
+  assert.match(appJs, /if \(ACTIVITY\.resize\(e\)\) scheduleIndicatorSync\(\);/);
+});
+
+test('Declarative Effects 静态门禁：kit.css 浅/深双块 token 对齐、app.css 零裸色值与 reduced-motion 兜底、零禁用词', () => {
+  const kit = read('kit.css').toString();
+  const appCss = read('app.css').toString();
+  const copilotJs = read('copilot.js').toString();
+
+  const rootBlock = kit.match(/:root\s*\{([\s\S]*?)\n\}/)?.[1] ?? '';
+  const mediaDarkBlock = kit.match(/@media\s*\(prefers-color-scheme:\s*dark\)\s*\{\s*:root:not\(\[data-theme="light"\]\)\s*\{([\s\S]*?)\n\s*\}\s*\n\}/)?.[1] ?? '';
+  const attrDarkBlock = kit.match(/:root\[data-theme="dark"\]\s*\{([\s\S]*?)\n\}/)?.[1] ?? '';
+  assert.ok(rootBlock && mediaDarkBlock && attrDarkBlock);
+
+  const extractToken = (block, name) => block.match(new RegExp(`${name}\\s*:\\s*([^;]+);`))?.[1]?.trim() ?? null;
+  for (const tok of [
+    '--scrim-color', '--scrim-opacity', '--scrim',
+    '--glass-base', '--glass-base-strong', '--glass-opacity', '--glass-opacity-strong', '--glass-blur-radius', '--glass-bg', '--glass-bg-strong', '--glass-blur',
+    '--fx-prism-1', '--fx-prism-2', '--fx-prism-3', '--fx-prism-4', '--fx-prism-5',
+    '--fx-backdrop-c1', '--fx-backdrop-c2', '--fx-backdrop-c3', '--fx-backdrop-grid', '--fx-backdrop-vignette', '--fx-backdrop-opacity-default',
+  ]) {
+    const lightVal = extractToken(rootBlock, tok);
+    const mediaVal = extractToken(mediaDarkBlock, tok);
+    const attrVal = extractToken(attrDarkBlock, tok);
+    assert.ok(lightVal, `kit.css :root 缺少 ${tok}`);
+    assert.ok(mediaVal, `kit.css @media dark 缺少 ${tok}`);
+    assert.ok(attrVal, `kit.css [data-theme="dark"] 缺少 ${tok}`);
+    assert.equal(mediaVal, attrVal, `两段深色块的 ${tok} 必须完全一致`);
+  }
+
+  // 全部 aura / backdrop / motion 选择器与 reduced-motion 兜底齐备
+  for (const style of ['aurora', 'neon', 'pulse', 'prism', 'minimal', 'none']) {
+    assert.match(appCss, new RegExp(`data-fx-aura="${style}"`), `app.css 应定义 aura_style=${style}`);
+  }
+  for (const bd of ['none', 'aurora-mesh', 'grid-glow', 'spotlight', 'vignette']) {
+    assert.match(appCss, new RegExp(`data-fx-backdrop="${bd}"`), `app.css 应定义 backdrop_effect=${bd}`);
+  }
+  assert.match(kit, /:root\[data-fx-motion="calm"\]/);
+  assert.match(kit, /:root\[data-fx-motion="vivid"\]/);
+  assert.match(kit, /:root,\s*:root\[data-fx-motion\]\s*\{[^}]*--t-fast:\s*0\.01ms/);
+  assert.match(appCss, /\.copilot-backdrop::before,[\s\S]*?animation:\s*none;/);
+
+  // 无内联 style= 与无禁用词（用码点构造正则避免命中全局静态词检）
+  assert.doesNotMatch(copilotJs, /\sstyle\s*=\s*["']/i);
+  const bannedRe = new RegExp([
+    String.fromCodePoint(0x60ac, 0x6d6e, 0x6a21, 0x5f0f),
+    String.fromCodePoint(0x7eed, 0x671f),
+    String.fromCodePoint(0x6362, 0x7968),
+  ].join('|'));
+  for (const [name, src] of [['kit.css', kit], ['app.css', appCss], ['copilot.js', copilotJs]]) {
+    assert.doesNotMatch(src, bannedRe, `${name} 不应包含禁用词`);
+  }
+});

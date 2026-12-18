@@ -137,7 +137,7 @@ const daemon = createDaemon({
 });
 registerUserCmds(daemon.register, auth);
 registerUiCopilotCmds(daemon.register, { store, mailbox, bridge: uiBridge, turns });
-registerCanvasCmds(daemon.register, { store, mailbox, emitCanvas: daemon.emitCanvas });
+registerCanvasCmds(daemon.register, { store, mailbox, emitCanvas: daemon.emitCanvas, uiBridge });
 const models = openAgentModels(dir, providers);
 const config = openAgentConfig(dir, models, store);
 daemon.registerSettingsCatalog();
@@ -160,7 +160,15 @@ const openai = createNativeOpenAiRuntime({
   providers, agentTools: daemon.agentTools, history: store.nativeOpenAiHistory, log: logs,
   abandonCalls: address => store.abandonCalls(new Date().toISOString(), mailbox.readOnly, address),
 });
-const runner = createRunner({ store, mailbox, daemon, turns, models, providers: providers.repository, config, shell, apps, url: () => agentUrl, log: logs, runtimes: { codex, agy, claude, openai } });
+const runner = createRunner({
+  store, mailbox, daemon, turns, models, providers: providers.repository, config, shell, apps, url: () => agentUrl, log: logs, runtimes: { codex, agy, claude, openai },
+  onPresenceClear: info => {
+    uiBridge.clearPresence({
+      ...info,
+      visible: userId => mailbox.canRead(userId, info.channel_id),
+    });
+  },
+});
 const clearRecoveredPauses = () => {
   if (runner.clearRecoveredNoModelPauses().length) daemon.emitAlert();
 };

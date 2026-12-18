@@ -190,7 +190,7 @@ export function activityPanel(ctx, tools) {
         <span class="role-model-name muted small" translate="no" title="${esc([a.address, a.model].filter(Boolean).join(' · '))}">${esc(a.model || '—')}</span>
         <span class="role-inbox muted small">收信 <span translate="no">${a.inbox ?? '—'}</span></span>
         <span class="pill s-${st}">${AGENT_STATE[st]}</span></${details ? 'button' : 'div'}>${stopBtn}</div>
-      ${details && expanded ? `<div class="role-sub">${note ? `<span translate="no">${esc(note)}</span>` : ''}${wake ? `<span><span translate="no">${esc(wake)}</span> 唤醒</span>` : ''}${desktopStatus ? `<span>${desktopStatus}</span>` : ''}</div>` : ''}
+      ${details ? `<div class="octo-collapse${expanded ? ' is-open' : ''}" data-collapse-key="role:${esc(a.address)}"${expanded ? '' : ' aria-hidden="true" inert'}><div class="octo-collapse-inner">${expanded ? `<div class="role-sub">${note ? `<span translate="no">${esc(note)}</span>` : ''}${wake ? `<span><span translate="no">${esc(wake)}</span> 唤醒</span>` : ''}${desktopStatus ? `<span>${desktopStatus}</span>` : ''}</div>` : ''}</div></div>` : ''}
       ${askHtml}
       ${stopErr ? `<p class="field-err role-err" role="alert">${esc(stopErr)}</p>` : ''}
     </div>`;
@@ -302,7 +302,9 @@ export function activityPanel(ctx, tools) {
       const details = r.kind === 'message' || r.schedule_summary ? '' : `<button class="link small" data-chain-id="${esc(r.chain_id)}" data-act="act-toggle" data-id="${r.id}" aria-expanded="${expanded}">${expanded ? '收起详情' : '详情'}</button>`;
       const summary = stats ? `<div class="rec-chain-usage">${usage(stats)}</div>` : '';
       const agents = expanded && stats?.by_agent.length ? `<ul class="rec-chain-agents">${stats.by_agent.map(agent => `<li><code translate="no">${esc(agent.address)}</code><div class="rec-chain-usage">${usage(agent)}</div></li>`).join('')}</ul>` : '';
-      body += `<div class="rec-chain">${summary}${details}${agents}${failure}</div>`;
+      const chainBody = agents + failure;
+      const chainOpen = Boolean(expanded && chainBody);
+      body += `<div class="rec-chain">${summary}${details}<div class="octo-collapse${chainOpen ? ' is-open' : ''}" data-collapse-key="rec-chain:${r.id}"${chainOpen ? '' : ' aria-hidden="true" inert'}><div class="octo-collapse-inner">${chainBody}</div></div></div>`;
     }
     const refBtn = r.reply_to ? `<button type="button" class="link small rec-ref-btn" data-act="jump-record" data-record-id="${r.reply_to}" data-msg-id="${r.reply_to}">引用 #${r.reply_to}</button>` : '';
     const hi = highlightId != null && Number(highlightId) === Number(r.id) ? ' is-highlighted' : '';
@@ -366,15 +368,18 @@ export function activityPanel(ctx, tools) {
       const width = Math.round(rect.right - e.clientX);
       drag.widths[drag.key] = Math.max(1, width);
       app.style.setProperty('--drawer-custom', `${Math.max(1, width)}px`);
+      return true;
     } else {
       drag = null;
       app?.removeAttribute('data-drawer-resizing');
+      return true;
     }
   }
 
-  function panel(ch) {
+  function panel(ch, opts = {}) {
     const P = ctx.P, c = ctx.channelOf(ch), p = ctx.projectOf(c.project);
     const st = listState(ch);
+    const toolMenuEntering = Boolean(opts?.toolMenuEntering);
     let body, historyPages, lastRecord;
     if (tools[st.tab]) body = tools[st.tab].overlayOpen() ? '' : tools[st.tab].render(ch);
     else if (st.tab === 'assets') body = resources(ch, st);
@@ -390,7 +395,7 @@ export function activityPanel(ctx, tools) {
         <button class="icon" data-act="panel" aria-label="关闭动态面板">${I.x}</button></div>
       <div class="drawer-resizer" aria-hidden="true"></div>
       <div class="drawer-tabs"><div class="seg-tabs activity-tabs" role="tablist" aria-label="动态">${Object.entries(TABS).map(([key, label]) => `<button id="activity-tab-${key}" role="tab" aria-selected="${key === st.tab}" aria-controls="activity-body" data-act="activity-tab" data-tab="${key}">${label}</button>`).join('')}${st.tool ? `<span class="drawer-tool-sep" aria-hidden="true"></span><button id="activity-tab-${st.tool}" role="tab" aria-selected="${st.tab === st.tool}" aria-controls="activity-body" data-act="activity-tab" data-tab="${st.tool}" data-br-handle="tab">${tools[st.tool].icon}<span translate="no">${esc(tools[st.tool].label(tools[st.tool].selected(ch)))}</span></button>${tools[st.tool].desktop() ? `<button class="icon drawer-float" data-act="drawer-tool-float" aria-label="悬浮窗">${I.expand}</button>` : ''}<button class="icon drawer-close" data-act="drawer-tool-close" aria-label="关闭工具页签">${I.x}</button>` : ''}</div>
-      <div class="drawer-tools"><button class="icon" id="drawer-tool-add" data-act="drawer-tool-menu" aria-label="添加工具" aria-expanded="${!!st.toolMenu}">${I.plus}</button>${st.toolMenu ? `<div class="br-menu">${Object.values(tools).flatMap(tool => tool.options().map(item => `<button data-act="drawer-tool-open" data-v="${tool.id}" data-name="${esc(item.name)}">${tool.icon}<span translate="no">${esc(item.label)}</span></button>`)).join('') || '<button disabled>还没有可用的浏览器</button>'}</div>` : ''}</div></div>
+      <div class="drawer-tools"><button class="icon" id="drawer-tool-add" data-act="drawer-tool-menu" aria-label="添加工具" aria-expanded="${!!st.toolMenu}">${I.plus}</button>${st.toolMenu ? `<div class="br-menu${toolMenuEntering ? ' is-entering' : ''}">${Object.values(tools).flatMap(tool => tool.options().map(item => `<button data-act="drawer-tool-open" data-v="${tool.id}" data-name="${esc(item.name)}">${tool.icon}<span translate="no">${esc(item.label)}</span></button>`)).join('') || '<button disabled>还没有可用的浏览器</button>'}</div>` : ''}</div></div>
       <div class="panel-body${tools[st.tab]?.wide ? ' drawer-canvas' : ''}" id="activity-body" role="tabpanel" aria-labelledby="activity-tab-${st.tab}" data-channel="${esc(ch)}" data-tab="${st.tab}"${historyPages == null ? '' : ` data-history-pages="${historyPages}" data-last-record="${lastRecord ?? ''}"`}>${body}</div>
     </aside>`;
   }
@@ -573,6 +578,7 @@ export function activityPanel(ctx, tools) {
 
   return {
     panel, patchRecordsPanel, invalidateChain, invalidateChains, openTool, floatTool, dismissMenu, layout, resize, onScroll, maybeAutoFill, jumpToRecord, scrollHighlightedRecord,
+    toolMenuOpen: ch => Boolean(ch && listState(ch).toolMenu),
     escape() {
       if (!ctx.P.active || !listState(ctx.P.active).toolMenu) return false;
       dismissMenu();

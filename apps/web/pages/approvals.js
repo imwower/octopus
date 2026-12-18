@@ -136,11 +136,11 @@ export function approvalPages(ctx) {
       <div class="appr-body"><dl class="kv">${kv}</dl>${rawArgsDetails}</div>
       ${foot}${actions}</article>`;
   }
-  const sheet = () => {
+  const sheet = (entering = false) => {
     const a = pendingOf(ctx.P.sheet) ?? ctx.P.decided.get(ctx.P.sheet)?.a;
     if (!a) return '';
     const card = pendingOf(ctx.P.sheet) ? { a, outcome: 'pending' } : ctx.P.decided.get(ctx.P.sheet);
-    return `<div class="scrim" data-act="sheet-scrim"><div class="modal sheet" role="dialog" aria-modal="true" aria-label="确认">${approvalCard(card, 'sheet')}
+    return `<div class="scrim sheet-scrim${entering ? ' is-entering' : ''}" data-act="sheet-scrim"><div class="modal sheet" role="dialog" aria-modal="true" aria-label="确认">${approvalCard(card, 'sheet')}
       <button class="btn" data-act="sheet-close">稍后再说</button></div></div>`;
   };
 

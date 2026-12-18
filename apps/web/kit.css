@@ -11,10 +11,14 @@
   --warn: oklch(0.555 0.163 49); --warn-soft: oklch(0.967 0.04 85); --warn-line: oklch(0.83 0.12 80);
   --bad: oklch(0.505 0.213 27.5); --bad-soft: oklch(0.965 0.02 25);
   --me: oklch(0.972 0.02 84.6); --me-ink: oklch(0.269 0 0); --me-line: oklch(0.9 0.04 84);
-  --scrim: oklch(0.2 0 0 / 0.32);
+  --scrim-color: oklch(0.2 0 0); --scrim-opacity: 0.32;
+  --scrim: color-mix(in srgb, var(--fx-scrim-color, var(--scrim-color)) calc(var(--fx-scrim-opacity, var(--scrim-opacity)) * 100%), transparent);
   --cap-mask: oklch(0 0 0 / 0.45);
   --shadow: 0 1px 2px oklch(0 0 0 / 0.05), 0 16px 40px oklch(0 0 0 / 0.1);
-  --glass-bg: oklch(1 0 0 / 0.82); --glass-bg-strong: oklch(1 0 0 / 0.90); --glass-border: oklch(0 0 0 / 0.08); --glass-highlight: inset 0 1px 0 oklch(1 0 0 / 0.68); --glass-blur: blur(16px) saturate(1.35);
+  --glass-base: oklch(1 0 0); --glass-base-strong: oklch(1 0 0); --glass-opacity: 0.82; --glass-opacity-strong: 0.90; --glass-blur-radius: 16px;
+  --glass-bg: color-mix(in srgb, var(--glass-base) calc(var(--fx-glass-opacity, var(--glass-opacity)) * 100%), transparent);
+  --glass-bg-strong: color-mix(in srgb, var(--glass-base-strong) calc(var(--fx-glass-opacity-strong, var(--glass-opacity-strong)) * 100%), transparent);
+  --glass-border: oklch(0 0 0 / 0.08); --glass-highlight: inset 0 1px 0 oklch(1 0 0 / 0.68); --glass-blur: blur(var(--fx-glass-blur, var(--glass-blur-radius))) saturate(1.35);
   --shadow-pop: 0 4px 12px oklch(0 0 0 / 0.06), 0 12px 28px -4px oklch(0 0 0 / 0.08); --shadow-float: 0 2px 6px oklch(0 0 0 / 0.05), 0 18px 42px -6px oklch(0 0 0 / 0.12);
   --sans: "Inter", "PingFang SC", "Hiragino Sans GB", "Noto Sans SC", "Microsoft YaHei", sans-serif;
   --ring: oklch(0.708 0 0); --lift: 0 1px 2px oklch(0 0 0 / 0.05); --seg-lift: 0 1px 2px oklch(0 0 0 / 0.08), 0 0 0 1px var(--line);
@@ -25,6 +29,22 @@
   --ease: cubic-bezier(0.2, 0, 0, 1); --ease-decel: cubic-bezier(0.16, 1, 0.3, 1); --ease-spring: cubic-bezier(0.22, 1.12, 0.36, 1);
   --agent-chat: oklch(0.55 0.22 258); --agent-main: oklch(0.56 0.21 29); --agent-worker: oklch(0.52 0.16 158); --agent-w1: oklch(0.53 0.23 296); --agent-w2: oklch(0.54 0.22 346);
   --cursor-stroke: oklch(0.99 0 0); --cursor-tag-border: oklch(1 0 0 / 0.32); --cursor-shadow: oklch(0 0 0 / 0.20); --cursor-shadow-far: oklch(0 0 0 / 0.10); --cursor-tag-ink: oklch(0.99 0 0);
+  --cursor-bubble-bg: oklch(0.99 0 0 / 0.94); --cursor-bubble-border: oklch(0 0 0 / 0.10); --cursor-bubble-ink: oklch(0.20 0 0);
+  --aura-act: oklch(0.60 0.22 246); --aura-act-2: oklch(0.69 0.18 206);
+  --aura-gen-1: oklch(0.68 0.19 204); --aura-gen-2: oklch(0.60 0.24 294); --aura-gen-3: oklch(0.58 0.23 254);
+  --aura-confirm: oklch(0.68 0.19 64); --aura-confirm-2: oklch(0.76 0.17 84);
+  --aura-draft: oklch(0.58 0.16 160);
+  --aura-edge-opacity: 0.62; --aura-beam-opacity: 0.88;
+  --pill-bg: oklch(0.18 0.014 255 / 0.88); --pill-bg-hover: oklch(0.24 0.016 255 / 0.94); --pill-border: oklch(1 0 0 / 0.16); --pill-highlight: inset 0 1px 0 oklch(1 0 0 / 0.18);
+  --pill-ink: oklch(0.98 0 0); --pill-muted: oklch(0.78 0.01 250);
+  --pill-chip-bg: oklch(1 0 0 / 0.11); --pill-chip-border: oklch(1 0 0 / 0.15);
+  --pill-btn-bg: oklch(1 0 0 / 0.12); --pill-btn-hover: oklch(1 0 0 / 0.21);
+  --pill-btn-primary-bg: oklch(0.98 0 0); --pill-btn-primary-ink: oklch(0.18 0.012 255);
+  --pill-danger-bg: oklch(0.56 0.21 25 / 0.26); --pill-danger-border: oklch(0.68 0.19 24 / 0.56); --pill-danger-ink: oklch(0.88 0.13 24);
+  --pill-shadow: 0 8px 30px oklch(0 0 0 / 0.28), 0 2px 8px oklch(0 0 0 / 0.18);
+  --skel-base: oklch(0.958 0 0); --skel-shine: oklch(0.992 0 0);
+  --fx-prism-1: oklch(0.66 0.22 25); --fx-prism-2: oklch(0.74 0.19 85); --fx-prism-3: oklch(0.67 0.18 158); --fx-prism-4: oklch(0.64 0.21 242); --fx-prism-5: oklch(0.63 0.24 316);
+  --fx-backdrop-c1: oklch(0.70 0.17 238); --fx-backdrop-c2: oklch(0.68 0.20 302); --fx-backdrop-c3: oklch(0.74 0.16 176); --fx-backdrop-grid: oklch(0.54 0.14 248); --fx-backdrop-vignette: oklch(0.26 0.04 260); --fx-backdrop-opacity-default: 0.22;
 }
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
@@ -36,12 +56,31 @@
     --warn: oklch(0.828 0.189 84); --warn-soft: oklch(0.27 0.04 80); --warn-line: oklch(0.5 0.1 80);
     --bad: oklch(0.704 0.191 22); --bad-soft: oklch(0.26 0.05 25);
     --me: oklch(0.3 0.03 84); --me-ink: oklch(0.97 0 0); --me-line: oklch(0.38 0.04 84);
-    --scrim: oklch(0 0 0 / 0.6); --shadow: 0 1px 2px oklch(0 0 0 / 0.3), 0 16px 40px oklch(0 0 0 / 0.5);
-    --glass-bg: oklch(0.22 0 0 / 0.78); --glass-bg-strong: oklch(0.21 0 0 / 0.88); --glass-border: oklch(1 0 0 / 0.11); --glass-highlight: inset 0 1px 0 oklch(1 0 0 / 0.08); --glass-blur: blur(18px) saturate(1.3);
+    --scrim-color: oklch(0 0 0); --scrim-opacity: 0.6; --scrim: color-mix(in srgb, var(--fx-scrim-color, var(--scrim-color)) calc(var(--fx-scrim-opacity, var(--scrim-opacity)) * 100%), transparent); --shadow: 0 1px 2px oklch(0 0 0 / 0.3), 0 16px 40px oklch(0 0 0 / 0.5);
+    --glass-base: oklch(0.22 0 0); --glass-base-strong: oklch(0.21 0 0); --glass-opacity: 0.78; --glass-opacity-strong: 0.88; --glass-blur-radius: 18px;
+    --glass-bg: color-mix(in srgb, var(--glass-base) calc(var(--fx-glass-opacity, var(--glass-opacity)) * 100%), transparent);
+    --glass-bg-strong: color-mix(in srgb, var(--glass-base-strong) calc(var(--fx-glass-opacity-strong, var(--glass-opacity-strong)) * 100%), transparent);
+    --glass-border: oklch(1 0 0 / 0.11); --glass-highlight: inset 0 1px 0 oklch(1 0 0 / 0.08); --glass-blur: blur(var(--fx-glass-blur, var(--glass-blur-radius))) saturate(1.3);
     --shadow-pop: 0 4px 14px oklch(0 0 0 / 0.36), 0 14px 32px -4px oklch(0 0 0 / 0.48); --shadow-float: 0 2px 8px oklch(0 0 0 / 0.38), 0 20px 48px -6px oklch(0 0 0 / 0.58);
     --ring: oklch(0.556 0 0); --lift: 0 1px 2px oklch(0 0 0 / 0.3); --seg-lift: 0 1px 2px oklch(0 0 0 / 0.08), 0 0 0 1px var(--line);
     --agent-chat: oklch(0.56 0.22 258); --agent-main: oklch(0.57 0.21 29); --agent-worker: oklch(0.53 0.16 158); --agent-w1: oklch(0.55 0.23 296); --agent-w2: oklch(0.56 0.22 346);
     --cursor-stroke: oklch(0.98 0 0); --cursor-tag-border: oklch(1 0 0 / 0.26); --cursor-shadow: oklch(0 0 0 / 0.42); --cursor-shadow-far: oklch(0 0 0 / 0.26); --cursor-tag-ink: oklch(0.99 0 0);
+    --cursor-bubble-bg: oklch(0.18 0.014 255 / 0.92); --cursor-bubble-border: oklch(1 0 0 / 0.16); --cursor-bubble-ink: oklch(0.97 0 0);
+    --aura-act: oklch(0.70 0.20 238); --aura-act-2: oklch(0.76 0.17 200);
+    --aura-gen-1: oklch(0.76 0.19 200); --aura-gen-2: oklch(0.69 0.24 295); --aura-gen-3: oklch(0.68 0.22 252);
+    --aura-confirm: oklch(0.78 0.18 72); --aura-confirm-2: oklch(0.84 0.16 88);
+    --aura-draft: oklch(0.74 0.17 162);
+    --aura-edge-opacity: 0.74; --aura-beam-opacity: 0.94;
+    --pill-bg: oklch(0.15 0.016 255 / 0.88); --pill-bg-hover: oklch(0.22 0.018 255 / 0.94); --pill-border: oklch(1 0 0 / 0.15); --pill-highlight: inset 0 1px 0 oklch(1 0 0 / 0.14);
+    --pill-ink: oklch(0.98 0 0); --pill-muted: oklch(0.74 0.01 250);
+    --pill-chip-bg: oklch(1 0 0 / 0.10); --pill-chip-border: oklch(1 0 0 / 0.14);
+    --pill-btn-bg: oklch(1 0 0 / 0.12); --pill-btn-hover: oklch(1 0 0 / 0.20);
+    --pill-btn-primary-bg: oklch(0.98 0 0); --pill-btn-primary-ink: oklch(0.16 0.012 255);
+    --pill-danger-bg: oklch(0.60 0.21 24 / 0.28); --pill-danger-border: oklch(0.70 0.19 24 / 0.56); --pill-danger-ink: oklch(0.88 0.13 24);
+    --pill-shadow: 0 10px 36px oklch(0 0 0 / 0.56), 0 2px 10px oklch(0 0 0 / 0.36);
+    --skel-base: oklch(0.225 0 0); --skel-shine: oklch(0.295 0 0);
+    --fx-prism-1: oklch(0.74 0.22 25); --fx-prism-2: oklch(0.82 0.19 85); --fx-prism-3: oklch(0.75 0.18 158); --fx-prism-4: oklch(0.73 0.21 242); --fx-prism-5: oklch(0.72 0.24 316);
+    --fx-backdrop-c1: oklch(0.68 0.20 238); --fx-backdrop-c2: oklch(0.66 0.23 302); --fx-backdrop-c3: oklch(0.72 0.18 176); --fx-backdrop-grid: oklch(0.72 0.15 248); --fx-backdrop-vignette: oklch(0.08 0.04 260); --fx-backdrop-opacity-default: 0.30;
   }
 }
 :root[data-theme="dark"] {
@@ -53,12 +92,31 @@
   --warn: oklch(0.828 0.189 84); --warn-soft: oklch(0.27 0.04 80); --warn-line: oklch(0.5 0.1 80);
   --bad: oklch(0.704 0.191 22); --bad-soft: oklch(0.26 0.05 25);
   --me: oklch(0.3 0.03 84); --me-ink: oklch(0.97 0 0); --me-line: oklch(0.38 0.04 84);
-  --scrim: oklch(0 0 0 / 0.6); --shadow: 0 1px 2px oklch(0 0 0 / 0.3), 0 16px 40px oklch(0 0 0 / 0.5);
-  --glass-bg: oklch(0.22 0 0 / 0.78); --glass-bg-strong: oklch(0.21 0 0 / 0.88); --glass-border: oklch(1 0 0 / 0.11); --glass-highlight: inset 0 1px 0 oklch(1 0 0 / 0.08); --glass-blur: blur(18px) saturate(1.3);
+  --scrim-color: oklch(0 0 0); --scrim-opacity: 0.6; --scrim: color-mix(in srgb, var(--fx-scrim-color, var(--scrim-color)) calc(var(--fx-scrim-opacity, var(--scrim-opacity)) * 100%), transparent); --shadow: 0 1px 2px oklch(0 0 0 / 0.3), 0 16px 40px oklch(0 0 0 / 0.5);
+  --glass-base: oklch(0.22 0 0); --glass-base-strong: oklch(0.21 0 0); --glass-opacity: 0.78; --glass-opacity-strong: 0.88; --glass-blur-radius: 18px;
+  --glass-bg: color-mix(in srgb, var(--glass-base) calc(var(--fx-glass-opacity, var(--glass-opacity)) * 100%), transparent);
+  --glass-bg-strong: color-mix(in srgb, var(--glass-base-strong) calc(var(--fx-glass-opacity-strong, var(--glass-opacity-strong)) * 100%), transparent);
+  --glass-border: oklch(1 0 0 / 0.11); --glass-highlight: inset 0 1px 0 oklch(1 0 0 / 0.08); --glass-blur: blur(var(--fx-glass-blur, var(--glass-blur-radius))) saturate(1.3);
   --shadow-pop: 0 4px 14px oklch(0 0 0 / 0.36), 0 14px 32px -4px oklch(0 0 0 / 0.48); --shadow-float: 0 2px 8px oklch(0 0 0 / 0.38), 0 20px 48px -6px oklch(0 0 0 / 0.58);
   --ring: oklch(0.556 0 0); --lift: 0 1px 2px oklch(0 0 0 / 0.3); --seg-lift: 0 1px 2px oklch(0 0 0 / 0.08), 0 0 0 1px var(--line);
   --agent-chat: oklch(0.56 0.22 258); --agent-main: oklch(0.57 0.21 29); --agent-worker: oklch(0.53 0.16 158); --agent-w1: oklch(0.55 0.23 296); --agent-w2: oklch(0.56 0.22 346);
   --cursor-stroke: oklch(0.98 0 0); --cursor-tag-border: oklch(1 0 0 / 0.26); --cursor-shadow: oklch(0 0 0 / 0.42); --cursor-shadow-far: oklch(0 0 0 / 0.26); --cursor-tag-ink: oklch(0.99 0 0);
+  --cursor-bubble-bg: oklch(0.18 0.014 255 / 0.92); --cursor-bubble-border: oklch(1 0 0 / 0.16); --cursor-bubble-ink: oklch(0.97 0 0);
+  --aura-act: oklch(0.70 0.20 238); --aura-act-2: oklch(0.76 0.17 200);
+  --aura-gen-1: oklch(0.76 0.19 200); --aura-gen-2: oklch(0.69 0.24 295); --aura-gen-3: oklch(0.68 0.22 252);
+  --aura-confirm: oklch(0.78 0.18 72); --aura-confirm-2: oklch(0.84 0.16 88);
+  --aura-draft: oklch(0.74 0.17 162);
+  --aura-edge-opacity: 0.74; --aura-beam-opacity: 0.94;
+  --pill-bg: oklch(0.15 0.016 255 / 0.88); --pill-bg-hover: oklch(0.22 0.018 255 / 0.94); --pill-border: oklch(1 0 0 / 0.15); --pill-highlight: inset 0 1px 0 oklch(1 0 0 / 0.14);
+  --pill-ink: oklch(0.98 0 0); --pill-muted: oklch(0.74 0.01 250);
+  --pill-chip-bg: oklch(1 0 0 / 0.10); --pill-chip-border: oklch(1 0 0 / 0.14);
+  --pill-btn-bg: oklch(1 0 0 / 0.12); --pill-btn-hover: oklch(1 0 0 / 0.20);
+  --pill-btn-primary-bg: oklch(0.98 0 0); --pill-btn-primary-ink: oklch(0.16 0.012 255);
+  --pill-danger-bg: oklch(0.60 0.21 24 / 0.28); --pill-danger-border: oklch(0.70 0.19 24 / 0.56); --pill-danger-ink: oklch(0.88 0.13 24);
+  --pill-shadow: 0 10px 36px oklch(0 0 0 / 0.56), 0 2px 10px oklch(0 0 0 / 0.36);
+  --skel-base: oklch(0.225 0 0); --skel-shine: oklch(0.295 0 0);
+  --fx-prism-1: oklch(0.74 0.22 25); --fx-prism-2: oklch(0.82 0.19 85); --fx-prism-3: oklch(0.75 0.18 158); --fx-prism-4: oklch(0.73 0.21 242); --fx-prism-5: oklch(0.72 0.24 316);
+  --fx-backdrop-c1: oklch(0.68 0.20 238); --fx-backdrop-c2: oklch(0.66 0.23 302); --fx-backdrop-c3: oklch(0.72 0.18 176); --fx-backdrop-grid: oklch(0.72 0.15 248); --fx-backdrop-vignette: oklch(0.08 0.04 260); --fx-backdrop-opacity-default: 0.30;
 }
 :root[data-ui-density="compact"] { --ctrl-h: 30px; --ctrl-h-sm: 24px; }
 :root[data-ui-density="spacious"] { --ctrl-h: 40px; --ctrl-h-sm: 32px; }
@@ -75,7 +133,10 @@
 }
 :root[data-theme="dark"][data-ui-surface="warm"] { --bg: oklch(0.17 0.008 75); --surface: oklch(0.202 0.006 75); --sunken: oklch(0.225 0.009 75); }
 :root[data-theme="dark"][data-ui-surface="cool"] { --bg: oklch(0.17 0.008 245); --surface: oklch(0.202 0.006 245); --sunken: oklch(0.225 0.009 245); }
-:root[data-ui-surface="glass"] { --surface: color-mix(in oklch, var(--raised) 86%, transparent); }
+:root[data-ui-surface="glass"] { --surface: color-mix(in oklch, var(--raised) calc(var(--fx-glass-opacity, 0.86) * 100%), transparent); }
+:root[data-fx-motion="calm"] { --t-fast: 100ms; --t-mid: 160ms; --t-slow: 220ms; --t-spring: 220ms; --ease-spring: var(--ease-decel); }
+:root[data-fx-motion="vivid"] { --t-spring: 420ms; --ease-spring: cubic-bezier(0.22, 1.24, 0.36, 1); }
+.glass { background: var(--glass-bg); backdrop-filter: var(--glass-blur); border: 1px solid var(--glass-border); box-shadow: var(--glass-highlight); }
 :root { color-scheme: light; --mono: "IBM Plex Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace; }
 :root[data-theme="dark"] { color-scheme: dark; }
 @media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) { color-scheme: dark; } }
@@ -178,15 +239,23 @@ input.toggle:disabled { opacity: .45; cursor: not-allowed; }
 input.toggle:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
 
 /* 分段与标签页 */
-.seg { display: inline-flex; flex-wrap: wrap; padding: 2px; border: 1px solid transparent; border-radius: var(--r-md); background: var(--sunken); }
-.seg button { padding: 2px 8px; border: 0; border-radius: calc(var(--r-md) - 2px); background: transparent; color: var(--muted); cursor: pointer; font-size: 12px; transition: background-color var(--t-fast) var(--ease-decel), color var(--t-fast) var(--ease), box-shadow var(--t-fast) var(--ease-decel), transform var(--t-fast) var(--ease-spring); }
+.seg { position: relative; display: inline-flex; flex-wrap: wrap; padding: 2px; border: 1px solid transparent; border-radius: var(--r-md); background: var(--sunken); }
+.seg::before { content: ""; position: absolute; top: 0; left: 0; width: var(--ind-w, 0px); height: var(--ind-h, 0px); border-radius: calc(var(--r-md) - 2px); background: var(--raised); box-shadow: var(--seg-lift); transform: translate(var(--ind-x, 0px), var(--ind-y, 0px)); opacity: 0; pointer-events: none; z-index: 0; }
+.seg.has-ind::before { opacity: 1; }
+.seg.has-ind.is-ind-ready::before { transition: transform var(--t-spring) var(--ease-spring), width var(--t-spring) var(--ease-spring), height var(--t-fast) var(--ease-decel); }
+.seg button { position: relative; z-index: 1; padding: 2px 8px; border: 0; border-radius: calc(var(--r-md) - 2px); background: transparent; color: var(--muted); cursor: pointer; font-size: 12px; transition: background-color var(--t-fast) var(--ease-decel), color var(--t-fast) var(--ease), box-shadow var(--t-fast) var(--ease-decel), transform var(--t-fast) var(--ease-spring); }
 .seg button:active:not(:disabled) { transform: scale(0.97); }
 .seg button[aria-pressed="true"] { background: var(--raised); color: var(--ink); font-weight: 600; box-shadow: var(--seg-lift); }
-.seg-tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--line); }
+.seg.has-ind button[aria-pressed="true"] { background: transparent; box-shadow: none; }
+.seg-tabs { position: relative; display: flex; gap: 4px; border-bottom: 1px solid var(--line); }
+.seg-tabs::after { content: ""; position: absolute; left: 0; bottom: -1px; height: 2px; width: var(--ind-w, 0px); border-radius: 2px; background: var(--accent); transform: translateX(var(--ind-x, 0px)); opacity: 0; pointer-events: none; }
+.seg-tabs.has-ind::after { opacity: 1; }
+.seg-tabs.has-ind.is-ind-ready::after { transition: transform var(--t-spring) var(--ease-spring), width var(--t-spring) var(--ease-spring); }
 .seg-tabs button { display: flex; align-items: center; gap: 6px; min-height: 36px; padding: 6px 12px; border: 0; border-bottom: 2px solid transparent; background: none; color: var(--muted); font-weight: 500; cursor: pointer; transition: color var(--t-fast) var(--ease), border-color var(--t-fast) var(--ease), transform var(--t-fast) var(--ease-spring); }
 .seg-tabs button:hover { color: var(--ink); }
 .seg-tabs button:active:not(:disabled) { transform: scale(0.985); }
 .seg-tabs button[aria-selected="true"] { border-bottom-color: var(--accent); color: var(--ink); }
+.seg-tabs.has-ind button[aria-selected="true"] { border-bottom-color: transparent; }
 .seg-tabs .count { margin-left: 0; }
 
 /* 卡片 */
@@ -231,7 +300,46 @@ input.toggle:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px
 }
 .scrim.is-leaving { animation: octo-scrim-out var(--t-fast) var(--ease) both; pointer-events: none; }
 .scrim.is-leaving > .modal { animation: octo-modal-out var(--t-fast) var(--ease) both; }
+@keyframes octo-banner-in {
+  from { opacity: 0; transform: translateY(-4px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+@keyframes octo-toast-in {
+  from { opacity: 0; transform: translateY(-6px) scale(0.985); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+.field-err.is-entering { animation: octo-banner-in var(--t-fast) var(--ease-decel) both; }
+.octo-collapse {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  transition: grid-template-rows var(--t-mid) var(--ease-decel), opacity var(--t-fast) var(--ease-decel);
+}
+.octo-collapse.is-open {
+  grid-template-rows: 1fr;
+  opacity: 1;
+}
+.octo-collapse > .octo-collapse-inner {
+  min-height: 0;
+  overflow: hidden;
+}
+@keyframes octo-collapse-in {
+  from { grid-template-rows: 0fr; opacity: 0; }
+  to { grid-template-rows: 1fr; opacity: 1; }
+}
+@keyframes octo-collapse-out {
+  from { grid-template-rows: 1fr; opacity: 1; }
+  to { grid-template-rows: 0fr; opacity: 0; }
+}
+.octo-collapse.is-entering { animation: octo-collapse-in var(--t-mid) var(--ease-decel) both; }
+.octo-collapse.is-leaving { animation: octo-collapse-out var(--t-fast) var(--ease) both; pointer-events: none; }
 @media (prefers-reduced-motion: reduce) {
-  :root { --t-fast: 0.01ms; --t-mid: 0.01ms; --t-slow: 0.01ms; --t-spring: 0.01ms; }
+  :root, :root[data-fx-motion] { --t-fast: 0.01ms; --t-mid: 0.01ms; --t-slow: 0.01ms; --t-spring: 0.01ms; }
   *, *::before, *::after { transition-duration: 0.01ms !important; animation-duration: 0.01ms !important; }
+  .seg.has-ind.is-ind-ready::before,
+  .seg-tabs.has-ind.is-ind-ready::after,
+  .octo-collapse { transition: none; }
+  .field-err.is-entering,
+  .octo-collapse.is-entering,
+  .octo-collapse.is-leaving { animation: none; }
 }

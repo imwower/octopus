@@ -573,9 +573,10 @@ export function credentialPages(ctx) {
       </div></div>`;
 
     if (mode === 'oauth2') {
+      const advOpen = Boolean(m.advOpen);
       const adv = `<div class="cred-adv-wrap">
-        <button type="button" class="cred-adv-toggle" id="cred-adv-toggle" data-act="cred-adv-toggle" aria-expanded="${Boolean(m.advOpen)}"${m.busy ? ' disabled' : ''}>${I.chev}<span>高级选项</span></button>
-        ${m.advOpen ? `<div class="cred-adv-panel">${field('scope', 'Scope', { hint: '可选，多个以空格分隔', disabled: m.busy }, m)}${injectFields}</div>` : ''}
+        <button type="button" class="cred-adv-toggle" id="cred-adv-toggle" data-act="cred-adv-toggle" aria-expanded="${advOpen}"${m.busy ? ' disabled' : ''}>${I.chev}<span>高级选项</span></button>
+        <div class="octo-collapse${advOpen ? ' is-open' : ''}" data-collapse-key="cred-adv:oauth2"${advOpen ? '' : ' aria-hidden="true" inert'}><div class="octo-collapse-inner">${advOpen ? `<div class="cred-adv-panel">${field('scope', 'Scope', { hint: '可选，多个以空格分隔', disabled: m.busy }, m)}${injectFields}</div>` : ''}</div></div>
       </div>`;
       return modeSeg
         + field('refreshUrl', '刷新地址', { req: true, type: 'url', hint: 'https://auth.example.com/oauth2/token', disabled: m.busy }, m)
@@ -586,16 +587,17 @@ export function credentialPages(ctx) {
 
     const sameLogin = Boolean(editing && isAutoRefresh(editing) && editing.fields.refresh.mode === 'login');
     const hasPass = Boolean(sameLogin && editing.refresh_secret_keys?.includes('password'));
+    const advOpen = Boolean(m.advOpen);
     const adv = `<div class="cred-adv-wrap">
-      <button type="button" class="cred-adv-toggle" id="cred-adv-toggle" data-act="cred-adv-toggle" aria-expanded="${Boolean(m.advOpen)}"${m.busy ? ' disabled' : ''}>${I.chev}<span>高级选项</span></button>
-      ${m.advOpen ? `<div class="cred-adv-panel">
+      <button type="button" class="cred-adv-toggle" id="cred-adv-toggle" data-act="cred-adv-toggle" aria-expanded="${advOpen}"${m.busy ? ' disabled' : ''}>${I.chev}<span>高级选项</span></button>
+      <div class="octo-collapse${advOpen ? ' is-open' : ''}" data-collapse-key="cred-adv:login"${advOpen ? '' : ' aria-hidden="true" inert'}><div class="octo-collapse-inner">${advOpen ? `<div class="cred-adv-panel">
         ${injectFields}
         ${field('bodyTemplate', '请求体模板', { multi: true, hint: '{"username":"{{username}}","password":"{{password}}"}', disabled: m.busy }, m)}
         <div class="cred-field-row">
           ${field('tokenPath', '令牌路径', { hint: '自动识别 token / access_token', disabled: m.busy }, m)}
           ${field('expiresInPath', '有效期路径', { hint: '自动识别 expires_in', disabled: m.busy }, m)}
         </div>
-      </div>` : ''}
+      </div>` : ''}</div></div>
     </div>`;
     return modeSeg
       + field('refreshUrl', '刷新地址', { req: true, type: 'url', hint: 'https://api.example.com/auth/login', disabled: m.busy }, m)

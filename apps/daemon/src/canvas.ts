@@ -10,6 +10,7 @@ import type { UiSpec } from './gen-ui.ts';
 import type { Register } from './index.ts';
 import type { Mailbox } from './mailbox.ts';
 import { canvasKinds, type CanvasDetail, type CanvasGrant, type CanvasGrantScope, type CanvasKind, type Store } from './store.ts';
+import type { UiBridge } from './ui-copilot.ts';
 
 export const MAX_CANVAS_HTML_BYTES = 262_144; // 256 KiB
 export const CANVAS_TITLE_MAX = 120;
@@ -334,11 +335,13 @@ export function registerCanvasCmds(
     store,
     mailbox,
     emitCanvas,
+    uiBridge,
     now = () => new Date(),
   }: {
     store: Store;
     mailbox: Pick<Mailbox, 'canRead'>;
     emitCanvas?: (event: CanvasUpdatedEvent) => void;
+    uiBridge?: Pick<UiBridge, 'emitPresence' | 'onlineUserIds'>;
     now?: () => Date;
   },
 ) {
@@ -346,18 +349,41 @@ export function registerCanvasCmds(
     canvas: CanvasDetail,
     action: CanvasUpdatedEvent['action'],
     afterCommit?: (notify: () => void) => void,
+    presence?: { agent: string; role: 'chat' | 'main' | 'worker'; at: string },
   ) {
-    if (!emitCanvas) return;
-    const notify = () => emitCanvas({
-      project: canvas.project,
-      channel: canvas.channel,
-      canvas_id: canvas.id,
-      version: canvas.current_version,
-      action,
-      title: canvas.title,
-      summary: canvas.summary,
-      pinned: canvas.pinned,
-    });
+    const notify = () => {
+      emitCanvas?.({
+        project: canvas.project,
+        channel: canvas.channel,
+        canvas_id: canvas.id,
+        version: canvas.current_version,
+        action,
+        title: canvas.title,
+        summary: canvas.summary,
+        pinned: canvas.pinned,
+      });
+      if (uiBridge && presence && (action === 'created' || action === 'updated')) {
+        const presenceAction = action === 'created' ? 'canvas_create' : 'canvas_update';
+        const label = canvas.title || canvas.summary || (action === 'created' ? '创建画布' : '更新画布');
+        for (const userId of uiBridge.onlineUserIds()) {
+          if (!mailbox.canRead(userId, canvas.channel)) continue;
+          uiBridge.emitPresence(userId, {
+            agent: presence.agent,
+            role: presence.role,
+            channel_id: canvas.channel,
+            state: 'generating',
+            phase: 'generating',
+            action: presenceAction,
+            target: 'canvas',
+            canvas_id: canvas.id,
+            rev: canvas.current_version,
+            label,
+            at: presence.at,
+          });
+        }
+      }
+    };
+    if (!emitCanvas && !(uiBridge && presence && (action === 'created' || action === 'updated'))) return;
     if (afterCommit) afterCommit(notify);
     else notify();
   }
@@ -425,6 +451,7 @@ export function registerCanvasCmds(
       const cleanSummary = validateSummary(summary);
       const cleanHtml = validateHtml(html);
       const cleanSources = normalizeDataSources(data_sources) ?? [];
+      const at = now().toISOString();
       const canvas = store.createCanvas({
         project: scope.project,
         channel: scope.channel,
@@ -434,9 +461,14 @@ export function registerCanvasCmds(
         html: cleanHtml,
         dataSources: cleanSources,
         createdBy: caller,
-        now: now().toISOString(),
+        now: at,
       });
-      notifyCanvas(canvas, 'created', afterCommit);
+      notifyCanvas(
+        canvas,
+        'created',
+        afterCommit,
+        me !== 'user' ? { agent: caller, role: me.role, at } : undefined,
+      );
       return { canvas };
     },
   });
@@ -459,10 +491,12 @@ export function registerCanvasCmds(
       if (store.getChannel(existing.channel)?.archived_at !== null) {
         throw new CmdError('CONFLICT', '频道已归档，画布仅可只读查看');
       }
+      const me = parseCanvas(caller) ? null : callerOf(store, caller);
       const cleanTitle = title !== undefined ? validateTitle(title) : undefined;
       const cleanSummary = validateSummary(summary);
       const cleanHtml = validateHtml(html);
       const cleanSources = normalizeDataSources(data_sources);
+      const at = now().toISOString();
       const updated = store.updateCanvas({
         canvasId: existing.id,
         project: existing.project,
@@ -472,10 +506,15 @@ export function registerCanvasCmds(
         html: cleanHtml,
         dataSources: cleanSources,
         createdBy: caller,
-        now: now().toISOString(),
+        now: at,
       });
       if (!updated) throw new CmdError('NOT_FOUND', '画布不存在');
-      notifyCanvas(updated, 'updated', afterCommit);
+      notifyCanvas(
+        updated,
+        'updated',
+        afterCommit,
+        me && me !== 'user' ? { agent: caller, role: me.role, at } : undefined,
+      );
       return { canvas: updated };
     },
   });

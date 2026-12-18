@@ -52,6 +52,7 @@ function freshPage() {
     calls: new Map(), mdCache: new Map(), modal: null, offline: false, socket: null, attempts: 0, reconnectTimer: null, syncTimer: null, retryTimer: null, retryAt: null, navOpen: false,
     data: {}, visibleData: new Set(), st: {}, psProject: null, back: 'channel',
     uiState: null, uiPreview: null, uiRev: 0, uiSessionId: `uis_${Math.random().toString(36).slice(2, 10)}`, uiEscape: C?.isEscapeMode?.(location.search) ?? false, uiDegraded: false, uiActionErr: '',
+    uiControlOwner: 'agent', uiControlChannelId: null, uiControlAt: null, canvasFlashTimer: null,
     copilotActive: false, dockChannelId: null, dockProjectId: '', dockResettingTheme: false, dockResetErr: '', viewId: null, viewSourcesByOwner: {}, cviewState: { tabs: {}, search: {}, formValues: {}, formErr: {} },
     canvasesByChannel: {}, pinnedCanvasesByProject: {}, canvasStage: null, canvasMenuOpen: false,
   };
@@ -399,8 +400,121 @@ const SOURCES = {
   engines: async () => (await cmd('browsers.engines')).engines,
 };
 
-// ---------- 系统 UI 共驾与千人千面运行时 ----------
+// ---------- 系统 UI 实时控制与千人千面运行时 ----------
 const cursorLayer = C?.createCursorLayer?.({ doc: document, win: window }) ?? null;
+const liveControl = C?.createLiveControl?.({
+  doc: document,
+  win: window,
+  onTakeOver: ch => takeOverUiControl(ch),
+  onHandBack: ch => handBackUiControl(ch),
+  onStop: ch => stopFromLiveControl(ch),
+  onToggleDock: () => toggleCopilotDockFromPill(),
+  onPublishDraft: e => {
+    const draft = P.uiState?.draft;
+    if (!draft?.id) return;
+    ACT['ui-version-publish']?.({ dataset: { draftId: draft.id, draftRev: String(draft.rev ?? '') } }, e);
+  },
+  onDiscardDraft: e => {
+    const draft = P.uiState?.draft;
+    if (!draft?.id) return;
+    ACT['ui-version-discard']?.({ dataset: { draftId: draft.id, draftRev: String(draft.rev ?? '') } }, e);
+  },
+}) ?? null;
+
+function takeOverUiControl(ch = null) {
+  const channelId = ch || P.uiControlChannelId || dockChannel() || P.active || null;
+  P.uiControlOwner = 'user';
+  P.uiControlChannelId = channelId;
+  P.uiControlAt = new Date().toISOString();
+  cursorLayer?.setSuppressed?.(true);
+  liveControl?.setControlOwner?.('user', { channelId });
+  sendWs({
+    type: 'ui.control',
+    session_id: P.uiSessionId,
+    owner: 'user',
+    channel_id: channelId,
+  });
+}
+
+function handBackUiControl(ch = null) {
+  const channelId = ch || P.uiControlChannelId || dockChannel() || P.active || null;
+  P.uiControlOwner = 'agent';
+  P.uiControlChannelId = channelId;
+  P.uiControlAt = new Date().toISOString();
+  cursorLayer?.setSuppressed?.(false);
+  liveControl?.setControlOwner?.('agent', { channelId });
+  sendWs({
+    type: 'ui.control',
+    session_id: P.uiSessionId,
+    owner: 'agent',
+    channel_id: channelId,
+  });
+}
+
+function stopFromLiveControl(ch = null) {
+  const channel = ch || P.uiControlChannelId || dockChannel() || P.active || null;
+  const active = liveControl?.getActiveAgent?.()
+    || cursorLayer?.listActive?.().find(p => !channel || !p.channel_id || p.channel_id === channel)
+    || null;
+  const interruptMode = active?.role === 'worker' ? 'emergency' : 'chat';
+  if (interruptMode === 'emergency') {
+    if (channel) cursorLayer?.clearChannel?.(channel);
+    else cursorLayer?.clearAll?.();
+    liveControl?.onPresence?.({ state: 'idle', channel_id: channel, reason: 'interrupted' });
+  } else {
+    const toClear = new Map();
+    for (const info of [...(liveControl?.listActive?.() ?? []), ...(cursorLayer?.listActive?.() ?? [])]) {
+      if (!info?.agent || info.role === 'worker') continue;
+      if (channel && info.channel_id && info.channel_id !== channel) continue;
+      if (channel && !info.channel_id && !info.agent.endsWith(`.${channel}`) && !info.agent.includes(`.${channel}.`)) continue;
+      toClear.set(info.agent, info);
+    }
+    if (active?.agent && active.role !== 'worker' && !toClear.has(active.agent)) {
+      toClear.set(active.agent, active);
+    }
+    if (toClear.size > 0) {
+      for (const [agent, info] of toClear.entries()) {
+        const ev = { state: 'idle', channel_id: info.channel_id || channel, agent, role: info.role || 'chat', reason: 'interrupted' };
+        cursorLayer?.updatePresence?.(ev);
+        liveControl?.onPresence?.(ev);
+      }
+    } else if (!channel) {
+      cursorLayer?.clearAll?.();
+      liveControl?.onPresence?.({ state: 'idle', channel_id: null, reason: 'interrupted' });
+    }
+  }
+  if (channel) void controlAgents(interruptMode, channel);
+}
+
+function toggleCopilotDockFromPill() {
+  if (!copilotDock || S.phase !== 'app') return;
+  const mode = copilotDock.getState()?.mode;
+  if (mode === 'dock') {
+    P.copilotActive = false;
+    copilotDock.setMode('minimized');
+  } else {
+    P.copilotActive = true;
+    copilotDock.setMode('dock');
+    syncCopilotDock();
+  }
+  sendUiState();
+  syncLiveControlContext();
+}
+
+function syncLiveControlContext() {
+  if (!liveControl || S.phase !== 'app') return;
+  const ch = dockChannel() || P.active || '';
+  const chName = ch ? (channelOf(ch)?.name ?? '') : '';
+  const draft = P.uiEscape || P.uiDegraded ? null : (P.uiState?.draft ?? null);
+  liveControl.setDraft(draft);
+  liveControl.setContext({
+    channelId: ch,
+    channelName: chName,
+    dockOpen: copilotDock?.getState?.()?.mode === 'dock',
+    busy: Boolean(P.busy['ui-version']),
+    lang: S.lang,
+  });
+}
 
 function dockChannel() {
   const c = P.dockChannelId && channelOf(P.dockChannelId);
@@ -1074,6 +1188,7 @@ function applyUiState(nextState, { initial = false, rollback = false, revokedPro
   const capsShrunk = !initial && (capabilitiesShrunk(prevCaps, nextCaps) || revokedRenderedProject);
   if (previousId !== nextId || prevRev !== nextRev) P.uiDegraded = false;
   if (prevDraft && !nextDraft) cursorLayer?.clearGenerating?.();
+  if (!initial && nextDraft && prevRev !== nextRev) cursorLayer?.flashGenFrames?.();
   if (nextState?.active?.spec) {
     const loginSpec = C?.resolveEffectiveSpec?.(nextState.active.spec, nextState.active_preset_id ?? null) ?? nextState.active.spec;
     C?.writeLoginTheme?.(loginSpec);
@@ -1090,11 +1205,8 @@ function applyUiState(nextState, { initial = false, rollback = false, revokedPro
       P.sideCollapsed = mergedSpec.layout.sidebar_collapsed;
     }
   }
-  if (P.uiState?.draft && !P.uiEscape && !preset) {
-    P.copilotActive = true;
-    copilotDock?.setMode('dock');
-  }
   if (!initial) syncCopilotDock();
+  if (typeof syncLiveControlContext === 'function') syncLiveControlContext();
   return { capsShrunk, revokedRenderedProject };
 }
 
@@ -1452,12 +1564,14 @@ async function handleUiRpc(frame) {
       return;
     }
     if (method === 'ui.navigate') {
+      if (P.uiControlOwner === 'user') {
+        reply(false, null, { code: 'CONFLICT', message: '已接管界面，等待交还控制权' });
+        return;
+      }
       if (activeComposing()) {
         reply(false, null, { code: 'CONFLICT', message: '用户正在输入法组字，已暂停导航' });
         return;
       }
-      P.copilotActive = true;
-      copilotDock?.setMode('dock');
       if (params.route) route(params.route);
       if (params.modal === 'channel-settings' && P.active) ACT['run-model']?.({ id: 'run-model', dataset: { cid: P.active } });
       else if (params.modal === 'newch') openModal({ kind: 'newch', pid: P.projectId });
@@ -1477,8 +1591,10 @@ async function handleUiRpc(frame) {
       return;
     }
     if (method === 'ui.act') {
-      P.copilotActive = true;
-      copilotDock?.setMode('dock');
+      if (P.uiControlOwner === 'user') {
+        reply(false, null, { code: 'CONFLICT', message: '已接管界面，等待交还控制权' });
+        return;
+      }
       const res = C.executeUiAct(params, {
         doc: document,
         win: window,
@@ -1572,13 +1688,15 @@ function buildCanvasSnapshot(canvasId, allowedSources) {
   }
   return out;
 }
-async function fetchCanvasIntoStage(canvasId, version = null, { toast = '' } = {}) {
+async function fetchCanvasIntoStage(canvasId, version = null, { toast = '', silent = false, flash = false } = {}) {
   const page = P;
   const stage = P.canvasStage;
   if (!stage || stage.id !== canvasId) return;
-  stage.loading = true;
-  stage.error = '';
-  render();
+  if (!silent) {
+    stage.loading = true;
+    stage.error = '';
+    render();
+  }
   try {
     const args = { canvas_id: canvasId, include_html: true };
     if (version != null && version !== '') args.version = Number(version);
@@ -1590,12 +1708,21 @@ async function fetchCanvasIntoStage(canvasId, version = null, { toast = '' } = {
     P.canvasStage.error = '';
     P.canvasStage.runtimeError = '';
     if (toast) P.canvasStage.toast = toast;
+    if (flash) {
+      P.canvasStage.liveFlash = true;
+      clearTimeout(P.canvasFlashTimer);
+      P.canvasFlashTimer = setTimeout(() => {
+        if (page !== P) return;
+        if (P.canvasStage) P.canvasStage.liveFlash = false;
+        document.querySelector?.('#canvas-stage')?.classList?.remove?.('is-live-flash');
+      }, 820);
+    }
     void loadCanvasGrants(canvasId, P.canvasStage.viewingVersion);
   } catch (error) {
     if (error instanceof SessionEnded || page !== P) return;
     if (P.canvasStage && P.canvasStage.id === canvasId) {
       P.canvasStage.loading = false;
-      P.canvasStage.error = error?.message || '暂时无法读取画布';
+      if (!silent) P.canvasStage.error = error?.message || '暂时无法读取画布';
     }
   } finally {
     if (page === P) render();
@@ -2084,7 +2211,10 @@ function openTab(id) {
   const c = channelOf(id);
   if (!c) return;
   closeStaleChannelSettings(id);
-  if (!tabOf(id)) P.tabs.push({ id, draft: '', scroll: null, atBottom: true, forceBottom: false, panel: false });
+  if (!tabOf(id)) {
+    P.tabs.push({ id, draft: '', scroll: null, atBottom: true, forceBottom: false, panel: false });
+    if (P.loaded && !P.starting) pendingNewTabIds.add(id);
+  }
   if (P.active && P.active !== id) clearPendingScroll(P.active);
   if (P.active !== id || P.view !== 'channel') CAP?.cancel();
   if (P.active !== id || P.view !== 'channel' || BROWSERS.overlayOpen()) {
@@ -2112,6 +2242,8 @@ function closeTab(id) {
   if (P.active === id) CAP?.cancel();
   if (P.canvasStage?.channel === id) resetCanvasStage();
   if (P.active === id) P.canvasMenuOpen = false;
+  const closingTabEl = document.getElementById?.(`tab-${id}`)?.parentElement;
+  if (closingTabEl?.classList?.contains?.('tab')) spawnExitGhost(closingTabEl);
   P.tabs.splice(i, 1);
   if (P.active !== id) return;
   clearComposing();
@@ -2392,6 +2524,7 @@ function connect(startupReads) {
         syncCopilotDock();
       }
     } else if (data.type === 'canvas.updated' && data.canvas_id) {
+      liveControl?.onCanvasUpdated?.(data);
       if (data.channel) {
         if (P.view === 'channel' && P.active === data.channel) void loadChannelCanvases(data.channel, { force: true });
         else if (P.canvasesByChannel[data.channel]) P.canvasesByChannel[data.channel].stale = true;
@@ -2406,10 +2539,15 @@ function connect(startupReads) {
         } else {
           const curVer = Number(P.canvasStage.data?.current_version ?? P.canvasStage.viewingVersion ?? 0);
           const viewingLatest = Number(P.canvasStage.viewingVersion || 0) === curVer || !P.canvasStage.data;
+          const keepAlive = Boolean(P.canvasStage.data);
           if (viewingLatest || data.action === 'rolled_back') {
-            void fetchCanvasIntoStage(data.canvas_id, data.version, { toast: `画布已更新至 v${Number(data.version) || 1}` });
+            void fetchCanvasIntoStage(data.canvas_id, data.version, {
+              toast: `画布已更新至 v${Number(data.version) || 1}`,
+              silent: keepAlive,
+              flash: true,
+            });
           } else {
-            void fetchCanvasIntoStage(data.canvas_id, P.canvasStage.viewingVersion);
+            void fetchCanvasIntoStage(data.canvas_id, P.canvasStage.viewingVersion, { silent: keepAlive });
           }
         }
       }
@@ -2427,7 +2565,10 @@ function connect(startupReads) {
         invalidateData('agents', `activity:${data.channel}`, `conns:${data.channel}`, 'desktops');
         refreshAlerts();
       }
-    } else if (data.type === 'agent.activity') changed = activityFrame(data);
+    } else if (data.type === 'agent.activity') {
+      changed = activityFrame(data);
+      liveControl?.onActivity?.(data, { channelName: data.channel ? (channelOf(data.channel)?.name ?? '') : '' });
+    }
     else if (data.type?.startsWith('stream.')) streamFrame(data);
     else if (data.type === 'approval') { approvalFrame(data.approval); invalidateData(`records:${data.approval.project}`, `activity:${data.approval.channel}`); }
     else if (data.type === 'record') {
@@ -2451,11 +2592,18 @@ function connect(startupReads) {
       const at = engines?.findIndex(e => e.id === engine.id) ?? -1;
       if (at >= 0) { engines[at] = engine; changed = true; }
       if (engine.status !== 'installing') invalidateData('engines', 'browsers', 'apps');
+    } else if (data.type === 'ui.control.updated') {
+      P.uiControlOwner = data.owner === 'user' ? 'user' : 'agent';
+      P.uiControlChannelId = data.channel_id ?? null;
+      P.uiControlAt = data.at ?? null;
+      cursorLayer?.setSuppressed?.(P.uiControlOwner === 'user');
+      liveControl?.setControlOwner?.(P.uiControlOwner, { channelId: P.uiControlChannelId });
     } else if (data.type === 'ui.presence') {
       const ch = data.channel_id || data.channel;
       if (ch && isDockEligibleChannel(channelOf(ch))) P.dockChannelId = ch;
       cursorLayer?.updatePresence?.(data);
-      if (['navigating', 'acting', 'confirming'].includes(data.state)) {
+      liveControl?.onPresence?.(data, { channelName: ch ? (channelOf(ch)?.name ?? '') : '' });
+      if (data.state === 'confirming') {
         P.copilotActive = true;
         copilotDock?.setMode('dock');
       }
@@ -2466,6 +2614,7 @@ function connect(startupReads) {
         preset: data.action === 'preset',
         revokedProject: typeof data.revoked_project === 'string' ? data.revoked_project : null,
       });
+      liveControl?.onVersionUpdated?.(data);
       changed = true;
     } else if (data.type === 'ui.rpc' && data.rpc_id) {
       void handleUiRpc(data);
@@ -2495,6 +2644,7 @@ function connect(startupReads) {
     P.streams.clear();
     P.heldStreams.clear();
     cursorLayer?.clearAll?.();
+    liveControl?.onPresence?.({ state: 'idle', reason: 'interrupted' });
     P.offline = true;
     refreshGenSources({ revoke: true });
     render();
@@ -2744,8 +2894,11 @@ function endSession() {
   clearTimeout(P.syncTimer);
   clearTimeout(P.retryTimer);
   clearTimeout(P.inputSyncTimer);
+  clearTimeout(P.canvasFlashTimer);
   const socket = P.socket;
+  cursorLayer?.setSuppressed?.(false);
   cursorLayer?.clearAll?.();
+  liveControl?.reset?.();
   copilotDock?.reset?.();
   clearTimeout(P.genRefreshTimer);
   hideGenShell();
@@ -2794,7 +2947,7 @@ async function logout() {
 const sideToggle = open => `<button class="icon side-toggle" id="side-${open ? 'open' : 'close'}" data-act="side" aria-label="${open ? '展开侧栏' : '收起侧栏'}" aria-expanded="${!open}" aria-controls="side">${I.panelLeft}</button>`;
 const sidebarBrand = () => `<div class="brand"><img class="brand-logo" src="assets/logo-small.png" width="24" height="24" alt=""><span class="wordmark">Octopus</span><span class="brand-host" translate="no">&nbsp;${esc(P.host)}</span>${sideToggle(false)}</div>`;
 
-function sidebar(entering = false, projPanelEntering = false) {
+function sidebar(entering = false, projPanelEntering = false, sideExpanding = false) {
   const p = curProject();
   const n = pendingList().length;
   const spec = currentSpec();
@@ -2810,7 +2963,8 @@ function sidebar(entering = false, projPanelEntering = false) {
   const defaultOrder = ['approvals', 'schedules', 'project-settings', ...views.map(v => `view:${v.id}`)];
   const ordered = C?.orderedNavItems?.(spec, defaultOrder, P.uiEscape) ?? defaultOrder;
   const navHtml = ordered.map(k => navMap[k] || '').join('');
-  return `<aside class="side${entering ? ' is-entering' : ''}" id="side" aria-label="导航">
+  const sideInert = Boolean(P.sideCollapsed && !P.drawer);
+  return `<aside class="side${entering ? ' is-entering' : ''}${sideExpanding ? ' is-expanding' : ''}" id="side" aria-label="导航"${sideInert ? ' inert' : ''}>
     ${sidebarBrand()}
     ${p && !isHidden('sidebar.projects') ? `<div class="project">
       <button class="project-btn" id="proj-btn" data-act="proj-panel" aria-expanded="${P.projPanel}" aria-controls="proj-panel">
@@ -2850,9 +3004,10 @@ function tabsHtml() {
   const tabs = tabLabels(P.tabs.map(t => { const c = channelOf(t.id); return { id: t.id, name: c.name, project: projectOf(c.project)?.name ?? '' }; }));
   return tabs.map(t => {
     const active = P.view === 'channel' && P.active === t.id;
+    const isNew = pendingNewTabIds.has(t.id);
     const n = channelOf(t.id).unread;
     const label = t.project ? `${t.project} / ${t.name}` : t.name;
-    return `<div class="tab${active ? ' is-active' : ''}">
+    return `<div class="tab${active ? ' is-active' : ''}${isNew ? ' is-new' : ''}">
       <button class="tab-main" role="tab" id="tab-${esc(t.id)}" aria-selected="${active}" data-act="open" data-id="${esc(t.id)}">
         <span class="tab-label" translate="no">${t.project ? `<span class="tab-proj">${esc(t.project)} /</span>` : ''}<span class="tab-name">${esc(t.name)}</span></span>
         ${n ? `<span class="count" aria-label="${n} 条未读">${n}</span>` : ''}
@@ -2936,7 +3091,7 @@ function timelineItem(row, decisions) {
   const card = APPR.cardOf(row, decisions);
   if (!card) return '';
   const compact = card.outcome === 'pending' ? `<div class="appr-compact"><span>${esc(approvalTitle(card.a))}</span><button class="btn sm" data-act="sheet" data-id="${row.id}">查看详情</button></div>` : '';
-  return `<div class="tl-appr${compact ? ' has-compact' : ''}">${compact}<div class="appr-full">${APPR.approvalCard(card, 'timeline')}</div></div>`;
+  return `<div class="tl-appr${compact ? ' has-compact' : ''}" data-mark="${row.id}"${row.id === timelineOf(row.channel).firstUnread ? ' id="first-unread"' : ''}>${compact}<div class="appr-full">${APPR.approvalCard(card, 'timeline')}</div></div>`;
 }
 
 function pauseTextPlain(names, reason) {
@@ -3099,12 +3254,12 @@ const prefsCard = () => `<section class="card"><div class="card-head"><h2>个人
     <div class="prefs">${langSelect('lang-select')}
       <div class="pref">主题<div class="seg">${THEMES.map(([v, l]) => `<button data-act="theme" data-v="${v}" aria-pressed="${S.theme === v}">${l}</button>`).join('')}</div></div>
     </div></section>`;
-function settingsView() {
+function settingsView(navEntering = false) {
   const set = normalizeSet(P.set);
   const cur = SETS.find(([k]) => k === set)[1];
   const nav = `<nav class="settings-nav${P.navOpen ? ' open' : ''}" aria-label="设置" data-pl>
     <button class="settings-nav-btn" id="settings-nav-btn" data-act="set-nav" aria-expanded="${P.navOpen}" aria-controls="settings-nav-list"><span>${cur}</span><span class="role-caret" aria-hidden="true"></span></button>
-    <ul id="settings-nav-list">${SET_GROUPS.map(([grp, items], gi) => `<li class="nav-grp-title${gi ? ' nav-grp' : ''}" role="presentation">${grp}</li>${items.map(([k, l]) => `<li><button id="setting-tab-${k}" data-act="go" data-view="settings" data-set="${k}" data-ai-id="settings.${k}" aria-current="${set === k ? 'page' : 'false'}">${l}</button></li>`).join('')}`).join('')}</ul></nav>`;
+    <ul id="settings-nav-list" class="settings-nav-list${navEntering ? ' is-entering' : ''}">${SET_GROUPS.map(([grp, items], gi) => `<li class="nav-grp-title${gi ? ' nav-grp' : ''}" role="presentation">${grp}</li>${items.map(([k, l]) => `<li><button id="setting-tab-${k}" data-act="go" data-view="settings" data-set="${k}" data-ai-id="settings.${k}" aria-current="${set === k ? 'page' : 'false'}">${l}</button></li>`).join('')}`).join('')}</ul></nav>`;
   return `<div class="settings-layout">${nav}<div class="settings-content">${VIEWS[set]()}</div></div>`;
 }
 
@@ -3127,26 +3282,41 @@ function loginView() {
 
 // ---------- 弹窗 ----------
 // 各页的弹窗由页面模块给出标题、内容和按钮；这里是外框、打开关闭、草稿和错误（ui.md 第 5 节“弹窗通用规则”）。
-let modalWasOpen = false, previewWasOpen = false, drawerWasOpen = false, panelWasOpen = false, canvasStageWasOpen = false, canvasMenuWasOpen = false, projPanelWasOpen = false, lastViewKey = null;
+let modalWasOpen = false, sheetWasOpen = false, previewWasOpen = false, drawerWasOpen = false, panelWasOpen = false, brMenuWasOpen = false, brOverlayWasOpen = false, settingsNavWasOpen = false, canvasStageWasOpen = false, canvasMenuWasOpen = false, projPanelWasOpen = false, sideWasCollapsed = false, hadInitialAppRender = false, lastViewKey = null;
+const pendingNewTabIds = new Set();
+const prevIndicatorRects = new Map();
+const openCollapseKeys = new Set();
+let seenAlertKeys = new Set();
+let indicatorResizeRaf = 0;
+let indicatorResizeObserver = null;
+let indicatorObservedTarget = null;
+const ALERT_ENTRANCE_SELECTOR = '.canvas-stage-toast, .sys-alert, .offline, .rec-jump-notice, .modal-err, .cred-alert, .field-err';
+
+function prefersReducedMotion() {
+  try {
+    return Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches);
+  } catch { return false; }
+}
+function stripGhostAttrs(node) {
+  if (!node || node.nodeType !== 1) return;
+  node.removeAttribute?.('id');
+  node.removeAttribute?.('role');
+  node.removeAttribute?.('aria-modal');
+  node.removeAttribute?.('data-field');
+  node.removeAttribute?.('data-act');
+  node.removeAttribute?.('name');
+  for (const child of Array.from(node.children || [])) stripGhostAttrs(child);
+}
 function spawnExitGhost(el) {
   if (!el || typeof el.cloneNode !== 'function' || !document.body?.appendChild) return;
-  try {
-    if (window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches) return;
-  } catch { /* ignore */ }
+  if (prefersReducedMotion()) return;
   const ghost = el.cloneNode(true);
-  const strip = node => {
-    if (!node || node.nodeType !== 1) return;
-    node.removeAttribute?.('id');
-    node.removeAttribute?.('role');
-    node.removeAttribute?.('aria-modal');
-    for (const child of Array.from(node.children || [])) strip(child);
-  };
-  strip(ghost);
+  stripGhostAttrs(ghost);
   ghost.setAttribute?.('aria-hidden', 'true');
   ghost.inert = true;
   ghost.classList?.remove?.('is-entering');
   ghost.classList?.add?.('is-leaving');
-  const isFixed = ghost.classList?.contains?.('scrim');
+  const isFixed = Boolean(ghost.classList?.contains?.('scrim') || ghost.classList?.contains?.('drawer-scrim'));
   if (!isFixed && typeof el.getBoundingClientRect === 'function') {
     const r = el.getBoundingClientRect();
     if (!r || (!r.width && !r.height)) return;
@@ -3154,16 +3324,193 @@ function spawnExitGhost(el) {
     ghost.style.left = `${Math.round(r.left)}px`;
     ghost.style.top = `${Math.round(r.top)}px`;
     ghost.style.width = `${Math.round(r.width)}px`;
+    if (r.height > 0) ghost.style.height = `${Math.round(r.height)}px`;
     ghost.style.right = 'auto';
     ghost.style.bottom = 'auto';
     ghost.style.margin = '0';
     ghost.style.zIndex = '60';
   }
-  ghost.style.pointerEvents = 'none';
+  if (ghost.style) ghost.style.pointerEvents = 'none';
   document.body.appendChild(ghost);
   const done = () => ghost.remove?.();
   ghost.addEventListener?.('animationend', done, { once: true });
-  setTimeout(done, 180);
+  setTimeout(done, 260);
+}
+function indicatorKey(box, idx) {
+  if (box.classList?.contains?.('tabs')) return 'tabs';
+  const btns = Array.from(box.querySelectorAll?.('button') ?? [])
+    .map(b => b.id || b.dataset?.act || b.dataset?.tab || b.dataset?.v || '')
+    .join(',');
+  if (box.classList?.contains?.('seg-tabs')) {
+    return `seg-tabs:${box.getAttribute?.('aria-label') || ''}:${btns}:${P?.view || ''}`;
+  }
+  return `seg:${box.getAttribute?.('aria-label') || ''}:${btns}:${idx}`;
+}
+function applyIndicatorRect(box, rect) {
+  if (!box?.style?.setProperty) return;
+  box.style.setProperty('--ind-x', `${Math.round(rect.x * 10) / 10}px`);
+  box.style.setProperty('--ind-y', `${Math.round(rect.y * 10) / 10}px`);
+  box.style.setProperty('--ind-w', `${Math.round(rect.w * 10) / 10}px`);
+  box.style.setProperty('--ind-h', `${Math.round(rect.h * 10) / 10}px`);
+}
+function syncSlidingIndicators(containerRoot = $('#root')) {
+  if (!containerRoot?.querySelectorAll) return;
+  const roots = [containerRoot, genShell?.stage].filter(Boolean);
+  const boxes = roots.flatMap(node => Array.from(node.querySelectorAll?.('.seg, .seg-tabs, .tabs') ?? []));
+  const reduced = prefersReducedMotion();
+  boxes.forEach((box, idx) => {
+    const isTabs = Boolean(box.classList?.contains?.('tabs'));
+    const isSegTabs = Boolean(box.classList?.contains?.('seg-tabs'));
+    const active = isTabs
+      ? box.querySelector?.('.tab.is-active')
+      : isSegTabs
+        ? box.querySelector?.('button[aria-selected="true"]')
+        : box.querySelector?.('button[aria-pressed="true"]');
+    const boxRect = box.getBoundingClientRect?.();
+    const actRect = active?.getBoundingClientRect?.();
+    if (!active || !boxRect || !actRect || !(actRect.width > 0) || !(actRect.height > 0)) {
+      box.classList?.remove?.('has-ind', 'is-ind-ready');
+      return;
+    }
+    let next;
+    if (isTabs) {
+      const inset = Math.min(10, Math.floor(actRect.width / 4));
+      next = {
+        x: actRect.left - boxRect.left + (box.scrollLeft || 0) + inset,
+        y: 0,
+        w: Math.max(0, actRect.width - inset * 2),
+        h: 2,
+      };
+    } else if (isSegTabs) {
+      next = {
+        x: actRect.left - boxRect.left + (box.scrollLeft || 0),
+        y: 0,
+        w: actRect.width,
+        h: 2,
+      };
+    } else {
+      next = {
+        x: actRect.left - boxRect.left - (box.clientLeft || 0),
+        y: actRect.top - boxRect.top - (box.clientTop || 0),
+        w: actRect.width,
+        h: actRect.height,
+      };
+    }
+    const key = indicatorKey(box, idx);
+    const prev = prevIndicatorRects.get(key);
+    prevIndicatorRects.set(key, next);
+    const alreadyReady = Boolean(box.classList?.contains?.('is-ind-ready'));
+    if (alreadyReady || reduced) {
+      box.classList?.add?.('has-ind');
+      if (!reduced) box.classList?.add?.('is-ind-ready');
+      applyIndicatorRect(box, next);
+      return;
+    }
+    const moved = Boolean(prev && (
+      Math.abs(prev.x - next.x) > 0.5
+      || Math.abs(prev.y - next.y) > 0.5
+      || Math.abs(prev.w - next.w) > 0.5
+    ));
+    if (moved) {
+      applyIndicatorRect(box, prev);
+      box.classList?.add?.('has-ind');
+      void box.offsetWidth;
+      requestAnimationFrame(() => {
+        if (box.isConnected === false) return;
+        box.classList?.add?.('is-ind-ready');
+        applyIndicatorRect(box, next);
+      });
+    } else {
+      applyIndicatorRect(box, next);
+      box.classList?.add?.('has-ind');
+      requestAnimationFrame(() => {
+        if (box.isConnected === false) return;
+        box.classList?.add?.('is-ind-ready');
+      });
+    }
+  });
+}
+function scheduleIndicatorSync() {
+  if (indicatorResizeRaf) return;
+  indicatorResizeRaf = requestAnimationFrame(() => {
+    indicatorResizeRaf = 0;
+    if (S.phase === 'app') syncSlidingIndicators($('#root'));
+  });
+}
+function syncIndicatorObserver(containerRoot = $('#root')) {
+  if (typeof ResizeObserver !== 'function' || !containerRoot) return;
+  const target = containerRoot.querySelector?.('.main') || containerRoot;
+  if (indicatorObservedTarget === target && indicatorResizeObserver) return;
+  indicatorResizeObserver?.disconnect?.();
+  indicatorResizeObserver = new ResizeObserver(scheduleIndicatorSync);
+  indicatorResizeObserver.observe(target);
+  indicatorObservedTarget = target;
+}
+function captureClosingCollapses(containerRoot) {
+  const snapshots = new Map();
+  if (!containerRoot?.querySelectorAll || prefersReducedMotion()) return snapshots;
+  for (const el of Array.from(containerRoot.querySelectorAll('.octo-collapse.is-open[data-collapse-key]') ?? [])) {
+    const key = el.dataset?.collapseKey;
+    const inner = el.querySelector?.('.octo-collapse-inner');
+    if (!key || !inner || typeof inner.cloneNode !== 'function') continue;
+    const rect = el.getBoundingClientRect?.();
+    if (!rect || !(rect.height > 0)) continue;
+    const clone = inner.cloneNode(true);
+    stripGhostAttrs(clone);
+    snapshots.set(key, clone);
+  }
+  return snapshots;
+}
+function syncCollapses(containerRoot, closingSnapshots) {
+  if (!containerRoot?.querySelectorAll) return;
+  const nextOpen = new Set();
+  const reduced = prefersReducedMotion();
+  for (const el of Array.from(containerRoot.querySelectorAll('.octo-collapse[data-collapse-key]') ?? [])) {
+    const key = el.dataset?.collapseKey;
+    if (!key) continue;
+    if (el.classList?.contains?.('is-open')) {
+      nextOpen.add(key);
+      if (hadInitialAppRender && !openCollapseKeys.has(key) && !reduced) {
+        el.classList?.add?.('is-entering');
+        const done = () => el.classList?.remove?.('is-entering');
+        el.addEventListener?.('animationend', done, { once: true });
+        setTimeout(done, 260);
+      }
+    } else if (hadInitialAppRender && openCollapseKeys.has(key) && closingSnapshots?.has(key) && !reduced) {
+      const inner = el.querySelector?.('.octo-collapse-inner');
+      const snap = closingSnapshots.get(key);
+      if (inner && snap && !(inner.children?.length)) {
+        inner.replaceChildren?.(...Array.from(snap.childNodes ?? []));
+        el.classList?.add?.('is-leaving');
+        const done = () => {
+          if (!el.classList?.contains?.('is-leaving')) return;
+          el.classList?.remove?.('is-leaving');
+          if (!el.classList?.contains?.('is-open')) inner.replaceChildren?.();
+        };
+        el.addEventListener?.('animationend', done, { once: true });
+        setTimeout(done, 240);
+      }
+    }
+  }
+  openCollapseKeys.clear();
+  for (const key of nextOpen) openCollapseKeys.add(key);
+}
+function syncAlertEntrances(containerRoot) {
+  if (!containerRoot?.querySelectorAll) return;
+  const nextKeys = new Set();
+  const reduced = prefersReducedMotion();
+  for (const el of Array.from(containerRoot.querySelectorAll(ALERT_ENTRANCE_SELECTOR) ?? [])) {
+    const cls = String(el.className || '').replace(/\bis-entering\b/g, '').trim();
+    const sig = `${cls}|${el.id || ''}|${String(el.textContent || '').trim()}`;
+    nextKeys.add(sig);
+    if (hadInitialAppRender && !seenAlertKeys.has(sig) && !reduced) {
+      el.classList?.add?.('is-entering');
+      const done = () => el.classList?.remove?.('is-entering');
+      el.addEventListener?.('animationend', done, { once: true });
+      setTimeout(done, 240);
+    }
+  }
+  seenAlertKeys = nextKeys;
 }
 function alertSection(title, rows, renderRow) {
   return rows.length ? `<section class="alert-sec"><div class="alert-sec-title">${title}</div><ul class="list alert-list">${rows.map(renderRow).join('')}</ul></section>` : '';
@@ -3276,7 +3623,10 @@ async function submit(m, key, name, args, { done, fail }) {
   render();
 }
 function readModal() {
-  for (const el of document.querySelectorAll('.modal [data-field]')) P.modal.form[el.dataset.field] = el.value;
+  for (const el of document.querySelectorAll('.modal [data-field]')) {
+    if (el.closest?.('.is-leaving')) continue;
+    P.modal.form[el.dataset.field] = el.value;
+  }
 }
 // 错误留在弹窗，焦点到第一个出错的字段。
 function failModal(errs, focus) {
@@ -3925,7 +4275,7 @@ for (const p of PAGES) for (const [k, fn] of Object.entries(p.acts ?? {})) {
 }
 
 // ---------- 渲染 ----------
-function view(timeline, { canvasStageEntering = false } = {}) {
+function view(timeline, { canvasStageEntering = false, settingsNavEntering = false } = {}) {
   if (P.failed) return failBlock('retry');
   if (!P.loaded) return `<div class="scroll"><div class="pad">${skeleton()}</div></div>`;
   used = new Set();
@@ -3955,6 +4305,7 @@ function view(timeline, { canvasStageEntering = false } = {}) {
       sandboxUrl: st.data ? canvasSandboxUrl(st.id, ver, 'full') : '',
       toast: st.toast || '',
       entering: Boolean(canvasStageEntering),
+      liveFlash: Boolean(st.liveFlash),
       grants: st.grants ?? [],
       grantsOpen: Boolean(st.grantsOpen),
       pinned: Boolean(st.data?.pinned),
@@ -3963,7 +4314,7 @@ function view(timeline, { canvasStageEntering = false } = {}) {
       lang: S.lang,
     });
   } else {
-    html = (P.view === 'approvals' || P.view === 'schedules') ? VIEWS[P.view]() : P.view === 'settings' ? settingsView() : P.view === 'project-settings' ? VIEWS[P.view]() : channelView(timeline);
+    html = (P.view === 'approvals' || P.view === 'schedules') ? VIEWS[P.view]() : P.view === 'settings' ? settingsView(settingsNavEntering) : P.view === 'project-settings' ? VIEWS[P.view]() : channelView(timeline);
   }
   const stale = [...used].some(k => P.data[k].failed && P.data[k].value !== undefined);
   used = null;
@@ -4259,7 +4610,7 @@ function patchTimeline(oldScroll, nextScroll) {
         if (reused) nextFrame.replaceWith(reused);
       });
     }
-    if (animateNew && mark && prevSeen && !prevSeen.has(mark) && (nextChild.classList?.contains?.('msg') || nextChild.classList?.contains?.('notice'))) {
+    if (animateNew && mark && prevSeen && !prevSeen.has(mark) && (nextChild.classList?.contains?.('msg') || nextChild.classList?.contains?.('notice') || nextChild.classList?.contains?.('tl-appr'))) {
       nextChild.classList.add('is-new');
       nextChild.addEventListener?.('animationend', () => nextChild.classList?.remove?.('is-new'), { once: true });
     }
@@ -4319,13 +4670,23 @@ function render(replaceHash = false) {
     }
     renderedTimeline = null;
     renderedMsgIds.clear();
+    pendingNewTabIds.clear();
+    prevIndicatorRects.clear();
+    openCollapseKeys.clear();
+    seenAlertKeys = new Set();
     modalWasOpen = false;
+    sheetWasOpen = false;
     previewWasOpen = false;
     drawerWasOpen = false;
     panelWasOpen = false;
+    brMenuWasOpen = false;
+    brOverlayWasOpen = false;
+    settingsNavWasOpen = false;
     canvasStageWasOpen = false;
     canvasMenuWasOpen = false;
     projPanelWasOpen = false;
+    sideWasCollapsed = false;
+    hadInitialAppRender = false;
     lastViewKey = null;
     clearComposing();
     const title = 'Octopus';
@@ -4365,13 +4726,34 @@ function render(replaceHash = false) {
   const modalClosing = !P.modal && modalWasOpen;
   const modalEntering = !!P.modal && !modalWasOpen;
   modalWasOpen = !!P.modal;
+  const sheetOpen = Boolean(P.sheet && (pendingOf(P.sheet) || P.decided.has(P.sheet)));
+  const sheetClosing = !sheetOpen && sheetWasOpen;
+  const sheetEntering = sheetOpen && !sheetWasOpen;
+  sheetWasOpen = sheetOpen;
   const previewClosing = !P.preview && previewWasOpen;
   const previewEntering = !!P.preview && !previewWasOpen;
   previewWasOpen = !!P.preview;
+  const drawerClosing = !P.drawer && drawerWasOpen;
   const drawerEntering = !!P.drawer && !drawerWasOpen;
   drawerWasOpen = !!P.drawer;
+  const panelClosing = !panelOpen && panelWasOpen;
   const panelEntering = !!panelOpen && !panelWasOpen;
   panelWasOpen = !!panelOpen;
+  const brMenuOpen = Boolean(panelOpen && ACTIVITY.toolMenuOpen?.(c.id));
+  const brMenuClosing = !brMenuOpen && brMenuWasOpen;
+  const brMenuEntering = brMenuOpen && !brMenuWasOpen;
+  brMenuWasOpen = brMenuOpen;
+  const brOverlayOpen = Boolean(BROWSERS.overlayOpen());
+  const brOverlayClosing = !brOverlayOpen && brOverlayWasOpen;
+  const brOverlayEntering = brOverlayOpen && !brOverlayWasOpen;
+  brOverlayWasOpen = brOverlayOpen;
+  const settingsNavOpen = P.view === 'settings' && Boolean(P.navOpen);
+  const settingsNavClosing = !settingsNavOpen && settingsNavWasOpen;
+  const settingsNavEntering = settingsNavOpen && !settingsNavWasOpen;
+  settingsNavWasOpen = settingsNavOpen;
+  const sideCollapsing = Boolean(P.sideCollapsed && !sideWasCollapsed);
+  const sideExpanding = Boolean(!P.sideCollapsed && sideWasCollapsed);
+  sideWasCollapsed = Boolean(P.sideCollapsed);
   const canvasStageOpen = P.view === 'channel' && Boolean(P.canvasStage);
   const canvasStageEntering = canvasStageOpen && !canvasStageWasOpen;
   canvasStageWasOpen = canvasStageOpen;
@@ -4389,10 +4771,21 @@ function render(replaceHash = false) {
       : P.view === 'custom-view'
         ? `custom-view:${P.viewId ?? ''}`
         : P.view;
-  if (modalClosing) spawnExitGhost($('.scrim:not(.asset-scrim)'));
+  if (modalClosing) spawnExitGhost($('.scrim:not(.asset-scrim):not(.sheet-scrim)'));
+  if (sheetClosing) spawnExitGhost($('.sheet-scrim'));
   if (previewClosing) spawnExitGhost($('.asset-scrim'));
   if (canvasMenuClosing) spawnExitGhost($('#canvas-menu-pop'));
   if (projPanelClosing) spawnExitGhost($('#proj-panel'));
+  if (panelClosing) spawnExitGhost($('.panel'));
+  if (drawerClosing) {
+    spawnExitGhost($('.drawer-scrim'));
+    spawnExitGhost($('.app.drawer-open > .side'));
+  }
+  if (brMenuClosing) spawnExitGhost($('.drawer-tools .br-menu'));
+  if (brOverlayClosing) spawnExitGhost($('.br-window'));
+  if (settingsNavClosing) spawnExitGhost($('#settings-nav-list'));
+  if (sideCollapsing && !preserveTimeline && !(typeof window !== 'undefined' && window.innerWidth <= 760)) spawnExitGhost($('#side'));
+  const closingCollapses = captureClosingCollapses(root);
   // 重绘前保留存活的全幅画布 iframe，避免无关消息或 WS 事件触发沙盒重载并丢失交互状态。
   const oldCanvasFrame = !preserveTimeline ? root.querySelector?.('#canvas-stage iframe.canvas-frame.is-full') : null;
   let reusedCanvasFrame = null;
@@ -4422,12 +4815,13 @@ function render(replaceHash = false) {
       fullBtn.setAttribute?.('aria-pressed', String(Boolean(P.preview.zoom)));
     }
   }
-  const panelHtml = panelOpen ? ACTIVITY.panel(c.id) : '';
+  const panelHtml = panelOpen ? ACTIVITY.panel(c.id, { toolMenuEntering: brMenuEntering }) : '';
   const panelRendered = panelEntering ? panelHtml.replace('<aside class="panel"', '<aside class="panel is-entering"') : panelHtml;
+  const sideLoadingInert = Boolean(P.sideCollapsed && !P.drawer);
   const html = `<div${layout} class="app${panelOpen ? ' has-panel' : ''}${P.drawer ? ' drawer-open' : ''}${P.sideCollapsed ? ' side-off' : ''}">
-      ${P.loaded ? sidebar(drawerEntering, projPanelEntering) : `<aside class="side" id="side" aria-label="导航">${sidebarBrand()}</aside>`}${P.drawer ? `<div class="drawer-scrim${drawerEntering ? ' is-entering' : ''}" data-act="drawer"></div>` : ''}
-      <main class="main${viewSwitching ? ' is-switching' : ''}">${topbar(canvasMenuEntering)}${withSideOpen(view(timelineChanged ? timeline : '', { canvasStageEntering }))}</main>${panelRendered}
-    </div>${P.sheet ? APPR.sheet() : ''}${BROWSERS.overlay()}${P.modal ? modal(P.modal, modalEntering) : ''}${keepPreview ? '' : lightbox(P.preview, previewEntering)}`;
+      ${P.loaded ? sidebar(drawerEntering, projPanelEntering, sideExpanding && !preserveTimeline) : `<aside class="side" id="side" aria-label="导航"${sideLoadingInert ? ' inert' : ''}>${sidebarBrand()}</aside>`}${P.drawer ? `<div class="drawer-scrim${drawerEntering ? ' is-entering' : ''}" data-act="drawer"></div>` : ''}
+      <main class="main${viewSwitching ? ' is-switching' : ''}">${topbar(canvasMenuEntering)}${withSideOpen(view(timelineChanged ? timeline : '', { canvasStageEntering, settingsNavEntering }))}</main>${panelRendered}
+    </div>${P.sheet ? APPR.sheet(sheetEntering) : ''}${BROWSERS.overlay(brOverlayEntering)}${P.modal ? modal(P.modal, modalEntering) : ''}${keepPreview ? '' : lightbox(P.preview, previewEntering)}`;
   const prevWasLoaded = Boolean(renderedTimeline?.loaded);
   const genFrames = new Map(Array.from(root.querySelectorAll(genFrameSelector), frame => [genFrameKey(frame), frame]));
   if (preserveTimeline) {
@@ -4448,10 +4842,24 @@ function render(replaceHash = false) {
     } else {
       replaceSiblings(old, next);
     }
+    const oldSide = app.querySelector?.('#side');
+    const nextSide = nextApp.querySelector?.('#side');
+    const keepSide = Boolean(oldSide && nextSide && oldSide.parentElement === app && nextSide.parentElement === nextApp && !drawerEntering);
     const oldPanel = main.nextElementSibling, nextPanel = next.parentElement.nextElementSibling;
     const keepPanel = ACTIVITY.patchRecordsPanel(oldPanel, nextPanel);
     if (keepPanel) nextPanel.remove();
-    replaceSiblings(main, next.parentElement, keepPanel ? oldPanel : null);
+    if (keepSide) {
+      syncAttrs(oldSide, nextSide);
+      oldSide.inert = Boolean(nextSide.hasAttribute?.('inert'));
+      oldSide.replaceChildren?.(...Array.from(nextSide.childNodes ?? []));
+      nextSide.remove();
+      while (main.previousSibling && main.previousSibling !== oldSide) main.previousSibling.remove();
+      while (main.nextSibling && main.nextSibling !== (keepPanel ? oldPanel : null)) main.nextSibling.remove();
+      while (next.parentElement.previousSibling) main.before(next.parentElement.parentNode.firstChild);
+      while (next.parentElement.nextSibling) main.after(next.parentElement.parentNode.lastChild);
+    } else {
+      replaceSiblings(main, next.parentElement, keepPanel ? oldPanel : null);
+    }
     replaceSiblings(app, nextApp, keepPreview);
     for (const attr of Array.from(app.attributes)) if (!nextApp.hasAttribute(attr.name)) app.removeAttribute(attr.name);
     for (const { name, value } of nextApp.attributes) if (app.getAttribute(name) !== value) app.setAttribute(name, value);
@@ -4600,7 +5008,32 @@ function render(replaceHash = false) {
   });
   canvasBridge?.syncFrames?.(root);
   syncCopilotDock();
+  syncLiveControlContext();
   cursorLayer?.reposition?.();
+  liveControl?.reposition?.();
+  const sideEl = $('#side');
+  if (sideEl) sideEl.inert = Boolean(P.sideCollapsed && !P.drawer);
+  if (viewSwitching) {
+    const mainEl = $('.main');
+    if (mainEl?.classList?.contains?.('is-switching')) {
+      const clearSwitch = () => mainEl.classList?.remove?.('is-switching');
+      mainEl.addEventListener?.('animationend', clearSwitch, { once: true });
+      setTimeout(clearSwitch, 260);
+    }
+  }
+  if (pendingNewTabIds.size) {
+    for (const tabEl of Array.from(root.querySelectorAll?.('.tab.is-new') ?? [])) {
+      const clearNew = () => tabEl.classList?.remove?.('is-new');
+      tabEl.addEventListener?.('animationend', clearNew, { once: true });
+      setTimeout(clearNew, 220);
+    }
+    pendingNewTabIds.clear();
+  }
+  syncCollapses(root, closingCollapses);
+  syncAlertEntrances(root);
+  syncSlidingIndicators(root);
+  syncIndicatorObserver(root);
+  hadInitialAppRender = true;
   scheduleRetryRefresh();
   requestAnimationFrame(() => { markRead(); markDockRead(); });
 }
@@ -4728,8 +5161,17 @@ root.addEventListener('change', e => {
     syncInputValue(e.target);
   } else if (S.phase === 'app' && PAGES.some(p => p.onChange?.(e))) render();
 });
-for (const event of ['pointerdown', 'pointermove', 'pointerup', 'pointercancel', 'lostpointercapture']) root.addEventListener(event, e => { ACTIVITY.resize(e); BROWSERS.pointer(e); });
-window.addEventListener('resize', BROWSERS.resizeWindow);
+for (const event of ['pointerdown', 'pointermove', 'pointerup', 'pointercancel', 'lostpointercapture']) root.addEventListener(event, e => { if (ACTIVITY.resize(e)) scheduleIndicatorSync(); BROWSERS.pointer(e); });
+root.addEventListener('transitionend', e => {
+  if (e.propertyName === 'grid-template-columns' && e.target?.classList?.contains?.('app')) {
+    scheduleIndicatorSync();
+  }
+});
+window.addEventListener('resize', () => {
+  BROWSERS.resizeWindow();
+  cursorLayer?.reposition?.();
+  scheduleIndicatorSync();
+});
 root.addEventListener('paste', e => {
   if (e.target.id !== 'composer' || !e.clipboardData?.files.length) return;
   e.preventDefault(); addAttachments(e.clipboardData.files);

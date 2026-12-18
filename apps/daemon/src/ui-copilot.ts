@@ -35,7 +35,7 @@ const CUSTOM_CSS_FORBIDDEN = /(@import\b|(?:-webkit-)?image-set\s*\(|expression\
 const STRICT_CAP_ORIGIN_RE = /^https?:\/\/([a-z0-9-]+(?:\.[a-z0-9-]+)*|\[[0-9a-f:]+\])(?::[0-9]{1,5})?$/;
 const SAFE_STATIC_MEDIA_EXTS = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'avif', 'ico', 'bmp', 'woff', 'woff2', 'ttf', 'otf']);
 const FORBIDDEN_MEDIA_EXT_RE = /\.(?:svgz?|html?|xhtml|xml|m?js|cjs|css|php|jsp)(?:$|[/?#])/i;
-const PROTECTED_SELECTOR_RE = /(#copilot-dock\b|#copilot-layer\b|data-ui-escape|data-ui-host-safe)/i;
+const PROTECTED_SELECTOR_RE = /(#copilot-dock\b|#copilot-layer\b|#copilot-aura\b|#copilot-live-pill\b|data-ui-escape|data-ui-host-safe)/i;
 export const SYSTEM_UI_MAX_CAPABILITIES = 16;
 
 // 服务端拦截明显属于 human-only 的高危提交/敏感动作目标，要求改走 ui.confirm。
@@ -44,6 +44,8 @@ const HUMAN_ONLY_TARGET_RE = /(submit|delete|remove|publish|rollback|reset|appro
 export const HOST_PROTECTED_SELECTORS = [
   '#copilot-dock',
   '#copilot-layer',
+  '#copilot-aura',
+  '#copilot-live-pill',
   '[data-ui-escape]',
   '[data-ui-host-safe]',
 ] as const;
@@ -123,6 +125,21 @@ export const ALLOWED_VIEW_ICONS = [
 
 export const ALLOWED_CHANNEL_SCOPE_KINDS = ['normal', 'peer'] as const;
 
+export const ALLOWED_AURA_EFFECT_STYLES = ['aurora', 'neon', 'pulse', 'prism', 'minimal', 'none'] as const;
+export const ALLOWED_BACKDROP_EFFECT_STYLES = ['none', 'aurora-mesh', 'grid-glow', 'spotlight', 'vignette'] as const;
+export const ALLOWED_MOTION_INTENSITIES = ['calm', 'normal', 'vivid'] as const;
+
+export const SYSTEM_UI_EFFECTS_BOUNDS = {
+  glass_opacity: { min: 0.45, max: 0.98 },
+  glass_blur: { min: 0, max: 32 },
+  scrim_opacity: { min: 0.15, max: 0.85 },
+  aura_opacity: { min: 0.2, max: 1.0 },
+  backdrop_opacity: { min: 0.08, max: 0.65 },
+  aura_colors_min: 1,
+  aura_colors_max: 3,
+  color_max_length: 80,
+} as const;
+
 const SYSTEM_ROUTE_SET = new Set<string>(ALLOWED_SYSTEM_ROUTES);
 const SYSTEM_VIEW_RESERVED_IDS = new Set(ALLOWED_SYSTEM_ROUTES.map(r => r.slice(1)));
 const HIDDEN_SECTION_SET = new Set<string>(ALLOWED_HIDDEN_SECTIONS);
@@ -132,6 +149,38 @@ export type DataSourceKind = typeof ALLOWED_DATA_SOURCE_KINDS[number];
 export type WidgetSlot = typeof ALLOWED_WIDGET_SLOTS[number];
 export type ViewIcon = typeof ALLOWED_VIEW_ICONS[number];
 export type ChannelScopeKind = typeof ALLOWED_CHANNEL_SCOPE_KINDS[number];
+export type AuraEffectStyle = typeof ALLOWED_AURA_EFFECT_STYLES[number];
+export type BackdropEffectStyle = typeof ALLOWED_BACKDROP_EFFECT_STYLES[number];
+export type MotionIntensity = typeof ALLOWED_MOTION_INTENSITIES[number];
+
+export interface SystemUiEffects {
+  /** 玻璃/浮层表面不透明度 (clamped 0.45..0.98) */
+  glass_opacity?: number;
+  /** 玻璃模糊强度 px (clamped 0..32) */
+  glass_blur?: number;
+  /** 弹窗/抽屉蒙板颜色 (validated safe CSS color: hex/rgb/rgba/hsl/hsla/oklch/color-mix) */
+  scrim_color?: string;
+  /** 弹窗/抽屉蒙板不透明度 (clamped 0.15..0.85) */
+  scrim_opacity?: number;
+  /** 边缘氛围光特效风格 */
+  aura_style?: AuraEffectStyle;
+  /** 边缘氛围光不透明度 (clamped 0.2..1.0) */
+  aura_opacity?: number;
+  /** 自定义特效配色 (1-3 validated safe CSS colors, e.g. ["#38bdf8", "#a855f7", "#ec4899"]) */
+  aura_colors?: string[];
+  /** 全局环境背景光效 (pointer-events: none, respects reduced-motion) */
+  backdrop_effect?: BackdropEffectStyle;
+  /** 环境光效不透明度 (clamped 0.08..0.65) */
+  backdrop_opacity?: number;
+  /** 全站动效张力 */
+  motion_intensity?: MotionIntensity;
+}
+
+export interface UiPresenceFx {
+  aura_style?: AuraEffectStyle;
+  aura_opacity?: number;
+  aura_colors?: string[];
+}
 
 export function channelSourceKind(channel: { source?: { kind?: string } | null } | null | undefined): ChannelScopeKind {
   return channel?.source?.kind === 'peer' ? 'peer' : 'normal';
@@ -164,6 +213,7 @@ export interface SystemUiTheme {
   font_scale?: 'sm' | 'md' | 'lg';
   surface?: 'default' | 'warm' | 'cool' | 'glass';
   tokens?: Record<string, string>;
+  effects?: SystemUiEffects;
   custom_css?: string;
 }
 
@@ -253,6 +303,9 @@ export function resolveEffectiveSystemUiSpec(
     if (baseTheme.tokens || preset.theme.tokens) {
       merged.tokens = { ...(baseTheme.tokens ?? {}), ...(preset.theme.tokens ?? {}) };
     }
+    if (baseTheme.effects || preset.theme.effects) {
+      merged.effects = { ...(baseTheme.effects ?? {}), ...(preset.theme.effects ?? {}) };
+    }
     const cssParts = [baseTheme.custom_css, preset.theme.custom_css].filter((s): s is string => typeof s === 'string' && s.trim().length > 0);
     if (cssParts.length > 0) merged.custom_css = cssParts.join('\n');
     nextTheme = merged;
@@ -276,6 +329,82 @@ function readCssTokenValue(value: unknown, path: string): string {
   if (trimmed.length > 240) fail(`${path} 长度不能超过 240 个字符`);
   if (TOKEN_VALUE_FORBIDDEN.test(trimmed)) fail(`${path} 包含不允许的 CSS 语法或危险片段`);
   return trimmed;
+}
+
+const EFFECT_COLOR_FORBIDDEN_RE = /[;{}\r\n\u0000-\u001f\u007f]|url\s*\(|expression\s*\(|var\s*\(|<\//i;
+const HEX_COLOR_RE = /^#(?:[0-9a-f]{3}|[0-9a-f]{4}|[0-9a-f]{6}|[0-9a-f]{8})$/i;
+const NUM_RE = '(?:\\d+(?:\\.\\d+)?|\\.\\d+)';
+const RGB_COLOR_RE = new RegExp(
+  `^rgba?\\(\\s*${NUM_RE}%?\\s*(?:,\\s*|\\s+)${NUM_RE}%?\\s*(?:,\\s*|\\s+)${NUM_RE}%?(?:\\s*(?:,|\\/)\\s*${NUM_RE}%?)?\\s*\\)$`,
+  'i',
+);
+const HSL_COLOR_RE = new RegExp(
+  `^hsla?\\(\\s*-?${NUM_RE}(?:deg|rad|grad|turn)?\\s*(?:,\\s*|\\s+)${NUM_RE}%\\s*(?:,\\s*|\\s+)${NUM_RE}%(?:\\s*(?:,|\\/)\\s*${NUM_RE}%?)?\\s*\\)$`,
+  'i',
+);
+const OKLCH_COLOR_RE = new RegExp(
+  `^oklch\\(\\s*${NUM_RE}%?\\s+${NUM_RE}%?\\s+-?${NUM_RE}(?:deg|rad|grad|turn)?(?:\\s*\\/\\s*${NUM_RE}%?)?\\s*\\)$`,
+  'i',
+);
+const COLOR_MIX_SPACE_RE = /^in\s+(?:srgb|oklch|oklab|hsl|lab)$/i;
+const COLOR_MIX_PCT_RE = new RegExp(`^(${NUM_RE})%$`);
+
+function isSafeAtomicCssColor(trimmed: string): boolean {
+  return HEX_COLOR_RE.test(trimmed)
+    || RGB_COLOR_RE.test(trimmed)
+    || HSL_COLOR_RE.test(trimmed)
+    || OKLCH_COLOR_RE.test(trimmed);
+}
+
+function splitTopLevelArgs(inner: string): string[] | null {
+  const parts: string[] = [];
+  let cur = '';
+  let depth = 0;
+  for (let i = 0; i < inner.length; i++) {
+    const ch = inner[i];
+    if (ch === '(') depth++;
+    else if (ch === ')') {
+      depth--;
+      if (depth < 0) return null;
+    } else if (ch === ',' && depth === 0) {
+      parts.push(cur.trim());
+      cur = '';
+      continue;
+    }
+    cur += ch;
+  }
+  if (depth !== 0) return null;
+  parts.push(cur.trim());
+  return parts;
+}
+
+function isSafeColorMixComponent(part: string): boolean {
+  if (!part) return false;
+  let colorToken = part;
+  const lastSpace = part.lastIndexOf(' ');
+  if (lastSpace > 0) {
+    const maybePct = part.slice(lastSpace + 1).trim();
+    if (COLOR_MIX_PCT_RE.test(maybePct)) {
+      colorToken = part.slice(0, lastSpace).trim();
+    }
+  }
+  if (colorToken.toLowerCase() === 'transparent') return true;
+  return isSafeAtomicCssColor(colorToken);
+}
+
+export function isSafeEffectCssColor(value: string): boolean {
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > SYSTEM_UI_EFFECTS_BOUNDS.color_max_length) return false;
+  if (EFFECT_COLOR_FORBIDDEN_RE.test(trimmed)) return false;
+  if (isSafeAtomicCssColor(trimmed)) return true;
+  if (/^color-mix\(/i.test(trimmed) && trimmed.endsWith(')')) {
+    const inner = trimmed.slice(trimmed.indexOf('(') + 1, -1).trim();
+    const parts = splitTopLevelArgs(inner);
+    if (!parts || parts.length !== 3) return false;
+    if (!COLOR_MIX_SPACE_RE.test(parts[0])) return false;
+    return isSafeColorMixComponent(parts[1]) && isSafeColorMixComponent(parts[2]);
+  }
+  return false;
 }
 
 function stripCssComments(raw: string, path: string): string {
@@ -880,6 +1009,61 @@ const uniqueBy = <T>(key: (item: T) => string, field: string) => (items: T[], ct
   });
 };
 
+const effectFiniteRange = (field: string, min: number, max: number) => z.number({
+  error: `${field} 必须是有限数字（范围 ${min}..${max}）`,
+}).finite(`${field} 必须是有限数字（范围 ${min}..${max}）`).min(min, `${field} 不能小于 ${min}（允许范围 ${min}..${max}）`).max(max, `${field} 不能大于 ${max}（允许范围 ${min}..${max}）`);
+
+const auraStyleSchema = z.enum(ALLOWED_AURA_EFFECT_STYLES, {
+  error: `aura_style 仅允许：${ALLOWED_AURA_EFFECT_STYLES.join(' / ')}`,
+});
+const backdropEffectSchema = z.enum(ALLOWED_BACKDROP_EFFECT_STYLES, {
+  error: `backdrop_effect 仅允许：${ALLOWED_BACKDROP_EFFECT_STYLES.join(' / ')}`,
+});
+const motionIntensitySchema = z.enum(ALLOWED_MOTION_INTENSITIES, {
+  error: `motion_intensity 仅允许：${ALLOWED_MOTION_INTENSITIES.join(' / ')}`,
+});
+const effectColorString = (path: string) => z.string({
+  error: `${path} 必须是合法 CSS 颜色字符串`,
+}).trim().min(1, `${path} 不能为空`).max(
+  SYSTEM_UI_EFFECTS_BOUNDS.color_max_length,
+  `${path} 长度不能超过 ${SYSTEM_UI_EFFECTS_BOUNDS.color_max_length} 个字符`,
+).refine(
+  isSafeEffectCssColor,
+  `${path} 必须为安全 CSS 色值（hex / rgb / rgba / hsl / hsla / oklch / color-mix，禁止 url()/var()/expression()/分号/花括号）`,
+);
+
+const auraColorsSchema = (path: string) => z.array(effectColorString(`${path}[]`))
+  .min(SYSTEM_UI_EFFECTS_BOUNDS.aura_colors_min, `${path} 至少包含 ${SYSTEM_UI_EFFECTS_BOUNDS.aura_colors_min} 个颜色`)
+  .max(SYSTEM_UI_EFFECTS_BOUNDS.aura_colors_max, `${path} 最多包含 ${SYSTEM_UI_EFFECTS_BOUNDS.aura_colors_max} 个颜色`);
+
+const systemUiEffectsSchema: z.ZodType<SystemUiEffects> = z.strictObject({
+  glass_opacity: effectFiniteRange('theme.effects.glass_opacity', SYSTEM_UI_EFFECTS_BOUNDS.glass_opacity.min, SYSTEM_UI_EFFECTS_BOUNDS.glass_opacity.max).optional(),
+  glass_blur: effectFiniteRange('theme.effects.glass_blur', SYSTEM_UI_EFFECTS_BOUNDS.glass_blur.min, SYSTEM_UI_EFFECTS_BOUNDS.glass_blur.max).optional(),
+  scrim_color: effectColorString('theme.effects.scrim_color').optional(),
+  scrim_opacity: effectFiniteRange('theme.effects.scrim_opacity', SYSTEM_UI_EFFECTS_BOUNDS.scrim_opacity.min, SYSTEM_UI_EFFECTS_BOUNDS.scrim_opacity.max).optional(),
+  aura_style: auraStyleSchema.optional(),
+  aura_opacity: effectFiniteRange('theme.effects.aura_opacity', SYSTEM_UI_EFFECTS_BOUNDS.aura_opacity.min, SYSTEM_UI_EFFECTS_BOUNDS.aura_opacity.max).optional(),
+  aura_colors: auraColorsSchema('theme.effects.aura_colors').optional(),
+  backdrop_effect: backdropEffectSchema.optional(),
+  backdrop_opacity: effectFiniteRange('theme.effects.backdrop_opacity', SYSTEM_UI_EFFECTS_BOUNDS.backdrop_opacity.min, SYSTEM_UI_EFFECTS_BOUNDS.backdrop_opacity.max).optional(),
+  motion_intensity: motionIntensitySchema.optional(),
+});
+
+const uiPresenceFxSchema: z.ZodType<UiPresenceFx> = z.strictObject({
+  aura_style: auraStyleSchema.optional(),
+  aura_opacity: effectFiniteRange('fx.aura_opacity', SYSTEM_UI_EFFECTS_BOUNDS.aura_opacity.min, SYSTEM_UI_EFFECTS_BOUNDS.aura_opacity.max).optional(),
+  aura_colors: auraColorsSchema('fx.aura_colors').optional(),
+});
+
+function normalizePresenceFx(fx: UiPresenceFx | undefined): UiPresenceFx | undefined {
+  if (!fx) return undefined;
+  const out: UiPresenceFx = {};
+  if (fx.aura_style !== undefined) out.aura_style = fx.aura_style;
+  if (fx.aura_opacity !== undefined) out.aura_opacity = fx.aura_opacity;
+  if (fx.aura_colors !== undefined) out.aura_colors = fx.aura_colors;
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
 const systemUiThemeSchema = z.strictObject({
   mode: z.enum(['auto', 'light', 'dark']).optional(),
   accent: z.unknown().transform(v => readCssTokenValue(v, 'theme.accent')).optional(),
@@ -894,10 +1078,13 @@ const systemUiThemeSchema = z.strictObject({
     const out: Record<string, string> = {};
     for (const [k, v] of entries) {
       if (!TOKEN_KEY_RE.test(k)) fail(`theme.tokens 变量名无效：${k}`);
-      out[k.startsWith('--') ? k : `--${k}`] = readCssTokenValue(v, `theme.tokens[${k}]`);
+      const normalized = k.startsWith('--') ? k : `--${k}`;
+      if (normalized.startsWith('--fx-')) fail(`theme.tokens 禁止直接设置 ${normalized}，请使用 theme.effects 声明视觉特效`);
+      out[normalized] = readCssTokenValue(v, `theme.tokens[${k}]`);
     }
     return out;
   }).optional(),
+  effects: systemUiEffectsSchema.optional(),
   custom_css: z.unknown().transform(v => validateCustomCss(v, 'theme.custom_css')).optional(),
 });
 
@@ -1132,6 +1319,15 @@ export function validateSystemUiSpec(raw: unknown): SystemUiSpec {
 // 双向 /ws 浏览器共驾桥（UiBridge）
 // ---------------------------------------------------------------------------
 
+export type UiControlOwner = 'agent' | 'user';
+
+export interface UiControlState {
+  owner: UiControlOwner;
+  session_id: string | null;
+  channel_id: string | null;
+  at: string | null;
+}
+
 export interface UiSessionInfo {
   connection_id: string;
   session_id: string;
@@ -1140,19 +1336,38 @@ export interface UiSessionInfo {
   rev: number;
   copilot_active: boolean;
   focused: boolean;
+  control_owner: UiControlOwner;
+  control_updated_at: string | null;
+  control_channel_id: string | null;
   connected_at: string;
   last_seen_at: string;
 }
 
 export interface UiPresenceEvent {
-  agent: string;
-  role: 'user' | 'chat' | 'main' | 'worker';
+  agent?: string;
+  role?: 'user' | 'chat' | 'main' | 'worker';
   channel_id: string | null;
   state: 'navigating' | 'acting' | 'confirming' | 'generating' | 'idle';
   phase?: 'generating' | 'idle';
+  action?: string;
+  stage?: string;
   target?: string;
   route?: string;
   label?: string;
+  rev?: number;
+  canvas_id?: string;
+  fx?: UiPresenceFx;
+  reason?: 'done' | 'interrupted' | 'taken_over' | 'timeout';
+  at?: string;
+}
+
+export interface UiPresenceClearOptions {
+  user_id?: string;
+  channel_id?: string | null;
+  agent?: string;
+  role?: 'user' | 'chat' | 'main' | 'worker';
+  reason?: 'done' | 'interrupted' | 'taken_over';
+  visible?: (userId: string) => boolean;
 }
 
 interface BridgeConn {
@@ -1164,16 +1379,24 @@ interface BridgeConn {
   rev: number;
   copilotActive: boolean;
   focused: boolean;
+  controlOwner: UiControlOwner;
+  controlUpdatedAt: string | null;
+  controlChannelId: string | null;
   connectedAt: string;
   lastSeenMs: number;
 }
 
 interface PendingRpc {
   connectionId: string;
+  userId: string;
+  method: string;
   resolve: (value: unknown) => void;
   reject: (err: Error) => void;
   timer: NodeJS.Timeout;
 }
+
+export const USER_TAKEN_OVER_MESSAGE = 'USER_TAKEN_OVER: 用户已接管当前界面控制权，请暂停页面操作并等待用户完成或交还控制权';
+const WRITE_RPC_METHODS = new Set(['ui.navigate', 'ui.act']);
 
 const clientMsgSchema = z.discriminatedUnion('type', [
   z.object({
@@ -1191,6 +1414,12 @@ const clientMsgSchema = z.discriminatedUnion('type', [
     rev: z.int().nonnegative().optional(),
     copilot_active: z.boolean().optional(),
     focused: z.boolean().optional(),
+  }),
+  z.object({
+    type: z.literal('ui.control'),
+    session_id: z.string().trim().min(1).max(128).optional(),
+    owner: z.enum(['user', 'agent']),
+    channel_id: z.string().trim().min(1).max(128).nullable().optional(),
   }),
   z.object({
     type: z.literal('ui.rpc.result'),
@@ -1214,6 +1443,9 @@ export function createUiBridge({ now = () => Date.now() }: { now?: () => number 
       rev: conn.rev,
       copilot_active: conn.copilotActive,
       focused: conn.focused,
+      control_owner: conn.controlOwner,
+      control_updated_at: conn.controlUpdatedAt,
+      control_channel_id: conn.controlChannelId,
       connected_at: conn.connectedAt,
       last_seen_at: new Date(conn.lastSeenMs).toISOString(),
     };
@@ -1246,6 +1478,57 @@ export function createUiBridge({ now = () => Date.now() }: { now?: () => number 
     return sent;
   }
 
+  function getControlState(userId?: string): UiControlState {
+    let holder: BridgeConn | undefined;
+    let latest: BridgeConn | undefined;
+    for (const conn of connections.values()) {
+      if (userId !== undefined && conn.userId !== userId) continue;
+      if (!latest || conn.lastSeenMs > latest.lastSeenMs) latest = conn;
+      if (conn.controlOwner === 'user') {
+        if (!holder || (conn.controlUpdatedAt ?? '') > (holder.controlUpdatedAt ?? '') || conn.lastSeenMs > holder.lastSeenMs) {
+          holder = conn;
+        }
+      }
+    }
+    if (holder) {
+      return {
+        owner: 'user',
+        session_id: holder.sessionId,
+        channel_id: holder.controlChannelId,
+        at: holder.controlUpdatedAt,
+      };
+    }
+    return {
+      owner: 'agent',
+      session_id: latest?.sessionId ?? null,
+      channel_id: latest?.controlChannelId ?? null,
+      at: latest?.controlUpdatedAt ?? null,
+    };
+  }
+
+  function clearPresence(opts?: UiPresenceClearOptions): number {
+    const payload: { type: 'ui.presence' } & UiPresenceEvent = {
+      type: 'ui.presence',
+      state: 'idle',
+      phase: 'idle',
+      channel_id: opts?.channel_id ?? null,
+      ...(opts?.agent !== undefined ? { agent: opts.agent } : {}),
+      ...(opts?.role !== undefined ? { role: opts.role } : {}),
+      ...(opts?.reason !== undefined ? { reason: opts.reason } : {}),
+      at: new Date(now()).toISOString(),
+    };
+    if (opts?.user_id !== undefined) {
+      return sendToUser(opts.user_id, payload);
+    }
+    const frame = JSON.stringify(payload);
+    let sent = 0;
+    for (const conn of connections.values()) {
+      if (opts?.visible && !opts.visible(conn.userId)) continue;
+      if (conn.send(frame)) sent++;
+    }
+    return sent;
+  }
+
   return {
     onConnect(connectionId: string, userId: string, send: (text: string) => boolean) {
       const ts = now();
@@ -1258,6 +1541,9 @@ export function createUiBridge({ now = () => Date.now() }: { now?: () => number 
         rev: 0,
         copilotActive: false,
         focused: true,
+        controlOwner: 'agent',
+        controlUpdatedAt: null,
+        controlChannelId: null,
         connectedAt: new Date(ts).toISOString(),
         lastSeenMs: ts,
       });
@@ -1275,7 +1561,8 @@ export function createUiBridge({ now = () => Date.now() }: { now?: () => number 
       const parsed = clientMsgSchema.safeParse(parsedJson);
       if (!parsed.success) return;
       const msg = parsed.data;
-      conn.lastSeenMs = now();
+      const ts = now();
+      conn.lastSeenMs = ts;
 
       if (msg.type === 'ui.hello') {
         conn.sessionId = msg.session_id;
@@ -1283,6 +1570,14 @@ export function createUiBridge({ now = () => Date.now() }: { now?: () => number 
         conn.rev = msg.rev;
         conn.copilotActive = msg.copilot_active;
         conn.focused = msg.focused;
+        const control = getControlState(conn.userId);
+        conn.send(JSON.stringify({
+          type: 'ui.control.updated',
+          owner: control.owner,
+          session_id: control.session_id ?? conn.sessionId,
+          channel_id: control.channel_id,
+          at: control.at,
+        }));
         return;
       }
       if (msg.type === 'ui.state') {
@@ -1291,6 +1586,44 @@ export function createUiBridge({ now = () => Date.now() }: { now?: () => number 
         if (msg.rev !== undefined) conn.rev = msg.rev;
         if (msg.copilot_active !== undefined) conn.copilotActive = msg.copilot_active;
         if (msg.focused !== undefined) conn.focused = msg.focused;
+        return;
+      }
+      if (msg.type === 'ui.control') {
+        if (msg.session_id !== undefined) conn.sessionId = msg.session_id;
+        const at = new Date(ts).toISOString();
+        const channelId = msg.channel_id ?? null;
+        if (msg.owner === 'agent') {
+          for (const item of connections.values()) {
+            if (item.userId !== conn.userId) continue;
+            item.controlOwner = 'agent';
+            item.controlUpdatedAt = at;
+            item.controlChannelId = channelId;
+          }
+        } else {
+          conn.controlOwner = 'user';
+          conn.controlUpdatedAt = at;
+          conn.controlChannelId = channelId;
+        }
+        sendToUser(conn.userId, {
+          type: 'ui.control.updated',
+          owner: msg.owner,
+          session_id: conn.sessionId,
+          channel_id: channelId,
+          at,
+        });
+        if (msg.owner === 'user') {
+          for (const [rpcId, waiter] of [...pending.entries()]) {
+            if (waiter.userId !== conn.userId || !WRITE_RPC_METHODS.has(waiter.method)) continue;
+            pending.delete(rpcId);
+            clearTimeout(waiter.timer);
+            waiter.reject(new CmdError('CONFLICT', USER_TAKEN_OVER_MESSAGE));
+          }
+          clearPresence({
+            user_id: conn.userId,
+            channel_id: channelId,
+            reason: 'taken_over',
+          });
+        }
         return;
       }
       const waiter = pending.get(msg.rpc_id);
@@ -1312,12 +1645,34 @@ export function createUiBridge({ now = () => Date.now() }: { now?: () => number 
     },
 
     onDisconnect(connectionId: string) {
+      const removed = connections.get(connectionId);
       connections.delete(connectionId);
       for (const [rpcId, waiter] of pending) {
         if (waiter.connectionId !== connectionId) continue;
         pending.delete(rpcId);
         clearTimeout(waiter.timer);
         waiter.reject(new CmdError('CONFLICT', '浏览器页面协助连接已断开'));
+      }
+      if (removed && removed.controlOwner === 'user') {
+        const stillTakenOver = [...connections.values()].some(
+          conn => conn.userId === removed.userId && conn.controlOwner === 'user',
+        );
+        if (!stillTakenOver) {
+          const at = new Date(now()).toISOString();
+          for (const conn of connections.values()) {
+            if (conn.userId !== removed.userId) continue;
+            conn.controlOwner = 'agent';
+            conn.controlUpdatedAt = at;
+            conn.controlChannelId = null;
+          }
+          sendToUser(removed.userId, {
+            type: 'ui.control.updated',
+            owner: 'agent',
+            session_id: removed.sessionId,
+            channel_id: removed.controlChannelId,
+            at,
+          });
+        }
       }
     },
 
@@ -1333,7 +1688,7 @@ export function createUiBridge({ now = () => Date.now() }: { now?: () => number 
           reject(new CmdError('EXECUTION_FAILED', `浏览器页面操作调用 ${method} 超时`));
         }, timeoutMs);
         timer.unref();
-        pending.set(rpcId, { connectionId: target.connectionId, resolve, reject, timer });
+        pending.set(rpcId, { connectionId: target.connectionId, userId, method, resolve, reject, timer });
         const ok = target.send(JSON.stringify({ type: 'ui.rpc', rpc_id: rpcId, method, params }));
         if (!ok) {
           pending.delete(rpcId);
@@ -1344,7 +1699,19 @@ export function createUiBridge({ now = () => Date.now() }: { now?: () => number 
     },
 
     emitPresence(userId: string, event: UiPresenceEvent): number {
-      return sendToUser(userId, { type: 'ui.presence', ...event });
+      return sendToUser(userId, {
+        type: 'ui.presence',
+        ...event,
+        at: event.at ?? new Date(now()).toISOString(),
+      });
+    },
+
+    clearPresence,
+
+    getControlState,
+
+    isUserTakenOver(userId?: string): boolean {
+      return getControlState(userId).owner === 'user';
     },
 
     emitVersionUpdated(
@@ -1403,6 +1770,39 @@ export function buildUiManifest() {
       max_view_depth: SYSTEM_UI_MAX_VIEW_DEPTH,
     },
     host_theme_tokens: [...HOST_THEME_TOKENS],
+    effects_schema: {
+      path: 'theme.effects',
+      merge_note: '支持 ui.draft_save({ merge: true }) 深度合并；单个子字段传 null 可恢复默认，effects: null 可清空整组特效。',
+      presence_fx: 'ui.navigate / ui.act / ui.draft_save / ui.confirm 支持可选 fx: { aura_style?, aura_opacity?, aura_colors? }，在本次动作期间临时覆写氛围光并在 idle/接管时自动清除。',
+      fields: {
+        glass_opacity: { type: 'number', min: SYSTEM_UI_EFFECTS_BOUNDS.glass_opacity.min, max: SYSTEM_UI_EFFECTS_BOUNDS.glass_opacity.max, desc: '玻璃/浮层表面不透明度' },
+        glass_blur: { type: 'number', min: SYSTEM_UI_EFFECTS_BOUNDS.glass_blur.min, max: SYSTEM_UI_EFFECTS_BOUNDS.glass_blur.max, unit: 'px', desc: '玻璃模糊强度' },
+        scrim_color: { type: 'css_color', max_length: SYSTEM_UI_EFFECTS_BOUNDS.color_max_length, desc: '弹窗/抽屉蒙板颜色（hex / rgb / rgba / hsl / hsla / oklch / color-mix）' },
+        scrim_opacity: { type: 'number', min: SYSTEM_UI_EFFECTS_BOUNDS.scrim_opacity.min, max: SYSTEM_UI_EFFECTS_BOUNDS.scrim_opacity.max, desc: '弹窗/抽屉蒙板不透明度' },
+        aura_style: { type: 'enum', values: [...ALLOWED_AURA_EFFECT_STYLES], desc: '边缘氛围光特效风格' },
+        aura_opacity: { type: 'number', min: SYSTEM_UI_EFFECTS_BOUNDS.aura_opacity.min, max: SYSTEM_UI_EFFECTS_BOUNDS.aura_opacity.max, desc: '边缘氛围光不透明度' },
+        aura_colors: { type: 'css_color[]', min_items: SYSTEM_UI_EFFECTS_BOUNDS.aura_colors_min, max_items: SYSTEM_UI_EFFECTS_BOUNDS.aura_colors_max, desc: '自定义氛围光配色（1–3 个安全 CSS 色值）' },
+        backdrop_effect: { type: 'enum', values: [...ALLOWED_BACKDROP_EFFECT_STYLES], desc: '全局非阻塞环境背景光效' },
+        backdrop_opacity: { type: 'number', min: SYSTEM_UI_EFFECTS_BOUNDS.backdrop_opacity.min, max: SYSTEM_UI_EFFECTS_BOUNDS.backdrop_opacity.max, desc: '环境背景光效不透明度' },
+        motion_intensity: { type: 'enum', values: [...ALLOWED_MOTION_INTENSITIES], desc: '全站动效张力（遵守 prefers-reduced-motion）' },
+      },
+      example: {
+        theme: {
+          effects: {
+            glass_opacity: 0.78,
+            glass_blur: 20,
+            scrim_color: '#0f172a',
+            scrim_opacity: 0.55,
+            aura_style: 'neon',
+            aura_opacity: 0.85,
+            aura_colors: ['#38bdf8', '#a855f7', '#ec4899'],
+            backdrop_effect: 'aurora-mesh',
+            backdrop_opacity: 0.28,
+            motion_intensity: 'vivid',
+          },
+        },
+      },
+    },
     protected_selectors: [...HOST_PROTECTED_SELECTORS],
     routes: [...ALLOWED_SYSTEM_ROUTES, '#view/<view_id>'],
     hidden_sections_whitelist: [...ALLOWED_HIDDEN_SECTIONS],
@@ -1563,6 +1963,17 @@ function mergeById(base: unknown[], incoming: unknown[]): unknown[] {
   return result;
 }
 
+function mergeThemeEffects(baseEffects: unknown, incomingEffects: unknown): unknown {
+  if (incomingEffects === null || incomingEffects === undefined) return undefined;
+  if (!isPlainRecord(incomingEffects)) return incomingEffects;
+  const next: Record<string, unknown> = isPlainRecord(baseEffects) ? { ...baseEffects } : {};
+  for (const [ek, ev] of Object.entries(incomingEffects)) {
+    if (ev === null || ev === undefined) delete next[ek];
+    else next[ek] = ev;
+  }
+  return Object.keys(next).length > 0 ? next : undefined;
+}
+
 export function mergeSystemUiSpec(base: unknown, incoming: unknown): unknown {
   assertNoPrototypePollution(incoming, 'spec');
   if (!isPlainRecord(base) || !isPlainRecord(incoming)) return incoming;
@@ -1573,6 +1984,17 @@ export function mergeSystemUiSpec(base: unknown, incoming: unknown): unknown {
       if (isPlainRecord(val.tokens) && isPlainRecord(base.theme.tokens)) {
         mergedTheme.tokens = { ...base.theme.tokens, ...val.tokens };
       }
+      if ('effects' in val) {
+        const nextEffects = mergeThemeEffects(base.theme.effects, val.effects);
+        if (nextEffects !== undefined) mergedTheme.effects = nextEffects;
+        else delete mergedTheme.effects;
+      }
+      merged.theme = mergedTheme;
+    } else if (key === 'theme' && isPlainRecord(val) && 'effects' in val) {
+      const mergedTheme: Record<string, unknown> = { ...val };
+      const nextEffects = mergeThemeEffects(undefined, val.effects);
+      if (nextEffects !== undefined) mergedTheme.effects = nextEffects;
+      else delete mergedTheme.effects;
       merged.theme = mergedTheme;
     } else if (key === 'layout' && isPlainRecord(val) && isPlainRecord(base.layout)) {
       merged.layout = { ...base.layout, ...val };
@@ -1744,6 +2166,12 @@ export function registerUiCopilotCmds(
     throw new CmdError('FORBIDDEN', '无法确定当前页面协助所属用户，请先由用户在频道发起指令');
   }
 
+  function assertAgentUiControl(userId: string, role: 'user' | 'chat' | 'main' | 'worker') {
+    if (role !== 'user' && bridge.isUserTakenOver(userId)) {
+      throw new CmdError('CONFLICT', USER_TAKEN_OVER_MESSAGE);
+    }
+  }
+
   register({
     name: 'ui.manifest',
     description: '读取 Octopus 前端开发与页面协助契约（宿主 CSS 主题变量清单、安全壳保护选择器、站内路由、插槽、只读数据源结构、分阶段预览提示与 SystemUiSpec 示例）。复杂 Gen UI 可按 theme -> layout/views -> shell 分 2–3 阶段调用 ui.draft_save（附 merge: true、stage、target）实现光标跟随实时预览。',
@@ -1754,15 +2182,19 @@ export function registerUiCopilotCmds(
       if (roleOf(caller) !== 'user') {
         try {
           const { userId, channelId, role } = resolveTargetUser(caller, { strictMultiUser: true });
-          bridge.emitPresence(userId, {
-            agent: caller,
-            role,
-            channel_id: channelId,
-            state: 'generating',
-            phase: 'generating',
-            target: 'main',
-            label: '读取界面结构',
-          });
+          if (!bridge.isUserTakenOver(userId)) {
+            bridge.emitPresence(userId, {
+              agent: caller,
+              role,
+              channel_id: channelId,
+              state: 'generating',
+              phase: 'generating',
+              action: 'manifest',
+              target: 'main',
+              label: '读取界面结构',
+              at: now().toISOString(),
+            });
+          }
         } catch {
           // 无法唯一解析目标用户时保持纯只读行为，不阻断 ui.manifest，也不向共享频道广播光标。
         }
@@ -1861,13 +2293,15 @@ export function registerUiCopilotCmds(
       expected_rev: draftRev.optional(),
       stage: text.max(40).optional(),
       target: text.max(80).regex(DRAFT_TARGET_RE, 'target 必须为预设区域或安全的 data-slot/data-view 标识').optional(),
+      fx: uiPresenceFxSchema.optional(),
       capabilities: z.array(z.string()).max(SYSTEM_UI_MAX_CAPABILITIES).optional(),
       project: text.max(80).optional(),
     }),
     roles: ['user', 'chat', 'main', 'worker'],
     risk: 'internal',
-    execute({ title, summary, spec, merge = false, draft_id, expected_rev, stage, target, capabilities, project }, { caller }) {
+    execute({ title, summary, spec, merge = false, draft_id, expected_rev, stage, target, fx, capabilities, project }, { caller }) {
       const { userId, channelId, role } = resolveTargetUser(caller, merge ? { strictMultiUser: true } : undefined);
+      assertAgentUiControl(userId, role);
       const source = channelId ? store.getChannel(channelId) : undefined;
       if (project !== undefined) {
         if (source && project !== source.project) {
@@ -1977,14 +2411,20 @@ export function registerUiCopilotCmds(
       const resolvedTarget = resolveDraftTarget(target, stage, spec);
       const resolvedLabel = resolveDraftStageLabel(stage, spec);
       if (role !== 'user') {
+        const presenceFx = normalizePresenceFx(fx);
         bridge.emitPresence(userId, {
           agent: caller,
           role,
           channel_id: channelId,
           state: 'generating',
           phase: 'generating',
+          action: 'draft_save',
+          ...(stage !== undefined ? { stage } : {}),
           target: resolvedTarget,
           label: resolvedLabel,
+          rev: (state.draft ?? draft).rev,
+          ...(presenceFx ? { fx: presenceFx } : {}),
+          at,
         });
       }
       bridge.emitVersionUpdated(userId, state);
@@ -2437,10 +2877,11 @@ export function registerUiCopilotCmds(
       route: text.max(200),
       modal: text.max(80).optional(),
       label: text.max(120).optional(),
+      fx: uiPresenceFxSchema.optional(),
     }),
     roles: ['user', 'chat', 'main', 'worker'],
     risk: 'internal',
-    async execute({ route, modal, label }, { caller }) {
+    async execute({ route, modal, label, fx }, { caller }) {
       if (!isAllowedNavigateRoute(route)) throw new CmdError('INVALID_ARGUMENTS', `不允许导航到非白名单路由：${route}`);
       const { userId, channelId, role } = resolveTargetUser(caller);
       if (channelId !== null && route.startsWith('#channel/')) {
@@ -2456,13 +2897,19 @@ export function registerUiCopilotCmds(
           }
         }
       }
+      assertAgentUiControl(userId, role);
+      const presenceFx = normalizePresenceFx(fx);
       bridge.emitPresence(userId, {
         agent: caller,
         role,
         channel_id: channelId,
         state: 'navigating',
+        action: 'navigate',
         route,
+        ...(modal !== undefined ? { target: `modal:${modal}` } : {}),
         label: label ?? `前往 ${route}`,
+        ...(presenceFx ? { fx: presenceFx } : {}),
+        at: now().toISOString(),
       });
       return await bridge.callClient(userId, 'ui.navigate', {
         route,
@@ -2484,21 +2931,27 @@ export function registerUiCopilotCmds(
       base_rev: z.int().nonnegative(),
       label: text.max(120).optional(),
       human_only: z.boolean().optional(),
+      fx: uiPresenceFxSchema.optional(),
     }),
     roles: ['user', 'chat', 'main', 'worker'],
     risk: 'internal',
-    async execute({ target, action, value, base_rev, label, human_only }, { caller }) {
+    async execute({ target, action, value, base_rev, label, human_only, fx }, { caller }) {
       if (human_only === true || ((action === 'click' || action === 'toggle') && HUMAN_ONLY_TARGET_RE.test(target))) {
         throw new CmdError('FORBIDDEN', `目标 ${target} 属于真人审批门禁操作，请改用 ui.confirm 交由用户确认`);
       }
       const { userId, channelId, role } = resolveTargetUser(caller);
+      assertAgentUiControl(userId, role);
+      const presenceFx = normalizePresenceFx(fx);
       bridge.emitPresence(userId, {
         agent: caller,
         role,
         channel_id: channelId,
         state: 'acting',
+        action,
         target,
         label: label ?? `${action} ${target}`,
+        ...(presenceFx ? { fx: presenceFx } : {}),
+        at: now().toISOString(),
       });
       return await bridge.callClient(userId, 'ui.act', {
         target,
@@ -2534,10 +2987,11 @@ export function registerUiCopilotCmds(
         exec: uiConfirmExec.optional(),
       })).min(1).max(4).optional(),
       danger: z.boolean().optional(),
+      fx: uiPresenceFxSchema.optional(),
     }),
     roles: ['chat', 'main', 'worker'],
     risk: 'internal',
-    execute({ channel, title, summary, target, confirm_action, draft_id, expected_draft_rev, version_id, actions, cancel_action, confirm_label, cancel_label, danger = false }, { caller }) {
+    execute({ channel, title, summary, target, confirm_action, draft_id, expected_draft_rev, version_id, actions, cancel_action, confirm_label, cancel_label, danger = false, fx }, { caller }) {
       const me = callerOf(store, caller);
       if (me === 'user') throw new CmdError('FORBIDDEN', 'ui.confirm 仅由 Agent 发起并交由真人审批');
       const targetChannel = channel ?? me.channel;
@@ -2590,13 +3044,17 @@ export function registerUiCopilotCmds(
         ],
       };
       const message = mailbox.postUiConfirm(caller, targetChannel, `${title}：${summary}`, ui, userId);
+      const presenceFx = normalizePresenceFx(fx);
       bridge.emitPresence(userId, {
         agent: caller,
         role,
         channel_id: targetChannel,
         state: 'confirming',
+        action: 'confirm',
         ...(target !== undefined ? { target } : {}),
         label: title,
+        ...(presenceFx ? { fx: presenceFx } : {}),
+        at: now().toISOString(),
       });
       return { message, highlighted_target: target ?? null };
     },

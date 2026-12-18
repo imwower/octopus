@@ -23,8 +23,8 @@ export function accountPages(ctx) {
         <button class="btn sm" id="tok-scope-${esc(t.id)}" data-act="tok-scope" data-id="${esc(t.id)}" aria-expanded="${open}">查看范围</button>
         ${live ? `<button class="btn sm" id="tok-edit-${esc(t.id)}" data-act="tok-edit" data-id="${esc(t.id)}">编辑令牌</button><button class="btn sm danger" id="tok-revoke-${esc(t.id)}" data-act="tok-revoke" data-id="${esc(t.id)}">撤销</button>` : ''}</div>
       ${asking ? ask('使用这个令牌的所有连接都将无法再连接本机。', 'tok-revoke-ok', t.id, '撤销') + (S.err === t.id ? '<span class="field-err" role="alert">无法撤销，请重试。</span>' : '') : ''}
-      ${open ? `<dl class="kv token-scope"><dt>标识</dt><dd><code translate="no">${esc(t.id)}</code></dd><dt>创建时间</dt><dd>${ctx.time(t.created_at)}</dd>${live ? '' : `<dt>撤销时间</dt><dd>${ctx.time(t.revoked_at)}</dd>`}
-        <dt>项目</dt><dd>${t.projects.includes('*') ? '所有项目' : names(t.projects.map(projectName))}</dd><dt>审批策略</dt><dd>${policyLabels[t.approval_policy]}</dd></dl>` : ''}</li>`;
+      <div class="octo-collapse${open ? ' is-open' : ''}" data-collapse-key="tok-scope:${esc(t.id)}"${open ? '' : ' aria-hidden="true" inert'}><div class="octo-collapse-inner">${open ? `<dl class="kv token-scope"><dt>标识</dt><dd><code translate="no">${esc(t.id)}</code></dd><dt>创建时间</dt><dd>${ctx.time(t.created_at)}</dd>${live ? '' : `<dt>撤销时间</dt><dd>${ctx.time(t.revoked_at)}</dd>`}
+        <dt>项目</dt><dd>${t.projects.includes('*') ? '所有项目' : names(t.projects.map(projectName))}</dd><dt>审批策略</dt><dd>${policyLabels[t.approval_policy]}</dd></dl>` : ''}</div></div></li>`;
   }
   function tokensCard() {
     const got = ctx.need('tokens');

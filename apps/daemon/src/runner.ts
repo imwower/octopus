@@ -343,6 +343,13 @@ export type Turns = ReturnType<typeof createTurns>;
 
 export type { RunnerContainers, TurnRequest } from './runtime.ts';
 
+export interface RunnerPresenceClearEvent {
+  channel_id: string;
+  agent?: string;
+  role?: 'chat' | 'main' | 'worker';
+  reason: 'done' | 'interrupted';
+}
+
 export interface RunnerOptions {
   store: Store;
   mailbox: Pick<Mailbox, 'systemEvent' | 'schedules' | 'publish' | 'onQueued' | 'canRead' | 'dropApprovals' | 'readOnly'> & Partial<Pick<Mailbox, 'recordChatReply'>>;
@@ -370,6 +377,7 @@ export interface RunnerOptions {
   backoffMs?: readonly number[];
   now?: () => Date;
   log?: Pick<Log, 'write'>;
+  onPresenceClear?: (info: RunnerPresenceClearEvent) => void;
 }
 
 const resultLine = z.object({
@@ -464,7 +472,7 @@ export function systemPrompt(agent: Agent, duties = BUILTIN_DUTIES[agent.role].j
   ].join('\n');
 }
 
-export function createRunner({ store, mailbox, daemon, turns, models, providers, config, runtimes, shell, apps, url, scanMs = 30_000, heartbeatMs = 30_000, coalesceMs, userCoalesceMs = coalesceMs ?? 30, internalCoalesceMs = coalesceMs ?? 20, maxBatchSize = 20, turnTimeoutMs = 30 * 60_000, unhandledRetries = 1, streamFlushMs = 30, backoffMs = DEFAULT_BACKOFF_MS, now = () => new Date(), log }: RunnerOptions) {
+export function createRunner({ store, mailbox, daemon, turns, models, providers, config, runtimes, shell, apps, url, scanMs = 30_000, heartbeatMs = 30_000, coalesceMs, userCoalesceMs = coalesceMs ?? 30, internalCoalesceMs = coalesceMs ?? 20, maxBatchSize = 20, turnTimeoutMs = 30 * 60_000, unhandledRetries = 1, streamFlushMs = 30, backoffMs = DEFAULT_BACKOFF_MS, now = () => new Date(), log, onPresenceClear }: RunnerOptions) {
   // 有循环在跑的地址；这时来的唤醒只做标记，这一轮结束后再看一次。
   const busy = new Map<string, Promise<void>>();
   const again = new Set<string>();
@@ -732,18 +740,28 @@ export function createRunner({ store, mailbox, daemon, turns, models, providers,
     if (!opened) return false;
     push(agent, opened.turn.started_at);
     const streamId = agent.role === 'chat' ? `turn_${opened.turn.id}` : undefined;
+    let clearReason: 'done' | 'interrupted' = 'done';
     try {
       const exit = await attempt(agent, opened.record, opened.rows, opened.turn, opened.expired, opened.events, opened.sleepContext);
       // 正常退出时被结束的一轮留给下次启动按 restart 收尾（第 8.2 节“daemon 退出和启动”）：没开始输出的不算一次尝试。
       if (stopping && typeof exit !== 'string' && !completed(exit, lastResult(exit.stdout))) {
+        clearReason = 'interrupted';
         finishStream(agent.channel, agent.project, exit.streamId, exit.streamActive, null);
         return false;
       }
-      return await judge(agent, opened.turn, exit, opened.events);
+      return await judge(agent, opened.turn, exit, opened.events, outcome => {
+        if (outcome === 'interrupted' || outcome === 'stopped') clearReason = 'interrupted';
+      });
     } finally {
       if (streamId && activeStreams.get(agent.channel)?.stream_id === streamId) {
         finishStream(agent.channel, agent.project, streamId, true, null);
       }
+      onPresenceClear?.({
+        channel_id: agent.channel,
+        agent: agent.address,
+        role: agent.role,
+        reason: clearReason,
+      });
     }
   }
 
@@ -1082,7 +1100,7 @@ export function createRunner({ store, mailbox, daemon, turns, models, providers,
   }
 
   // 一轮的终态只在这里写，同一轮只收尾一次（第 8.2 节“停止意图先落库”）。返回是否还要再看一次。
-  async function judge(agent: Agent, turn: Turn, exit: Attempt | MissingModel | Withdrawn | 'restart', events: PendingEvent[] = []) {
+  async function judge(agent: Agent, turn: Turn, exit: Attempt | MissingModel | Withdrawn | 'restart', events: PendingEvent[] = [], onOutcome?: (outcome: string | undefined) => void) {
     const { address } = agent;
     const at = now().toISOString();
     const reports: Row[] = [];
@@ -1274,6 +1292,7 @@ export function createRunner({ store, mailbox, daemon, turns, models, providers,
         }
       }
       push(agent, null);
+      onOutcome?.(outcome);
     }
     return outcome !== undefined && outcome !== 'stopped' && outcome !== 'paused' && outcome !== 'waiting_approval';
   }
@@ -1592,6 +1611,13 @@ export function createRunner({ store, mailbox, daemon, turns, models, providers,
           for (const { address } of stop.idle) {
             const agent = locateAgent(store, address);
             if (agent) emitActivity(agent, { kind: 'clear' });
+          }
+          if (mode === 'chat') {
+            for (const record of stop.records) {
+              onPresenceClear?.({ channel_id: channel, agent: record.address, role: record.role, reason: 'interrupted' });
+            }
+          } else {
+            onPresenceClear?.({ channel_id: channel, reason: 'interrupted' });
           }
           for (const { address } of stop.fresh) changed(address);
           for (const result of await Promise.allSettled(jobs)) if (result.status === 'rejected') throw result.reason;

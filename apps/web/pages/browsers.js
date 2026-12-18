@@ -238,13 +238,13 @@ export function browsersPages(ctx) {
     Object.assign(S, { overlay: false, legacy: false, returnFocus: null });
     endPointer();
   }
-  function overlay() {
+  function overlay(entering = false) {
     const S = st();
     if (!S.overlay) return '';
     const dockable = canDock();
     const dockZone = dockable ? `<div class="br-dock-zone${drag?.docking ? ' is-active' : ''}" aria-hidden="true"><span>贴回右侧</span></div>` : '';
     const title = esc(label(S.sel ?? (servicesOf().find(isRunning) ?? servicesOf()[0])?.name));
-    return `<section class="br-window card${drag && drag.kind !== 'tab' ? ` ${drag.kind === 'move' ? 'is-dragging' : 'is-resizing'}` : ''}" role="dialog" aria-label="${title}" data-css="${css(S.g)}"${ctx.P.modal ? ' inert' : ''}><header class="br-title" data-br-handle="move">${I.globe}<span class="ellip" translate="no">${title}</span>${dockable ? `<button class="icon" data-act="br-dock" aria-label="贴回右侧" title="贴回右侧">${I.dockRight}</button>` : ''}<button class="icon" id="br-overlay-close" data-act="br-overlay-close" aria-label="关闭浏览器">${I.x}</button></header>${browserView()}${['n', 's', 'e', 'w', 'ne', 'nw', 'se', 'sw'].map(dir => `<div class="br-resize ${dir}" data-br-handle="${dir}" aria-hidden="true"></div>`).join('')}</section>${dockZone}`;
+    return `<section class="br-window card${entering ? ' is-entering' : ''}${drag && drag.kind !== 'tab' ? ` ${drag.kind === 'move' ? 'is-dragging' : 'is-resizing'}` : ''}" role="dialog" aria-label="${title}" data-css="${css(S.g)}"${ctx.P.modal ? ' inert' : ''}><header class="br-title" data-br-handle="move">${I.globe}<span class="ellip" translate="no">${title}</span>${dockable ? `<button class="icon" data-act="br-dock" aria-label="贴回右侧" title="贴回右侧">${I.dockRight}</button>` : ''}<button class="icon" id="br-overlay-close" data-act="br-overlay-close" aria-label="关闭浏览器">${I.x}</button></header>${browserView()}${['n', 's', 'e', 'w', 'ne', 'nw', 'se', 'sw'].map(dir => `<div class="br-resize ${dir}" data-br-handle="${dir}" aria-hidden="true"></div>`).join('')}</section>${dockZone}`;
   }
 
   function instances() {

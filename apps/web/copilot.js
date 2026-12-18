@@ -17,7 +17,150 @@ window.OCTO_COPILOT = (() => {
   const MAX_ARTIFACT_BUFFER_BYTES = 10 * 1024 * 1024;
   const SANDBOX_MIN_HEIGHT = 120;
   const SANDBOX_MAX_HEIGHT = 900;
-  const PROTECTED_RE = /(#copilot-dock\b|#copilot-layer\b|data-ui-escape|data-ui-host-safe)/i;
+  const PROTECTED_RE = /(#copilot-dock\b|#copilot-layer\b|#copilot-aura\b|#copilot-live-pill\b|data-ui-escape|data-ui-host-safe)/i;
+
+  const AURA_EFFECT_STYLES = new Set(['aurora', 'neon', 'pulse', 'prism', 'minimal', 'none']);
+  const BACKDROP_EFFECT_STYLES = new Set(['none', 'aurora-mesh', 'grid-glow', 'spotlight', 'vignette']);
+  const MOTION_INTENSITIES = new Set(['calm', 'normal', 'vivid']);
+  const FX_BOUNDS = {
+    glass_opacity: [0.45, 0.98],
+    glass_blur: [0, 32],
+    scrim_opacity: [0.15, 0.85],
+    aura_opacity: [0.2, 1.0],
+    backdrop_opacity: [0.08, 0.65],
+    color_max_length: 80,
+  };
+  const FX_CSS_VARS = [
+    '--fx-glass-opacity',
+    '--fx-glass-opacity-strong',
+    '--fx-glass-blur',
+    '--fx-scrim-color',
+    '--fx-scrim-opacity',
+    '--fx-aura-opacity',
+    '--fx-aura-c1',
+    '--fx-aura-c2',
+    '--fx-aura-c3',
+    '--fx-backdrop-opacity',
+  ];
+  const FX_COLOR_FORBIDDEN_RE = /[;{}\r\n\u0000-\u001f\u007f]|url\s*\(|expression\s*\(|var\s*\(|<\//i;
+  const FX_HEX_COLOR_RE = /^#(?:[0-9a-f]{3}|[0-9a-f]{4}|[0-9a-f]{6}|[0-9a-f]{8})$/i;
+  const FX_NUM_SRC = '(?:\\d+(?:\\.\\d+)?|\\.\\d+)';
+  const FX_RGB_COLOR_RE = new RegExp(`^rgba?\\(\\s*${FX_NUM_SRC}%?\\s*(?:,\\s*|\\s+)${FX_NUM_SRC}%?\\s*(?:,\\s*|\\s+)${FX_NUM_SRC}%?(?:\\s*(?:,|\\/)\\s*${FX_NUM_SRC}%?)?\\s*\\)$`, 'i');
+  const FX_HSL_COLOR_RE = new RegExp(`^hsla?\\(\\s*-?${FX_NUM_SRC}(?:deg|rad|grad|turn)?\\s*(?:,\\s*|\\s+)${FX_NUM_SRC}%\\s*(?:,\\s*|\\s+)${FX_NUM_SRC}%(?:\\s*(?:,|\\/)\\s*${FX_NUM_SRC}%?)?\\s*\\)$`, 'i');
+  const FX_OKLCH_COLOR_RE = new RegExp(`^oklch\\(\\s*${FX_NUM_SRC}%?\\s+${FX_NUM_SRC}%?\\s+-?${FX_NUM_SRC}(?:deg|rad|grad|turn)?(?:\\s*\\/\\s*${FX_NUM_SRC}%?)?\\s*\\)$`, 'i');
+  const FX_MIX_SPACE_RE = /^in\s+(?:srgb|oklch|oklab|hsl|lab)$/i;
+  const FX_MIX_PCT_RE = new RegExp(`^${FX_NUM_SRC}%$`);
+
+  function isSafeAtomicEffectColor(s) {
+    return FX_HEX_COLOR_RE.test(s) || FX_RGB_COLOR_RE.test(s) || FX_HSL_COLOR_RE.test(s) || FX_OKLCH_COLOR_RE.test(s);
+  }
+
+  function splitTopLevelCsv(inner) {
+    const parts = [];
+    let cur = '';
+    let depth = 0;
+    for (let i = 0; i < inner.length; i++) {
+      const ch = inner[i];
+      if (ch === '(') depth++;
+      else if (ch === ')') {
+        depth--;
+        if (depth < 0) return null;
+      } else if (ch === ',' && depth === 0) {
+        parts.push(cur.trim());
+        cur = '';
+        continue;
+      }
+      cur += ch;
+    }
+    if (depth !== 0) return null;
+    parts.push(cur.trim());
+    return parts;
+  }
+
+  function isSafeColorMixArg(part) {
+    if (!part) return false;
+    let colorToken = part;
+    const lastSpace = part.lastIndexOf(' ');
+    if (lastSpace > 0) {
+      const maybePct = part.slice(lastSpace + 1).trim();
+      if (FX_MIX_PCT_RE.test(maybePct)) colorToken = part.slice(0, lastSpace).trim();
+    }
+    if (colorToken.toLowerCase() === 'transparent') return true;
+    return isSafeAtomicEffectColor(colorToken);
+  }
+
+  function isSafeEffectCssColor(raw) {
+    if (typeof raw !== 'string') return false;
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.length > FX_BOUNDS.color_max_length) return false;
+    if (FX_COLOR_FORBIDDEN_RE.test(trimmed)) return false;
+    if (isSafeAtomicEffectColor(trimmed)) return true;
+    if (/^color-mix\(/i.test(trimmed) && trimmed.endsWith(')')) {
+      const inner = trimmed.slice(trimmed.indexOf('(') + 1, -1).trim();
+      const parts = splitTopLevelCsv(inner);
+      if (!parts || parts.length !== 3) return false;
+      if (!FX_MIX_SPACE_RE.test(parts[0])) return false;
+      return isSafeColorMixArg(parts[1]) && isSafeColorMixArg(parts[2]);
+    }
+    return false;
+  }
+
+  function clampEffectNum(raw, [min, max]) {
+    if (typeof raw !== 'number' || !Number.isFinite(raw)) return null;
+    const clamped = Math.min(max, Math.max(min, raw));
+    return Number(clamped.toFixed(3));
+  }
+
+  function sanitizeAuraColors(raw) {
+    if (!Array.isArray(raw)) return null;
+    const out = [];
+    for (const item of raw) {
+      if (out.length >= 3) break;
+      if (isSafeEffectCssColor(item)) out.push(item.trim());
+    }
+    return out.length > 0 ? out : null;
+  }
+
+  function sanitizeSystemEffects(raw) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    const out = {};
+    const glassOpacity = clampEffectNum(raw.glass_opacity, FX_BOUNDS.glass_opacity);
+    if (glassOpacity !== null) out.glass_opacity = glassOpacity;
+    const glassBlur = clampEffectNum(raw.glass_blur, FX_BOUNDS.glass_blur);
+    if (glassBlur !== null) out.glass_blur = glassBlur;
+    if (isSafeEffectCssColor(raw.scrim_color)) out.scrim_color = raw.scrim_color.trim();
+    const scrimOpacity = clampEffectNum(raw.scrim_opacity, FX_BOUNDS.scrim_opacity);
+    if (scrimOpacity !== null) out.scrim_opacity = scrimOpacity;
+    if (typeof raw.aura_style === 'string' && AURA_EFFECT_STYLES.has(raw.aura_style)) out.aura_style = raw.aura_style;
+    const auraOpacity = clampEffectNum(raw.aura_opacity, FX_BOUNDS.aura_opacity);
+    if (auraOpacity !== null) out.aura_opacity = auraOpacity;
+    const auraColors = sanitizeAuraColors(raw.aura_colors);
+    if (auraColors) out.aura_colors = auraColors;
+    if (typeof raw.backdrop_effect === 'string' && BACKDROP_EFFECT_STYLES.has(raw.backdrop_effect)) out.backdrop_effect = raw.backdrop_effect;
+    const backdropOpacity = clampEffectNum(raw.backdrop_opacity, FX_BOUNDS.backdrop_opacity);
+    if (backdropOpacity !== null) out.backdrop_opacity = backdropOpacity;
+    if (typeof raw.motion_intensity === 'string' && MOTION_INTENSITIES.has(raw.motion_intensity)) out.motion_intensity = raw.motion_intensity;
+    return Object.keys(out).length > 0 ? out : null;
+  }
+
+  function sanitizePresenceFx(raw) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    const out = {};
+    if (typeof raw.aura_style === 'string' && AURA_EFFECT_STYLES.has(raw.aura_style)) out.aura_style = raw.aura_style;
+    const auraOpacity = clampEffectNum(raw.aura_opacity, FX_BOUNDS.aura_opacity);
+    if (auraOpacity !== null) out.aura_opacity = auraOpacity;
+    const auraColors = sanitizeAuraColors(raw.aura_colors);
+    if (auraColors) out.aura_colors = auraColors;
+    return Object.keys(out).length > 0 ? out : null;
+  }
+
+  function expandAuraPalette(colors) {
+    if (!Array.isArray(colors) || colors.length === 0) return null;
+    const c1 = colors[0];
+    const c2 = colors[1] ?? c1;
+    const c3 = colors[2] ?? c1;
+    return [c1, c2, c3];
+  }
 
   function decodeCssEscapes(css) {
     return String(css ?? '')
@@ -238,6 +381,9 @@ window.OCTO_COPILOT = (() => {
       if (baseTheme.tokens || preset.theme.tokens) {
         merged.tokens = { ...(baseTheme.tokens || {}), ...(preset.theme.tokens || {}) };
       }
+      if (baseTheme.effects || preset.theme.effects) {
+        merged.effects = { ...(baseTheme.effects || {}), ...(preset.theme.effects || {}) };
+      }
       const cssParts = [baseTheme.custom_css, preset.theme.custom_css].filter(s => typeof s === 'string' && s.trim());
       if (cssParts.length) merged.custom_css = cssParts.join('\n');
       nextTheme = merged;
@@ -401,6 +547,28 @@ window.OCTO_COPILOT = (() => {
     }
   }
 
+  function removeBackdropNode(doc) {
+    const bd = doc?.getElementById?.('copilot-backdrop');
+    if (bd && typeof bd.remove === 'function') bd.remove();
+  }
+
+  function ensureBackdropNode(doc) {
+    if (!doc) return null;
+    let bd = doc.getElementById?.('copilot-backdrop') || null;
+    if (bd && bd.isConnected !== false) return bd;
+    if (!doc.createElement || !doc.body) return null;
+    bd = doc.createElement('div');
+    bd.id = 'copilot-backdrop';
+    bd.className = 'copilot-backdrop';
+    bd.setAttribute?.('aria-hidden', 'true');
+    if (doc.body.firstChild && typeof doc.body.insertBefore === 'function') {
+      doc.body.insertBefore(bd, doc.body.firstChild);
+    } else if (typeof doc.body.appendChild === 'function') {
+      doc.body.appendChild(bd);
+    }
+    return bd;
+  }
+
   function clearSystemTheme(doc = document, userTheme = 'auto') {
     const root = doc?.documentElement;
     if (!root) return;
@@ -409,14 +577,22 @@ window.OCTO_COPILOT = (() => {
       for (const k of prev) root.style?.removeProperty?.(k);
       prev.clear();
     }
+    for (const k of FX_CSS_VARS) root.style?.removeProperty?.(k);
     if (root.dataset) {
       delete root.dataset.uiDensity;
       delete root.dataset.uiRadius;
       delete root.dataset.uiFont;
       delete root.dataset.uiSurface;
+      delete root.dataset.fxAura;
+      delete root.dataset.fxBackdrop;
+      delete root.dataset.fxMotion;
       if (userTheme === 'auto') delete root.dataset.theme;
       else root.dataset.theme = userTheme;
     }
+    root.removeAttribute?.('data-fx-aura');
+    root.removeAttribute?.('data-fx-backdrop');
+    root.removeAttribute?.('data-fx-motion');
+    removeBackdropNode(doc);
     const themeEl = doc.getElementById?.('octo-user-theme');
     if (themeEl) {
       if (typeof themeEl.remove === 'function') themeEl.remove();
@@ -436,6 +612,10 @@ window.OCTO_COPILOT = (() => {
       root.style?.setProperty?.(k, String(v));
       applied.add(k);
     };
+    const setFxAttr = (dataKey, attrName, value) => {
+      if (root.dataset) root.dataset[dataKey] = value;
+      root.setAttribute?.(attrName, value);
+    };
     if (root.dataset) {
       if (userTheme === 'auto' && (t.mode === 'light' || t.mode === 'dark')) root.dataset.theme = t.mode;
       if (t.density) root.dataset.uiDensity = t.density;
@@ -454,7 +634,49 @@ window.OCTO_COPILOT = (() => {
       for (const [rawKey, val] of Object.entries(t.tokens)) {
         if (RESERVED_KEYS.has(rawKey)) continue;
         const key = rawKey.startsWith('--') ? rawKey : `--${rawKey}`;
+        if (key.startsWith('--fx-')) continue;
         setVar(key, val);
+      }
+    }
+    const fx = sanitizeSystemEffects(t.effects);
+    if (fx) {
+      if (fx.glass_opacity !== undefined) {
+        setVar('--fx-glass-opacity', String(fx.glass_opacity));
+        setVar('--fx-glass-opacity-strong', String(Number(Math.min(0.98, fx.glass_opacity + 0.08).toFixed(3))));
+      }
+      if (fx.glass_blur !== undefined) {
+        setVar('--fx-glass-blur', `${fx.glass_blur}px`);
+      }
+      if (fx.scrim_color !== undefined) {
+        setVar('--fx-scrim-color', fx.scrim_color);
+      }
+      if (fx.scrim_opacity !== undefined) {
+        setVar('--fx-scrim-opacity', String(fx.scrim_opacity));
+      }
+      if (fx.aura_style !== undefined) {
+        setFxAttr('fxAura', 'data-fx-aura', fx.aura_style);
+      }
+      if (fx.aura_opacity !== undefined) {
+        setVar('--fx-aura-opacity', String(fx.aura_opacity));
+      }
+      if (fx.aura_colors !== undefined) {
+        const palette = expandAuraPalette(fx.aura_colors);
+        if (palette) {
+          setVar('--fx-aura-c1', palette[0]);
+          setVar('--fx-aura-c2', palette[1]);
+          setVar('--fx-aura-c3', palette[2]);
+        }
+      }
+      if (fx.backdrop_effect !== undefined) {
+        setFxAttr('fxBackdrop', 'data-fx-backdrop', fx.backdrop_effect);
+        if (fx.backdrop_effect !== 'none') ensureBackdropNode(doc);
+        else removeBackdropNode(doc);
+      }
+      if (fx.backdrop_opacity !== undefined) {
+        setVar('--fx-backdrop-opacity', String(fx.backdrop_opacity));
+      }
+      if (fx.motion_intensity !== undefined) {
+        setFxAttr('fxMotion', 'data-fx-motion', fx.motion_intensity);
       }
     }
     appliedTokensByDoc.set(doc, applied);
@@ -1463,6 +1685,38 @@ window.OCTO_COPILOT = (() => {
   const SAFE_ATTR_TARGET_RE = /^\[data-(slot|view)="([a-zA-Z0-9_.:-]+)"\]$/;
   const SAFE_IDENT_RE = /^[a-zA-Z0-9_.:-]+$/;
 
+  function formatPresenceLabel(ev) {
+    if (!ev) return '';
+    const rev = Number.isInteger(ev.rev) && ev.rev > 0 ? ev.rev : null;
+    const rawLabel = typeof ev.label === 'string' ? ev.label.trim() : '';
+    if (rawLabel) {
+      if (rev && !rawLabel.includes(`rev ${rev}`)) return `${rawLabel} · rev ${rev}`;
+      return rawLabel;
+    }
+    const act = String(ev.action || '').trim();
+    const st = String(ev.state || '').trim();
+    let base = '';
+    if (act === 'click') base = '正在点击…';
+    else if (act === 'fill') base = '正在填写…';
+    else if (act === 'select') base = '正在选择…';
+    else if (act === 'toggle') base = '正在切换…';
+    else if (act === 'focus') base = '正在聚焦…';
+    else if (act === 'navigate' || st === 'navigating') base = '正在切换页面…';
+    else if (act === 'confirm' || st === 'confirming') base = '等待确认';
+    else if (act === 'canvas_create' || act === 'canvas_update') base = '正在更新画布…';
+    else if (st === 'generating' || ev.phase === 'generating') base = '正在生成界面…';
+    if (!base) return '';
+    return rev ? `${base} · rev ${rev}` : base;
+  }
+
+  function matchesPresenceChannel(agentKey, info, channelId) {
+    if (!channelId) return true;
+    const target = String(channelId);
+    if (info?.channel_id) return String(info.channel_id) === target;
+    const key = String(agentKey || '');
+    return key.includes(`.${target}.`) || key.endsWith(`.${target}`);
+  }
+
   function createCursorLayer({ doc = document, win = typeof window !== 'undefined' ? window : null, idleMs = CURSOR_IDLE_MS, leaveMs = CURSOR_LEAVE_MS } = {}) {
     const presences = new Map();
     const cursorNodes = new Map();
@@ -1472,9 +1726,33 @@ window.OCTO_COPILOT = (() => {
     const leaveTimers = new Map();
     const enterTimers = new Map();
     const clickTimers = new Map();
+    const moveTimers = new Map();
+    const flashTimers = new Map();
     const rippleTimers = new Set();
     const highlightedTargets = new Map();
     let layerEl = null;
+    let suppressed = false;
+    let resizeBound = false;
+
+    function syncGenFrameRects() {
+      if (genFrameNodes.size === 0 && presences.size === 0) {
+        unbindResize();
+        return;
+      }
+      renderCursors();
+    }
+
+    function bindResize() {
+      if (resizeBound || !win?.addEventListener) return;
+      resizeBound = true;
+      win.addEventListener('resize', syncGenFrameRects);
+    }
+
+    function unbindResize() {
+      if (!resizeBound || !win?.removeEventListener) return;
+      resizeBound = false;
+      win.removeEventListener('resize', syncGenFrameRects);
+    }
 
     function resolveTargetElement(target) {
       if (!target || !doc.querySelector) return null;
@@ -1506,6 +1784,7 @@ window.OCTO_COPILOT = (() => {
         frame.className = `copilot-gen-frame is-${tone}`;
         frame.setAttribute?.('data-agent', agentKey);
         frame.setAttribute?.('data-copilot-target', tone);
+        frame.setAttribute?.('aria-hidden', 'true');
         if (frame.dataset) {
           frame.dataset.agent = agentKey;
           frame.dataset.copilotTarget = tone;
@@ -1544,8 +1823,7 @@ window.OCTO_COPILOT = (() => {
         layerEl = doc.createElement('div');
         layerEl.id = 'copilot-layer';
         layerEl.className = 'copilot-layer';
-        layerEl.setAttribute('data-ui-host-safe', 'true');
-        layerEl.setAttribute('aria-hidden', 'true');
+        layerEl.setAttribute?.('data-ui-host-safe', 'true');
         doc.body.appendChild(layerEl);
       }
       return layerEl;
@@ -1574,6 +1852,7 @@ window.OCTO_COPILOT = (() => {
       const node = doc.createElement('div');
       node.className = `copilot-cursor is-${tone} is-entering`;
       node.setAttribute?.('data-agent', agentKey);
+      node.setAttribute?.('aria-hidden', 'true');
       if (node.dataset) node.dataset.agent = agentKey;
       node.innerHTML = `<svg class="copilot-cursor-arrow" viewBox="0 0 22 22" aria-hidden="true"><path d="${CURSOR_SVG_PATH}"/></svg><div class="copilot-cursor-meta"><span class="copilot-cursor-tag" translate="no">${esc(name)}</span><span class="copilot-cursor-act copilot-cursor-label is-hidden" translate="no"></span></div>`;
       const et = setT(() => {
@@ -1604,7 +1883,7 @@ window.OCTO_COPILOT = (() => {
         if (rt != null) rippleTimers.delete(rt);
         ripple.remove?.();
       };
-      const rt = setT(cleanup, 360);
+      const rt = setT(cleanup, 460);
       if (rt != null) rippleTimers.add(rt);
       ripple.addEventListener?.('animationend', () => {
         clrT(rt);
@@ -1693,13 +1972,25 @@ window.OCTO_COPILOT = (() => {
         node.setAttribute?.('data-cx', String(x));
         node.setAttribute?.('data-cy', String(y));
         const prevPos = lastPositions.get(agentKey);
-        const dur = prevPos ? Math.round(clampNum(150 + Math.hypot(x - prevPos.x, y - prevPos.y) * 0.45, 150, 420)) : 220;
+        const dist = prevPos ? Math.hypot(x - prevPos.x, y - prevPos.y) : 0;
+        const dur = prevPos ? Math.round(clampNum(150 + dist * 0.45, 150, 420)) : 220;
         lastPositions.set(agentKey, { x, y });
         node.style?.setProperty?.('--cursor-dur', `${dur}ms`);
         node.style?.setProperty?.('--cx', `${x}px`);
         node.style?.setProperty?.('--cy', `${y}px`);
-        const flipX = x > vw - 180;
+        if (dist > 6 && node.classList?.add) {
+          if (moveTimers.has(agentKey)) { clrT(moveTimers.get(agentKey)); moveTimers.delete(agentKey); }
+          node.classList.add('is-moving');
+          const mt = setT(() => {
+            moveTimers.delete(agentKey);
+            node.classList?.remove?.('is-moving');
+          }, dur);
+          if (mt != null) moveTimers.set(agentKey, mt);
+        }
+        const flipX = x > vw - 180 && x > vw / 2;
         const flipY = y > vh - 72;
+        const availX = Math.max(72, Math.floor((flipX ? x : vw - x) - 24));
+        node.style?.setProperty?.('--cursor-max-w', `${Math.min(220, availX)}px`);
         applyCursorClasses(node, tone, { idle: info.idle, flipX, flipY, leaving: false, typing: Boolean(info.typing), generating: Boolean(info.generating) });
         const tagEl = node.querySelector?.('.copilot-cursor-tag');
         if (tagEl && tagEl.textContent !== name) tagEl.textContent = name;
@@ -1716,11 +2007,14 @@ window.OCTO_COPILOT = (() => {
       }
       for (const [key, frame] of [...genFrameNodes.entries()]) {
         if (!activeGenAgents.has(key)) {
+          if (flashTimers.has(key)) { clrT(flashTimers.get(key)); flashTimers.delete(key); }
           frame.remove?.();
           genFrameNodes.delete(key);
         }
       }
       syncTargetHighlights(desiredTargets);
+      if (presences.size > 0 || genFrameNodes.size > 0) bindResize();
+      else unbindResize();
     }
 
     function scheduleIdle(key) {
@@ -1739,6 +2033,7 @@ window.OCTO_COPILOT = (() => {
       if (leaveTimers.has(key)) { clrT(leaveTimers.get(key)); leaveTimers.delete(key); }
       if (enterTimers.has(key)) { clrT(enterTimers.get(key)); enterTimers.delete(key); }
       if (clickTimers.has(key)) { clrT(clickTimers.get(key)); clickTimers.delete(key); }
+      if (moveTimers.has(key)) { clrT(moveTimers.get(key)); moveTimers.delete(key); }
       lastPositions.delete(key);
       presences.delete(key);
       const node = cursorNodes.get(key);
@@ -1761,24 +2056,52 @@ window.OCTO_COPILOT = (() => {
       renderCursors();
     }
 
-    function updatePresence(ev) {
-      if (!ev || !ev.agent) return;
-      const key = String(ev.agent);
-      if (leaveTimers.has(key)) { clrT(leaveTimers.get(key)); leaveTimers.delete(key); }
-      if (ev.state === 'hidden' || ev.state === 'removed' || ev.state === 'done' || ev.state === 'idle' || ev.phase === 'idle') {
-        removeCursor(key, false);
+    function clearChannel(channelId) {
+      if (!channelId) {
+        clearAll();
         return;
       }
-      const isGenerating = ev.phase === 'generating' || ev.state === 'generating';
+      const keysToRemove = [];
+      for (const [key, info] of presences.entries()) {
+        if (matchesPresenceChannel(key, info, channelId)) keysToRemove.push(key);
+      }
+      for (const key of keysToRemove) removeCursor(key, true);
+    }
+
+    function updatePresence(ev) {
+      if (!ev) return;
+      const isIdle = ev.state === 'hidden' || ev.state === 'removed' || ev.state === 'done' || ev.state === 'idle' || ev.phase === 'idle';
+      if (isIdle) {
+        const immediate = ev.reason === 'interrupted' || ev.reason === 'taken_over' || ev.reason === 'timeout';
+        if (ev.agent) {
+          const key = String(ev.agent);
+          if (leaveTimers.has(key)) { clrT(leaveTimers.get(key)); leaveTimers.delete(key); }
+          removeCursor(key, immediate);
+        } else if (ev.channel_id || ev.channel) {
+          clearChannel(String(ev.channel_id || ev.channel));
+        } else {
+          clearAll();
+        }
+        return;
+      }
+      if (suppressed || !ev.agent) return;
+      const key = String(ev.agent);
+      if (leaveTimers.has(key)) { clrT(leaveTimers.get(key)); leaveTimers.delete(key); }
+      const isGenerating = ev.phase === 'generating' || ev.state === 'generating' || ev.action === 'canvas_create' || ev.action === 'canvas_update';
       const isTyping = ev.state === 'editing' || TYPING_ACTIONS.has(ev.action);
       presences.set(key, {
         agent: key,
         role: ev.role || 'chat',
+        channel_id: ev.channel_id || ev.channel || null,
         state: ev.state || (isGenerating ? 'generating' : 'acting'),
         phase: ev.phase || (isGenerating ? 'generating' : null),
+        action: ev.action || null,
+        stage: ev.stage || null,
+        rev: Number.isInteger(ev.rev) ? ev.rev : null,
+        canvas_id: ev.canvas_id || null,
         target: ev.target || null,
         route: ev.route || null,
-        label: ev.label || '',
+        label: formatPresenceLabel(ev),
         x: Number.isFinite(ev.x) ? ev.x : null,
         y: Number.isFinite(ev.y) ? ev.y : null,
         idle: false,
@@ -1793,10 +2116,29 @@ window.OCTO_COPILOT = (() => {
       scheduleIdle(key);
     }
 
+    function flashGenFrames() {
+      for (const [key, frame] of genFrameNodes.entries()) {
+        if (!frame?.classList) continue;
+        if (flashTimers.has(key)) { clrT(flashTimers.get(key)); flashTimers.delete(key); }
+        frame.classList.remove('is-live-flash');
+        frame.classList.add('is-live-flash');
+        const ft = setT(() => {
+          flashTimers.delete(key);
+          frame.classList?.remove?.('is-live-flash');
+        }, 700);
+        if (ft != null) flashTimers.set(key, ft);
+      }
+    }
+
     function clearGenerating() {
       for (const [key, info] of [...presences.entries()]) {
         if (info.generating) removeCursor(key, true);
       }
+    }
+
+    function setSuppressed(flag) {
+      suppressed = Boolean(flag);
+      if (suppressed) clearAll();
     }
 
     function clearAll() {
@@ -1808,6 +2150,10 @@ window.OCTO_COPILOT = (() => {
       enterTimers.clear();
       for (const t of clickTimers.values()) clrT(t);
       clickTimers.clear();
+      for (const t of moveTimers.values()) clrT(t);
+      moveTimers.clear();
+      for (const t of flashTimers.values()) clrT(t);
+      flashTimers.clear();
       for (const t of rippleTimers) clrT(t);
       rippleTimers.clear();
       lastPositions.clear();
@@ -1817,13 +2163,796 @@ window.OCTO_COPILOT = (() => {
       for (const frame of genFrameNodes.values()) frame.remove?.();
       genFrameNodes.clear();
       syncTargetHighlights(new Map());
+      unbindResize();
     }
 
     function listActive() {
       return [...presences.values()];
     }
 
-    return { updatePresence, clearAll, clearGenerating, listActive, reposition: renderCursors };
+    return {
+      updatePresence,
+      clearAll,
+      clearChannel,
+      clearGenerating,
+      setSuppressed,
+      flashGenFrames,
+      listActive,
+      syncGenFrameRects,
+      destroy: clearAll,
+      reposition: renderCursors,
+    };
+  }
+
+  // ---------- 全视口氛围光与底部实时控制胶囊（#copilot-aura / #copilot-live-pill） ----------
+  const PILL_ICONS = {
+    grip: '<svg viewBox="0 0 12 16" aria-hidden="true"><path d="M4 3v10M8 3v10"/></svg>',
+    minimize: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 12h12"/></svg>',
+    expand: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 4H4v5M15 4h5v5M9 20H4v-5M15 20h5v-5"/></svg>',
+  };
+  const AURA_STATE_CLASSES = ['is-idle', 'is-navigating', 'is-acting', 'is-generating', 'is-confirming', 'is-taken-over'];
+  const PILL_STATE_CLASSES = ['is-hidden', 'is-active', 'is-navigating', 'is-acting', 'is-generating', 'is-confirming', 'is-taken-over', 'is-draft', 'is-minimized', 'is-bg-working'];
+  const PRESENCE_PRIORITY = { confirming: 4, generating: 3, acting: 2, navigating: 1 };
+
+  function fmtStopwatch(ms) {
+    const sec = Math.max(0, Math.floor((Number(ms) || 0) / 1000));
+    const mm = String(Math.floor(sec / 60)).padStart(2, '0');
+    const ss = String(sec % 60).padStart(2, '0');
+    return `${mm}:${ss}`;
+  }
+
+  function createLiveControl({
+    doc = document,
+    win = typeof window !== 'undefined' ? window : null,
+    onTakeOver = null,
+    onHandBack = null,
+    onStop = null,
+    onToggleDock = null,
+    onPublishDraft = null,
+    onDiscardDraft = null,
+    now = () => Date.now(),
+    setIntervalFn = typeof setInterval === 'function' ? setInterval : null,
+    clearIntervalFn = typeof clearInterval === 'function' ? clearInterval : null,
+  } = {}) {
+    let layerEl = null;
+    let auraEl = null;
+    let pillEl = null;
+    let refs = null;
+    let clockTimer = null;
+    let tickTimer = null;
+    let winBound = false;
+
+    const presences = new Map();
+    const state = {
+      controlOwner: 'agent',
+      controlChannelId: null,
+      channelId: '',
+      channelName: '',
+      activeChannelId: '',
+      activeChannelName: '',
+      activeAgent: '',
+      activeRole: '',
+      auraState: 'idle',
+      mode: 'hidden',
+      minimized: false,
+      dockOpen: false,
+      busy: false,
+      bgWorking: false,
+      lang: '',
+      draft: null,
+      startedAt: null,
+      tickerText: '',
+      tickerBadge: '',
+      tickerRaw: false,
+      tickerSeq: 0,
+    };
+    const drag = {
+      active: false,
+      pointerId: null,
+      gripEl: null,
+      startX: 0,
+      startY: 0,
+      startDx: 0,
+      startDy: 0,
+      dx: 0,
+      dy: 0,
+    };
+
+    function currentLang() {
+      return normLang(state.lang || doc.documentElement?.lang);
+    }
+
+    function tr(zhText) {
+      const s = String(zhText ?? '');
+      const lang = currentLang();
+      if (lang === 'zh' || !s) return s;
+      return window.OCTO_I18N?.tr?.(s, lang) || s;
+    }
+
+    function setClass(el, cls, on) {
+      if (!el) return;
+      if (el.classList?.toggle) el.classList.toggle(cls, Boolean(on));
+    }
+
+    function ensureMounted() {
+      if (auraEl && auraEl.isConnected !== false && pillEl && pillEl.isConnected !== false) return true;
+      layerEl = doc.getElementById?.('copilot-layer') || null;
+      if (!layerEl && doc.createElement && doc.body?.appendChild) {
+        layerEl = doc.createElement('div');
+        layerEl.id = 'copilot-layer';
+        layerEl.className = 'copilot-layer';
+        layerEl.setAttribute?.('data-ui-host-safe', 'true');
+        doc.body.appendChild(layerEl);
+      }
+      if (!layerEl || !doc.createElement || !layerEl.appendChild) return false;
+      layerEl.removeAttribute?.('aria-hidden');
+
+      if (!auraEl || auraEl.isConnected === false) {
+        auraEl = doc.getElementById?.('copilot-aura') || null;
+        if (!auraEl) {
+          auraEl = doc.createElement('div');
+          auraEl.id = 'copilot-aura';
+          auraEl.className = 'copilot-aura is-idle';
+          auraEl.setAttribute?.('data-ui-host-safe', 'true');
+          auraEl.setAttribute?.('aria-hidden', 'true');
+          auraEl.innerHTML = '<div class="copilot-aura-glow"></div><div class="copilot-aura-sweep"></div><div class="copilot-aura-rim"></div>';
+          if (layerEl.firstChild && layerEl.insertBefore) layerEl.insertBefore(auraEl, layerEl.firstChild);
+          else layerEl.appendChild(auraEl);
+        }
+      }
+
+      if (!pillEl || pillEl.isConnected === false) {
+        pillEl = doc.getElementById?.('copilot-live-pill') || null;
+        if (!pillEl) {
+          pillEl = doc.createElement('div');
+          pillEl.id = 'copilot-live-pill';
+          pillEl.className = 'copilot-live-pill is-hidden';
+          pillEl.setAttribute?.('role', 'region');
+          pillEl.setAttribute?.('aria-label', tr('实时控制'));
+          pillEl.setAttribute?.('data-ui-host-safe', 'true');
+          pillEl.setAttribute?.('aria-hidden', 'true');
+          pillEl.inert = true;
+          pillEl.innerHTML = [
+            `<button type="button" class="copilot-pill-grip" data-live-pill-grip="true" aria-label="拖动控制条">${PILL_ICONS.grip}</button>`,
+            '<span class="copilot-pill-emblem" aria-hidden="true"><span class="copilot-pill-ring"></span><span class="copilot-pill-core"></span></span>',
+            '<div class="copilot-pill-main" data-pill-act="dock">',
+            '<div class="copilot-pill-top">',
+            '<span class="copilot-pill-title" data-pill-role="title" translate="no"></span>',
+            '<span class="copilot-pill-chip" data-pill-role="chip"></span>',
+            '<span class="copilot-pill-timer is-hidden" data-pill-role="timer" translate="no">00:00</span>',
+            '</div>',
+            '<div class="copilot-pill-ticker is-hidden" data-pill-role="ticker">',
+            '<span class="copilot-pill-dot" aria-hidden="true"></span>',
+            '<span class="copilot-pill-ticker-text" data-pill-role="ticker-text"></span>',
+            '<span class="copilot-pill-badge is-hidden" data-pill-role="badge" translate="no"></span>',
+            '</div>',
+            '</div>',
+            '<div class="copilot-pill-actions">',
+            '<button type="button" class="copilot-pill-btn is-primary is-hidden" data-pill-act="take-over">接管</button>',
+            '<button type="button" class="copilot-pill-btn is-danger is-hidden" data-pill-act="stop">停止</button>',
+            '<button type="button" class="copilot-pill-btn is-primary is-hidden" data-pill-act="hand-back">交还</button>',
+            `<button type="button" class="copilot-pill-btn is-icon is-hidden" data-pill-act="minimize" aria-label="最小化">${PILL_ICONS.minimize}</button>`,
+            `<button type="button" class="copilot-pill-btn is-icon is-hidden" data-pill-act="expand" aria-label="展开">${PILL_ICONS.expand}</button>`,
+            '<button type="button" class="copilot-pill-btn is-primary is-hidden" data-pill-act="draft-publish">发布</button>',
+            '<button type="button" class="copilot-pill-btn is-danger is-hidden" data-pill-act="draft-discard">放弃</button>',
+            '<button type="button" class="copilot-pill-btn is-hidden" data-pill-act="dock">详情</button>',
+            '</div>',
+          ].join('');
+          layerEl.appendChild(pillEl);
+          bindPillEvents(pillEl);
+        }
+        const safeQ = (sel, checkAttr, checkVal) => {
+          const n = pillEl.querySelector?.(sel);
+          if (!n) return null;
+          if (checkAttr && n.getAttribute?.(checkAttr) !== checkVal && n.dataset?.[checkAttr.replace(/^data-/, '').replace(/-([a-z])/g, (_, c) => c.toUpperCase())] !== checkVal) {
+            return null;
+          }
+          return n;
+        };
+        refs = {
+          grip: safeQ('[data-live-pill-grip]', 'data-live-pill-grip', 'true'),
+          title: safeQ('[data-pill-role="title"]', 'data-pill-role', 'title'),
+          chip: safeQ('[data-pill-role="chip"]', 'data-pill-role', 'chip'),
+          timer: safeQ('[data-pill-role="timer"]', 'data-pill-role', 'timer'),
+          ticker: safeQ('[data-pill-role="ticker"]', 'data-pill-role', 'ticker'),
+          tickerText: safeQ('[data-pill-role="ticker-text"]', 'data-pill-role', 'ticker-text'),
+          badge: safeQ('[data-pill-role="badge"]', 'data-pill-role', 'badge'),
+          btnTakeOver: safeQ('[data-pill-act="take-over"]', 'data-pill-act', 'take-over'),
+          btnStop: safeQ('[data-pill-act="stop"]', 'data-pill-act', 'stop'),
+          btnHandBack: safeQ('[data-pill-act="hand-back"]', 'data-pill-act', 'hand-back'),
+          btnMinimize: safeQ('[data-pill-act="minimize"]', 'data-pill-act', 'minimize'),
+          btnExpand: safeQ('[data-pill-act="expand"]', 'data-pill-act', 'expand'),
+          btnPublish: safeQ('[data-pill-act="draft-publish"]', 'data-pill-act', 'draft-publish'),
+          btnDiscard: safeQ('[data-pill-act="draft-discard"]', 'data-pill-act', 'draft-discard'),
+          btnDock: safeQ('button[data-pill-act="dock"]', 'data-pill-act', 'dock'),
+        };
+      }
+      return true;
+    }
+
+    function clampPosition() {
+      if (!pillEl) return;
+      const vw = win?.innerWidth || 1280;
+      const vh = win?.innerHeight || 800;
+      const margin = 8;
+      const rect = pillEl.getBoundingClientRect?.();
+      const pw = rect?.width > 0 ? rect.width : Math.min(state.minimized ? 220 : 540, vw - 16);
+      const ph = rect?.height > 0 ? rect.height : (vw <= 640 ? 84 : 52);
+      const baseBottom = vw <= 640 ? 12 : 20;
+      const maxDx = Math.max(0, (vw - pw) / 2 - margin);
+      const minDy = -Math.max(0, vh - baseBottom - ph - margin);
+      const maxDy = Math.max(0, baseBottom - margin);
+      drag.dx = clampNum(drag.dx, -maxDx, maxDx);
+      drag.dy = clampNum(drag.dy, minDy, maxDy);
+      pillEl.style?.setProperty?.('--pill-dx', `${Math.round(drag.dx)}px`);
+      pillEl.style?.setProperty?.('--pill-dy', `${Math.round(drag.dy)}px`);
+    }
+
+    function finishDrag() {
+      if (!drag.active) return;
+      const grip = drag.gripEl;
+      const pid = drag.pointerId;
+      drag.active = false;
+      drag.pointerId = null;
+      drag.gripEl = null;
+      if (grip && pid != null) {
+        try {
+          if (!grip.hasPointerCapture || grip.hasPointerCapture(pid)) {
+            grip.releasePointerCapture?.(pid);
+          }
+        } catch {}
+      }
+      setClass(pillEl, 'is-dragging', false);
+      clampPosition();
+    }
+
+    function onWinPointerMove(e) {
+      if (!drag.active || (drag.pointerId != null && e.pointerId != null && e.pointerId !== drag.pointerId)) return;
+      drag.dx = drag.startDx + (e.clientX - drag.startX);
+      drag.dy = drag.startDy + (e.clientY - drag.startY);
+      clampPosition();
+    }
+
+    function onWinPointerUp(e) {
+      if (!drag.active || (drag.pointerId != null && e.pointerId != null && e.pointerId !== drag.pointerId)) return;
+      finishDrag();
+    }
+
+    function onWinBlur() {
+      finishDrag();
+    }
+
+    function onWinResize() {
+      clampPosition();
+    }
+
+    function bindWindowListeners() {
+      if (winBound || !win?.addEventListener) return;
+      winBound = true;
+      win.addEventListener('pointermove', onWinPointerMove);
+      win.addEventListener('pointerup', onWinPointerUp);
+      win.addEventListener('pointercancel', onWinPointerUp);
+      win.addEventListener('blur', onWinBlur);
+      win.addEventListener('resize', onWinResize);
+    }
+
+    function bindPillEvents(el) {
+      bindWindowListeners();
+      const gripNode = el.querySelector?.('[data-live-pill-grip]');
+      gripNode?.addEventListener?.('lostpointercapture', () => finishDrag());
+      el.addEventListener?.('lostpointercapture', () => finishDrag());
+      el.addEventListener?.('pointerdown', e => {
+        if (e.button != null && e.button !== 0) return;
+        const grip = e.target?.closest?.('[data-live-pill-grip]');
+        if (!grip) return;
+        e.preventDefault?.();
+        drag.active = true;
+        drag.pointerId = e.pointerId ?? null;
+        drag.gripEl = grip;
+        drag.startX = Number(e.clientX) || 0;
+        drag.startY = Number(e.clientY) || 0;
+        drag.startDx = drag.dx;
+        drag.startDy = drag.dy;
+        if (drag.pointerId != null) {
+          try { grip.setPointerCapture?.(drag.pointerId); } catch {}
+        }
+        setClass(pillEl, 'is-dragging', true);
+      });
+      el.addEventListener?.('click', e => {
+        const hit = e.target?.closest?.('[data-pill-act]');
+        if (!hit) return;
+        const act = hit.dataset?.pillAct || hit.getAttribute?.('data-pill-act');
+        if (!act) return;
+        const activeCh = state.activeChannelId || state.controlChannelId || state.channelId || null;
+        if (act === 'take-over') {
+          onTakeOver?.(activeCh, e);
+          return;
+        }
+        if (act === 'hand-back') {
+          onHandBack?.(activeCh, e);
+          return;
+        }
+        if (act === 'stop') {
+          onStop?.(activeCh, e);
+          return;
+        }
+        if (act === 'minimize') {
+          state.minimized = true;
+          render();
+          clampPosition();
+          return;
+        }
+        if (act === 'expand') {
+          state.minimized = false;
+          render();
+          clampPosition();
+          return;
+        }
+        if (act === 'draft-publish') {
+          if (e.isTrusted === false) return;
+          onPublishDraft?.(e);
+          return;
+        }
+        if (act === 'draft-discard') {
+          if (e.isTrusted === false) return;
+          onDiscardDraft?.(e);
+          return;
+        }
+        if (act === 'dock') {
+          onToggleDock?.(activeCh, e);
+        }
+      });
+    }
+
+    function stopClock() {
+      if (clockTimer != null && clearIntervalFn) {
+        clearIntervalFn(clockTimer);
+        clockTimer = null;
+      }
+    }
+
+    function syncClock() {
+      if (state.mode === 'active') {
+        if (state.startedAt == null) state.startedAt = now();
+        if (clockTimer == null && setIntervalFn) {
+          clockTimer = setIntervalFn(() => {
+            if (state.mode !== 'active') { stopClock(); return; }
+            if (refs?.timer) refs.timer.textContent = fmtStopwatch(now() - (state.startedAt ?? now()));
+          }, 1000);
+        }
+      } else {
+        stopClock();
+        if (state.mode === 'hidden' || state.mode === 'draft') state.startedAt = null;
+      }
+    }
+
+    function resolveActivePresence() {
+      let best = null;
+      let bestScore = -1;
+      for (const info of presences.values()) {
+        const st = info.generating ? 'generating' : (info.state || 'acting');
+        const score = PRESENCE_PRIORITY[st] ?? 2;
+        if (score > bestScore || (score === bestScore && (info.seq || 0) > (best?.seq || 0))) {
+          best = info;
+          bestScore = score;
+        }
+      }
+      return best;
+    }
+
+    function pushTicker(text, { badge = null, raw = false } = {}) {
+      const clean = String(text ?? '').replace(/\s+/g, ' ').trim();
+      const nextBadge = badge != null && String(badge).trim() ? String(badge).trim() : '';
+      if (!clean && !nextBadge) return;
+      const changed = clean !== state.tickerText || nextBadge !== state.tickerBadge;
+      if (clean) {
+        state.tickerText = clean;
+        state.tickerRaw = Boolean(raw);
+      }
+      if (badge !== undefined) state.tickerBadge = nextBadge;
+      if (changed) {
+        state.tickerSeq++;
+        if (refs?.tickerText?.classList) {
+          if (tickTimer != null) { clrT(tickTimer); tickTimer = null; }
+          refs.tickerText.classList.remove('is-tick');
+          refs.tickerText.classList.add('is-tick');
+          tickTimer = setT(() => {
+            tickTimer = null;
+            refs?.tickerText?.classList?.remove?.('is-tick');
+          }, 260);
+        }
+      }
+    }
+
+    function computeState() {
+      const active = resolveActivePresence();
+      if (active) {
+        state.activeAgent = active.agent || '';
+        state.activeRole = active.role || '';
+        if (active.channel_id) state.activeChannelId = active.channel_id;
+        if (active.channelName) state.activeChannelName = active.channelName;
+      } else {
+        state.activeAgent = '';
+        state.activeRole = '';
+      }
+
+      if (state.controlOwner === 'user') {
+        state.mode = 'taken_over';
+        state.auraState = 'taken-over';
+      } else if (active) {
+        state.mode = 'active';
+        state.minimized = false;
+        const rawSt = active.generating ? 'generating' : (active.state || 'acting');
+        state.auraState = ['navigating', 'acting', 'generating', 'confirming'].includes(rawSt) ? rawSt : 'acting';
+      } else if (state.draft && state.draft.id) {
+        state.mode = 'draft';
+        state.minimized = false;
+        state.auraState = 'idle';
+      } else {
+        state.mode = 'hidden';
+        state.minimized = false;
+        state.auraState = 'idle';
+      }
+    }
+
+    function syncLiveFx(fx) {
+      if (auraEl) {
+        if (fx?.aura_style) {
+          if (auraEl.dataset) auraEl.dataset.fxAura = fx.aura_style;
+          auraEl.setAttribute?.('data-fx-aura', fx.aura_style);
+        } else {
+          if (auraEl.dataset) delete auraEl.dataset.fxAura;
+          auraEl.removeAttribute?.('data-fx-aura');
+        }
+        if (fx?.aura_opacity !== undefined) {
+          auraEl.style?.setProperty?.('--fx-aura-opacity', String(fx.aura_opacity));
+        } else {
+          auraEl.style?.removeProperty?.('--fx-aura-opacity');
+        }
+      }
+      const palette = fx?.aura_colors ? expandAuraPalette(fx.aura_colors) : null;
+      for (const el of [auraEl, pillEl]) {
+        if (!el) continue;
+        if (palette) {
+          el.style?.setProperty?.('--fx-aura-c1', palette[0]);
+          el.style?.setProperty?.('--fx-aura-c2', palette[1]);
+          el.style?.setProperty?.('--fx-aura-c3', palette[2]);
+        } else {
+          el.style?.removeProperty?.('--fx-aura-c1');
+          el.style?.removeProperty?.('--fx-aura-c2');
+          el.style?.removeProperty?.('--fx-aura-c3');
+        }
+      }
+    }
+
+    function render() {
+      computeState();
+      syncClock();
+      if (state.mode === 'hidden' && !auraEl && !pillEl) return;
+      if (!ensureMounted()) return;
+
+      for (const cls of AURA_STATE_CLASSES) setClass(auraEl, cls, cls === `is-${state.auraState}`);
+      auraEl.setAttribute?.('data-aura-state', state.auraState);
+
+      const hidden = state.mode === 'hidden';
+      const active = state.mode === 'active';
+      syncLiveFx(active ? resolveActivePresence()?.fx ?? null : null);
+      const takenOver = state.mode === 'taken_over';
+      const draftMode = state.mode === 'draft';
+      const minimized = takenOver && state.minimized;
+
+      const wantedPill = new Set();
+      if (hidden) wantedPill.add('is-hidden');
+      if (active) {
+        wantedPill.add('is-active');
+        wantedPill.add(`is-${state.auraState}`);
+      }
+      if (takenOver) {
+        wantedPill.add('is-taken-over');
+        if (minimized) wantedPill.add('is-minimized');
+        if (state.bgWorking) wantedPill.add('is-bg-working');
+      }
+      if (draftMode) wantedPill.add('is-draft');
+      for (const cls of PILL_STATE_CLASSES) setClass(pillEl, cls, wantedPill.has(cls));
+      pillEl.setAttribute?.('data-pill-mode', state.mode);
+      pillEl.setAttribute?.('aria-label', tr('实时控制'));
+      if (hidden) {
+        pillEl.inert = true;
+        pillEl.setAttribute?.('aria-hidden', 'true');
+      } else {
+        pillEl.inert = false;
+        pillEl.removeAttribute?.('aria-hidden');
+      }
+
+      if (!refs) return;
+      if (refs.grip) refs.grip.setAttribute?.('aria-label', tr('拖动控制条'));
+
+      if (active) {
+        const chName = state.activeChannelName || state.channelName || '';
+        const agentShort = shortAgentLabel(state.activeAgent, state.activeRole);
+        const titleStr = chName ? `# ${chName} · ${agentShort}` : agentShort;
+        if (refs.title) refs.title.textContent = titleStr;
+        const chipZh = state.auraState === 'generating'
+          ? '正在生成界面'
+          : state.auraState === 'confirming'
+            ? '等待确认'
+            : 'Agent 正在操控';
+        if (refs.chip) {
+          refs.chip.textContent = tr(chipZh);
+          setClass(refs.chip, 'is-hidden', false);
+        }
+        if (refs.timer) {
+          refs.timer.textContent = fmtStopwatch(now() - (state.startedAt ?? now()));
+          setClass(refs.timer, 'is-hidden', false);
+        }
+        const badgeText = state.tickerBadge || (state.draft?.rev ? `rev ${state.draft.rev}` : '');
+        const tickerOut = state.tickerText ? (state.tickerRaw ? state.tickerText : tr(state.tickerText)) : tr(chipZh);
+        if (refs.ticker) setClass(refs.ticker, 'is-hidden', false);
+        if (refs.tickerText) {
+          refs.tickerText.textContent = tickerOut;
+          if (state.tickerRaw) refs.tickerText.setAttribute?.('translate', 'no');
+          else refs.tickerText.removeAttribute?.('translate');
+        }
+        if (refs.badge) {
+          refs.badge.textContent = badgeText;
+          setClass(refs.badge, 'is-hidden', !badgeText);
+        }
+      } else if (takenOver) {
+        if (refs.title) refs.title.textContent = minimized ? tr('已接管') : tr('已接管界面');
+        if (refs.chip) {
+          refs.chip.textContent = state.bgWorking ? tr('后台运行中') : tr('已接管');
+          setClass(refs.chip, 'is-hidden', minimized);
+        }
+        if (refs.timer) setClass(refs.timer, 'is-hidden', true);
+        const showBgTicker = !minimized && state.bgWorking && Boolean(state.tickerText);
+        if (refs.ticker) setClass(refs.ticker, 'is-hidden', !showBgTicker);
+        if (refs.tickerText && showBgTicker) {
+          refs.tickerText.textContent = state.tickerRaw ? state.tickerText : tr(state.tickerText);
+        }
+        if (refs.badge) setClass(refs.badge, 'is-hidden', true);
+      } else if (draftMode) {
+        const rev = Number(state.draft?.rev) || 1;
+        if (refs.title) refs.title.textContent = tr(`界面草稿 rev ${rev} 已实时生效`);
+        if (refs.chip) {
+          refs.chip.textContent = tr('草稿就绪');
+          setClass(refs.chip, 'is-hidden', false);
+        }
+        if (refs.timer) setClass(refs.timer, 'is-hidden', true);
+        const sub = state.draft?.summary || state.draft?.title || '';
+        if (refs.ticker) setClass(refs.ticker, 'is-hidden', !sub);
+        if (refs.tickerText && sub) {
+          refs.tickerText.textContent = sub;
+          refs.tickerText.setAttribute?.('translate', 'no');
+        }
+        if (refs.badge) {
+          refs.badge.textContent = `rev ${rev}`;
+          setClass(refs.badge, 'is-hidden', false);
+        }
+      }
+
+      const showBtn = (btn, visible, labelZh, ariaZh) => {
+        if (!btn) return;
+        setClass(btn, 'is-hidden', !visible);
+        if (labelZh) btn.textContent = tr(labelZh);
+        if (ariaZh) btn.setAttribute?.('aria-label', tr(ariaZh));
+        btn.disabled = Boolean(state.busy);
+      };
+      showBtn(refs.btnTakeOver, active, '接管');
+      showBtn(refs.btnStop, active, '停止');
+      showBtn(refs.btnHandBack, takenOver, '交还');
+      showBtn(refs.btnMinimize, takenOver && !minimized, '', '最小化');
+      showBtn(refs.btnExpand, takenOver && minimized, '', '展开');
+      showBtn(refs.btnPublish, draftMode, '发布');
+      showBtn(refs.btnDiscard, draftMode, '放弃');
+      showBtn(refs.btnDock, active || draftMode || (takenOver && !minimized), '详情');
+
+      if (!hidden) clampPosition();
+    }
+
+    let presenceSeq = 0;
+
+    function onPresence(ev, meta = {}) {
+      if (!ev) return;
+      const isIdle = ev.state === 'hidden' || ev.state === 'removed' || ev.state === 'done' || ev.state === 'idle' || ev.phase === 'idle';
+      if (isIdle) {
+        if (ev.agent) {
+          presences.delete(String(ev.agent));
+        } else if (ev.channel_id || ev.channel) {
+          const ch = String(ev.channel_id || ev.channel);
+          for (const [k, info] of [...presences.entries()]) {
+            if (matchesPresenceChannel(k, info, ch)) presences.delete(k);
+          }
+        } else {
+          presences.clear();
+        }
+        if (presences.size === 0) state.bgWorking = false;
+        render();
+        return;
+      }
+      const key = String(ev.agent || ev.role || 'agent');
+      const isGenerating = ev.phase === 'generating' || ev.state === 'generating' || ev.action === 'canvas_create' || ev.action === 'canvas_update';
+      const label = formatPresenceLabel(ev);
+      const revBadge = Number.isInteger(ev.rev) && ev.rev > 0 ? `rev ${ev.rev}` : '';
+      const fx = sanitizePresenceFx(ev.fx);
+      presences.set(key, {
+        agent: key,
+        role: ev.role || 'chat',
+        channel_id: ev.channel_id || ev.channel || null,
+        channelName: meta.channelName || '',
+        state: ev.state || (isGenerating ? 'generating' : 'acting'),
+        generating: isGenerating,
+        action: ev.action || null,
+        label,
+        fx,
+        seq: ++presenceSeq,
+      });
+      if (state.controlOwner === 'user') state.bgWorking = true;
+      pushTicker(label || (isGenerating ? '正在生成界面…' : '正在操作…'), {
+        badge: revBadge || (ev.canvas_id && ev.version ? `v${ev.version}` : ''),
+        raw: Boolean(ev.label),
+      });
+      render();
+    }
+
+    function onActivity(ev, meta = {}) {
+      if (!ev) return;
+      if (ev.kind === 'clear') {
+        if (presences.size === 0) state.bgWorking = false;
+        render();
+        return;
+      }
+      if (meta.channelName && (!state.activeChannelId || state.activeChannelId === ev.channel)) {
+        state.activeChannelName = meta.channelName;
+      }
+      if (state.controlOwner === 'user') state.bgWorking = true;
+      const line = typeof ev.line === 'string' && ev.line.trim() ? ev.line.trim() : '';
+      const summary = typeof ev.summary === 'string' && ev.summary.trim() ? ev.summary.trim() : '';
+      const text = summary || line;
+      if (text) {
+        const agentShort = shortAgentLabel(ev.address || ev.agent || '', ev.role || '');
+        pushTicker(agentShort ? `${agentShort} · ${text}` : text, { raw: true });
+      }
+      render();
+    }
+
+    function onVersionUpdated(ev) {
+      if (!ev) return;
+      const nextDraft = ev.state?.draft ?? null;
+      const rev = Number(ev.draft_rev || nextDraft?.rev || 0);
+      if (nextDraft && nextDraft.id) {
+        state.draft = {
+          id: String(nextDraft.id),
+          rev: rev || 1,
+          title: nextDraft.title || '',
+          summary: nextDraft.summary || '',
+        };
+        pushTicker('界面草稿实时更新', { badge: `rev ${state.draft.rev}`, raw: false });
+      } else if (ev.state) {
+        state.draft = null;
+      }
+      render();
+    }
+
+    function onCanvasUpdated(ev) {
+      if (!ev || !ev.canvas_id) return;
+      const ver = Number(ev.version) || 1;
+      const title = String(ev.title || ev.summary || '').trim();
+      const text = title ? `${tr('画布已更新')} · ${title}` : tr('画布已更新');
+      pushTicker(text, { badge: `v${ver}`, raw: true });
+      render();
+    }
+
+    function setControlOwner(owner, { channelId = undefined } = {}) {
+      const next = owner === 'user' ? 'user' : 'agent';
+      const changed = next !== state.controlOwner;
+      state.controlOwner = next;
+      if (channelId !== undefined) state.controlChannelId = channelId ? String(channelId) : null;
+      if (changed) {
+        state.minimized = false;
+        if (next === 'user') {
+          presences.clear();
+        } else {
+          state.bgWorking = false;
+        }
+      }
+      render();
+    }
+
+    function setDraft(draft) {
+      if (draft && draft.id) {
+        state.draft = {
+          id: String(draft.id),
+          rev: Number(draft.rev) || 1,
+          title: draft.title || '',
+          summary: draft.summary || '',
+        };
+      } else {
+        state.draft = null;
+      }
+      render();
+    }
+
+    function setContext({ channelId, channelName, dockOpen, busy, lang } = {}) {
+      if (channelId !== undefined) state.channelId = channelId ? String(channelId) : '';
+      if (channelName !== undefined) state.channelName = channelName ? String(channelName) : '';
+      if (dockOpen !== undefined) state.dockOpen = Boolean(dockOpen);
+      if (busy !== undefined) state.busy = Boolean(busy);
+      if (lang !== undefined) state.lang = String(lang || '');
+      render();
+    }
+
+    function reset() {
+      stopClock();
+      finishDrag();
+      if (tickTimer != null) { clrT(tickTimer); tickTimer = null; }
+      presences.clear();
+      state.controlOwner = 'agent';
+      state.controlChannelId = null;
+      state.channelId = '';
+      state.channelName = '';
+      state.activeChannelId = '';
+      state.activeChannelName = '';
+      state.activeAgent = '';
+      state.activeRole = '';
+      state.auraState = 'idle';
+      state.mode = 'hidden';
+      state.minimized = false;
+      state.dockOpen = false;
+      state.busy = false;
+      state.bgWorking = false;
+      state.draft = null;
+      state.startedAt = null;
+      state.tickerText = '';
+      state.tickerBadge = '';
+      state.tickerRaw = false;
+      state.tickerSeq = 0;
+      drag.dx = 0;
+      drag.dy = 0;
+      if (pillEl) {
+        pillEl.style?.setProperty?.('--pill-dx', '0px');
+        pillEl.style?.setProperty?.('--pill-dy', '0px');
+      }
+      render();
+    }
+
+    function getActiveAgent() {
+      const active = resolveActivePresence();
+      if (!active) return null;
+      return {
+        agent: active.agent || '',
+        role: active.role || '',
+        channel_id: active.channel_id || null,
+        state: active.state || '',
+        generating: Boolean(active.generating),
+      };
+    }
+
+    function listActive() {
+      return [...presences.values()].map(p => ({ ...p }));
+    }
+
+    function getState() {
+      return {
+        ...state,
+        activeCount: presences.size,
+        drag: { dx: drag.dx, dy: drag.dy },
+      };
+    }
+
+    return {
+      onPresence,
+      onActivity,
+      onVersionUpdated,
+      onCanvasUpdated,
+      setControlOwner,
+      setDraft,
+      setContext,
+      reposition: clampPosition,
+      reset,
+      getActiveAgent,
+      listActive,
+      getState,
+    };
   }
 
   // ---------- 右下角小窗与最小化章鱼图标（#copilot-dock） ----------
@@ -2837,6 +3966,10 @@ window.OCTO_COPILOT = (() => {
     orderedNavItems,
     applySystemTheme,
     clearSystemTheme,
+    applySystemUi: applySystemTheme,
+    clearSystemUi: clearSystemTheme,
+    sanitizeSystemEffects,
+    isSafeEffectCssColor,
     extractLoginTheme,
     readLoginTheme,
     writeLoginTheme,
@@ -2858,6 +3991,7 @@ window.OCTO_COPILOT = (() => {
     collectUiSnapshot,
     executeUiAct,
     createCursorLayer,
+    createLiveControl,
     createCopilotDock,
   };
 })();

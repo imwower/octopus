@@ -219,7 +219,7 @@ function world(t: TestContext, { roles = ['chat', 'main', 'worker'] }: { roles?:
 
   const instances: { close(): Promise<void> }[] = [];
   // 起一个 daemon 实例。crash 之后再 boot 一次就是重启：旧实例的轮次留着不收尾，和进程被杀一样。
-  async function boot({ scanMs = 10, coalesceMs = 0, userCoalesceMs, internalCoalesceMs, turnTimeoutMs, runtimes, beforeStarted }: { scanMs?: number; coalesceMs?: number; userCoalesceMs?: number; internalCoalesceMs?: number; turnTimeoutMs?: number; runtimes?: Partial<Record<Runtime, RunnerContainers>>; beforeStarted?: (daemon: ReturnType<typeof createDaemon>) => Promise<void> } = {}) {
+  async function boot({ scanMs = 10, coalesceMs = 0, userCoalesceMs, internalCoalesceMs, turnTimeoutMs, runtimes, beforeStarted, onPresenceClear }: { scanMs?: number; coalesceMs?: number; userCoalesceMs?: number; internalCoalesceMs?: number; turnTimeoutMs?: number; runtimes?: Partial<Record<Runtime, RunnerContainers>>; beforeStarted?: (daemon: ReturnType<typeof createDaemon>) => Promise<void>; onPresenceClear?: (info: { channel_id: string; agent?: string; role?: 'chat' | 'main' | 'worker'; reason: 'done' | 'interrupted' }) => void } = {}) {
     const store = openStore(db);
     const turns = createTurns(store, now);
     const mailbox = createMailbox({ store, turns, now, approvalRoute: (...args) => peer.approvalRoute(...args), outboxRoute: (...args) => peer.outboxRoute(...args) });
@@ -231,7 +231,7 @@ function world(t: TestContext, { roles = ['chat', 'main', 'worker'] }: { roles?:
     shell.register(daemon.register);
     registerManageCmds(daemon.register, store, desktops, config, daemon.sockets, { backoffMs: BACKOFF, now });
     let url = '';
-    const runner = createRunner({ store, mailbox, daemon, turns, models, providers: providers.repository, config, runtimes: { claude: containers, ...runtimes }, shell, url: () => url, scanMs, coalesceMs, userCoalesceMs, internalCoalesceMs, turnTimeoutMs, backoffMs: BACKOFF, now });
+    const runner = createRunner({ store, mailbox, daemon, turns, models, providers: providers.repository, config, runtimes: { claude: containers, ...runtimes }, shell, url: () => url, scanMs, coalesceMs, userCoalesceMs, internalCoalesceMs, turnTimeoutMs, backoffMs: BACKOFF, now, onPresenceClear });
     registerWorkerCmds(daemon.register, { store, mailbox, models, providers: providers.repository, config, desktops, shell, browser: { closeFor: async address => { fake.browserClosed.push(address); } }, daemon, turns: runner, now });
     runner.register(daemon.register);
     registerEventCmds(daemon.register, store, { onEvent: event => mailbox.schedules.receive(event) });
@@ -4846,4 +4846,128 @@ test('Peer 因果归因：频道内存在活动委派时，仅含本地消息的
   assert.equal(d.store.get(localWakeReplyId)?.chain_id, localMsg.chain_id);
   assert.equal(d.store.get(localWakeReplyId)?.peer_run_id, null);
   assert.equal(d.store.peerRuns.get(delegation_id)?.state, 'running', '纯本地 sleep 唤醒回复绝不能完成活动委派');
+});
+
+test('Live Control：轮次完成与 agent.interrupt 立即触发 onPresenceClear（state=idle）', async t => {
+  const { createUiBridge } = await import('./ui-copilot.ts');
+  const w = world(t);
+  const bridge = createUiBridge();
+  const frames: Record<string, unknown>[] = [];
+  bridge.onConnect('conn-1', 'user:admin', text => { frames.push(JSON.parse(text)); return true; });
+  const cleared: Array<{ channel_id: string; agent?: string; role?: 'chat' | 'main' | 'worker'; reason: 'done' | 'interrupted' }> = [];
+
+  const d = await w.boot({
+    onPresenceClear: info => {
+      cleared.push(info);
+      bridge.clearPresence(info);
+    },
+  });
+  const ch = 'ch-presence';
+  d.store.addChannel({ id: ch, project: 'p1', name: 'presence', created_at: '2026-12-11T00:00:00.000Z' });
+  const chatAddr = agentAddress('chat', ch);
+
+  // 1. 正常轮次完成 -> 触发 onPresenceClear(reason: 'done') + WS ui.presence(idle)
+  let releaseSecondTurn!: () => void;
+  const secondTurnStarted = new Promise<void>(resolve => {
+    w.script(`chat.${ch}`,
+      async run => {
+        await run.list();
+        await run.call('channel.post', { channel: ch, body: '第一轮完成' });
+        return COMPLETED;
+      },
+      async run => {
+        await run.list();
+        resolve();
+        await new Promise<void>(r => { releaseSecondTurn = r; });
+        return { code: 143, stdout: '', stderr: 'interrupted' };
+      },
+    );
+  });
+
+  ok(await d.user('channel.post', { channel: ch, body: '请处理任务 1' }));
+  await until(() => cleared.some(c => c.channel_id === ch && c.agent === chatAddr && c.reason === 'done'), '轮次完成后触发 onPresenceClear');
+  const doneFrame = frames.find(f => f.type === 'ui.presence' && f.reason === 'done' && f.agent === chatAddr);
+  assert.ok(doneFrame, '轮次完成应通过 UiBridge 广播 idle ui.presence');
+  assert.equal(doneFrame.state, 'idle');
+  assert.equal(doneFrame.phase, 'idle');
+  assert.equal(doneFrame.channel_id, ch);
+  assert.equal(doneFrame.role, 'chat');
+  assert.equal(typeof doneFrame.at, 'string');
+
+  // 2. agent.interrupt -> 立即触发频道级 onPresenceClear(reason: 'interrupted')，不等子进程退出
+  frames.length = 0;
+  cleared.length = 0;
+  ok(await d.user('channel.post', { channel: ch, body: '请处理长任务 2' }));
+  await secondTurnStarted;
+  const interruptCall = d.user('agent.interrupt', { channel: ch });
+  await until(() => cleared.some(c => c.channel_id === ch && c.agent === undefined && c.reason === 'interrupted'), 'agent.interrupt 应立即触发频道级 clearPresence');
+  const interruptFrame = frames.find(f => f.type === 'ui.presence' && f.reason === 'interrupted' && f.channel_id === ch);
+  assert.ok(interruptFrame, 'agent.interrupt 应立即下发 idle ui.presence');
+  assert.equal(interruptFrame.state, 'idle');
+  assert.equal(interruptFrame.phase, 'idle');
+  assert.equal(interruptFrame.agent, undefined);
+  releaseSecondTurn();
+  ok(await interruptCall);
+});
+
+test('Live Control 回归：agent.interrupt(mode=chat) 逐 Agent 清理 presence 保留并行 worker，emergency 触发频道级清场', async t => {
+  const w = world(t);
+  const cleared: Array<{ channel_id: string; agent?: string; role?: 'chat' | 'main' | 'worker'; reason: 'done' | 'interrupted' }> = [];
+  const d = await w.boot({
+    onPresenceClear: info => {
+      cleared.push(info);
+    },
+  });
+  const ch = 'ch-mode-split';
+  d.store.addChannel({ id: ch, project: 'p1', name: 'mode-split', created_at: '2026-12-11T00:00:00.000Z' });
+  const chatAddr = agentAddress('chat', ch);
+  const mainAddr = agentAddress('main', ch);
+  const workerAddr = `w1.${ch}`;
+  d.store.addAgent({
+    address: workerAddr,
+    channel: ch,
+    role: 'worker',
+    session_id: 'sid-worker-1',
+    model: 'codex/gpt-5',
+    grants: [],
+    targets: [],
+    failures: 0,
+    retries: 0,
+    created_at: '2026-12-11T00:00:00.000Z',
+    stopped_at: null,
+    paused_report: null,
+    sweep_failed_at: null,
+  });
+
+  let releaseChat!: () => void;
+  const chatStarted = new Promise<void>(resolve => {
+    w.script(`chat.${ch}`, async run => {
+      await run.list();
+      resolve();
+      await new Promise<void>(r => { releaseChat = r; });
+      return { code: 143, stdout: '', stderr: 'interrupted' };
+    });
+  });
+
+  ok(await d.user('channel.post', { channel: ch, body: '长任务' }));
+  await chatStarted;
+
+  // 1. mode='chat' 只按被中断的非 worker Agent 逐个清理 presence，不发频道级无 agent 清场，也不包含 worker
+  cleared.length = 0;
+  const chatInterrupt = d.user('agent.interrupt', { channel: ch, mode: 'chat' });
+  await until(() => cleared.some(c => c.agent === chatAddr && c.reason === 'interrupted'), 'chat interrupt 应逐 Agent 清理');
+  assert.equal(cleared.some(c => c.agent === undefined && c.reason === 'interrupted'), false, 'mode=chat 不得广播频道级无 agent 清场');
+  assert.equal(cleared.some(c => c.agent === workerAddr), false, 'mode=chat 不得清理并行 worker presence');
+  assert.ok(cleared.some(c => c.agent === chatAddr && c.role === 'chat' && c.reason === 'interrupted'));
+  assert.ok(cleared.some(c => c.agent === mainAddr && c.role === 'main' && c.reason === 'interrupted'));
+  releaseChat();
+  ok(await chatInterrupt);
+
+  // 2. mode='emergency' 广播频道级无 agent 清场
+  cleared.length = 0;
+  ok(await d.user('agent.interrupt', { channel: ch, mode: 'emergency' }));
+  assert.ok(
+    cleared.some(c => c.channel_id === ch && c.agent === undefined && c.reason === 'interrupted'),
+    'mode=emergency 应广播频道级无 agent 清场',
+  );
 });
