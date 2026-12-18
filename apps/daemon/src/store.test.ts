@@ -44,7 +44,7 @@ test('connector_app_v1 使用新表，旧库打开失败且保留原结构', t =
   assert.equal(db.prepare("SELECT value FROM meta WHERE key = 'schema_version'").get()?.value, 'connector_app_v1');
   const columns = (table: string) => db.prepare(`PRAGMA table_info(${table})`).all().map(row => row.name);
   assert.deepEqual(columns('connectors'), ['name', 'protocol', 'spec', 'options_schema', 'version', 'description', 'created_at', 'updated_at', 'read_at']);
-  assert.deepEqual(columns('connector_cmds'), ['name', 'connector', 'description', 'input_schema', 'op', 'read_only', 'supported', 'canvas_readable']);
+  assert.deepEqual(columns('connector_cmds'), ['name', 'connector', 'description', 'input_schema', 'op', 'read_only', 'supported', 'canvas_readable', 'timeout_ms']);
   assert.deepEqual(columns('apps'), ['name', 'kind', 'connector', 'credential', 'config', 'enabled', 'created_at', 'updated_at']);
   assert.deepEqual(columns('credentials'), ['id', 'name', 'type', 'fields', 'version', 'has_secret', 'header_names', 'status', 'created_at', 'updated_at', 'last_used_at', 'refresh_status', 'refresh_error', 'token_expires_at', 'refreshed_at']);
   assert.deepEqual(columns('app_cmds'), ['app', 'cmd', 'enabled']);

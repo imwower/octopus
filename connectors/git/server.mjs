@@ -7,12 +7,18 @@ import { basename, isAbsolute, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 const MAX_OUTPUT = 256 * 1024;
 const MAX_BODY = 64 * 1024;
+const DEFAULT_TIMEOUT_MS = 20_000;
+const DEFAULT_NETWORK_TIMEOUT_MS = 180_000;
+const NETWORK_TIMEOUT_HEADROOM_MS = 15_000;
+const MIN_NETWORK_TIMEOUT_MS = 1_000;
+const MAX_TIMEOUT_MS = 285_000;
 const WORKSPACE = /^[a-z0-9_-]{4,64}$/;
 const USERNAME = /^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$/;
 const str = { type: 'string', minLength: 1, maxLength: 4096 };
 const bool = { type: 'boolean' };
 const int = (maximum, minimum = 1) => ({ type: 'integer', minimum, maximum });
 const paths = { type: 'array', items: str, minItems: 1, maxItems: 100 };
+const networkOps = new Set(['clone', 'fetch', 'pull', 'push']);
 const operations = {
   status: ['GET', '查看工作区状态', {}],
   diff: ['GET', '查看文件改动', { staged: bool, ref: str, path: str }],
@@ -27,7 +33,17 @@ const operations = {
   push: ['POST', '推送分支', { remote: str, branch: str, set_upstream: bool }],
 };
 
-export function openApi(baseUrl) {
+function parseTimeout(raw, fallback, { min = 1, max = MAX_TIMEOUT_MS } = {}) {
+  if (raw === undefined || raw === null) return fallback;
+  if (typeof raw === 'string' && raw.trim() === '') return fallback;
+  if (typeof raw !== 'number' && typeof raw !== 'string') return fallback;
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value) || value <= 0) return fallback;
+  return Math.min(max, Math.max(min, value));
+}
+
+export function openApi(baseUrl, { networkTimeout = DEFAULT_NETWORK_TIMEOUT_MS } = {}) {
+  const resolvedNetworkTimeout = parseTimeout(networkTimeout, DEFAULT_NETWORK_TIMEOUT_MS, { min: MIN_NETWORK_TIMEOUT_MS, max: MAX_TIMEOUT_MS });
   const workspaceDir = '仓库相对于 worker 工作区 /home/desktop/workspace 的目录。dir 为 myrepo 时，文件可用 workspace/myrepo/... 访问。';
   return {
     openapi: '3.1.0', info: { title: 'git', version: '1.0.0', description: '在 worker 工作区操作 Git 仓库' },
@@ -48,6 +64,7 @@ export function openApi(baseUrl) {
       const properties = { dir: { ...str, description: workspaceDir }, ...fields };
       return [`/${name}`, { [method.toLowerCase()]: {
         operationId: name, summary, description: `${summary}。${workspaceDir}`, responses: { 200: { description: 'Git 执行成功' }, 422: { description: 'Git 命令失败' } },
+        ...(networkOps.has(name) ? { 'x-octopus': { timeout_ms: resolvedNetworkTimeout + NETWORK_TIMEOUT_HEADROOM_MS } } : {}),
         ...(method === 'GET' ? { parameters: Object.entries(properties).map(([name, schema]) => ({
           name, in: 'query', required: required.includes(name), schema,
         })) } : { requestBody: { required: true, content: { 'application/json': {
@@ -334,8 +351,6 @@ function gitArgs(name, input) {
   }
 }
 
-const networkOps = new Set(['clone', 'fetch', 'pull', 'push']);
-
 async function operate(name, input, root, data, settings) {
   const clone = name === 'clone';
   let repositoryRemote;
@@ -434,13 +449,24 @@ async function bodyOf(request) {
 
 const digest = value => createHash('sha256').update(value).digest();
 
-export function createGitServer({ root, baseUrl = 'http://127.0.0.1:8789', token, allowedRemotes = [], tempRoot = tmpdir(), timeout = 5000, logger = console }) {
+export function createGitServer({
+  root,
+  baseUrl = 'http://127.0.0.1:8789',
+  token,
+  allowedRemotes = [],
+  tempRoot = tmpdir(),
+  timeout = DEFAULT_TIMEOUT_MS,
+  networkTimeout = parseTimeout(process.env.GIT_NETWORK_TIMEOUT_MS, DEFAULT_NETWORK_TIMEOUT_MS, { min: MIN_NETWORK_TIMEOUT_MS, max: MAX_TIMEOUT_MS }),
+  logger = console,
+}) {
   if (typeof token !== 'string' || Buffer.byteLength(token) < 32) throw new Error('须配置至少 32 字节的工作区访问令牌');
+  const localTimeout = parseTimeout(timeout, DEFAULT_TIMEOUT_MS, { min: 1, max: MAX_TIMEOUT_MS });
+  const resolvedNetworkTimeout = parseTimeout(networkTimeout, DEFAULT_NETWORK_TIMEOUT_MS, { min: MIN_NETWORK_TIMEOUT_MS, max: MAX_TIMEOUT_MS });
   const expected = digest(token);
   const workspaceRoot = realpathSync(root);
   const configuredRemotes = new Set(allowedRemotes.map(remote => remoteUrl(remote).normalized));
   const active = new Set();
-  const document = openApi(baseUrl);
+  const document = openApi(baseUrl, { networkTimeout: resolvedNetworkTimeout });
 
   return createServer({ requestTimeout: 10_000, headersTimeout: 5_000 }, async (request, response) => {
     function send(status, value) {
@@ -479,7 +505,7 @@ export function createGitServer({ root, baseUrl = 'http://127.0.0.1:8789', token
       response.once('close', () => abort.abort(new RequestError(499, 'Git 请求已取消')));
       try {
         const result = await operate(name, input, workspace, join(workspaceRoot, '.git-data', key), {
-          tempRoot, timeout, allowedRemotes: configuredRemotes, appRepos: options.repos, credential, logger, signal: abort.signal,
+          tempRoot, timeout: networkOps.has(name) ? resolvedNetworkTimeout : localTimeout, allowedRemotes: configuredRemotes, appRepos: options.repos, credential, logger, signal: abort.signal,
         });
         send(result.exit_code === 0 ? 200 : 422, result);
       } finally {
@@ -519,7 +545,8 @@ if (process.argv[2] === '--git-child' && process.send) {
     baseUrl: socketPath ? (process.env.OCTOPUS_GIT_BASE_URL || null) : (process.env.OCTOPUS_GIT_BASE_URL ?? `http://127.0.0.1:${port}`),
     token,
     allowedRemotes: (process.env.OCTOPUS_GIT_AUTH_REMOTES ?? '').split('\n').map(url => url.trim()).filter(Boolean),
-    timeout: 20_000,
+    timeout: DEFAULT_TIMEOUT_MS,
+    networkTimeout: parseTimeout(process.env.GIT_NETWORK_TIMEOUT_MS, DEFAULT_NETWORK_TIMEOUT_MS, { min: MIN_NETWORK_TIMEOUT_MS, max: MAX_TIMEOUT_MS }),
   });
   if (socketPath) {
     unlinkSocketIfPresent(socketPath);

@@ -36,6 +36,13 @@ const MAX_ERROR_FIELD = 400;
 // 不设上限时 2 MiB 以内的文档就能让每个操作各复制一份大定义，把 daemon 同步卡住、占满内存。
 const MAX_OPERATIONS = 500;
 export const MAX_SCHEMA_BYTES = 64 * 1024;
+export const MIN_OPERATION_TIMEOUT_MS = 1_000;
+export const MAX_OPERATION_TIMEOUT_MS = 300_000;
+
+export function clampOperationTimeoutMs(raw: unknown): number | undefined {
+  if (typeof raw !== 'number' || !Number.isInteger(raw) || raw <= 0) return undefined;
+  return Math.min(MAX_OPERATION_TIMEOUT_MS, Math.max(MIN_OPERATION_TIMEOUT_MS, raw));
+}
 // 对方在响应里回显的令牌和自定义请求头的值换成这个字样，不交给 Agent、不进执行记录。
 const HIDDEN = '[已隐去]';
 const MIN_HIDDEN = 8;
@@ -178,7 +185,7 @@ export function parseHidden(text: string, secrets: string[], auth: Record<string
 // 错误体也可能含对端自己的凭证。只放行约定的文本字段，先脱敏再压缩和截断。
 function upstreamError(status: number, text: string, secrets: string[]) {
   const base = `对方返回 ${status}`;
-  const fail = (detail = '') => new CmdError('EXECUTION_FAILED', detail ? `${base}：${detail}` : base);
+  const fail = (detail = '') => new CmdError('EXECUTION_FAILED', detail ? `${base}：${detail}` : base, { upstreamStatus: status });
   if (!text || Buffer.byteLength(text) > MAX_ERROR_BYTES) return fail();
   let body: unknown;
   try { body = JSON.parse(text); }
@@ -373,6 +380,7 @@ export function openApiCmds(doc: Record<string, unknown>): CmdSnapshot[] {
       const input_schema = withDefs({ type: 'object', properties, required, additionalProperties: false }, def);
       const opMeta = isRecord(operation['x-octopus']) ? operation['x-octopus'] : undefined;
       const canvasReadable = opMeta?.canvasReadable === true || operation['x-octopus-canvas-readable'] === true;
+      const opTimeoutMs = clampOperationTimeoutMs(opMeta?.timeout_ms);
       out.push({
         name: typeof operation.operationId === 'string' ? operation.operationId : `${method}_${template}`,
         description: text ?? op,
@@ -380,6 +388,7 @@ export function openApiCmds(doc: Record<string, unknown>): CmdSnapshot[] {
         input_schema: input_schema ?? { type: 'object', properties: {}, additionalProperties: false },
         op,
         ...(canvasReadable ? { canvas_readable: true } : {}),
+        ...(opTimeoutMs !== undefined ? { timeout_ms: opTimeoutMs } : {}),
         ...(supported && input_schema ? {} : { supported: false }),
       });
     }
@@ -564,7 +573,7 @@ export function createHttpConnector({ read, refresher, timeoutMs = 30_000, log, 
     return { status, content_type, text };
   }
 
-  async function request({ base, auth, secrets, method, url, body, signal, ws, eventContext, label, socketPath, quiet, refreshAuth }: {
+  async function request({ base, auth, secrets, method, url, body, signal, ws, eventContext, label, socketPath, quiet, refreshAuth, timeoutMs: requestTimeoutMs = timeoutMs }: {
     base: URL; auth: Record<string, string>; secrets: string[]; method: Method; url: URL; body?: unknown; signal?: AbortSignal;
     ws?: NonNullable<ConnectorCall['http_ws']> & { credKey: string };
     eventContext?: ConnectorCall['event_context'];
@@ -572,9 +581,10 @@ export function createHttpConnector({ read, refresher, timeoutMs = 30_000, log, 
     socketPath?: string;
     quiet?: boolean;
     refreshAuth?: () => Promise<{ auth: Record<string, string>; secrets: string[]; credKey?: string } | null>;
+    timeoutMs?: number;
   }) {
     const uncertain = !SAFE.has(method) || ws?.read_only === false;
-    const deadline = AbortSignal.timeout(timeoutMs);
+    const deadline = AbortSignal.timeout(requestTimeoutMs);
     const abort = ws ? AbortSignal.any(signal ? [signal, deadline, transport.signal] : [deadline, transport.signal])
       : signal ? AbortSignal.any([signal, deadline]) : deadline;
     const payload = body === undefined || SAFE.has(method) ? undefined : JSON.stringify(body);
@@ -629,7 +639,7 @@ export function createHttpConnector({ read, refresher, timeoutMs = 30_000, log, 
             if (!(error instanceof WsInterrupted)) throw error;
             if (activeWs?.read_only && SAFE.has(method) && !abort.aborted) return undefined;
             throw new CmdError('EXECUTION_FAILED', deadline.aborted
-              ? `WebSocket 请求在 ${timeoutMs / 1000} 秒内没有收到响应`
+              ? `WebSocket 请求在 ${requestTimeoutMs / 1000} 秒内没有收到响应`
               : 'WebSocket 请求已发送，响应未收到', { uncertain });
           });
           if (response) {
@@ -702,7 +712,7 @@ export function createHttpConnector({ read, refresher, timeoutMs = 30_000, log, 
         return { status: response.status, content_type: response.headers.get('content-type'), text: await textOf(response, uncertain), auth: activeAuth, secrets: activeSecrets };
       }
     } catch (e) {
-      const error = requestFailure(e, deadline, timeoutMs, uncertain);
+      const error = requestFailure(e, deadline, requestTimeoutMs, uncertain);
       if (!logged && !quiet && !(signal?.aborted && !deadline.aborted)) log?.write('error', 'http-connector', `${label}：${error.message}`);
       throw error;
     }
@@ -785,7 +795,7 @@ export function createHttpConnector({ read, refresher, timeoutMs = 30_000, log, 
       const { status, text } = await request({ base: new URL('http://localhost'), auth: {}, secrets: [], method: 'GET', url: local, socketPath, label: `探测官方连接器 ${name}`, quiet: opts?.quiet });
       return parseOpenApiDoc(status, text, [], {});
     },
-    async execute({ cmd, app, arguments: args, op, credential_ref, options, endpoint, caller, signal, http_ws, http_workspace, event_context }: ConnectorCall) {
+    async execute({ cmd, app, arguments: args, op, timeout_ms, credential_ref, options, endpoint, caller, signal, http_ws, http_workspace, event_context }: ConnectorCall) {
       if (!endpoint) throw new Error(`${cmd} 没有目标地址`);
       const unixName = managedUnixName(endpoint);
       const socketPath = unixName ? resolveManagedSocket?.(unixName) : undefined;
@@ -845,7 +855,8 @@ export function createHttpConnector({ read, refresher, timeoutMs = 30_000, log, 
         : undefined;
       const target = app ?? http_ws?.app;
       const label = target ? `应用 ${target} 执行 ${cmd}` : `执行 ${cmd}`;
-      return call({ base, auth, secrets, method, url: urlOf(base, relative), body, signal, ws, eventContext: event_context, label, socketPath, refreshAuth });
+      const requestTimeoutMs = clampOperationTimeoutMs(timeout_ms) ?? timeoutMs;
+      return call({ base, auth, secrets, method, url: urlOf(base, relative), body, signal, ws, eventContext: event_context, label, socketPath, refreshAuth, timeoutMs: requestTimeoutMs });
     },
     followEvents(bindings: () => EventPeer[]) {
       if (!receiveEvent || eventBindings) return;

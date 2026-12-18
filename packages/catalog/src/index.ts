@@ -24,12 +24,23 @@ export class CmdError extends Error {
   readonly uncertain: boolean;
   readonly used_by?: string[];
   readonly disabled_reason?: DisabledReason;
-  constructor(code: ErrorCode, message: string, { uncertain = false, used_by, disabled_reason }: { uncertain?: boolean; used_by?: string[]; disabled_reason?: DisabledReason } = {}) {
+  readonly upstreamStatus?: number;
+  constructor(
+    code: ErrorCode,
+    message: string,
+    { uncertain = false, used_by, disabled_reason, upstreamStatus }: {
+      uncertain?: boolean;
+      used_by?: string[];
+      disabled_reason?: DisabledReason;
+      upstreamStatus?: number;
+    } = {},
+  ) {
     super(message);
     this.code = code;
     this.uncertain = uncertain;
     this.used_by = used_by;
     this.disabled_reason = disabled_reason;
+    this.upstreamStatus = upstreamStatus;
   }
 }
 // note 是用户拒绝时写给调用者的说明（第 7 节），只由执行记录一方给出。

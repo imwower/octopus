@@ -6,7 +6,7 @@ import { once } from 'node:events';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { ASKPASS_PATH, createGitServer } from './server.mjs';
+import { ASKPASS_PATH, createGitServer, openApi } from './server.mjs';
 
 const TOKEN = 'synthetic-workspace-token-0123456789';
 const KEY = 'worker-a';
@@ -97,6 +97,12 @@ test('OpenAPI 3.1 声明十一条操作、正确的读写方法和可选认证',
   assert.deepEqual(Object.entries(doc.paths).map(([path, methods]) => `${Object.keys(methods)[0]} ${path}`), [
     'get /status', 'get /diff', 'get /log', 'get /branches', 'get /show', 'post /clone', 'post /fetch', 'post /pull', 'post /checkout', 'post /commit', 'post /push',
   ]);
+  for (const op of ['clone', 'fetch', 'pull', 'push']) {
+    assert.deepEqual(doc.paths[`/${op}`].post['x-octopus'], { timeout_ms: 195_000 }, op);
+  }
+  for (const [op, method] of [['status', 'get'], ['diff', 'get'], ['log', 'get'], ['branches', 'get'], ['show', 'get'], ['checkout', 'post'], ['commit', 'post']]) {
+    assert.equal(doc.paths[`/${op}`][method]['x-octopus'], undefined, op);
+  }
   assert.doesNotMatch(JSON.stringify(doc.paths), /"host"/);
 });
 
@@ -192,7 +198,7 @@ exit 12
 
 
 test('远端不响应时终止 Git HTTP 子进程并清理临时目录', { timeout: 8000 }, async t => {
-  const { call, tempRoot } = await world(t, { timeout: 1500 });
+  const { call, tempRoot } = await world(t, { networkTimeout: 1500 });
   let disconnect;
   const closed = new Promise(resolve => { disconnect = resolve; });
   const remote = await listen(t, createServer((_request, response) => {
@@ -465,4 +471,107 @@ test('HTTP 凭证使用静态可执行 askpass 脚本且不在临时目录执行
   });
   assert.deepEqual(res, { status: 422, body: { stdout: '', stderr: '[已隐去]\n', exit_code: 12 } });
   assert.equal(readFileSync(capturedPathFile, 'utf8'), ASKPASS_PATH);
+});
+
+test('网络操作使用 networkTimeout（支持 GIT_NETWORK_TIMEOUT_MS），本地操作保持短 timeout', { timeout: 10_000 }, async t => {
+  // 1. 网络命令 clone/fetch/pull/push 可超过本地短 timeout，而本地 status 仍按短 timeout 返回 504
+  const ctx = await world(t, { timeout: 200, networkTimeout: 2500 });
+  const bin = join(ctx.dir, 'bin');
+  mkdirSync(bin);
+  const mockGit = join(bin, 'git');
+  writeFileSync(mockGit, [
+    '#!/bin/sh',
+    'for arg in "$@"; do',
+    '  case "$arg" in',
+    '    status|clone|fetch|pull|push) sleep 0.35; echo "ok:$arg"; exit 0 ;;',
+    '    for-each-ref|reset) exit 0 ;;',
+    '    get-url) echo "https://example.invalid/repo.git"; exit 0 ;;',
+    '  esac',
+    'done',
+    'exit 0',
+  ].join('\n'));
+  chmodSync(mockGit, 0o755);
+  const priorPath = process.env.PATH;
+  process.env.PATH = `${bin}:${priorPath}`;
+  t.after(() => { process.env.PATH = priorPath; });
+
+  const url = 'https://example.invalid/repo.git';
+  ok(await ctx.call('/clone', { body: { url, dir: 'repo' } }));
+  ok(await ctx.call('/fetch', { body: { dir: 'repo' } }));
+  ok(await ctx.call('/pull', { body: { dir: 'repo' } }));
+  ok(await ctx.call('/push', { body: { dir: 'repo' } }));
+
+  const slowLocal = await ctx.call('/status?dir=repo');
+  assert.deepEqual(slowLocal, { status: 504, body: { error: 'Git 执行超时' } });
+
+  // 2. 环境变量 GIT_NETWORK_TIMEOUT_MS 生效并同步反映到 OpenAPI x-octopus.timeout_ms
+  const priorEnv = process.env.GIT_NETWORK_TIMEOUT_MS;
+  process.env.GIT_NETWORK_TIMEOUT_MS = '210000';
+  t.after(() => {
+    if (priorEnv === undefined) delete process.env.GIT_NETWORK_TIMEOUT_MS;
+    else process.env.GIT_NETWORK_TIMEOUT_MS = priorEnv;
+  });
+  const envCtx = await world(t);
+  const { status, body: doc } = await envCtx.call('/openapi.json');
+  assert.equal(status, 200);
+  assert.deepEqual(doc.paths['/clone'].post['x-octopus'], { timeout_ms: 225_000 });
+  assert.deepEqual(doc.paths['/push'].post['x-octopus'], { timeout_ms: 225_000 });
+  assert.equal(doc.paths['/status'].get['x-octopus'], undefined);
+});
+
+test('GIT_NETWORK_TIMEOUT_MS 与入参超时边界夹紧并防止 32 位定时器溢出', { timeout: 10_000 }, async t => {
+  const priorEnv = process.env.GIT_NETWORK_TIMEOUT_MS;
+  t.after(() => {
+    if (priorEnv === undefined) delete process.env.GIT_NETWORK_TIMEOUT_MS;
+    else process.env.GIT_NETWORK_TIMEOUT_MS = priorEnv;
+  });
+
+  // 1. 低于下限夹紧到 1_000（OpenAPI 16_000），高于上限或 32 位溢出值夹紧到 285_000（OpenAPI 300_000）
+  const cases = [
+    ['500', 16_000],
+    ['285000', 300_000],
+    ['300000', 300_000],
+    ['2147483648', 300_000],
+    ['99999999999999999999', 195_000],
+    ['0', 195_000],
+    ['-5000', 195_000],
+    ['1.5', 195_000],
+    ['abc', 195_000],
+    ['   ', 195_000],
+  ];
+  for (const [raw, expectedOpenApiTimeout] of cases) {
+    process.env.GIT_NETWORK_TIMEOUT_MS = raw;
+    const ctx = await world(t);
+    const { status, body: doc } = await ctx.call('/openapi.json');
+    assert.equal(status, 200, raw);
+    assert.deepEqual(doc.paths['/clone'].post['x-octopus'], { timeout_ms: expectedOpenApiTimeout }, raw);
+  }
+
+  // 2. 直接传入超界 networkTimeout 时，openApi() 同样保持 <= 300_000
+  assert.deepEqual(openApi(null, { networkTimeout: 999_999 }).paths['/clone'].post['x-octopus'], { timeout_ms: 300_000 });
+  assert.deepEqual(openApi(null, { networkTimeout: 100 }).paths['/clone'].post['x-octopus'], { timeout_ms: 16_000 });
+  assert.deepEqual(openApi(null, { networkTimeout: Number.MAX_SAFE_INTEGER + 10 }).paths['/clone'].post['x-octopus'], { timeout_ms: 195_000 });
+
+  // 3. 超过 32 位上限的 GIT_NETWORK_TIMEOUT_MS 被夹紧至 285_000，不会在 Node setTimeout 中溢出为 1ms 导致误超时
+  process.env.GIT_NETWORK_TIMEOUT_MS = '2147483648';
+  const ctx = await world(t);
+  const bin = join(ctx.dir, 'bin');
+  mkdirSync(bin);
+  const mockGit = join(bin, 'git');
+  writeFileSync(mockGit, [
+    '#!/bin/sh',
+    'for arg in "$@"; do',
+    '  case "$arg" in',
+    '    clone) sleep 0.08; echo "ok:clone"; exit 0 ;;',
+    '    for-each-ref|reset) exit 0 ;;',
+    '  esac',
+    'done',
+    'exit 0',
+  ].join('\n'));
+  chmodSync(mockGit, 0o755);
+  const priorPath = process.env.PATH;
+  process.env.PATH = `${bin}:${priorPath}`;
+  t.after(() => { process.env.PATH = priorPath; });
+
+  ok(await ctx.call('/clone', { body: { url: 'https://example.invalid/repo.git', dir: 'repo' } }));
 });

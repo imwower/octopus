@@ -577,3 +577,53 @@ test('prepare 与 refreshOnUnauthorized 合流到失败的 manualRefresh 时不�
   const retried = await unauthPromise;
   assert.equal(retried, null);
 });
+
+test('prepare 失败语义：瞬时刷新失败不带 upstreamStatus，认证/永久失败及已熔断失败带 upstreamStatus=401', async t => {
+  let mode: '503' | 'invalid_grant' = '503';
+  const base = await startServer(t, (_req, res) => {
+    if (mode === '503') {
+      res.writeHead(503, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: 'temporarily_unavailable' }));
+      return;
+    }
+    res.writeHead(400, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ error: 'invalid_grant' }));
+  });
+
+  const { store, secrets } = setupStore(t);
+  const startMs = Date.parse('2026-12-15T00:00:00.000Z');
+  const at = new Date(startMs).toISOString();
+  const expiredAt = new Date(startMs - 60_000).toISOString();
+  store.addCredential({
+    id: 'crd_prep', name: 'prep_tok', type: 'token',
+    fields: { refresh: { mode: 'oauth2', url: `${base}/token`, client_id: 'c1' } },
+    version: 1, has_secret: true, header_names: [], status: 'ok',
+    created_at: at, updated_at: at, last_used_at: null,
+    refresh_status: 'ok', refresh_error: null, token_expires_at: expiredAt, refreshed_at: at,
+  });
+  secrets.write('crd_prep', 1, { refresh_secrets: { refresh_token: 'rt-1' } });
+  secrets.writeRuntime('crd_prep', 1, { access_token: 'expired-tok', expires_at: expiredAt, refreshed_at: at });
+
+  const refresher = createCredentialRefresher({ store, secrets, now: () => startMs });
+
+  // 1. 瞬时 503：抛 EXECUTION_FAILED，但不置 refresh_status=failed，且不附带 upstreamStatus
+  await assert.rejects(
+    refresher.prepare({ id: 'crd_prep', version: 1 }),
+    err => err instanceof CmdError && err.code === 'EXECUTION_FAILED' && err.upstreamStatus === undefined,
+  );
+  assert.equal(store.getCredential('crd_prep')?.refresh_status, 'ok');
+
+  // 2. 认证拒绝 invalid_grant：落库 refresh_status=failed，并附带 upstreamStatus=401
+  mode = 'invalid_grant';
+  await assert.rejects(
+    refresher.prepare({ id: 'crd_prep', version: 1 }),
+    err => err instanceof CmdError && err.code === 'EXECUTION_FAILED' && err.upstreamStatus === 401,
+  );
+  assert.equal(store.getCredential('crd_prep')?.refresh_status, 'failed');
+
+  // 3. 已熔断状态下令牌已过期：直接抛 EXECUTION_FAILED 并附带 upstreamStatus=401
+  await assert.rejects(
+    refresher.prepare({ id: 'crd_prep', version: 1 }),
+    err => err instanceof CmdError && err.code === 'EXECUTION_FAILED' && err.upstreamStatus === 401,
+  );
+});

@@ -133,7 +133,7 @@ export function createMcpConnector({ read, refresher, timeoutMs = 30_000 }: {
       if (!response.ok) {
         await response.body?.cancel();
         if (response.status === 401) throw new McpUnauthorizedError();
-        throw new CmdError('EXECUTION_FAILED', `对方返回 ${response.status}`, { uncertain: uncertain && response.status >= 500 });
+        throw new CmdError('EXECUTION_FAILED', `对方返回 ${response.status}`, { uncertain: uncertain && response.status >= 500, upstreamStatus: response.status });
       }
       // 会话 ID 在 initialize 的响应头里，之后每个请求都带上。
       const id = response.headers.get('mcp-session-id');
@@ -191,13 +191,13 @@ export function createMcpConnector({ read, refresher, timeoutMs = 30_000 }: {
             return await session({ base, auth: rebuilt.auth, secrets: mergedSecrets }, signal, run);
           } catch (retryErr) {
             if (retryErr instanceof McpUnauthorizedError) {
-              throw new CmdError('EXECUTION_FAILED', '对方返回 401');
+              throw new CmdError('EXECUTION_FAILED', '对方返回 401', { upstreamStatus: 401 });
             }
             throw retryErr;
           }
         }
       }
-      throw new CmdError('EXECUTION_FAILED', '对方返回 401');
+      throw new CmdError('EXECUTION_FAILED', '对方返回 401', { upstreamStatus: 401 });
     }
   }
 

@@ -16,6 +16,8 @@ import { registerGrantTokenCmds } from './conductor-cmds.ts';
 import { createMailbox } from './mailbox.ts';
 import { ensureOctopusProject, registerManageCmds } from './manage.ts';
 import { createConnectors, matchCredentialAuth, registerConnectors, validateAppSchema, type CmdSnapshot, type Connector, type ConnectorCall, type Manifest, type AppSchema } from './connector.ts';
+import { openCredentialSecrets } from './credential.ts';
+import { createCredentialRefresher } from './credential-refresh.ts';
 import { createTurns } from './runner.ts';
 import { createApps } from './apps.ts';
 import { openStore, type Credential } from './store.ts';
@@ -1205,4 +1207,118 @@ test('apps 内存快照与 Schema 缓存：连接器、应用、凭证、项目�
   // 6. 凭证版本变更：立即失效
   w.store.updateCredential(DEV.id, { status: 'ok', version: DEV.version + 1 });
   assert.equal(w.apps.resolveCall(W1, 'shop_prod', 'shop.list_orders').credential_ref?.version, DEV.version + 1);
+});
+
+test('非认证错误（504/5xx/422/本地超时）不误标凭证 down，仅 401/403 标 down 且后续成功恢复 ok，并透传 timeout_ms', async t => {
+  const w = world(t);
+  let nextError: Error | null = null;
+  const origExecute = w.fake.program.execute.bind(w.fake.program);
+  w.fake.program.execute = async call => {
+    if (nextError) {
+      const err = nextError;
+      nextError = null;
+      throw err;
+    }
+    return origExecute(call);
+  };
+  w.fake.reads.set(DEV.id, [
+    { ...READ[0], timeout_ms: 195_000 },
+    READ[1],
+  ]);
+  await w.addShop();
+  ok(await w.user('app.add', { name: 'shop_dev', credential: DEV.id, connector: 'shop', config: { base_url: DEV_URL }, cmds: ['shop.list_orders'] }));
+  ok(await w.select('p1', ['shop_dev']));
+
+  // 首次成功：凭证置 ok 且 timeout_ms 透传到 ConnectorCall
+  ok(await w.exec(W1, 'shop.list_orders', { host: 'shop_dev', status: 'open' }));
+  assert.equal(w.store.getCredential(DEV.id)?.status, 'ok');
+  assert.equal(w.fake.calls.at(-1)?.timeout_ms, 195_000);
+
+  // 504/500/502/503/422、本地超时（无 upstreamStatus）及非 CmdError 均不误标 down
+  for (const err of [
+    new CmdError('EXECUTION_FAILED', '对方返回 504', { upstreamStatus: 504 }),
+    new CmdError('EXECUTION_FAILED', '对方返回 500', { upstreamStatus: 500 }),
+    new CmdError('EXECUTION_FAILED', '对方返回 502', { upstreamStatus: 502 }),
+    new CmdError('EXECUTION_FAILED', '对方返回 503', { upstreamStatus: 503 }),
+    new CmdError('EXECUTION_FAILED', '对方返回 422', { upstreamStatus: 422 }),
+    new CmdError('EXECUTION_FAILED', '30 秒内没有响应'),
+    new Error('socket hang up'),
+  ]) {
+    nextError = err;
+    assert.equal(failed(await w.exec(W1, 'shop.list_orders', { host: 'shop_dev', status: 'open' })).code, 'EXECUTION_FAILED');
+    assert.equal(w.store.getCredential(DEV.id)?.status, 'ok', err.message);
+  }
+
+  // 401 标 down，成功后恢复 ok
+  nextError = new CmdError('EXECUTION_FAILED', '对方返回 401', { upstreamStatus: 401 });
+  assert.equal(failed(await w.exec(W1, 'shop.list_orders', { host: 'shop_dev', status: 'open' })).code, 'EXECUTION_FAILED');
+  assert.equal(w.store.getCredential(DEV.id)?.status, 'down');
+
+  ok(await w.exec(W1, 'shop.list_orders', { host: 'shop_dev', status: 'open' }));
+  assert.equal(w.store.getCredential(DEV.id)?.status, 'ok');
+
+  // 403 标 down
+  nextError = new CmdError('EXECUTION_FAILED', '对方返回 403', { upstreamStatus: 403 });
+  assert.equal(failed(await w.exec(W1, 'shop.list_orders', { host: 'shop_dev', status: 'open' })).code, 'EXECUTION_FAILED');
+  assert.equal(w.store.getCredential(DEV.id)?.status, 'down');
+});
+
+test('自动刷新 prepare()：瞬时刷新失败保持凭证 ok，认证/永久刷新失败与已熔断失败将凭证标 down', async t => {
+  const w = world(t);
+  const secretsDir = mkdtempSync(join(tmpdir(), 'octopus-apps-refresh-'));
+  t.after(() => rmSync(secretsDir, { recursive: true, force: true }));
+  const secrets = openCredentialSecrets(secretsDir);
+  const nowMs = Date.parse('2026-12-15T00:00:00.000Z');
+  const expiredAt = new Date(nowMs - 60_000).toISOString();
+
+  let refreshMode: '503' | 'invalid_grant' = '503';
+  const mockFetch: typeof fetch = async () => {
+    if (refreshMode === '503') {
+      return new Response(JSON.stringify({ error: 'temporarily_unavailable' }), {
+        status: 503,
+        headers: { 'content-type': 'application/json' },
+      });
+    }
+    return new Response(JSON.stringify({ error: 'invalid_grant' }), {
+      status: 400,
+      headers: { 'content-type': 'application/json' },
+    });
+  };
+  const refresher = createCredentialRefresher({ store: w.store, secrets, fetchImpl: mockFetch, now: () => nowMs });
+
+  const origExecute = w.fake.program.execute.bind(w.fake.program);
+  w.fake.program.execute = async call => {
+    if (call.credential_ref) await refresher.prepare(call.credential_ref, call.signal);
+    return origExecute(call);
+  };
+
+  w.store.addCredential({
+    id: 'crd_auto', name: 'auto-shop', type: 'token',
+    fields: { refresh: { mode: 'oauth2', url: 'https://auth.acme.test/token', client_id: 'cli-1' } },
+    version: 1, has_secret: true, header_names: [], status: 'ok',
+    created_at: AT, updated_at: AT, last_used_at: null,
+    refresh_status: 'ok', refresh_error: null, token_expires_at: expiredAt, refreshed_at: AT,
+  });
+  secrets.write('crd_auto', 1, { refresh_secrets: { refresh_token: 'rt-1' } });
+  secrets.writeRuntime('crd_auto', 1, { access_token: 'expired-tok', expires_at: expiredAt, refreshed_at: AT });
+
+  await w.addShop();
+  ok(await w.user('app.add', { name: 'shop_auto', credential: 'crd_auto', connector: 'shop', config: { base_url: DEV_URL }, cmds: ['shop.list_orders'] }));
+  ok(await w.select('p1', ['shop_auto']));
+
+  // 1. 瞬时 503 刷新失败：命令失败，但凭证 status 保持 ok、refresh_status 保持 ok
+  assert.equal(failed(await w.exec(W1, 'shop.list_orders', { host: 'shop_auto', status: 'open' })).code, 'EXECUTION_FAILED');
+  assert.equal(w.store.getCredential('crd_auto')?.status, 'ok');
+  assert.equal(w.store.getCredential('crd_auto')?.refresh_status, 'ok');
+
+  // 2. 认证拒绝 invalid_grant：凭证 refresh_status 置 failed 且 status 置 down
+  refreshMode = 'invalid_grant';
+  assert.equal(failed(await w.exec(W1, 'shop.list_orders', { host: 'shop_auto', status: 'open' })).code, 'EXECUTION_FAILED');
+  assert.equal(w.store.getCredential('crd_auto')?.refresh_status, 'failed');
+  assert.equal(w.store.getCredential('crd_auto')?.status, 'down');
+
+  // 3. 若凭证 status 被重置为 ok 但 refresh_status 仍为 failed 且令牌已过期，再次调用仍会标 down
+  w.store.updateCredentialStatusIfVersion('crd_auto', 1, { status: 'ok' });
+  assert.equal(failed(await w.exec(W1, 'shop.list_orders', { host: 'shop_auto', status: 'open' })).code, 'EXECUTION_FAILED');
+  assert.equal(w.store.getCredential('crd_auto')?.status, 'down');
 });

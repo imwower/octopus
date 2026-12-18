@@ -5,7 +5,7 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { z } from 'zod';
-import type { ExecuteResult } from '@octopus/catalog';
+import { CmdError, type ExecuteResult } from '@octopus/catalog';
 import { createAuth, openPasswords } from './auth.ts';
 import { createConnectors, registerConnectors } from './connector.ts';
 import { credentialReader, openCredentialSecrets, redactCredentialArgs, registerCredentialCmds } from './credential.ts';
@@ -526,7 +526,7 @@ test('MCP 自动刷新：401 刷新令牌后重建会话重试一次成功并隐
   assert.equal(seenAuth[1], 'Bearer MCP-FRESH-TOKEN-0001');
   assert.equal(result.content[0].text, 'old=[已隐去] new=[已隐去]');
 
-  // 2. 持续 401：只重建重试一次，失败报 对方返回 401，不死循环
+  // 2. 持续 401：只重建重试一次，失败报 对方返回 401 且附带 upstreamStatus=401，不死循环
   always401 = true;
   const authBefore = seenAuth.length;
   await assert.rejects(
@@ -534,7 +534,69 @@ test('MCP 自动刷新：401 刷新令牌后重建会话重试一次成功并隐
       cmd: 'docs.echo', op: 'echo', arguments: {},
       endpoint: new URL(`${base}/mcp`), caller: W1, credential_ref: ref,
     }),
-    /对方返回 401/,
+    err => err instanceof CmdError && err.code === 'EXECUTION_FAILED' && err.upstreamStatus === 401 && /对方返回 401/.test(err.message),
   );
   assert.equal(seenAuth.length - authBefore, 2, '只重试一次，共两次 initialize POST');
+});
+
+test('MCP 非 2xx 错误在 CmdError 上保留 upstreamStatus（401/403/5xx）', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'octopus-mcp-status-'));
+  const store = openStore(join(dir, 'octopus.sqlite'));
+  const secrets = openCredentialSecrets(dir);
+  t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+
+  const server = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', c => chunks.push(c as Buffer));
+    req.on('end', () => {
+      if (req.method === 'DELETE') {
+        res.writeHead(200).end();
+        return;
+      }
+      const match = /^\/status\/(\d+)$/.exec(req.url ?? '');
+      if (match) {
+        const code = Number(match[1]);
+        const rpc = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { id?: number; method?: string };
+        if (rpc.method === 'initialize') {
+          res.writeHead(200, { 'content-type': 'application/json', 'mcp-session-id': 'sid-status' });
+          res.end(JSON.stringify({
+            jsonrpc: '2.0', id: rpc.id,
+            result: { protocolVersion: '2025-11-25', capabilities: {}, serverInfo: { name: 'status-test' } },
+          }));
+          return;
+        }
+        if (rpc.method === 'notifications/initialized') {
+          res.writeHead(200).end();
+          return;
+        }
+        res.writeHead(code, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: `status-${code}` }));
+        return;
+      }
+      res.writeHead(404).end();
+    });
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const addr = server.address();
+  assert.ok(addr && typeof addr === 'object');
+  const base = `http://127.0.0.1:${addr.port}`;
+
+  const mcp = createMcpConnector({ read: credentialReader(store, secrets, ['token', 'headers']) });
+  for (const [code, expectedUncertain] of [[401, false], [403, false], [502, true], [504, true]] as const) {
+    await assert.rejects(
+      mcp.execute({
+        cmd: 'docs.call', op: 'call', arguments: {},
+        endpoint: new URL(`${base}/status/${code}`), caller: W1, credential_ref: null,
+      }),
+      err => {
+        assert.ok(err instanceof CmdError, String(code));
+        assert.equal(err.code, 'EXECUTION_FAILED', String(code));
+        assert.equal(err.message, `对方返回 ${code}`, String(code));
+        assert.equal(err.upstreamStatus, code, String(code));
+        assert.equal(err.uncertain, expectedUncertain, String(code));
+        return true;
+      },
+    );
+  }
 });

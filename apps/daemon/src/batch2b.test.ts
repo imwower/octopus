@@ -474,9 +474,9 @@ test('prompt-context 过滤无可用命令的空 ui 应用，并展示 browser �
   }
 });
 
-test('连接器调用自动刷新凭证目标状态（成功置 ok + last_used_at，执行失败置 down）', async t => {
+test('连接器调用自动刷新凭证目标状态（成功置 ok + last_used_at，认证失败置 down，非认证失败不误标）', async t => {
   const w = setupWorld(t);
-  let failCall = false;
+  let failMode: 'none' | 'timeout' | 'auth' = 'none';
   const manifest: Manifest = {
     name: 'http', version: '0.1.0', credential_types: ['token', 'password', 'headers'], reads_target: true, config: [],
     cmds: [],
@@ -488,10 +488,11 @@ test('连接器调用自动刷新凭证目标状态（成功置 ok + last_used_a
     manifest: () => manifest,
     async read_target() { return { suggested_name: 'Demo', version: '1.0.0', cmds: snapshots, options_schema: null }; },
     async execute() {
-      if (failCall) throw new CmdError('EXECUTION_FAILED', 'upstream down');
+      if (failMode === 'timeout') throw new CmdError('EXECUTION_FAILED', '对方返回 504', { upstreamStatus: 504 });
+      if (failMode === 'auth') throw new CmdError('EXECUTION_FAILED', '对方返回 401', { upstreamStatus: 401 });
       return { pong: true };
     },
-    async health() { return { status: failCall ? 'unavailable' : 'running' }; },
+    async health() { return { status: failMode === 'none' ? 'running' : 'unavailable' }; },
     close: async () => {},
   };
   const connectors = createConnectors([{ program: fakeProgram, source: 'custom' }]);
@@ -526,7 +527,11 @@ test('连接器调用自动刷新凭证目标状态（成功置 ok + last_used_a
   assert.equal(afterOk?.status, 'ok');
   assert.ok(afterOk?.last_used_at !== null);
 
-  failCall = true;
+  failMode = 'timeout';
+  assert.equal(failed(await worker('demo_ext.ping', { host: 'demo_app' })).code, 'EXECUTION_FAILED');
+  assert.equal(w.store.getCredential('crd_demo')?.status, 'ok');
+
+  failMode = 'auth';
   assert.equal(failed(await worker('demo_ext.ping', { host: 'demo_app' })).code, 'EXECUTION_FAILED');
   assert.equal(w.store.getCredential('crd_demo')?.status, 'down');
 });

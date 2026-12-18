@@ -855,7 +855,11 @@ export function createCredentialRefresher({
               extraSecrets: collectAllSecrets(rootSecrets, runtime),
             };
           }
-          throw new CmdError('EXECUTION_FAILED', cred.refresh_error || '令牌自动刷新已暂停，请手动刷新或编辑凭证。');
+          throw new CmdError(
+            'EXECUTION_FAILED',
+            cred.refresh_error || '令牌自动刷新已暂停，请手动刷新或编辑凭证。',
+            { upstreamStatus: 401 },
+          );
         }
         const refreshed = await runSingleFlight(ref.id, ref.version).catch(() => null);
         signal?.throwIfAborted();
@@ -876,7 +880,12 @@ export function createCredentialRefresher({
           };
         }
         const latest = store.getCredential(ref.id);
-        throw new CmdError('EXECUTION_FAILED', latest?.refresh_error || '令牌刷新失败');
+        const authFailed = latest?.version === ref.version && latest.refresh_status === 'failed';
+        throw new CmdError(
+          'EXECUTION_FAILED',
+          latest?.refresh_error || '令牌刷新失败',
+          authFailed ? { upstreamStatus: 401 } : undefined,
+        );
       }
 
       return {

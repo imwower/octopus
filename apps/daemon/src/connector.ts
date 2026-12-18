@@ -249,7 +249,7 @@ export interface Manifest {
 
 // 读到的一条 cmd，name 不带前缀（不合格式的由 daemon 规范化）。op 是 HTTP 的方法和路径或 MCP 的工具名，执行时交回程序。
 // supported 为 false 是程序认不了的操作（如 HTTP 的请求体不是 JSON），记为不支持；不填按 schema 判断。
-export interface CmdSnapshot { name: string; description: string; input_schema: Record<string, unknown>; op: string; supported?: boolean; read_only?: boolean; canvas_readable?: boolean }
+export interface CmdSnapshot { name: string; description: string; input_schema: Record<string, unknown>; op: string; supported?: boolean; read_only?: boolean; canvas_readable?: boolean; timeout_ms?: number }
 export interface TargetSnapshot { suggested_name?: string; version?: string; description?: string; cmds: CmdSnapshot[]; options_schema?: unknown }
 
 // credential_ref 是目标的凭证记录 ID 和这次用的版本，没有目标的 cmd 为空；程序用 credential.ts 的 credentialReader 按它读字段和内容。
@@ -260,6 +260,7 @@ export interface ConnectorCall {
   app?: string;
   arguments: unknown;
   op?: string;
+  timeout_ms?: number;
   endpoint?: URL;
   credential_ref: CredentialRef | null;
   options?: Record<string, ConfigValue>;
@@ -406,6 +407,7 @@ function buildConnectorCmds(connector: string, protocol: StoredConnector['protoc
       supported,
       read_only,
       canvas_readable: Boolean(read_only && cmd.canvas_readable),
+      timeout_ms: cmd.timeout_ms ?? null,
     };
   });
 }

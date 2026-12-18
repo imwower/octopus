@@ -204,6 +204,7 @@ const connectorCmdSchema = z.object({
   name: z.string(), connector: z.string(), description: z.string(), input_schema: json(z.record(z.string(), z.unknown())), op: z.string(),
   supported: z.number().transform(n => n === 1), read_only: z.number().transform(n => n === 1),
   canvas_readable: z.number().default(0).transform(n => n === 1),
+  timeout_ms: z.number().int().positive().nullable().default(null),
 });
 const appSchema = z.object({
   name: z.string(), kind: z.enum(['connector', 'builtin', 'node']), connector: z.string().nullable(),
@@ -464,7 +465,7 @@ export interface CanvasGrantMatchInput {
 }
 export type Connector = z.output<typeof connectorSchema>;
 export type ConnectorCmd = z.output<typeof connectorCmdSchema>;
-export type PutConnectorCmdInput = Omit<ConnectorCmd, 'canvas_readable'> & { canvas_readable?: boolean };
+export type PutConnectorCmdInput = Omit<ConnectorCmd, 'canvas_readable' | 'timeout_ms'> & { canvas_readable?: boolean; timeout_ms?: number | null };
 export type App = z.output<typeof appSchema>;
 export type NewApp = Omit<App, 'enabled'> & { enabled?: boolean };
 export type AppCmd = z.output<typeof appCmdSchema>;
@@ -579,6 +580,7 @@ const COLUMN_MIGRATIONS: readonly [string, string, string][] = [
   ['agent_turns', 'ready_at', 'TEXT'],
   ['agent_turns', 'first_delta_at', 'TEXT'],
   ['connector_cmds', 'canvas_readable', 'INTEGER NOT NULL DEFAULT 0'],
+  ['connector_cmds', 'timeout_ms', 'INTEGER'],
   ['ui_versions', 'discarded_at', 'TEXT'],
   ['ui_versions', 'source_project', 'TEXT'],
   ['ui_versions', 'source_channel', 'TEXT'],
@@ -777,6 +779,7 @@ CREATE TABLE IF NOT EXISTS connector_cmds (
   input_schema TEXT NOT NULL DEFAULT '{}', op TEXT NOT NULL DEFAULT '',
   read_only INTEGER NOT NULL DEFAULT 0, supported INTEGER NOT NULL DEFAULT 1,
   canvas_readable INTEGER NOT NULL DEFAULT 0,
+  timeout_ms INTEGER,
   PRIMARY KEY (connector, name)
 );
 CREATE UNIQUE INDEX IF NOT EXISTS connector_cmds_name ON connector_cmds (name);
@@ -1178,9 +1181,9 @@ export function openStore(path: string) {
     deleteConnectorCmds: db.prepare('DELETE FROM connector_cmds WHERE connector = ?'),
     listConnectorCmds: db.prepare('SELECT * FROM connector_cmds WHERE connector = ? ORDER BY name'),
     getConnectorCmd: db.prepare('SELECT * FROM connector_cmds WHERE name = ?'),
-    putConnectorCmd: db.prepare(`INSERT INTO connector_cmds (name, connector, description, input_schema, op, read_only, supported, canvas_readable) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    putConnectorCmd: db.prepare(`INSERT INTO connector_cmds (name, connector, description, input_schema, op, read_only, supported, canvas_readable, timeout_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT (connector, name) DO UPDATE SET description = excluded.description, input_schema = excluded.input_schema,
-      op = excluded.op, read_only = excluded.read_only, supported = excluded.supported, canvas_readable = excluded.canvas_readable`),
+      op = excluded.op, read_only = excluded.read_only, supported = excluded.supported, canvas_readable = excluded.canvas_readable, timeout_ms = excluded.timeout_ms`),
     deleteConnectorCmd: db.prepare('DELETE FROM connector_cmds WHERE name = ?'),
     deleteCmdSwitches: db.prepare('DELETE FROM app_cmds WHERE cmd = ?'),
     addApp: db.prepare('INSERT INTO apps (name, kind, connector, credential, config, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'),
@@ -1924,7 +1927,7 @@ export function openStore(path: string) {
       return r && connectorCmdSchema.parse(r);
     },
     putConnectorCmd(c: PutConnectorCmdInput) {
-      statements.putConnectorCmd.run(c.name, c.connector, c.description, JSON.stringify(c.input_schema), c.op, c.read_only ? 1 : 0, c.supported ? 1 : 0, c.canvas_readable ? 1 : 0);
+      statements.putConnectorCmd.run(c.name, c.connector, c.description, JSON.stringify(c.input_schema), c.op, c.read_only ? 1 : 0, c.supported ? 1 : 0, c.canvas_readable ? 1 : 0, c.timeout_ms ?? null);
       bumpConfig();
     },
     deleteConnectorCmd(name: string) {

@@ -493,6 +493,12 @@ export function createApps({ store, connectors, managedConnectors, cmds = () => 
     };
   }
 
+  function isCredentialAuthFailure(err: unknown): boolean {
+    return err instanceof CmdError
+      && err.code === 'EXECUTION_FAILED'
+      && (err.upstreamStatus === 401 || err.upstreamStatus === 403);
+  }
+
   // 扩展程序读到的命令（第 6.1.1 节）：不进注册表，按配置版本号缓存编译后的 targetSchema。
   function extensionEntry(name: string): Entry | undefined {
     const s = snap();
@@ -520,6 +526,7 @@ export function createApps({ store, connectors, managedConnectors, cmds = () => 
           : undefined;
         try {
           const result = await found.program.execute({ cmd: name, app: service.name, arguments: rest, op: cmd.op, credential_ref, endpoint, caller, request_id, signal,
+            ...(cmd.timeout_ms !== null ? { timeout_ms: cmd.timeout_ms } : {}),
             ...(options && Object.keys(options).length ? { options } : {}),
             ...(extension.protocol === 'http' && events?.length && turnChains ? { event_context: store.events.context((turnChains(caller) ?? []).map(store.schedules.eventChain)) } : {}),
             ...(workspace ? { http_workspace: workspace } : {}),
@@ -538,7 +545,7 @@ export function createApps({ store, connectors, managedConnectors, cmds = () => 
           }
           return result;
         } catch (err) {
-          if (credential_ref && (!(err instanceof CmdError) || err.code === 'EXECUTION_FAILED')) {
+          if (credential_ref && isCredentialAuthFailure(err)) {
             const current = store.getCredential(credential_ref.id);
             if (current && current.version === credential_ref.version && current.status !== 'down') {
               store.updateCredentialStatusIfVersion(credential_ref.id, credential_ref.version, { status: 'down' });

@@ -1398,3 +1398,137 @@ test('followEvents 在 prepare 期间关闭 http 时取消信号、不泄漏 Web
   assert.equal(upgrades, 0);
   assert.deepEqual(unhandled, []);
 });
+
+test('OpenAPI x-octopus.timeout_ms 解析与夹紧，并在 HTTP 与 UDS 执行路径生效，同时保留 upstreamStatus', async t => {
+  const gitServerUrl = new URL('../../../connectors/git/server.mjs', import.meta.url).href;
+  const gitMod: unknown = await import(gitServerUrl);
+  assert.ok(typeof gitMod === 'object' && gitMod !== null && 'openApi' in gitMod && typeof gitMod.openApi === 'function');
+  const gitDoc = z.record(z.string(), z.unknown()).parse(gitMod.openApi(null));
+  const gitCmds = openApiCmds(gitDoc);
+  assert.equal(gitCmds.length, 11);
+  assert.equal(gitCmds.filter(c => c.supported === false).length, 0);
+  for (const name of ['clone', 'fetch', 'pull', 'push']) {
+    assert.equal(gitCmds.find(c => c.name === name)?.timeout_ms, 195_000, name);
+  }
+  for (const name of ['status', 'diff', 'log', 'branches', 'show', 'checkout', 'commit']) {
+    assert.equal(gitCmds.find(c => c.name === name)?.timeout_ms, undefined, name);
+  }
+
+  const clampDoc = {
+    openapi: '3.1.0',
+    info: { title: 't', version: '1' },
+    paths: {
+      '/low': { get: { operationId: 'low', 'x-octopus': { timeout_ms: 500 } } },
+      '/high': { get: { operationId: 'high', 'x-octopus': { timeout_ms: 999_999 } } },
+      '/ok': { post: { operationId: 'ok', 'x-octopus': { timeout_ms: 195_000 } } },
+      '/zero': { get: { operationId: 'zero', 'x-octopus': { timeout_ms: 0 } } },
+      '/neg': { get: { operationId: 'neg', 'x-octopus': { timeout_ms: -5000 } } },
+      '/float': { get: { operationId: 'float', 'x-octopus': { timeout_ms: 1500.5 } } },
+      '/str': { get: { operationId: 'str', 'x-octopus': { timeout_ms: '195000' } } },
+    },
+  };
+  const parsed = new Map(openApiCmds(clampDoc).map(c => [c.name, c.timeout_ms]));
+  assert.equal(parsed.get('low'), 1_000);
+  assert.equal(parsed.get('high'), 300_000);
+  assert.equal(parsed.get('ok'), 195_000);
+  assert.equal(parsed.get('zero'), undefined);
+  assert.equal(parsed.get('neg'), undefined);
+  assert.equal(parsed.get('float'), undefined);
+  assert.equal(parsed.get('str'), undefined);
+
+  const handler = (req: import('node:http').IncomingMessage, res: import('node:http').ServerResponse) => {
+    if (req.url === '/delay-450') {
+      const timer = setTimeout(() => {
+        if (!res.destroyed) {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: true }));
+        }
+      }, 450);
+      res.once('close', () => clearTimeout(timer));
+      return;
+    }
+    if (req.url === '/delay-1500') {
+      const timer = setTimeout(() => {
+        if (!res.destroyed) {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: true }));
+        }
+      }, 1500);
+      res.once('close', () => clearTimeout(timer));
+      return;
+    }
+    const statusMatch = /^\/status\/(\d+)$/.exec(req.url ?? '');
+    if (statusMatch) {
+      res.writeHead(Number(statusMatch[1]), { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: `status-${statusMatch[1]}` }));
+      return;
+    }
+    res.writeHead(404).end();
+  };
+
+  const httpServer = createServer(handler);
+  await new Promise<void>(resolve => httpServer.listen(0, '127.0.0.1', resolve));
+  t.after(() => { httpServer.closeAllConnections(); httpServer.close(); });
+  const httpAddr = httpServer.address();
+  assert.ok(httpAddr && typeof httpAddr === 'object');
+  const httpEndpoint = new URL(`http://127.0.0.1:${httpAddr.port}`);
+
+  const udsDir = mkdtempSync(join(tmpdir(), 'octopus-http-uds-timeout-'));
+  const socketPath = join(udsDir, 'slow.sock');
+  const udsServer = createServer(handler);
+  await new Promise<void>(resolve => udsServer.listen(socketPath, resolve));
+  t.after(() => {
+    udsServer.closeAllConnections();
+    udsServer.close();
+    rmSync(udsDir, { recursive: true, force: true });
+  });
+
+  const read: ReturnType<typeof credentialReader> = () => ({ type: 'token', fields: {}, secret: 'unused' });
+  const http = createHttpConnector({
+    read,
+    timeoutMs: 250,
+    resolveManagedSocket: name => (name === 'slow' ? socketPath : undefined),
+  });
+  t.after(() => http.close());
+
+  for (const [kind, endpoint] of [['http', httpEndpoint], ['uds', new URL('unix:slow')]] as const) {
+    // 默认 250ms 在 450ms 接口上超时，且 upstreamStatus 为 undefined
+    await assert.rejects(
+      http.execute({ cmd: 'slow.run', app: 'slow_app', op: 'GET /delay-450', arguments: {}, endpoint, caller: W1, credential_ref: null }),
+      err => {
+        assert.ok(err instanceof CmdError, kind);
+        assert.equal(err.message, '0.25 秒内没有响应', kind);
+        assert.equal(err.upstreamStatus, undefined, kind);
+        return true;
+      },
+    );
+    // 传入单操作 timeout_ms=1500 时，450ms 接口在 HTTP 与 UDS 上均成功
+    const okRes = z.object({ status: z.number(), body: z.object({ ok: z.boolean() }) }).parse(
+      await http.execute({ cmd: 'slow.run', app: 'slow_app', op: 'GET /delay-450', timeout_ms: 1500, arguments: {}, endpoint, caller: W1, credential_ref: null }),
+    );
+    assert.deepEqual(okRes, { status: 200, body: { ok: true } }, kind);
+
+    // 单操作 timeout_ms=500 被夹紧至 1000ms，在 1500ms 接口上按 1 秒超时
+    await assert.rejects(
+      http.execute({ cmd: 'slow.run', app: 'slow_app', op: 'GET /delay-1500', timeout_ms: 500, arguments: {}, endpoint, caller: W1, credential_ref: null }),
+      err => {
+        assert.ok(err instanceof CmdError, kind);
+        assert.equal(err.message, '1 秒内没有响应', kind);
+        assert.equal(err.upstreamStatus, undefined, kind);
+        return true;
+      },
+    );
+
+    // 上游 HTTP 状态码写入 CmdError.upstreamStatus
+    for (const code of [401, 403, 422, 504]) {
+      await assert.rejects(
+        http.execute({ cmd: 'slow.status', app: 'slow_app', op: `GET /status/${code}`, arguments: {}, endpoint, caller: W1, credential_ref: null }),
+        err => {
+          assert.ok(err instanceof CmdError, `${kind}-${code}`);
+          assert.equal(err.upstreamStatus, code, `${kind}-${code}`);
+          return true;
+        },
+      );
+    }
+  }
+});
