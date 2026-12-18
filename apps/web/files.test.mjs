@@ -5,6 +5,7 @@ import { readFileSync, readdirSync, existsSync } from 'node:fs';
 import vm from 'node:vm';
 import { disabledModelPause, pauseCode, pauseReason } from '../daemon/src/turn-failure.ts';
 import { pauseReasonText } from './pause-i18n.js';
+import { alertMessageText } from './alert-i18n.js';
 import { BUILTIN_DUTIES, PUBLIC_RULES } from '../daemon/src/runner.ts';
 import { approvalTitle, scopeLine, nextStep, fmtDur, loginError, OUTCOME, groupAlertErrors, alertSummary } from './model.js';
 import { markdown, streamMarkdown, attachmentList, composerSize, lightbox } from './ui.js';
@@ -171,7 +172,153 @@ test('真实暂停原因有中英日显示，未知文本原样保留', () => {
   assert.equal(pauseReasonText(disabled, 'ja'), 'ロールのモデルが無効です。別のモデルを選ぶか、再度有効にしてください');
   const desktop = pauseReason('sweep_failed', true).pause_message;
   for (const lang of ['en', 'ja']) assert.notEqual(pauseReasonText(desktop, lang), desktop);
+  const sweepIncomplete = '工作区清理未完成，请重试清理';
+  assert.equal(pauseReasonText(sweepIncomplete, 'zh'), sweepIncomplete);
+  for (const lang of ['en', 'ja']) {
+    const translated = pauseReasonText(sweepIncomplete, lang);
+    assert.equal(translated, context.window.OCTO_I18N.tr(sweepIncomplete, lang));
+    assert.notEqual(translated, sweepIncomplete);
+  }
+  assert.doesNotMatch(pauseReasonText(sweepIncomplete, 'en'), /[一-鿿　-〿＀-￯]/);
   assert.equal(pauseReasonText('Agent has paused', 'ja'), 'Agent has paused');
+});
+
+test('系统异常告警文案全模板中英日翻译，动态参数与未知文案原样保留', () => {
+  const CJK_OR_FULLWIDTH = /[一-鿿　-〿＀-￯]/;
+  const SIMPLIFIED_ONLY = /[连凭证败响应计划节运环异时态码对没动处错误写启滚读恢复请检测编辑过无法为换个条从给进还并将里说话该已]/;
+  const cases = [
+    // managed-connectors & main
+    ['官方连接器 git 检查镜像失败（容器运行环境不可用）', ['git']],
+    ['官方连接器 git 检查镜像失败（容器运行环境不可用）：本机没有可用的 Docker，无法启动官方连接器', ['git', 'Docker']],
+    ['官方连接器 ssh 镜像构建失败（容器运行环境不可用）', ['ssh']],
+    ['官方连接器 ssh 镜像构建失败（容器运行环境不可用）：Cannot connect to the Docker daemon', ['ssh', 'Cannot connect to the Docker daemon']],
+    ['官方连接器 git 镜像构建失败', ['git']],
+    ['官方连接器 git 镜像构建失败：镜像构建超时：step 3 failed', ['git', 'step 3 failed']],
+    ['官方连接器 git 清理容器 octopus-managed-connector-abc-git 失败：permission denied', ['git', 'octopus-managed-connector-abc-git', 'permission denied']],
+    ['官方连接器 git 清理容器 octopus-managed-connector-abc-git 失败：docker rm 超时', ['git', 'octopus-managed-connector-abc-git', 'docker rm']],
+    ['官方连接器 git 清理容器 octopus-managed-connector-abc-git 失败：docker rm 退出码 125', ['git', 'octopus-managed-connector-abc-git', '125']],
+    ['通知官方连接器 ssh 状态变更失败：EPIPE', ['ssh', 'EPIPE']],
+    ['官方连接器 git 回滚清理失败：docker rm 退出码 1', ['git', '1']],
+    ['官方连接器 git 启动失败', ['git']],
+    ['官方连接器 git 启动失败：container crash', ['git', 'container crash']],
+    ['官方连接器 ssh 停止清理失败：daemon unreachable', ['ssh', 'daemon unreachable']],
+    ['读取官方连接器期望运行态失败：SQLITE_BUSY', ['SQLITE_BUSY']],
+    ['启动自动恢复官方连接器 git 失败：容器运行环境不可用：Docker 未安装或未运行', ['git', 'Docker']],
+    ['启动自动恢复官方连接器 git 失败：官方连接器 git 启动后意外退出', ['git']],
+    ['启动自动恢复官方连接器 ssh 失败：官方连接器 ssh 启动超时', ['ssh']],
+    ['启动自动恢复官方连接器 git 失败：Docker 无法管理 desktop，请确认 Docker 已运行', ['git', 'Docker', 'desktop']],
+    ['启动自动恢复官方连接器 git 失败：本机没有可用的 Docker，desktop 无法使用', ['git', 'Docker', 'desktop']],
+    ['启动自动恢复官方连接器 git 失败：工作区卷不属于当前数据库', ['git']],
+    ['启动自动恢复官方连接器 git 失败：工作区卷创建失败', ['git']],
+    ['启动自动恢复官方连接器异常：SQLITE_CORRUPT', ['SQLITE_CORRUPT']],
+
+    // http-connector & events
+    ['WebSocket 事件连接初始化失败', ['WebSocket']],
+    ['WebSocket 事件入站写入失败', ['WebSocket']],
+    ['事件入站写入失败', []],
+    ['应用 shop 执行 shop.get：对方返回 504', ['shop', 'shop.get', '504']],
+    ['执行 http.post：30 秒内没有响应', ['http.post', '30']],
+    ['应用 crm 执行 crm.sync：请求没有完成（ECONNRESET）', ['crm', 'crm.sync', 'ECONNRESET']],
+    ['应用 crm 执行 crm.sync：请求没有完成', ['crm', 'crm.sync']],
+    ['应用 ws_app 执行 ws_app.call：WebSocket 请求在 30 秒内没有收到响应', ['ws_app', 'ws_app.call', '30']],
+    ['应用 ws_app 执行 ws_app.call：WebSocket 请求已发送，响应未收到', ['ws_app', 'ws_app.call']],
+    ['探测连接器：响应超过 2 MiB（状态码 200）', ['2 MiB', '200']],
+    ['探测官方连接器 git：响应不是有效的 UTF-8 文本（状态码 200）', ['git', 'UTF-8', '200']],
+    ['应用 shop 执行 shop.get：响应不是有效的 JSON（状态码 502）', ['shop', 'shop.get', 'JSON', '502']],
+    ['探测连接器：跳转超出了凭证的地址范围或次数过多，没有跟随（状态码 302）', ['302']],
+    ['启动自动恢复官方连接器 git 失败：接口文档不是有效的 JSON（状态码 502）', ['git', 'JSON', '502']],
+    ['启动自动恢复官方连接器 git 失败：接口文档不是 OpenAPI 3', ['git', 'OpenAPI 3']],
+    ['探测连接器：接口文档过大：超过 500 个操作', ['500']],
+
+    // credential-refresh
+    ['凭证 crm_oauth 刷新失败事件通知异常', ['crm_oauth']],
+    ['凭证 crm_oauth 连续认证失败，已暂停自动刷新，请检查是否存在多节点共用账号。', ['crm_oauth']],
+    ['凭证 my api 刷新请求超时', ['my api']],
+    ['凭证 crm_oauth 刷新请求已取消', ['crm_oauth']],
+    ['凭证 crm_oauth 刷新请求失败：ECONNREFUSED', ['crm_oauth', 'ECONNREFUSED']],
+    ['凭证 crm_oauth 刷新请求失败，无法连接认证服务', ['crm_oauth']],
+    ['凭证 crm_oauth 刷新地址不允许重定向', ['crm_oauth']],
+    ['凭证 crm_oauth 刷新令牌已失效，请编辑更新。', ['crm_oauth']],
+    ['凭证 crm_oauth 刷新认证失败，请检查凭据后编辑更新。', ['crm_oauth']],
+    ['凭证 crm_oauth 刷新认证失败，请检查凭据后编辑更新（bad_client）。', ['crm_oauth', 'bad_client']],
+    ['凭证 crm_oauth 刷新失败（状态码 500）', ['crm_oauth', '500']],
+    ['凭证 crm_oauth 刷新失败（状态码 400：invalid_scope）', ['crm_oauth', '400', 'invalid_scope']],
+    ['凭证 login_cred 登录凭据无效，请编辑更新。', ['login_cred']],
+    ['凭证 crm_oauth 刷新响应体超过大小上限（64 KiB）', ['crm_oauth', '64 KiB']],
+    ['凭证 crm_oauth 刷新响应不是有效的 JSON', ['crm_oauth', 'JSON']],
+    ['凭证 crm_oauth 刷新响应不是有效的 JSON 对象', ['crm_oauth', 'JSON']],
+    ['凭证 crm_oauth 刷新响应缺少有效的 access_token', ['crm_oauth', 'access_token']],
+    ['凭证 crm_oauth 刷新响应中的 refresh_token 格式无效', ['crm_oauth', 'refresh_token']],
+    ['凭证 login_cred 刷新响应中未找到有效令牌，请检查令牌字段路径。', ['login_cred']],
+    ['凭证 login_cred 刷新响应中未找到有效令牌，请配置令牌字段路径。', ['login_cred']],
+    ['凭证 crm_oauth 刷新失败', ['crm_oauth']],
+
+    // native-openai
+    ['中断时无法写入未决调用审计', []],
+    ['OpenAI 兼容接口未返回流', ['OpenAI']],
+    ['OpenAI 兼容接口的流式数据格式无效', ['OpenAI']],
+    ['OpenAI 兼容接口返回流式错误', ['OpenAI']],
+    ['OpenAI 兼容接口的流式响应提前结束', ['OpenAI']],
+    ['OpenAI 兼容接口未完成本次生成', ['OpenAI']],
+    ['OpenAI 兼容接口返回不完整或重复的工具调用', ['OpenAI']],
+    ['无法连接 OpenAI 兼容接口', ['OpenAI']],
+    ['OpenAI 兼容接口上下文超限', ['OpenAI']],
+    ['OpenAI 兼容接口请求失败（HTTP 502）', ['OpenAI', '502']],
+    ['原生运行器没有匹配的 OpenAI 兼容提供商', ['OpenAI']],
+    ['OpenAI 兼容提供商未配置密钥', ['OpenAI']],
+    ['OpenAI 原生工具执行失败', ['OpenAI']],
+    ['OpenAI 原生轮次处理失败', ['OpenAI']],
+
+    // schedules / peer / ui
+    ['计划调度失败', []],
+    ['计划运行失败（run_12345）', ['run_12345']],
+    ['节点协作处理失败', []],
+    ['交互动作执行失败，消息 42，错误 EXECUTION_FAILED', ['42', 'EXECUTION_FAILED']],
+
+    // bootloader
+    ['octopus:v2 上次健康检查没有通过，继续运行 octopus:v1。换一个镜像引用才会再试', ['octopus:v2', 'octopus:v1']],
+    ['http://127.0.0.1:3000/healthz 已被别的服务应答，没有启动 octopus:v2。当前没有 daemon 在跑', ['http://127.0.0.1:3000/healthz', 'octopus:v2']],
+    ['octopus:v2 启动失败：容器已退出。已退回 octopus:v1，当前运行的是 octopus:v1', ['octopus:v2', 'octopus:v1']],
+    ['octopus:v2 启动失败：5000 毫秒内健康检查没有通过。没有可退回的版本，当前没有 daemon 在跑', ['octopus:v2', '5000']],
+  ];
+
+  for (const [msg, tokens] of cases) {
+    assert.equal(alertMessageText(msg, 'zh'), msg);
+    const en = alertMessageText(msg, 'en');
+    const ja = alertMessageText(msg, 'ja');
+    assert.notEqual(en, msg, `en should translate: ${msg}`);
+    assert.notEqual(ja, msg, `ja should translate: ${msg}`);
+    assert.doesNotMatch(en, CJK_OR_FULLWIDTH, `en leaked CJK/fullwidth for: ${msg} -> ${en}`);
+    assert.match(ja, /[぀-ヿ]/, `ja should contain kana for: ${msg} -> ${ja}`);
+    assert.doesNotMatch(ja, SIMPLIFIED_ONLY, `ja leaked Simplified Chinese for: ${msg} -> ${ja}`);
+    for (const token of tokens) {
+      assert.ok(en.includes(token), `en missing token "${token}" for: ${msg} -> ${en}`);
+      assert.ok(ja.includes(token), `ja missing token "${token}" for: ${msg} -> ${ja}`);
+    }
+  }
+
+  for (const lang of ['zh', 'en', 'ja']) {
+    assert.equal(alertMessageText('custom upstream error: disk full', lang), 'custom upstream error: disk full');
+    for (const protoKey of ['constructor', 'toString', 'valueOf', '__proto__']) {
+      assert.equal(alertMessageText(protoKey, lang), protoKey);
+    }
+  }
+  assert.equal(
+    alertMessageText('读不了配置 /etc/oct.json：EACCES：permission denied', 'en'),
+    'could not read config /etc/oct.json: EACCES：permission denied',
+  );
+  assert.equal(
+    alertMessageText('读不了状态文件 /etc/oct.state.json：EACCES：permission denied', 'en'),
+    'could not read state file /etc/oct.state.json: EACCES：permission denied',
+  );
+  assert.equal(
+    alertMessageText('读不了配置 /etc/oct.json：EACCES：permission denied', 'ja'),
+    '設定ファイル /etc/oct.json を読み込めませんでした：EACCES：permission denied',
+  );
+  assert.equal(
+    alertMessageText('读不了状态文件 /etc/oct.state.json：EACCES：permission denied', 'ja'),
+    '状態ファイル /etc/oct.state.json を読み込めませんでした：EACCES：permission denied',
+  );
 });
 
 test('groupAlertErrors 按 (source, message) 折叠计数并与 alertSummary 保持一致', () => {

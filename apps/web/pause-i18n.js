@@ -16,5 +16,6 @@ const PAUSE_MESSAGES = {
   '处理过程中断': ['Processing was interrupted', '処理が中断されました'],
   '用户暂停了对话': ['Conversation paused by user', 'ユーザーが会話を一時停止しました'],
   '用户紧急暂停了频道': ['Channel emergency-stopped by user', 'ユーザーがチャンネルを緊急停止しました'],
+  '工作区清理未完成，请重试清理': ['Workspace cleanup incomplete. Please retry cleanup.', 'ワークスペースのクリーンアップが未完了です。再試行してください。'],
 };
 export const pauseReasonText = (reason, lang) => PAUSE_MESSAGES[reason]?.[lang === 'en' ? 0 : lang === 'ja' ? 1 : -1] ?? reason;

@@ -9,6 +9,7 @@ import {
 } from './model.js';
 import { esc, I, field, markdown, streamMarkdown, attachmentList, composerSize, syncAttrs, lightbox } from './ui.js';
 import { pauseReasonText } from './pause-i18n.js';
+import { alertMessageText } from './alert-i18n.js';
 import { systemPages } from './pages/system.js';
 import { configPages } from './pages/config.js';
 import { accountPages } from './pages/accounts.js';
@@ -3593,7 +3594,7 @@ function alertsModal() {
     const countTag = e.count > 1 ? `<span class="tag" translate="no">×${e.count}</span>` : '';
     const projTag = e.project ? `<span class="tag" translate="no">${esc(e.project)}</span>` : '';
     const t = e.time ? `<span class="alert-time muted small" translate="no">${esc(fmtTime(e.time))}</span>` : '';
-    return `<li class="alert-item"><div class="alert-item-head"><div class="alert-item-meta"><code translate="no">${esc(e.source)}</code>${projTag}${countTag}</div>${t}</div><div class="alert-msg" translate="no">${esc(e.message)}</div></li>`;
+    return `<li class="alert-item"><div class="alert-item-head"><div class="alert-item-meta"><code translate="no">${esc(e.source)}</code>${projTag}${countTag}</div>${t}</div><div class="alert-msg" translate="no">${esc(alertMessageText(e.message, S.lang))}</div></li>`;
   });
   const alertErrHtml = P.alertErr ? `<p class="field-err" role="alert">${esc(P.alertErr)}</p>` : '';
   const body = alertErrHtml + (pausedHtml + errorsHtml || '<div class="card-empty"><span>当前没有异常</span></div>');

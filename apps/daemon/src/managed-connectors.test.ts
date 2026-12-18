@@ -533,6 +533,8 @@ function writeFakeDocker(
     buildStartedFile?: string;
     runExitCode?: number;
     runStderr?: string;
+    rmCode?: number;
+    rmStderr?: string;
   },
 ) {
   const fakeDocker = join(dir, 'fake-docker.mjs');
@@ -564,7 +566,8 @@ if (cmd === 'build') {
     process.exit(code);
   }
 } else if (cmd === 'rm') {
-  process.exit(0);
+  if (${JSON.stringify(behavior.rmStderr ?? '')}) process.stderr.write(${JSON.stringify(behavior.rmStderr ?? '')});
+  process.exit(${behavior.rmCode ?? 0});
 } else if (cmd === 'run') {
   if (${JSON.stringify(behavior.runStderr ?? '')}) process.stderr.write(${JSON.stringify(behavior.runStderr ?? '')});
   const exitCode = ${JSON.stringify(behavior.runExitCode ?? null)};
@@ -1146,6 +1149,58 @@ test('官方连接器期望运行态持久化：start 落库、stopAll 保留、
   assert.equal(third.managed.getState('ssh'), 'running');
   assert.deepEqual(third.fake!.startCalls, ['ssh']);
 });
+
+test('docker rm -f 遇到容器不存在或 --rm 并发删除中时不记错误也不抛错，真实 Docker 错误仍报错并写 error 日志', async t => {
+  for (const [label, rmStderr] of [
+    ['concurrent removal in progress', 'Error response from daemon: removal of container octopus-managed-connector-testinst-git is already in progress\n'],
+    ['case-insensitive removal in progress', 'Error response from daemon: Conflict. Removal of container octopus-managed-connector-testinst-git is ALREADY IN PROGRESS\n'],
+    ['no such container', 'Error response from daemon: No such container: octopus-managed-connector-testinst-git\n'],
+  ] as const) {
+    const dir = mkdtempSync(join(tmpdir(), 'oct-rm-race-ok-'));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const argsLog = join(dir, 'docker-args.jsonl');
+    const fakeDocker = writeFakeDocker(dir, argsLog, { rmCode: 1, rmStderr });
+    const logs: { level: string; source: string; message: string }[] = [];
+    const runtime = dockerManagedConnectorRuntime({
+      docker: fakeDocker,
+      instanceTagValue: 'testinst',
+      repoRoot: REPO_ROOT,
+      log: { write: (level, source, message) => { logs.push({ level, source, message }); } },
+    });
+    const socketPath = join(dir, 'connectors', 'git.sock');
+    await runtime.stop({ name: 'git', containerName: 'octopus-managed-connector-testinst-git', socketPath });
+    assert.deepEqual(logs.filter(l => l.level === 'error'), [], `${label}: 不应产生 error 日志`);
+  }
+
+  for (const [label, rmStderr] of [
+    ['permission denied', 'permission denied while trying to connect to the Docker daemon socket\n'],
+    ['daemon unreachable', 'Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?\n'],
+    ['running container without force', 'Error response from daemon: You cannot remove a running container octopus-managed-connector-testinst-git. Stop the container before attempting removal or force remove\n'],
+    ['unrelated text spanning spaces before already in progress', 'Error response from daemon: removal of container foo bar is already in progress\n'],
+  ] as const) {
+    const dir = mkdtempSync(join(tmpdir(), 'oct-rm-race-err-'));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const argsLog = join(dir, 'docker-args.jsonl');
+    const fakeDocker = writeFakeDocker(dir, argsLog, { rmCode: 1, rmStderr });
+    const logs: { level: string; source: string; message: string }[] = [];
+    const runtime = dockerManagedConnectorRuntime({
+      docker: fakeDocker,
+      instanceTagValue: 'testinst',
+      repoRoot: REPO_ROOT,
+      log: { write: (level, source, message) => { logs.push({ level, source, message }); } },
+    });
+    const socketPath = join(dir, 'connectors', 'git.sock');
+    await assert.rejects(
+      runtime.stop({ name: 'git', containerName: 'octopus-managed-connector-testinst-git', socketPath }),
+      /官方连接器 git 清理容器失败/,
+      `${label}: 真实 Docker 错误应抛错`,
+    );
+    const errors = logs.filter(l => l.level === 'error');
+    assert.equal(errors.length, 1, `${label}: 真实 Docker 错误应记一条 error 日志`);
+    assert.match(errors[0].message, /官方连接器 git 清理容器 octopus-managed-connector-testinst-git 失败：/);
+  }
+});
+
 
 test('重启自动恢复单连接器失败时记录脱敏 ERROR、不抛出、不阻塞其他连接器且保留期望运行态', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'oct-mc-fail-'));

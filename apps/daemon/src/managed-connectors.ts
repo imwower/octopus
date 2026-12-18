@@ -154,7 +154,8 @@ function appendBoundedTail(current: string, chunk: string): string {
 }
 
 const isDockerMissingImageStderr = (stderr: string): boolean => /no such (?:object|image)/i.test(stderr);
-const isDockerMissingContainerStderr = (stderr: string): boolean => /no such container/i.test(stderr);
+const isDockerMissingContainerStderr = (stderr: string): boolean =>
+  /no such container|removal of container \S+ is already in progress/i.test(stderr);
 const isDockerUnavailableStderr = (stderr: string): boolean =>
   /cannot connect to the docker daemon|is the docker daemon running|error during connect|permission denied|connect: no such file or directory|\benoent\b/i.test(stderr);
 

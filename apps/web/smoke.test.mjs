@@ -135,7 +135,7 @@ function bundle(entry, fakeRfb) {
   return `const __m = {};\n${out.join('\n')}`;
 }
 
-function boot(base, { hash = '', search = '', cookie: session = '', intercept = (_cmd, response) => response, mock, fakeRfb = false, width = 1440, tlScroll = null, querySelector = null, bodyAppendChild = null, makeElement = null, makeRoot = null } = {}) {
+function boot(base, { hash = '', search = '', lang = 'zh', cookie: session = '', intercept = (_cmd, response) => response, mock, fakeRfb = false, width = 1440, tlScroll = null, querySelector = null, bodyAppendChild = null, makeElement = null, makeRoot = null } = {}) {
   const source = bundle(new URL('app.js', WEB), fakeRfb);
   let cookie = session;
   const fields = { '#login-user': 'admin', '#login-pass': '', '#composer': '' };
@@ -191,7 +191,7 @@ function boot(base, { hash = '', search = '', cookie: session = '', intercept = 
   const drop = { cmd: null };
   const copied = [];
   let clipboardInput;
-  const prefs = new Map([['octopus.lang', 'zh']]);
+  const prefs = new Map([['octopus.lang', lang]]);
   const connections = [];
   const slot = () => {
     const vnc = fakeRfb && /data-vnc="([^"]+)" data-br-name="([^"]+)" data-scope="([^"]*)"/.exec(root.innerHTML);
@@ -204,6 +204,7 @@ function boot(base, { hash = '', search = '', cookie: session = '', intercept = 
   };
   const context = {
     queueMicrotask,
+    NodeFilter: { SHOW_TEXT: 4 },
     FakeRfb: class extends EventTarget {
       constructor(_holder, url) { super(); this.url = url; this.disconnected = false; assert.ok(connections.every(c => c.disconnected)); connections.push(this); }
       disconnect() { this.disconnected = true; }
@@ -230,6 +231,7 @@ function boot(base, { hash = '', search = '', cookie: session = '', intercept = 
         };
       },
       execCommand(command) { assert.equal(command, 'copy'); copied.push(clipboardInput.value); return true; },
+      createTreeWalker: () => ({ currentNode: null, nextNode: () => false }),
       documentElement: (() => {
         const props = new Map();
         return { dataset: {}, lang: '', style: { setProperty: (k, v) => props.set(k, String(v)), removeProperty: k => props.delete(k), getPropertyValue: k => props.get(k) || '' } };
@@ -4573,6 +4575,65 @@ test('条件式顶部告警条：无告警不渲染、有告警展示摘要并�
     await b.until(new RegExp(`id="setting-tab-${target}"[^>]*aria-current="page"`), `${hash} 应落到 ${target}`);
   }
   assert.deepEqual(b.problems, ['system.alerts_dismiss EXECUTION_FAILED', 'system.alerts_dismiss EXECUTION_FAILED']);
+});
+
+test('系统告警弹窗在 en 与 ja 下翻译暂停原因与 daemon 错误模板，并保留 translate="no" 与动态参数', { timeout: 20000 }, async t => {
+  const { base, other } = await startDaemon(t, { seedApprovals: false });
+  const { channels } = await other('channel.list', {});
+  const internalCh = channels.find(c => c.project === 'octopus' && c.name === 'default');
+  assert.ok(internalCh, '存在内部 octopus #default 频道');
+  const payload = {
+    count: 3,
+    paused_agents: [
+      {
+        key: 'k-sweep',
+        project: 'acme-web',
+        channel: channels[0].id,
+        address: 'w2.ch.local',
+        role: 'worker',
+        reason: '工作区清理未完成，请重试清理',
+        stopped_at: '2026-12-06T06:30:00.000Z',
+        sweep_failed_at: '2026-12-06T06:30:05.000Z',
+      },
+    ],
+    recent_errors: [
+      { time: '2026-12-06T06:30:00.000Z', source: 'http-connector', message: '应用 shop 执行 shop.get：对方返回 504', count: 1 },
+      { time: '2026-12-06T06:31:00.000Z', source: 'managed-connectors', message: '官方连接器 git 清理容器 octopus-managed-connector-abc-git 失败：permission denied', count: 1 },
+    ],
+    latest_at: '2026-12-06T06:31:00.000Z',
+    dismissed_at: null,
+    internal_channel: internalCh.id,
+  };
+
+  for (const [lang, expected] of [
+    ['en', [
+      /<div class="alert-msg" translate="no">Workspace cleanup incomplete\. Please retry cleanup\.<\/div>/,
+      /<div class="alert-msg" translate="no">App shop running shop\.get: upstream returned 504<\/div>/,
+      /<div class="alert-msg" translate="no">Official connector git failed to remove container octopus-managed-connector-abc-git: permission denied<\/div>/,
+    ]],
+    ['ja', [
+      /<div class="alert-msg" translate="no">ワークスペースのクリーンアップが未完了です。再試行してください。<\/div>/,
+      /<div class="alert-msg" translate="no">アプリ shop の shop\.get 実行：相手先が 504 を返しました<\/div>/,
+      /<div class="alert-msg" translate="no">公式コネクタ git のコンテナ octopus-managed-connector-abc-git の削除に失敗しました：permission denied<\/div>/,
+    ]],
+  ]) {
+    const b = boot(base, {
+      lang,
+      async intercept(name, response) {
+        if (name === 'system.alerts') return new Response(JSON.stringify({ ok: true, result: payload }), { status: 200, headers: { 'content-type': 'application/json' } });
+        return response;
+      },
+    });
+    await b.until(/id="login-user"/, `${lang} 登录页`);
+    b.fields['#login-pass'] = PASSWORD;
+    b.act('login');
+    await b.until(/id="sys-alert-open"/, `${lang} 显示系统告警条`);
+    b.act('alert-open');
+    for (const re of expected) {
+      await b.until(re, `${lang} 告警弹窗应展示翻译后的文本: ${re}`);
+    }
+    assert.doesNotMatch(b.html(), /工作区清理未完成|官方连接器 git 清理容器|对方返回 504/, `${lang} 不应残留未翻译中文告警`);
+  }
 });
 
 test('Batch 3A：固定画布、一键请 Agent 修复、资源画布分类、消息跳转运行记录与 uncertain 展示', { timeout: 30000 }, async t => {
