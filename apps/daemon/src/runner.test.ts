@@ -219,7 +219,7 @@ function world(t: TestContext, { roles = ['chat', 'main', 'worker'] }: { roles?:
 
   const instances: { close(): Promise<void> }[] = [];
   // 起一个 daemon 实例。crash 之后再 boot 一次就是重启：旧实例的轮次留着不收尾，和进程被杀一样。
-  async function boot({ scanMs = 10, coalesceMs = 0, userCoalesceMs, internalCoalesceMs, turnTimeoutMs, runtimes, beforeStarted, onPresenceClear }: { scanMs?: number; coalesceMs?: number; userCoalesceMs?: number; internalCoalesceMs?: number; turnTimeoutMs?: number; runtimes?: Partial<Record<Runtime, RunnerContainers>>; beforeStarted?: (daemon: ReturnType<typeof createDaemon>) => Promise<void>; onPresenceClear?: (info: { channel_id: string; agent?: string; role?: 'chat' | 'main' | 'worker'; reason: 'done' | 'interrupted' }) => void } = {}) {
+  async function boot({ scanMs = 10, coalesceMs = 0, userCoalesceMs, internalCoalesceMs, turnTimeoutMs, unreachableBackoffMs, runtimes, beforeStarted, onPresenceClear }: { scanMs?: number; coalesceMs?: number; userCoalesceMs?: number; internalCoalesceMs?: number; turnTimeoutMs?: number; unreachableBackoffMs?: readonly number[]; runtimes?: Partial<Record<Runtime, RunnerContainers>>; beforeStarted?: (daemon: ReturnType<typeof createDaemon>) => Promise<void>; onPresenceClear?: (info: { channel_id: string; agent?: string; role?: 'chat' | 'main' | 'worker'; reason: 'done' | 'interrupted' }) => void } = {}) {
     const store = openStore(db);
     const turns = createTurns(store, now);
     const mailbox = createMailbox({ store, turns, now, approvalRoute: (...args) => peer.approvalRoute(...args), outboxRoute: (...args) => peer.outboxRoute(...args) });
@@ -231,7 +231,7 @@ function world(t: TestContext, { roles = ['chat', 'main', 'worker'] }: { roles?:
     shell.register(daemon.register);
     registerManageCmds(daemon.register, store, desktops, config, daemon.sockets, { backoffMs: BACKOFF, now });
     let url = '';
-    const runner = createRunner({ store, mailbox, daemon, turns, models, providers: providers.repository, config, runtimes: { claude: containers, ...runtimes }, shell, url: () => url, scanMs, coalesceMs, userCoalesceMs, internalCoalesceMs, turnTimeoutMs, backoffMs: BACKOFF, now, onPresenceClear });
+    const runner = createRunner({ store, mailbox, daemon, turns, models, providers: providers.repository, config, runtimes: { claude: containers, ...runtimes }, shell, url: () => url, scanMs, coalesceMs, userCoalesceMs, internalCoalesceMs, turnTimeoutMs, backoffMs: BACKOFF, ...(unreachableBackoffMs ? { unreachableBackoffMs } : {}), now, onPresenceClear });
     registerWorkerCmds(daemon.register, { store, mailbox, models, providers: providers.repository, config, desktops, shell, browser: { closeFor: async address => { fake.browserClosed.push(address); } }, daemon, turns: runner, now });
     runner.register(daemon.register);
     registerEventCmds(daemon.register, store, { onEvent: event => mailbox.schedules.receive(event) });
@@ -529,7 +529,7 @@ test('按提供商的 runtime 分派：请求不带 key，结果按统一的结�
   await until(() => statusOf(d.store, sent.id) === 'done' && idle0(d.store, 'chat.ch1.local')(), 'Codex fake 完成');
   assert.equal(requests.length, 1);
   assert.equal(requests[0].provider_id, 'codex');
-  assert.deepEqual(Object.keys(requests[0]).sort(), ['agent', 'disableBuiltinTools', 'effort', 'model', 'onOutput', 'onTextDelta', 'onToolBoundary', 'prompt', 'provider_id', 'revoke', 'session_id', 'signal', 'system', 'token', 'url']);
+  assert.deepEqual(Object.keys(requests[0]).sort(), ['agent', 'disableBuiltinTools', 'effort', 'model', 'onOutput', 'onReady', 'onTextDelta', 'onToolBoundary', 'onUsage', 'prompt', 'provider_id', 'revoke', 'session_id', 'signal', 'system', 'token', 'url']);
   assert.ok(requests[0].system.includes(PUBLIC_RULES[0]));
   assert.deepEqual(JSON.parse(d.store.lastTurn('chat.ch1.local')?.usage ?? ''), { num_turns: 1, usage: null });
   assert.equal(w.fake.starts.length, 0);
@@ -1456,7 +1456,7 @@ test('完整流程：用户 → chat → main → worker → main → chat → �
   const chain = d.store.get(ask.id)?.chain_id;
   assert.ok(chain);
   const hops = d.store.chain(chain).filter(r => r.kind === 'message').map(r => `${r.from.split('.')[0]}→${r.to.split('.')[0]}`);
-  assert.deepEqual(hops, ['user:admin→chat', 'chat→main', 'main→w1', 'w1→main', 'main→chat']);
+  assert.deepEqual(hops, ['user:admin→chat', 'chat→channel', 'chat→main', 'main→w1', 'w1→main', 'main→chat', 'chat→channel']);
   const timeline = z.object({ messages: z.array(z.object({ kind: z.string(), hops: z.number(), body: z.string().optional() })) }).parse(ok(await d.user('channel.read', { channel: 'ch1' }))).messages
     .filter(m => m.kind === 'message' && m.hops === 0).map(m => m.body);
   assert.deepEqual(timeline, ['打开 https://example.com 截一张图，把引用发给我', '收到，正在处理', '截图好了：artifact:shot/0000000000000000']);
@@ -1504,9 +1504,12 @@ test('系统提示：环境、复用 worker、模型和对用户的说法按角�
   only('project.get({ summary: true })', 'main');
   only('互不依赖的只读调用，在同一轮并行发出', 'main');
   only('面向当前频道用户的常规文字回复直接输出最终回复正文即可', 'chat');
-  only('寒暄、澄清和模型身份直接简短回复', 'chat');
-  only('立即用 outbox.send 原样转给 main，reply_to 填用户消息 id', 'chat');
-  only('转交后简短确认收到', 'chat');
+  only('直答边界（直接流式回复，无需转交 main）：寒暄、澄清、模型身份', 'chat');
+  only('立即用 outbox.send 原样转给 main（reply_to 填用户消息 id）', 'chat');
+  only('优先在 outbox.send 中同时传 receipt', 'chat');
+  assert.ok(!chat.includes('其余请求（含进度和能力）立即用 outbox.send'), 'chat 运行时提示不应残留冲突的旧条款');
+  only('收到来自 chat 且带有 receipt_sent: true 的消息时', 'main');
+  only('无论经由 0 个、1 个还是多个 worker 汇总', 'main');
   only('收到 main 回复就简短转告用户', 'chat');
   only('不能读写宿主机或 desktop 文件，也不能运行命令', 'chat');
   for (const cmd of ['agent.list', 'worker.spawn', 'worker.update', 'worker.stop', 'desktop.list', 'fs']) assert.ok(!chat.includes(cmd), cmd);
@@ -3217,11 +3220,15 @@ test('chat 真流式输出：工具边界重置、正常完成自动落库与标
   assert.equal((await chatMessages()).length, 2);
   assert.deepEqual(d.runner.streamSnapshots('user:admin'), []);
 
-  // 5. main 角色绝不开启流式回调也不推流
-  let mainHasStream = true;
+  // 5. main 角色记录 onTextDelta 首字延迟（first_delta_at），但不传 onToolBoundary 且绝不向 WS 推送 stream.* 帧
+  let mainHasToolBoundary = true;
+  let mainHasTextDelta = false;
+  const wsBeforeMain = pushed.length;
   w.script('main.ch1', async run => {
     await run.list();
-    mainHasStream = Boolean(run.request.onTextDelta || run.request.onToolBoundary);
+    mainHasToolBoundary = Boolean(run.request.onToolBoundary);
+    mainHasTextDelta = Boolean(run.request.onTextDelta);
+    run.request.onTextDelta?.('main 内部思考/输出不应推送到频道');
     await run.call('inbox.ack', { ids: promptIds(run.request.prompt) });
     return COMPLETED;
   });
@@ -3232,7 +3239,10 @@ test('chat 真流式输出：工具边界重置、正常完成自动落库与标
   });
   d.runner.wake('main.ch1.local');
   await until(() => statusOf(d.store, toMain.id) === 'done' && idle0(d.store, 'main.ch1.local')(), 'main 回合完成');
-  assert.equal(mainHasStream, false);
+  assert.equal(mainHasToolBoundary, false);
+  assert.equal(mainHasTextDelta, true);
+  assert.ok(d.store.lastTurn('main.ch1.local')?.first_delta_at !== null, 'main 也应记录 first_delta_at');
+  assert.deepEqual(pushed.slice(wsBeforeMain).filter(entry => String(entry.frame.type ?? '').startsWith('stream.')), [], 'main 不得推送任何 WS stream 帧');
 });
 
 test('P1-1：事件生成期间被取消订阅时安全结单且外层 finally 清理流气泡，不卡死频道 chat', async t => {
@@ -4970,4 +4980,168 @@ test('Live Control 回归：agent.interrupt(mode=chat) 逐 Agent 清理 presence
     cleared.some(c => c.channel_id === ch && c.agent === undefined && c.reason === 'interrupted'),
     'mode=emergency 应广播频道级无 agent 清场',
   );
+});
+
+test('改进 2+3+5：receipt_sent 透传给 main，全角色记录 provider/model/effort/ready_at/first_delta_at 及全路径 usage（含 agent.sleep 与失败），chat 自动回复按单链/混链写入 chain_id', async t => {
+  const w = world(t);
+  const d = await w.boot({ coalesceMs: 60 });
+  w.config.update({ role: 'chat', effort: 'low' });
+  w.config.update({ role: 'main', effort: 'high' });
+  let mainPromptWithReceipt = '';
+  let mainPromptWithoutReceipt = '';
+
+  // 1) chat 带 receipt 转交 main；main 调 agent.sleep 并由 runtime 在中途通过 onUsage 上报用量
+  w.script('chat.ch1', async run => {
+    await run.list();
+    run.request.onReady?.();
+    run.request.onTextDelta?.('准备转交');
+    await run.call('outbox.send', { to: MAIN, body: '带回执转交', receipt: '已收到，处理中' });
+    return { code: 0, stdout: JSON.stringify({ is_error: false, terminal_reason: 'completed', num_turns: 1, usage: { input_tokens: 55, output_tokens: 15 } }), stderr: '' };
+  }, async run => {
+    // 2) chat 无 receipt 转交 main
+    await run.list();
+    run.request.onReady?.();
+    await run.call('outbox.send', { to: MAIN, body: '无回执转交' });
+    return COMPLETED;
+  }, async run => {
+    // 3) chat 单链自动流式回复：写入该链 chain_id
+    await run.list();
+    run.request.onReady?.();
+    run.request.onTextDelta?.('单链直接回答');
+    return COMPLETED;
+  }, async run => {
+    // 4) chat 混链自动流式回复：chain_id 记 null
+    await run.list();
+    run.request.onReady?.();
+    run.request.onTextDelta?.('混链直接回答');
+    return COMPLETED;
+  });
+
+  w.script('main.ch1', async run => {
+    await run.list();
+    mainPromptWithReceipt = run.request.prompt;
+    run.request.onReady?.();
+    run.request.onTextDelta?.('先挂起等待');
+    run.request.onUsage?.({ input_tokens: 120, output_tokens: 30 });
+    await run.call('agent.sleep', { minutes: 5 });
+    return run.killed;
+  }, async run => {
+    await run.list();
+    mainPromptWithoutReceipt = run.request.prompt;
+    run.request.onReady?.();
+    run.request.onUsage?.({ input_tokens: 77, output_tokens: 11 });
+    return { code: 1, stdout: JSON.stringify({ is_error: true, terminal_reason: 'failed', error: 'auth_required' }), stderr: '' };
+  });
+
+  const m1 = z.object({ id: z.number(), chain_id: z.string() }).parse(await d.post('帮我排查任务'));
+  await until(() => d.store.sleepOf(MAIN) !== undefined && idle0(d.store, MAIN)(), 'main 收到带回执消息并入睡');
+  assert.ok(mainPromptWithReceipt.includes('"receipt_sent":true'), 'main 内联信箱应暴露 receipt_sent: true');
+  const chatTurn1 = d.store.lastTurn('chat.ch1.local');
+  assert.equal(chatTurn1?.provider_id, 'prov');
+  assert.equal(chatTurn1?.model, 'm1');
+  assert.equal(chatTurn1?.effort, 'low');
+  assert.ok(chatTurn1?.ready_at !== null);
+  assert.ok(chatTurn1?.first_delta_at !== null);
+  const mainSleepTurn = d.store.lastTurn(MAIN);
+  assert.equal(mainSleepTurn?.provider_id, 'prov');
+  assert.equal(mainSleepTurn?.model, 'm1');
+  assert.equal(mainSleepTurn?.effort, 'high');
+  assert.ok(mainSleepTurn?.ready_at !== null);
+  assert.ok(mainSleepTurn?.first_delta_at !== null);
+  assert.deepEqual(JSON.parse(mainSleepTurn?.usage ?? 'null'), { num_turns: null, usage: { input_tokens: 120, output_tokens: 30 } });
+
+  const stats = d.store.chainStats(m1.chain_id);
+  assert.equal(stats.input_tokens, 175);
+  assert.equal(stats.output_tokens, 45);
+  assert.equal(stats.by_role.length, 2);
+  assert.equal(stats.turn_details.length, 2);
+
+  // 无 receipt 转交：不暴露 receipt_sent，且失败路径仍保留 partial usage
+  await d.post('第二条无回执');
+  await until(() => d.store.getAgent(MAIN)?.pause_code === 'auth_required' && idle0(d.store, MAIN)(), 'main 失败暂停');
+  assert.ok(!mainPromptWithoutReceipt.includes('receipt_sent'));
+  assert.deepEqual(JSON.parse(d.store.lastTurn(MAIN)?.usage ?? 'null'), { num_turns: null, usage: { input_tokens: 77, output_tokens: 11 } });
+
+  // 单链自动回复：写入该链 chain_id
+  const mSingle = z.object({ id: z.number(), chain_id: z.string() }).parse(await d.post('你好'));
+  await until(() => statusOf(d.store, mSingle.id) === 'done' && idle0(d.store, 'chat.ch1.local')(), '单链自动回复完成');
+  const singleReply = d.store.search({ project: 'p1' }, { kind: 'message' }, { limit: 100, offset: 0, order: 'asc' }).rows.find(r => r.body === '单链直接回答');
+  assert.equal(singleReply?.chain_id, mSingle.chain_id);
+
+  // 混链自动回复（同一 coalesce 批收到两条不同链）：chain_id 记 null
+  const [mA, mB] = await Promise.all([d.post('链A'), d.post('链B')]).then(list => list.map(item => z.object({ id: z.number(), chain_id: z.string() }).parse(item)));
+  assert.notEqual(mA.chain_id, mB.chain_id);
+  await until(() => statusOf(d.store, mA.id) === 'done' && statusOf(d.store, mB.id) === 'done' && idle0(d.store, 'chat.ch1.local')(), '混链自动回复完成');
+  const mixedReply = d.store.search({ project: 'p1' }, { kind: 'message' }, { limit: 100, offset: 0, order: 'asc' }).rows.find(r => r.body === '混链直接回答');
+  assert.equal(mixedReply?.chain_id, null);
+});
+
+test('改进 5：proxy_unreachable 按 5s/15s 快速退避并在第 3 次失败后即暂停（含 auto_run），不破坏 rate_limited 退避', async t => {
+  const w = world(t);
+  const d = await w.boot();
+  // auto_run 默认 true：proxy_unreachable 也应在快速退避 5s -> 15s 后第 3 次失败暂停
+  const unreachableTurn: Script = async () => ({ code: 1, stdout: '', stderr: 'TypeError: fetch failed (ECONNREFUSED)' });
+  w.script('chat.ch1', unreachableTurn, unreachableTurn, unreachableTurn);
+  await d.post('测试连接不可达');
+
+  await until(() => d.store.getAgent('chat.ch1.local')?.retries === 1 && idle0(d.store, 'chat.ch1.local')(), '第 1 次不可达进入 5s 快速退避');
+  assert.equal(d.store.getAgent('chat.ch1.local')?.paused_report, null);
+  const firstTurn = newestTurn(d.store, 'chat.ch1.local');
+  const firstRetryAt = z.object({ retry_at: z.string().nullable() }).parse(ok(await d.user('agent.get', { address: 'chat.ch1.local' }))).retry_at;
+  assert.ok(firstRetryAt !== null);
+  assert.equal(Date.parse(firstRetryAt) - Date.parse(firstTurn.finished_at!), 5_000);
+
+  w.advance(5_000);
+  await until(() => d.store.getAgent('chat.ch1.local')?.retries === 2 && idle0(d.store, 'chat.ch1.local')(), '第 2 次不可达进入 15s 快速退避');
+  assert.equal(d.store.getAgent('chat.ch1.local')?.paused_report, null);
+  const secondTurn = newestTurn(d.store, 'chat.ch1.local');
+  const secondRetryAt = z.object({ retry_at: z.string().nullable() }).parse(ok(await d.user('agent.get', { address: 'chat.ch1.local' }))).retry_at;
+  assert.ok(secondRetryAt !== null);
+  assert.equal(Date.parse(secondRetryAt) - Date.parse(secondTurn.finished_at!), 15_000);
+
+  w.advance(15_000);
+  await until(() => d.store.getAgent('chat.ch1.local')?.pause_code === 'proxy_unreachable' && idle0(d.store, 'chat.ch1.local')(), '第 3 次不可达立即暂停');
+  assert.equal(w.startsOf('chat.ch1').length, 3);
+  assert.equal(d.store.getAgent('chat.ch1.local')?.pause_message, '无法连接模型服务');
+});
+
+test('零值 onUsage 或零值终态 result.usage 不覆盖此前已观测到的正数用量', async t => {
+  const w = world(t);
+  const d = await w.boot();
+  w.script('chat.ch1', async run => {
+    await run.list();
+    run.request.onUsage?.({ input_tokens: 88, output_tokens: 22 });
+    run.request.onUsage?.({ input_tokens: 0, output_tokens: 0 });
+    run.request.onTextDelta?.('已完成');
+    return {
+      code: 0,
+      stdout: `${JSON.stringify({ type: 'result', is_error: false, terminal_reason: 'completed', num_turns: 1, usage: { input_tokens: 0, output_tokens: 0 } })}\n`,
+      stderr: '',
+    };
+  });
+  const m = z.object({ id: z.number(), chain_id: z.string() }).parse(await d.post('测试零值用量保护'));
+  await until(() => statusOf(d.store, m.id) === 'done' && idle0(d.store, 'chat.ch1.local')(), '轮次完成');
+  assert.deepEqual(JSON.parse(d.store.lastTurn('chat.ch1.local')?.usage ?? 'null'), {
+    num_turns: 1,
+    usage: { input_tokens: 88, output_tokens: 22 },
+  });
+});
+
+test('scheduleRetryWake 定时器提前触发时自动重排而非丢失重试唤醒', async t => {
+  const w = world(t);
+  const d = await w.boot({ scanMs: 60_000, unreachableBackoffMs: [30, 60] });
+  w.script('chat.ch1', async () => ({ code: 1, stdout: '', stderr: 'TypeError: fetch failed (ECONNREFUSED)' }), async run => {
+    await run.list();
+    run.request.onTextDelta?.('重试成功');
+    return COMPLETED;
+  });
+  const m = z.object({ id: z.number() }).parse(await d.post('测试提前触发重排'));
+  await until(() => d.store.getAgent('chat.ch1.local')?.retries === 1 && idle0(d.store, 'chat.ch1.local')(), '首次失败进入短退避');
+  // 真实墙钟经过 45ms 后首轮 30ms 定时器已提前触发，但假时钟未推进，应重排而非提前开跑
+  await pause(45);
+  assert.equal(w.startsOf('chat.ch1').length, 1);
+  // 推进假时钟越过退避截止时间后，依赖重排后的 retry 定时器自动唤醒（scanMs=60s 不会介入）
+  w.advance(35);
+  await until(() => statusOf(d.store, m.id) === 'done' && idle0(d.store, 'chat.ch1.local')(), '重排定时器到点自动唤醒完成', 2000);
+  assert.equal(w.startsOf('chat.ch1').length, 2);
 });

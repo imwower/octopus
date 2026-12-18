@@ -9,7 +9,7 @@ import { activityChunks, safeActivityLine } from './agent-activity.ts';
 import type { ProviderRepository } from './ai-provider.ts';
 import { agentId, ensureIsolatedWorkDir, hostTurnRegistry, resolveHostBinary, signalGroup } from './host-cli.ts';
 import { MODEL_PROXY_PREFIX } from './model-proxy.ts';
-import type { ProviderSessionMap, RunnerContainers, TurnExit, TurnRequest } from './runtime.ts';
+import { isPositiveUsage, type ProviderSessionMap, type RunnerContainers, type TurnExit, type TurnRequest } from './runtime.ts';
 import { ensurePrivateDir, writePrivate } from './state.ts';
 
 export interface HostClaudeOptions {
@@ -90,7 +90,41 @@ function isMissingSessionError(exit: TurnExit, resultData?: z.output<typeof resu
   return MISSING_SESSION_RE.test(`${exit.stderr}\n${exit.stdout}`);
 }
 
-function handleClaudeStreamLine(line: string, turn: Pick<TurnRequest, 'onTextDelta' | 'onToolBoundary'>, onSession?: (sessionId: string) => void) {
+interface ClaudeUsageTracker {
+  steps: Map<string, Record<string, number>>;
+  activeKey: string;
+  anonymousSeq: number;
+  hasAuthoritative: boolean;
+  hasPositiveStep: boolean;
+}
+
+function createClaudeUsageTracker(): ClaudeUsageTracker {
+  return { steps: new Map(), activeKey: '', anonymousSeq: 0, hasAuthoritative: false, hasPositiveStep: false };
+}
+
+function recordClaudeStepUsage(tracker: ClaudeUsageTracker, key: string, raw: Record<string, unknown>): Record<string, number> | undefined {
+  if (tracker.hasAuthoritative) return undefined;
+  const step = tracker.steps.get(key) ?? {};
+  let changed = false;
+  for (const field of ['input_tokens', 'output_tokens', 'cache_creation_input_tokens', 'cache_read_input_tokens'] as const) {
+    const value = raw[field];
+    if (typeof value === 'number' && Number.isFinite(value) && value >= 0) {
+      step[field] = value;
+      changed = true;
+    }
+  }
+  if (!changed) return undefined;
+  tracker.steps.set(key, step);
+  const total: Record<string, number> = {};
+  for (const item of tracker.steps.values()) {
+    for (const [k, v] of Object.entries(item)) total[k] = (total[k] ?? 0) + v;
+  }
+  if (!Object.keys(total).length) return undefined;
+  if (isPositiveUsage(total)) tracker.hasPositiveStep = true;
+  return total;
+}
+
+function handleClaudeStreamLine(line: string, turn: Pick<TurnRequest, 'onTextDelta' | 'onToolBoundary' | 'onUsage'>, onSession?: (sessionId: string) => void, usageTracker?: ClaudeUsageTracker) {
   const trimmed = line.trim();
   if (!trimmed || !trimmed.startsWith('{')) return;
   let parsed: unknown;
@@ -103,8 +137,34 @@ function handleClaudeStreamLine(line: string, turn: Pick<TurnRequest, 'onTextDel
       console.error(`保存 Claude 会话映射失败：${e instanceof Error ? e.message : String(e)}`);
     }
   }
+  if (parsed.type === 'result' && isObject(parsed.usage) && Object.keys(parsed.usage).length > 0) {
+    if (isPositiveUsage(parsed.usage) || !usageTracker?.hasPositiveStep) {
+      if (usageTracker) usageTracker.hasAuthoritative = true;
+      turn.onUsage?.(parsed.usage);
+    }
+    return;
+  }
+  if (usageTracker && parsed.type === 'assistant' && isObject(parsed.message) && isObject(parsed.message.usage)) {
+    const key = typeof parsed.message.id === 'string' && parsed.message.id ? parsed.message.id : (usageTracker.activeKey || `anon:${++usageTracker.anonymousSeq}`);
+    const total = recordClaudeStepUsage(usageTracker, key, parsed.message.usage);
+    if (total) turn.onUsage?.(total);
+    return;
+  }
   if (parsed.type !== 'stream_event' || !isObject(parsed.event)) return;
   const { event } = parsed;
+  if (usageTracker && event.type === 'message_start' && isObject(event.message)) {
+    const key = typeof event.message.id === 'string' && event.message.id ? event.message.id : `anon:${++usageTracker.anonymousSeq}`;
+    usageTracker.activeKey = key;
+    if (isObject(event.message.usage)) {
+      const total = recordClaudeStepUsage(usageTracker, key, event.message.usage);
+      if (total) turn.onUsage?.(total);
+    }
+  } else if (usageTracker && event.type === 'message_delta' && isObject(event.usage)) {
+    const key = usageTracker.activeKey || `anon:${++usageTracker.anonymousSeq}`;
+    usageTracker.activeKey = key;
+    const total = recordClaudeStepUsage(usageTracker, key, event.usage);
+    if (total) turn.onUsage?.(total);
+  }
   if (event.type === 'content_block_start' && isObject(event.content_block) && event.content_block.type === 'tool_use') {
     turn.onToolBoundary?.();
   } else if (event.type === 'content_block_delta' && isObject(event.delta) && event.delta.type === 'text_delta' && typeof event.delta.text === 'string' && event.delta.text) {
@@ -122,11 +182,12 @@ function runClaude(bin: string, args: string[], env: NodeJS.ProcessEnv, cwd: str
   child.stderr.on('data', stderr.add);
   let streamBuf = '';
   const streamDecoder = new StringDecoder('utf8');
+  const usageTracker = createClaudeUsageTracker();
   child.stdout.on('data', (chunk: Buffer) => {
     streamBuf += streamDecoder.write(chunk);
     let nl: number;
     while ((nl = streamBuf.indexOf('\n')) !== -1) {
-      handleClaudeStreamLine(streamBuf.slice(0, nl), turn, onSession);
+      handleClaudeStreamLine(streamBuf.slice(0, nl), turn, onSession, usageTracker);
       streamBuf = streamBuf.slice(nl + 1);
     }
   });
@@ -159,11 +220,11 @@ function runClaude(bin: string, args: string[], env: NodeJS.ProcessEnv, cwd: str
       streamBuf += streamDecoder.end();
       let nl: number;
       while ((nl = streamBuf.indexOf('\n')) !== -1) {
-        handleClaudeStreamLine(streamBuf.slice(0, nl), turn, onSession);
+        handleClaudeStreamLine(streamBuf.slice(0, nl), turn, onSession, usageTracker);
         streamBuf = streamBuf.slice(nl + 1);
       }
       if (streamBuf) {
-        handleClaudeStreamLine(streamBuf, turn, onSession);
+        handleClaudeStreamLine(streamBuf, turn, onSession, usageTracker);
         streamBuf = '';
       }
       try {
@@ -180,7 +241,10 @@ function runClaude(bin: string, args: string[], env: NodeJS.ProcessEnv, cwd: str
     // 提前退出的 CLI 可能还没有读 stdin。
     child.stdin.on('error', () => {});
     const registration = register(child.pid).then(() => {
-      if (!signal.aborted && !spawnError && child.exitCode === null && child.signalCode === null) child.stdin.end(turn.prompt);
+      if (!signal.aborted && !spawnError && child.exitCode === null && child.signalCode === null) {
+        turn.onReady?.();
+        child.stdin.end(turn.prompt);
+      }
     }).catch(error => {
       spawnError = true;
       console.error(`登记 Claude CLI 进程失败：${error instanceof Error ? error.name : typeof error}`);

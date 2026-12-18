@@ -412,3 +412,33 @@ test('Agy ACP disableBuiltinTools 放行 agy 1.5.28 call_mcp_tool 与 execute_ba
     assert.equal(reply.result.outcome.optionId, expected, `unexpected decision for ${id}`);
   }
 });
+
+test('Agy ACP 触发 onReady 并在 session/prompt 缺少 usage 时回退捕获 session/update 用量', { timeout: 10_000 }, async t => {
+  const root = await mkdtemp(join(tmpdir(), 'octopus-host-agy-usage-'));
+  const binary = join(root, 'fake.cjs');
+  const program = fake.replace("      if (msg.params.prompt[0].text.startsWith('failure:')) {", `      if (msg.params.prompt[0].text === 'update-usage-fallback') {
+        send({ method: 'session/update', params: { sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'hi' }, tokenUsage: { inputTokens: 88, outputTokens: 21 } } } });
+        send({ id: msg.id, result: { stopReason: 'end_turn' } });
+        break;
+      }
+      if (msg.params.prompt[0].text.startsWith('failure:')) {`);
+  await writeFile(binary, `#!${process.execPath}\n${program}`, { mode: 0o700 });
+  const runtime = createHostAgyRuntime({ binary, stateDir: join(root, 'state'), mcpUrl: 'http://127.0.0.1:12345/mcp' });
+  t.after(async () => { await runtime.stop?.(); await rm(root, { recursive: true, force: true }); });
+
+  let readyCount = 0;
+  const seenUsage: Record<string, unknown>[] = [];
+  const deltas: string[] = [];
+  const res = await runtime.start({
+    agent: { name: 'main', channel: 'ch1' }, provider_id: 'agy-local', session_id: 'local',
+    url: 'http://127.0.0.1:12345/mcp', token: 'tok', system: 'system', prompt: 'update-usage-fallback', model: 'gemini',
+    onReady: () => { readyCount++; },
+    onTextDelta: d => deltas.push(d),
+    onUsage: u => seenUsage.push(u),
+  });
+  assert.equal(res.code, 0);
+  assert.equal(readyCount, 1);
+  assert.deepEqual(deltas, ['hi']);
+  assert.deepEqual(seenUsage.at(-1), { inputTokens: 88, outputTokens: 21 });
+  assert.deepEqual(JSON.parse(res.stdout).usage, { inputTokens: 88, outputTokens: 21 });
+});

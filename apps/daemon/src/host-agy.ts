@@ -34,6 +34,23 @@ interface SessionConfig {
   configOptions?: unknown;
 }
 
+function extractAgyUsage(source: Record<string, unknown>): Record<string, unknown> | undefined {
+  for (const key of ['usage', 'tokenUsage', 'token_usage'] as const) {
+    const value = source[key];
+    if (!isRecord(value)) continue;
+    if (isRecord(value.last) && Object.keys(value.last).length > 0) return value.last;
+    if (Object.keys(value).length > 0) return value;
+  }
+  if (source.sessionUpdate === 'usage_update') {
+    const direct: Record<string, unknown> = {};
+    for (const key of ['input_tokens', 'inputTokens', 'prompt_tokens', 'promptTokens', 'output_tokens', 'outputTokens', 'completion_tokens', 'completionTokens', 'total_tokens', 'totalTokens', 'used', 'size'] as const) {
+      if (typeof source[key] === 'number' && Number.isFinite(source[key])) direct[key] = source[key];
+    }
+    if (Object.keys(direct).length > 0) return direct;
+  }
+  return undefined;
+}
+
 function extractAgyChunkText(update: Record<string, unknown>): string {
   const { content, delta, text } = update;
   if (typeof content === 'string') return content;
@@ -110,10 +127,16 @@ export function createHostAgyRuntime(options: HostCliOptions): RunnerContainers 
           }
         }
         setSession({ ...session, model: turn.model, effort: turn.effort });
+        let observedUsage: Record<string, unknown> | undefined;
         rpc.on('session/update', params => {
           if (!isRecord(params) || params.sessionId !== sessionId || !isRecord(params.update)) return;
           if (!prompting) return;
           receivedUpdate = true;
+          const updateUsage = extractAgyUsage(params.update) ?? extractAgyUsage(params);
+          if (updateUsage) {
+            observedUsage = updateUsage;
+            turn.onUsage?.(updateUsage);
+          }
           const update = params.update.sessionUpdate;
           if (update === 'tool_call' || update === 'tool_call_update' || update === 'agent_message_chunk' || update === 'agent_thought_chunk') {
             reportActivity(turn, `Agy · ${update}`);
@@ -125,8 +148,9 @@ export function createHostAgyRuntime(options: HostCliOptions): RunnerContainers 
             if (chunk) turn.onTextDelta?.(chunk);
           }
         });
+        turn.onReady?.();
         prompting = true;
-        const prompt = rpc.request<{ stopReason?: string; usage?: unknown; error?: unknown }>('session/prompt', {
+        const prompt = rpc.request<{ stopReason?: string; usage?: unknown; tokenUsage?: unknown; error?: unknown }>('session/prompt', {
           sessionId, prompt: [{ type: 'text', text: turn.prompt }],
         });
         interrupt(() => { if (!promptFinished) rpc.notify('session/cancel', { sessionId }); });
@@ -137,7 +161,9 @@ export function createHostAgyRuntime(options: HostCliOptions): RunnerContainers 
         prompting = false;
         promptFinished = true;
         const reason = result?.stopReason === 'end_turn' ? 'completed' : result?.stopReason === 'cancelled' ? 'interrupted' : 'failed';
-        return hostTurnResult('Agy', reason, 1, isRecord(result?.usage) ? result.usage : undefined,
+        const finalUsage = (isRecord(result) ? extractAgyUsage(result) : undefined) ?? observedUsage;
+        if (finalUsage) turn.onUsage?.(finalUsage);
+        return hostTurnResult('Agy', reason, 1, finalUsage,
           reason === 'failed' ? protocolFailure(result?.error) : undefined);
       } finally {
         prompting = false;

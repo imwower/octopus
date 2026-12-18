@@ -445,3 +445,44 @@ test('账户检查直接访问 OpenAI 兼容接口，不调用 Anthropic 检查�
   assert.match(JSON.stringify(result), /"status":"available"/);
   assert.equal(svc.requests.length, 1);
 });
+
+test('OpenAI 运行器触发 onReady/onUsage，且建连或首响应头超时快速报 proxy_unreachable', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'octopus-openai-timeout-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const svc = await mock(t, (res, _request, index) => {
+    if (index === 0) return; // 挂起响应头触发 connectTimeoutMs
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: '慢速首块' } }] })}\n\n`);
+    setTimeout(() => {
+      res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 17, completion_tokens: 8 } })}\n\n`);
+      res.end('data: [DONE]\n\n');
+    }, 120).unref();
+  });
+  const w = await world(t, svc.url);
+  const fastRuntime = createNativeOpenAiRuntime({
+    providers: openProviders(dir),
+    agentTools: w.daemon.agentTools,
+    history: w.store.nativeOpenAiHistory,
+    abandonCalls: () => {},
+    connectTimeoutMs: 60,
+  });
+  const providers = openProviders(dir);
+  providers.repository.save({
+    id: 'openai-fixture', name: 'OpenAI 超时测试', runtime: 'openai', api: 'openai', auth: 'api_key',
+    base_url: svc.url, models: ['model'], default_model: 'model', status: 'available', checked_at: null, error: null,
+  });
+  providers.keys.write('openai-fixture', key);
+  t.after(() => fastRuntime.stop?.());
+
+  let readyCount = 0;
+  const timedOut = await fastRuntime.start({ ...w.request(), onReady: () => { readyCount++; } });
+  assert.equal(readyCount, 1);
+  assert.equal(timedOut.code, 1);
+  assert.equal(JSON.parse(timedOut.stdout).error, 'proxy_unreachable');
+
+  const usages: Record<string, unknown>[] = [];
+  const okRes = await fastRuntime.start({ ...w.request(), onReady: () => { readyCount++; }, onUsage: u => usages.push(u) });
+  assert.equal(readyCount, 2);
+  assert.equal(okRes.code, 0);
+  assert.deepEqual(usages.at(-1), { input_tokens: 17, output_tokens: 8 });
+});

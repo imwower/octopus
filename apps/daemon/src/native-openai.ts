@@ -149,20 +149,28 @@ async function errorDetails(response: Response) {
   }
 }
 
-function chatRequest(baseUrl: string, key: string, signal: AbortSignal) {
+const DEFAULT_CONNECT_TIMEOUT_MS = 30_000;
+
+function chatRequest(baseUrl: string, key: string, signal: AbortSignal, connectTimeoutMs = DEFAULT_CONNECT_TIMEOUT_MS) {
   let includeUsage = true;
   return async (body: object) => {
     for (;;) {
       let response: Response;
+      // 仅限建连与等待首响应头阶段；拿到响应头后立即清除，不截断长 SSE 流。
+      const connectAbort = new AbortController();
+      const connectTimer = connectTimeoutMs > 0 ? setTimeout(() => connectAbort.abort(new Error('CONNECT_TIMEOUT')), connectTimeoutMs) : undefined;
+      connectTimer?.unref();
       try {
         response = await fetch(`${baseUrl.replace(/\/+$/, '')}/chat/completions`, {
-          method: 'POST', redirect: 'manual', signal,
+          method: 'POST', redirect: 'manual', signal: AbortSignal.any([signal, connectAbort.signal]),
           headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json', accept: 'text/event-stream' },
           body: JSON.stringify({ ...body, stream: true, ...(includeUsage ? { stream_options: { include_usage: true } } : {}) }),
         });
       } catch {
         signal.throwIfAborted();
         throw new NativeFailure('无法连接 OpenAI 兼容接口', 'proxy_unreachable');
+      } finally {
+        clearTimeout(connectTimer);
       }
       if (response.ok) return response;
       const status = response.status;
@@ -201,12 +209,13 @@ async function toolOutcomes<T>(jobs: Promise<T>[], signal: AbortSignal) {
   }
 }
 
-export function createNativeOpenAiRuntime({ providers, agentTools, history, abandonCalls, log }: {
+export function createNativeOpenAiRuntime({ providers, agentTools, history, abandonCalls, log, connectTimeoutMs = DEFAULT_CONNECT_TIMEOUT_MS }: {
   providers: Providers;
   agentTools: Daemon['agentTools'];
   history: Store['nativeOpenAiHistory'];
   abandonCalls: (address: string) => void;
   log?: Pick<Log, 'write'>;
+  connectTimeoutMs?: number;
 }): RunnerContainers {
   const running = new Map<string, { abort: AbortController; result: Promise<TurnExit> }>();
 
@@ -222,7 +231,7 @@ export function createNativeOpenAiRuntime({ providers, agentTools, history, aban
       const provider = providers.repository.get(turn.provider_id);
       if (provider?.api !== 'openai') throw new NativeFailure('原生运行器没有匹配的 OpenAI 兼容提供商', 'start_failed');
       if (!providers.keys.has(provider.id)) throw new NativeFailure('OpenAI 兼容提供商未配置密钥', 'auth_required');
-      const request = chatRequest(provider.base_url, providers.keys.read(provider.id), signal);
+      const request = chatRequest(provider.base_url, providers.keys.read(provider.id), signal, connectTimeoutMs);
       const address = agentAddress(turn.agent.name, turn.agent.channel);
       const stored = history.get(address, provider.id, turn.session_id);
       const previous = stored === undefined ? [] : historySchema.parse(parseJson(stored));
@@ -231,6 +240,7 @@ export function createNativeOpenAiRuntime({ providers, agentTools, history, aban
         type: 'function', function: { name, description, parameters: inputSchema },
       }));
       const save = () => history.set(address, provider.id, turn.session_id, JSON.stringify([...previous, messages]));
+      turn.onReady?.();
       for (;;) {
         signal.throwIfAborted();
         let response: Response;
@@ -249,10 +259,15 @@ export function createNativeOpenAiRuntime({ providers, agentTools, history, aban
             for (const key of ['input_tokens', 'output_tokens'] as const) if (entry[key] !== undefined) requestUsage[key] = entry[key];
           });
         } finally {
+          let updated = false;
           for (const key of ['input_tokens', 'output_tokens'] as const) {
             const count = requestUsage[key];
-            if (count !== undefined) usage[key] = (usage[key] ?? 0) + count;
+            if (count !== undefined) {
+              usage[key] = (usage[key] ?? 0) + count;
+              updated = true;
+            }
           }
+          if (updated) turn.onUsage?.({ ...usage });
         }
         messages.push({ role: 'assistant', content: model.text || null, ...(model.tools.length ? { tool_calls: model.tools } : {}) });
         if (!model.tools.length) {

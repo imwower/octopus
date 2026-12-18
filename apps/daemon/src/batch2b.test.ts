@@ -265,20 +265,27 @@ test('history.chain_stats：按链路聚合轮数与 token（兼容 Claude 与 A
     body: 'delegate', status: 'done', hops: 1, chain_id: 'chain-1', request_id: null, created_at: AT,
   });
 
-  // Turn 1: Claude 风格 usage (input_tokens / output_tokens)
-  const t1 = w.store.addTurn({ address: 'chat.ch1.local', message_ids: [m1.id], started_at: AT });
+  // Turn 1: Claude 风格 usage (input_tokens / output_tokens) + 元数据与阶段时间戳
+  const t1 = w.store.addTurn({ address: 'chat.ch1.local', message_ids: [m1.id], started_at: '2026-12-06T10:00:00.000Z' });
+  w.store.setTurnMeta(t1.id, { provider_id: 'claude', model: 'claude-sonnet', effort: 'low' });
+  w.store.markReady(t1.id, '2026-12-06T10:00:00.200Z');
+  w.store.markFirstDelta(t1.id, '2026-12-06T10:00:00.600Z');
+  w.store.markFirstCall(t1.id, '2026-12-06T10:00:00.800Z');
   w.store.finishTurn(t1.id, {
     outcome: 'completed',
-    finished_at: AT,
+    finished_at: '2026-12-06T10:00:01.500Z',
     usage: JSON.stringify({ num_turns: 2, usage: { input_tokens: 100, output_tokens: 40 } }),
     error: null,
   });
 
   // Turn 2: Agy/Codex 风格 usage (inputTokens / outputTokens)
-  const t2 = w.store.addTurn({ address: 'main.ch1.local', message_ids: [m2.id], started_at: AT });
+  const t2 = w.store.addTurn({ address: 'main.ch1.local', message_ids: [m2.id], started_at: '2026-12-06T10:00:02.000Z' });
+  w.store.setTurnMeta(t2.id, { provider_id: 'codex', model: 'gpt-5', effort: 'high' });
+  w.store.markReady(t2.id, '2026-12-06T10:00:02.300Z');
+  w.store.markFirstDelta(t2.id, '2026-12-06T10:00:02.900Z');
   w.store.finishTurn(t2.id, {
     outcome: 'completed',
-    finished_at: AT,
+    finished_at: '2026-12-06T10:00:04.000Z',
     usage: JSON.stringify({ num_turns: 3, usage: { inputTokens: 250, outputTokens: 60 } }),
     error: null,
   });
@@ -290,7 +297,31 @@ test('history.chain_stats：按链路聚合轮数与 token（兼容 Claude 与 A
     model_turns: z.number().nullable(),
     input_tokens: z.number().nullable(),
     output_tokens: z.number().nullable(),
-    by_agent: z.array(z.object({ address: z.string(), turns: z.number() })),
+    duration_ms: z.number().nullable(),
+    by_agent: z.array(z.object({
+      address: z.string(),
+      role: z.string().nullable(),
+      provider_id: z.string().nullable(),
+      model: z.string().nullable(),
+      effort: z.string().nullable(),
+      turns: z.number(),
+      ready_ms: z.number().nullable(),
+      first_delta_ms: z.number().nullable(),
+      first_call_ms: z.number().nullable(),
+      duration_ms: z.number().nullable(),
+    })),
+    by_role: z.array(z.object({ role: z.string(), turns: z.number(), duration_ms: z.number().nullable() })),
+    turn_details: z.array(z.object({
+      id: z.number(),
+      provider_id: z.string().nullable(),
+      model: z.string().nullable(),
+      effort: z.string().nullable(),
+      ready_ms: z.number().nullable(),
+      first_delta_ms: z.number().nullable(),
+      first_call_ms: z.number().nullable(),
+      duration_ms: z.number().nullable(),
+      usage: z.record(z.string(), z.unknown()).nullable(),
+    })),
   }).parse(ok(await callAs(w.daemon.catalog, 'main.ch1.local')('history.chain_stats', { chain_id: 'chain-1' })));
 
   assert.equal(stats.turns, 2);
@@ -298,7 +329,22 @@ test('history.chain_stats：按链路聚合轮数与 token（兼容 Claude 与 A
   assert.equal(stats.model_turns, 5);
   assert.equal(stats.input_tokens, 350);
   assert.equal(stats.output_tokens, 100);
+  assert.equal(stats.duration_ms, 3500);
   assert.equal(stats.by_agent.length, 2);
+  assert.equal(stats.by_role.length, 2);
+  assert.equal(stats.turn_details.length, 2);
+  assert.equal(stats.turn_details[0].provider_id, 'claude');
+  assert.equal(stats.turn_details[0].model, 'claude-sonnet');
+  assert.equal(stats.turn_details[0].effort, 'low');
+  assert.equal(stats.turn_details[0].ready_ms, 200);
+  assert.equal(stats.turn_details[0].first_delta_ms, 600);
+  assert.equal(stats.turn_details[0].first_call_ms, 800);
+  assert.equal(stats.turn_details[0].duration_ms, 1500);
+  assert.deepEqual(stats.turn_details[0].usage, { input_tokens: 100, output_tokens: 40 });
+  assert.equal(stats.turn_details[1].ready_ms, 300);
+  assert.equal(stats.turn_details[1].first_delta_ms, 900);
+  assert.equal(stats.turn_details[1].first_call_ms, null);
+  assert.equal(stats.turn_details[1].duration_ms, 2000);
 
   // 无 usage 时返回 null 而不是伪造 0
   const mNoUsage = w.store.insert({

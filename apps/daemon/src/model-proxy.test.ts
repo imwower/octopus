@@ -266,3 +266,49 @@ test('模型代理下一次请求即读取更新的地址和密钥，密钥删�
   rmSync(join(dir, 'ai-provider-keys', 'prov'));
   assert.equal(await call(), 502);
 });
+
+test('上游建连或首响应头超时按 proxy_unreachable 快速失败，已收到响应头的慢速流不被截断', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'octopus-proxy-timeout-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const server = createServer((req, res) => {
+    if (req.url?.includes('/hang-headers')) return;
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.write('data: start\n\n');
+    setTimeout(() => { res.end('data: end\n\n'); }, 150).unref();
+  });
+  const baseUp = await listen(t, server);
+  const providers = openProviders(dir);
+  providers.repository.save({
+    id: 'prov', name: '中转', runtime: 'claude', api: 'anthropic', auth: 'api_key',
+    base_url: baseUp, models: ['m1'], default_model: 'm1', status: 'unchecked', checked_at: null, error: null,
+  });
+  providers.keys.write('prov', 'real-key');
+  const recorded: Array<ProxyFailure | undefined> = [];
+  const passwords = openPasswords(dir);
+  await passwords.set('test-password');
+  const daemon = createDaemon({
+    auth: createAuth({ passwords }),
+    modelProxy: createModelProxy({
+      repository: providers.repository, keys: providers.keys,
+      providerOf: caller => (caller === MAIN ? 'prov' : undefined),
+      failureFor: () => failure => recorded.push(failure),
+      connectTimeoutMs: 60,
+    }),
+  });
+  const base = await listen(t, daemon.server);
+  const token = daemon.agents.issue(MAIN);
+
+  const started = Date.now();
+  const hung = await fetch(`${base}/ai/prov/hang-headers`, {
+    method: 'POST', body: message, headers: { authorization: `Bearer ${token}` },
+  });
+  assert.equal(hung.status, 502);
+  assert.ok(Date.now() - started < 2_000, '应在上游响应头超时内快速失败');
+  assert.equal(recorded.at(-1)?.code, 'proxy_unreachable');
+
+  const slowStream = await fetch(`${base}/ai/prov/slow-stream`, {
+    method: 'POST', body: message, headers: { authorization: `Bearer ${token}` },
+  });
+  assert.equal(slowStream.status, 200);
+  assert.equal(await slowStream.text(), 'data: start\n\ndata: end\n\n');
+});

@@ -5,6 +5,11 @@ import type { Agent } from './address.ts';
 export type HostRuntime = 'claude' | 'codex' | 'agy';
 export type Runtime = HostRuntime | 'openai';
 
+export function isPositiveUsage(usage: Record<string, unknown> | null | undefined): usage is Record<string, unknown> {
+  if (!usage) return false;
+  return Object.values(usage).some(v => typeof v === 'number' && Number.isFinite(v) && v > 0);
+}
+
 // code 为 null 表示这一轮没有起来。
 export interface TurnExit {
   code: number | null;
@@ -21,9 +26,11 @@ export interface TurnRequest {
   effort?: Effort;
   disableBuiltinTools?: boolean;
   signal?: AbortSignal;
+  onReady?: () => void;
   onOutput?: (line: string) => void;
   onTextDelta?: (delta: string) => void;
   onToolBoundary?: () => void;
+  onUsage?: (usage: Record<string, unknown>) => void;
   system: string;
   url: string;
   token: string;
