@@ -19,7 +19,7 @@ import { DEFAULT_MAX_UPLOAD_BYTES, getMaxUploadBytes, registerArtifactCmds } fro
 import { createAuth, listenRefusal, openPasswords } from './auth.ts';
 import { createBrowser } from './browser.ts';
 import { createBrowserContainers } from './browser-container.ts';
-import { createDesktops, workspacesVolume } from './desktop.ts';
+import { createDesktops, resolveDockerBinary, workspacesVolume } from './desktop.ts';
 import { createManagedConnectors } from './managed-connectors.ts';
 import { registerEventCmds } from './events.ts';
 import { registerFsCmds } from './fs.ts';
@@ -71,7 +71,7 @@ const logs = openLog(dir, { bootloader: process.env.OCTOPUS_BOOTLOADER_LOG, onEr
 const web = join(import.meta.dirname, '../../web');
 const turns = createTurns(store);
 // 进程内的程序（第 6.2.1 节）：http、mcp 按纯凭证读令牌、账号密码或请求头，地址来自服务配置。
-const desktops = createDesktops({ instance: dir, database: store.instanceId });
+const desktops = createDesktops({ instance: dir, database: store.instanceId, docker: resolveDockerBinary() });
 const managed = createManagedConnectors({
   stateDir: dir,
   store,
@@ -81,6 +81,7 @@ const managed = createManagedConnectors({
   log: logs,
   workspaceVolume: workspacesVolume(dir, store.instanceId),
   ensureWorkspaceVolume: options => desktops.ensureWorkspacesVolume(options),
+  onChange: view => daemon.emitConnectorStatus(view),
 });
 const credentialRefresher = createCredentialRefresher({
   store,

@@ -8,7 +8,7 @@ import { credentialPages } from './pages/credentials.js';
 import { approvalPages } from './pages/approvals.js';
 import { accountPages } from './pages/accounts.js';
 import assert from 'node:assert/strict';
-import { esc, dutyHtml, field, appFieldLabel, acceptsAppCredential, opHtml, modelOptions, modelLabel, modelChecks, toggleModel } from './ui.js';
+import { esc, dutyHtml, field, appFieldLabel, acceptsAppCredential, opHtml, modelOptions, modelLabel, modelChecks, toggleModel, managedConnectorTag } from './ui.js';
 
 test('字段：值转义后写进 HTML，密码和凭证内容不写，错误挂在字段上', () => {
   const m = { form: { name: '<b>', secret: 'fake-secret-value' }, errs: { name: '已有同名凭证' } };
@@ -1437,4 +1437,22 @@ test('Declarative Effects 前端运行时：applySystemUi 钳制与 CSSOM 应用
   assert.equal(root.getAttribute('data-fx-backdrop'), null);
   assert.equal(root.getAttribute('data-fx-motion'), null);
   assert.equal(doc.getElementById('copilot-backdrop'), null, 'clearSystemUi 应卸载 #copilot-backdrop');
+});
+
+test('官方托管连接器状态标签与多语言文案：starting / stopped / running 三态及 ZH/EN/JA 齐备', () => {
+  assert.equal(managedConnectorTag({ managed: true, state: 'starting' }), '<span class="pill s-running">启动中</span>');
+  assert.equal(managedConnectorTag({ managed: true, state: 'stopped' }), '<span class="tag">未启动</span>');
+  assert.equal(managedConnectorTag({ managed: true, state: 'running' }), '');
+  assert.equal(managedConnectorTag({ managed: false, state: 'starting' }), '');
+
+  const i18nSrc = readFileSync(new URL('./i18n.js', import.meta.url), 'utf8');
+  const sandbox = { window: {}, document: { documentElement: { lang: 'zh' } }, navigator: { language: 'zh-CN' } };
+  vm.runInNewContext(i18nSrc, sandbox);
+  const { tr } = sandbox.window.OCTO_I18N;
+  assert.equal(tr('启动中', 'en'), 'Starting');
+  assert.equal(tr('启动中', 'ja'), '起動中');
+  assert.equal(tr('启动中…', 'en'), 'Starting…');
+  assert.equal(tr('启动中…', 'ja'), '起動中…');
+  assert.equal(tr('未启动', 'en'), 'Not started');
+  assert.equal(tr('未启动', 'ja'), '未起動');
 });

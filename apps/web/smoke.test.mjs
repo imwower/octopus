@@ -5259,6 +5259,97 @@ test('官方托管连接器：单列表未启动/内置状态、详情启停交�
   assert.deepEqual(actions, [['start', 'git'], ['start', 'git'], ['start', 'git'], ['start', 'git'], ['stop', 'git']]);
 });
 
+test('官方托管连接器：starting 态渲染、禁用启动按钮、WS 实时状态切换与 last_error 展示', { timeout: 30000 }, async t => {
+  const { base } = await startDaemon(t, { seedApprovals: false });
+  const startCalls = [];
+  const baseGit = {
+    name: 'git',
+    builtin: true,
+    managed: true,
+    protocol: 'http',
+    description: '在工作区操作 Git 仓库',
+    capabilities: ['status', 'clone', 'commit', 'push'],
+    cmds: [],
+    used_by: [],
+  };
+  let currentGit = { ...baseGit, state: 'starting' };
+  const runningGit = {
+    ...baseGit,
+    state: 'running',
+    version: '1.0.0',
+    options_schema: { auth: { mode: 'optional', types: ['token', 'password', 'key'] }, fields: [{ name: 'repos', label: '允许仓库', type: 'list' }] },
+    cmds: [{ name: 'git.status', op: 'GET /status', description: '查看工作区状态', summary: '查看工作区状态', input_schema: { type: 'object', properties: {} }, supported: true, read_only: true }],
+    read_at: '2026-12-07T00:00:00.000Z',
+  };
+
+  let failStop = false;
+  const b = boot(base, {
+    hash: '#connectors',
+    async mock(name, args) {
+      if (name === 'connector.start') {
+        startCalls.push(args?.name);
+        return new Response(JSON.stringify({ result: runningGit }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      if (name === 'connector.stop' && failStop) {
+        return new Response(JSON.stringify({ error: { code: 'EXECUTION_FAILED', message: 'stop failed' } }), { status: 500, headers: { 'content-type': 'application/json' } });
+      }
+      return undefined;
+    },
+    async intercept(name, response) {
+      if (name === 'connector.list') {
+        const data = await response.json();
+        data.result.connectors = data.result.connectors.map(c => (c.name === 'git' ? currentGit : c));
+        return new Response(JSON.stringify(data), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      return response;
+    },
+  });
+
+  await b.until(/id="login-user"/, '登录页');
+  b.fields['#login-pass'] = PASSWORD;
+  b.act('login');
+  await b.until(/data-act="pg-sel" data-v="git"/, '连接器页加载完成');
+
+  // 1) starting 态：列表行显示「启动中」胶囊且不降对比度；详情显示「启动中」与禁用按钮「启动中…」
+  assert.match(b.html(), /class="grp-item conn-item" data-act="pg-sel" data-v="git"[^>]*><code translate="no">git<\/code><span class="pill s-running">启动中<\/span>/);
+  b.act('pg-sel', { v: 'git' });
+  assert.match(b.html(), /id="pg-start"[^>]*disabled[^>]*>启动中…<\/button>/);
+  assert.match(b.html(), /<dt>状态<\/dt><dd><span class="pill s-running">启动中<\/span><\/dd>/);
+
+  // starting 态点击启动按钮不得触发重复 connector.start
+  b.act('pg-start', { v: 'git' });
+  assert.deepEqual(startCalls, []);
+
+  // 2) WS 推送 connector.status -> running：无需手动刷新即自动切换为运行中
+  currentGit = runningGit;
+  b.push({ type: 'connector.status', connector: runningGit });
+  await b.until(/id="pg-stop"[^>]*>停止<\/button>/, 'WS 推送后自动切到运行态');
+  assert.match(b.html(), /class="grp-item conn-item" data-act="pg-sel" data-v="git"[^>]*><code translate="no">git<\/code><span class="tag">内置<\/span>/);
+
+  // 2.5) running 态下 connector.stop 失败时保留错误提示；后续 WS 状态切换后自动清除旧错误
+  failStop = true;
+  b.act('pg-stop', { v: 'git' });
+  await b.until(/class="field-err" role="alert">无法停止连接器，请重试。<\/p>/, 'running 态停止失败必须展示错误提示');
+  failStop = false;
+  currentGit = { ...baseGit, state: 'stopped' };
+  b.push({ type: 'connector.status', connector: currentGit });
+  await b.until(/id="pg-start"[^>]*>启动<\/button>/, 'WS 切到 stopped');
+  assert.doesNotMatch(b.html(), /无法停止连接器，请重试。/, '状态切换后应清除旧的停止错误');
+
+  // 3) WS 推送 connector.status -> stopped + last_error（Docker 不可用映射到多语言友好文案）
+  currentGit = { ...baseGit, state: 'stopped', last_error: '容器运行环境不可用：Docker 未安装或未运行' };
+  b.push({ type: 'connector.status', connector: currentGit });
+  await b.until(/容器运行环境不可用，请确认 Docker 已启动后重试。/, '展示映射后的 Docker 不可用错误');
+  assert.match(b.html(), /id="pg-start"[^>]*>启动<\/button>/);
+  assert.doesNotMatch(b.html(), /id="pg-start"[^>]*disabled/);
+
+  // 4) WS 推送自定义脱敏 last_error：转义并带 translate="no" 展示
+  currentGit = { ...baseGit, state: 'stopped', last_error: '官方连接器 git 启动超时 <raw>' };
+  b.push({ type: 'connector.status', connector: currentGit });
+  await b.until(/官方连接器 git 启动超时 &lt;raw&gt;/, '展示并转义自定义 last_error');
+  assert.match(b.html(), /class="field-err" role="alert" translate="no">官方连接器 git 启动超时 &lt;raw&gt;<\/p>/);
+});
+
 test('Batch 5 全视口壳：真实宿主导航与确认、受限状态流、故障回退保留草稿', { timeout: 30000 }, async t => {
   const { base, other, ids } = await startDaemon(t);
   const { channels } = await other('channel.list');

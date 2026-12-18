@@ -572,6 +572,7 @@ export function createDaemon({ auth, mailbox, web, pingMs, turns, onMcpCall, onA
   );
   const emitAlert = () => sockets.push(JSON.stringify({ type: 'system.alert' }), caller => roleOf(caller) === 'user');
   const emitChannelUpdated = (channel: unknown) => sockets.push(JSON.stringify({ type: 'channel.updated', channel }), () => true);
+  const emitConnectorStatus = (connector: unknown) => sockets.push(JSON.stringify({ type: 'connector.status', connector }), caller => roleOf(caller) === 'user');
 
   // 带 Authorization 头时只认 Agent 令牌，否则看会话 cookie。Agent 的调用带上令牌的 signal，令牌作废即中止。
   function identify(request: IncomingMessage): { caller: string; signal?: AbortSignal } | undefined {
@@ -1553,7 +1554,7 @@ export function createDaemon({ auth, mailbox, web, pingMs, turns, onMcpCall, onA
   }
 
   const emitBrowserEngine = (event: BrowserEngineEvent) => sockets.push(JSON.stringify(event), () => true);
-  return { server, register, catalog, agents, agentTools, sockets, settled, cmds, hasEnabledCmd, registerSettingsCatalog, emitBrowserEngine, emitAsset, emitConn, emitCanvas, emitAlert, emitChannelUpdated };
+  return { server, register, catalog, agents, agentTools, sockets, settled, cmds, hasEnabledCmd, registerSettingsCatalog, emitBrowserEngine, emitAsset, emitConn, emitCanvas, emitAlert, emitChannelUpdated, emitConnectorStatus };
 }
 
 export type Daemon = ReturnType<typeof createDaemon>;

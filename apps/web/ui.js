@@ -66,6 +66,12 @@ export function field(key, label, { req = false, type = 'text', hint = '', multi
 export const acceptsAppCredential = (auth, c) => !!c && auth.mode !== 'none' && auth.types?.includes(c.type) === true;
 export const TYPE_LABEL = { password: '账号密码', token: '令牌', key: '密钥', headers: '请求头' };
 export const isOfficialConnector = c => Boolean(c && (c.builtin || c.managed));
+export function managedConnectorTag(c) {
+  if (!c?.managed) return '';
+  if (c.state === 'starting') return '<span class="pill s-running">启动中</span>';
+  if (c.state === 'stopped') return '<span class="tag">未启动</span>';
+  return '';
+}
 const OFFICIAL_CONNECTOR_DESCRIPTIONS = {
   git: {
     '在工作区操作 Git 仓库': '在工作区操作 Git 仓库',

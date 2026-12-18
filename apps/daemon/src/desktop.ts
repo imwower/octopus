@@ -1,7 +1,8 @@
 // desktop：执行命令的工作环境，和 Agent 相互独立，长期存在。只有 daemon 经 docker CLI 创建和回收，这里的方法不对 Agent 开放。见 docs/design.md 第 8 节。
 import { execFile, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { resolve } from 'node:path';
+import { accessSync, constants, statSync } from 'node:fs';
+import { delimiter, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { CmdError } from '@octopus/catalog';
 import { z } from 'zod';
@@ -35,7 +36,47 @@ const workspaceMountInfo = z.tuple([
 
 // docker CLI 自己要用的环境变量；daemon 的其他变量可能带密钥，不传。容器里不传任何 daemon 的变量。
 const CLIENT_ENV = ['PATH', 'HOME', 'USER', 'TMPDIR', 'DOCKER_HOST', 'DOCKER_CONTEXT', 'DOCKER_CONFIG', 'DOCKER_CERT_PATH', 'DOCKER_TLS_VERIFY'];
+const DOCKER_FALLBACK_PATHS = [
+  '/opt/homebrew/bin/docker',
+  '/usr/local/bin/docker',
+  '/Applications/OrbStack.app/Contents/MacOS/xbin/docker',
+  '/Applications/Docker.app/Contents/Resources/bin/docker',
+] as const;
 const run = promisify(execFile);
+
+function isExecutableFile(candidate: string): boolean {
+  try {
+    accessSync(candidate, constants.X_OK);
+    return statSync(candidate).isFile();
+  } catch (error) {
+    if (error instanceof Error && 'code' in error && ['ENOENT', 'EACCES', 'ENOTDIR', 'EPERM', 'ELOOP'].includes(String(error.code))) {
+      return false;
+    }
+    throw error;
+  }
+}
+
+export function resolveDockerBinary({
+  envBin = process.env.DOCKER_BIN,
+  path = process.env.PATH ?? '',
+  fallbackPaths = DOCKER_FALLBACK_PATHS,
+}: {
+  envBin?: string;
+  path?: string;
+  fallbackPaths?: readonly string[];
+} = {}): string {
+  const explicit = envBin?.trim();
+  if (explicit) return explicit;
+  for (const dir of path.split(delimiter)) {
+    if (!dir) continue;
+    const candidate = resolve(dir, 'docker');
+    if (isExecutableFile(candidate)) return candidate;
+  }
+  for (const candidate of fallbackPaths) {
+    if (isExecutableFile(candidate)) return candidate;
+  }
+  return 'docker';
+}
 
 // desktop 和 Agent 容器共用。
 export const dockerClientEnv = () => Object.fromEntries(CLIENT_ENV.flatMap(k => process.env[k] === undefined ? [] : [[k, process.env[k]]]));
@@ -300,7 +341,7 @@ function dockerError(e: unknown) {
 }
 
 // instance 区分 daemon 实例（main.ts 传状态目录）：只认带本实例标签的容器。
-function containers({ instance, docker = 'docker' }: { instance: string; docker?: string }) {
+function containers({ instance, docker = resolveDockerBinary() }: { instance: string; docker?: string }) {
   const env = dockerClientEnv();
   const tag = instanceTag(instance);
   const nameOf = (id: string) => `octopus-desktop-${tag}-${id}`;
