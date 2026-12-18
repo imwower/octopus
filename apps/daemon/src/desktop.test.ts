@@ -1,7 +1,7 @@
 import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { CmdError } from '@octopus/catalog';
@@ -421,4 +421,41 @@ test('desktop.health / restart / recycle：健康检查、重启刷新缓存并�
   assert.equal(await w.desktops.remove(desktop.id), true);
   const hAfter = await w.desktops.health(desktop.id);
   assert.deepEqual(hAfter, { id: desktop.id, status: 'missing', healthy: false });
+});
+
+test('createDesktops 未显式传入 docker 时按 resolveDockerBinary 解析 DOCKER_BIN', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'oct-desktop-bin-'));
+  const prevBin = process.env.DOCKER_BIN;
+  t.after(() => {
+    if (prevBin === undefined) delete process.env.DOCKER_BIN;
+    else process.env.DOCKER_BIN = prevBin;
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const marker = join(dir, 'calls.log');
+  const created = join(dir, 'created');
+  const volume = workspacesVolume(dir, 'db-resolve-bin');
+  const fakeDocker = join(dir, 'fake-docker');
+  writeFileSync(
+    fakeDocker,
+    [
+      '#!/bin/sh',
+      `echo "$@" >> ${JSON.stringify(marker)}`,
+      'if [ "$1" = "volume" ] && [ "$2" = "create" ]; then',
+      `  : > ${JSON.stringify(created)}`,
+      `  echo ${JSON.stringify(volume)}`,
+      'elif [ "$1" = "volume" ] && [ "$2" = "ls" ]; then',
+      `  [ -f ${JSON.stringify(created)} ] && echo ${JSON.stringify(volume)}`,
+      'fi',
+      'exit 0',
+      '',
+    ].join('\n'),
+    { mode: 0o755 },
+  );
+  process.env.DOCKER_BIN = fakeDocker;
+
+  const desktops = createDesktops({ instance: dir, database: 'db-resolve-bin' });
+  await desktops.ensureWorkspacesVolume();
+  const logged = readFileSync(marker, 'utf8');
+  assert.match(logged, /volume ls/);
+  assert.match(logged, /volume create/);
 });

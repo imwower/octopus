@@ -356,7 +356,7 @@ export function appPages(ctx) {
     const editing = byName(m.id), schema = schemaOf(m);
     const name = field('name', '名称', { req: true }, m);
     if (!editing) {
-      const installed = connectors().filter(c => c.state !== 'stopped');
+      const installed = connectors().filter(c => c.state !== 'stopped' && c.state !== 'starting');
       const official = isOfficialConnector(connectorOf(m.connector));
       const connector = `<label class="field"><span>连接器 <span class="req" aria-hidden="true">*</span></span><select class="sel" id="svc-connector"${installed.length ? '' : ' disabled'}${m.errs.connector ? ' aria-invalid="true" aria-describedby="svc-connector-error"' : ''}><option value="">${installed.length ? '请选择连接器' : '暂无已安装连接器'}</option>${installed.map(c => opt(c.name, c.name === 'peer' ? '节点' : esc(c.name), m.connector, !c.builtin)).join('')}</select>${m.errs.connector ? `<span class="field-err" id="svc-connector-error">${esc(m.errs.connector)}</span>` : ''}</label>`;
       const content = m.step === 1 ? `<div class="app-identity">${name}${connector}</div>`

@@ -1,6 +1,6 @@
 // 设置 · 连接器
 import { connectorNameError, httpUrlError } from '../model.js';
-import { esc, field, opt, TYPE_LABEL, appFieldLabel, resourceList, isOfficialConnector, connectorDescription, isOfficialCommandText, isOfficialParamText, matchConnectorQuery, peerEventTags } from '../ui.js';
+import { esc, field, opt, TYPE_LABEL, appFieldLabel, resourceList, isOfficialConnector, managedConnectorTag, connectorDescription, isOfficialCommandText, isOfficialParamText, matchConnectorQuery, peerEventTags } from '../ui.js';
 
 const TAG = { added: '新增', changed: '说明有变化' };
 const AUTH_TAG = { required: '必填', optional: '可选', none: '无需凭证' };
@@ -128,32 +128,47 @@ export function connectorPages(ctx) {
     return resourceList({ head, items: all(), state: st(), searchId: 'pg-q', searchLabel: '搜索连接器或功能', select: 'pg-sel',
       matches: (c, q) => matchConnectorQuery(q, { connector: c, lang: ctx.S?.lang }),
       rowClass: c => c.managed && c.state === 'stopped' ? ' is-off' : '',
-      rowTag: c => c.managed && c.state === 'stopped' ? '<span class="tag">未启动</span>' : '',
+      rowTag: c => managedConnectorTag(c),
       noMatch: '没有匹配的连接器或功能', empty: '<li class="card-empty"><span>还没有连接器</span><button class="btn sm primary" id="pg-new-empty" data-act="pg-new">添加连接器</button></li>',
       detail: c => `<div class="card prog-detail">${detail(c)}</div>`,
     });
+  }
+
+  function managedLastError(raw) {
+    const detail = String(raw ?? '').trim();
+    if (!detail) return null;
+    if (/镜像构建失败/.test(detail)) return { text: '连接器镜像构建失败，请检查容器环境或网络后重试。', translatable: true };
+    if (/容器运行环境不可用|Docker/i.test(detail)) return { text: '容器运行环境不可用，请确认 Docker 已启动后重试。', translatable: true };
+    return { text: detail, translatable: false };
   }
 
   function detail(c) {
     const id = esc(c.name), refs = c.used_by ?? [];
     const S = st();
     const busy = S.busy === c.name;
-    const err = S.errs?.[c.name] ?? '';
-    const errHtml = err ? `<p class="field-err" role="alert">${esc(err)}</p>` : '';
+    const starting = Boolean(c.managed && c.state === 'starting');
+    const err = starting ? '' : (S.errs?.[c.name] ?? '');
+    const lastErr = !err && c.managed && c.state === 'stopped' ? managedLastError(c.last_error) : null;
+    const errHtml = err
+      ? `<p class="field-err" role="alert">${esc(err)}</p>`
+      : lastErr
+        ? `<p class="field-err" role="alert"${lastErr.translatable ? '' : ' translate="no"'}>${esc(lastErr.text)}</p>`
+        : '';
     const official = isOfficialConnector(c);
     const descInfo = c.description ? connectorDescription(c, c.description) : null;
     const descHtml = descInfo
       ? `<dt>描述</dt><dd${descInfo.translatable ? '' : ' translate="no"'}>${esc(descInfo.text)}</dd>`
       : '';
-    if (c.managed && c.state === 'stopped') {
+    if (c.managed && c.state !== 'running') {
       const caps = Array.isArray(c.capabilities) && c.capabilities.length
         ? `<dt>能力概要</dt><dd class="pg-caps">${c.capabilities.map(cap => `<code translate="no">${esc(cap)}</code>`).join('')}</dd>`
         : '';
       const used = refs.length
         ? `<dt id="pg-used">关联应用</dt><dd class="svc-chips">${refs.map(n => `<button class="link" data-act="svc-open" data-v="${esc(n)}"><code translate="no">${esc(n)}</code></button>`).join('')}</dd>`
         : '';
-      return `<div class="item-row"><h2 class="item-main"><code translate="no">${id}</code></h2><button class="btn sm primary" id="pg-start" data-act="pg-start" data-v="${id}"${busy ? ' disabled' : ''}>${busy ? '启动中' : '启动'}</button></div>${errHtml}
-        <dl class="kv"><dt>状态</dt><dd><span class="tag">未启动</span></dd>${descHtml}${caps}${used}</dl>`;
+      const disabled = busy || starting;
+      return `<div class="item-row"><h2 class="item-main"><code translate="no">${id}</code></h2><button class="btn sm primary" id="pg-start" data-act="pg-start" data-v="${id}"${disabled ? ' disabled' : ''}>${disabled ? '启动中…' : '启动'}</button></div>${errHtml}
+        <dl class="kv"><dt>状态</dt><dd>${managedConnectorTag(c)}</dd>${descHtml}${caps}${used}</dl>`;
     }
     if (S.preview?.id !== c.name) S.preview = { id: c.name, tab: 'opts', errs: {}, open: new Set() };
     S.preview.items = c.cmds;
@@ -244,7 +259,7 @@ export function connectorPages(ctx) {
   async function toggleManaged(name, action) {
     const S = st();
     const c = find(name);
-    if (!c?.managed || S.busy) return;
+    if (!c?.managed || S.busy || (action === 'start' && c.state === 'starting')) return;
     S.busy = name;
     S.errs = { ...S.errs, [name]: '' };
     ctx.render();

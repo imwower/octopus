@@ -869,7 +869,7 @@ button.stat:hover { border-color: var(--line-strong); background: var(--hover); 
 .conn-item { display: flex; align-items: center; gap: 8px; min-width: 0; padding-left: 12px; }
 .conn-item > code { margin-right: auto; }
 .cred-search { display: grid; gap: 8px; }
-.conn-item > .tag { flex: none; }
+.conn-item > .tag, .conn-item > .pill { flex: none; }
 .conn-item.is-off code { color: var(--muted); }
 .pg-tabs { position: sticky; top: 0; z-index: 1; padding: 0 8px; background: var(--surface); }
 .pg-tabs button { flex: 1; justify-content: center; }

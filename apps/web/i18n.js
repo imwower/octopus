@@ -132,6 +132,7 @@ window.OCTO_I18N = (() => {
     ["官方连接器", "Official connectors", "公式コネクタ"],
     ["未启动", "Not started", "未起動"],
     ["启动中", "Starting", "起動中"],
+    ["启动中…", "Starting…", "起動中…"],
     ["停止中", "Stopping", "停止中"],
     ["能力概要", "Capabilities", "機能概要"],
     ["无法启动连接器，请检查容器运行环境后重试。", "Could not start the connector. Check the container runtime and try again.", "コネクタを起動できませんでした。コンテナ実行環境を確認して再試行してください。"],

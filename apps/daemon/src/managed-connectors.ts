@@ -11,12 +11,14 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { CmdError } from '@octopus/catalog';
 import type { Apps } from './apps.ts';
 import { publicConnectorCmd, syncConnector, validateAppSchema, type AppSchema } from './connector.ts';
-import { dockerClientEnv, instanceTag } from './desktop.ts';
+import { dockerClientEnv, instanceTag, resolveDockerBinary } from './desktop.ts';
 import type { HttpConnector } from './http-connector.ts';
 import { redactLogMessage, type Log } from './log.ts';
 import type { Mailbox } from './mailbox.ts';
 import { ensurePrivateDir } from './state.ts';
 import type { Store } from './store.ts';
+
+export { resolveDockerBinary };
 
 export interface ManagedConnectorBuildSpec {
   readonly dockerfile: string;
@@ -105,13 +107,18 @@ export interface ManagedConnectorRuntime {
 
 const REPO_ROOT = resolve(import.meta.dirname, '../../..');
 const SOURCE_HASH_LABEL = 'octopus.source_hash';
+const MANAGED_CONNECTORS_DESIRED_KEY = 'managed_connectors.desired';
 const DOCKER_TIMEOUT_MS = 30_000;
 const INSPECT_TIMEOUT_MS = 15_000;
 const BUILD_TIMEOUT_MS = 5 * 60_000;
 const MAX_STDERR_BYTES = 4096;
+const MAX_LAST_ERROR_LENGTH = 240;
 const READY_TIMEOUT_MS = 15_000;
 const READY_POLL_MS = 150;
+const DEFAULT_RESTORE_RETRY_DELAYS_MS: readonly number[] = [2_000, 5_000];
 const CONTAINER_SOCKET_DIR = '/run/octopus';
+
+const escapeRegExp = (value: string): string => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 export function computeConnectorSourceHash(repoRoot: string, sourceFiles: readonly string[]): string | undefined {
   const hash = createHash('sha256');
@@ -276,7 +283,7 @@ function runDockerBuild(
 }
 
 export function dockerManagedConnectorRuntime({
-  docker = 'docker',
+  docker = resolveDockerBinary(),
   instanceTagValue,
   repoRoot = REPO_ROOT,
   log,
@@ -547,11 +554,13 @@ export function dockerManagedConnectorRuntime({
   };
 }
 
+export type ManagedConnectorState = 'running' | 'starting' | 'stopped';
+
 export interface ManagedConnectorView {
   name: string;
   builtin: true;
   managed: true;
-  state: 'running' | 'stopped';
+  state: ManagedConnectorState;
   protocol: 'http';
   version?: string;
   description: string;
@@ -560,6 +569,7 @@ export interface ManagedConnectorView {
   cmds: ReturnType<typeof publicConnectorCmd>[];
   used_by: string[];
   read_at?: string;
+  last_error?: string;
 }
 
 export function createManagedConnectors({
@@ -572,6 +582,8 @@ export function createManagedConnectors({
   runtime,
   workspaceVolume,
   ensureWorkspaceVolume,
+  onChange,
+  restoreRetryDelaysMs = DEFAULT_RESTORE_RETRY_DELAYS_MS,
   readyTimeoutMs = READY_TIMEOUT_MS,
   readyPollMs = READY_POLL_MS,
   now = () => new Date(),
@@ -585,6 +597,8 @@ export function createManagedConnectors({
   runtime?: ManagedConnectorRuntime;
   workspaceVolume?: string;
   ensureWorkspaceVolume?: (options?: { signal?: AbortSignal; timeout?: number }) => Promise<void>;
+  onChange?: (view: ManagedConnectorView) => void;
+  restoreRetryDelaysMs?: readonly number[];
   readyTimeoutMs?: number;
   readyPollMs?: number;
   now?: () => Date;
@@ -594,10 +608,19 @@ export function createManagedConnectors({
   const driver = runtime ?? dockerManagedConnectorRuntime({ instanceTagValue: tag, log });
   const running = new Set<string>();
   const probing = new Set<string>();
+  const restoring = new Set<string>();
   const pendingCleanup = new Set<string>();
   const tokens = new Map<string, string>();
   const locks = new Map<string, Promise<unknown>>();
   const starting = new Map<string, AbortController>();
+  const restoreAborts = new Map<string, AbortController>();
+  const manualStartPending = new Map<string, number>();
+  const lastErrors = new Map<string, string>();
+  const lastEmitted = new Map<string, string>(MANAGED_CONNECTOR_SPECS.map(spec => [spec.name, 'stopped:']));
+  const resolvedStateDir = resolve(stateDir);
+  const hostPathMatchers = [...new Set([socketsDir, resolvedStateDir, stateDir].filter(Boolean))]
+    .sort((a, b) => b.length - a.length)
+    .map(prefix => new RegExp(`${escapeRegExp(prefix)}[^\\s"'\`),;\\]<>：，。]*`, 'g'));
   let shuttingDown = false;
   let restoreController: AbortController | undefined;
   let restorePromise: Promise<{ restored: string[]; failed: string[] }> | undefined;
@@ -611,9 +634,51 @@ export function createManagedConnectors({
     }
   };
 
+  function scrubHostPaths(text: string): string {
+    let out = text;
+    for (const matcher of hostPathMatchers) {
+      out = out.replace(matcher, '[path]');
+    }
+    out = out.replace(/file:\/\/[^\s"'<>]+/gi, '[path]');
+    out = out.replace(/(?:^|(?<=[\s"'`(:=,\[：，]))(?:\/(?:Users|home|var|private|tmp|opt|etc|Library|Applications|Volumes|root|srv|usr|mnt|media)\/[^\s"'`),;\]<>：，。]+|[A-Za-z]:\\[^\s"'`),;\]<>：，。]+)/g, '[path]');
+    return out;
+  }
+
+  function sanitizeErrorMessage(error: unknown, secrets: readonly string[] = []): string {
+    const raw = error instanceof Error ? error.message : String(error ?? '');
+    const cleaned = scrubHostPaths(sanitizeStderr(raw, secrets)).replace(/\s+/g, ' ').trim();
+    if (!cleaned) return '启动失败';
+    if (cleaned.length <= MAX_LAST_ERROR_LENGTH) return cleaned;
+    return `${cleaned.slice(0, MAX_LAST_ERROR_LENGTH - 1).trimEnd()}…`;
+  }
+
+  function resolveDesiredManagedConnectors(): string[] {
+    const current = store.listDesiredManagedConnectors().filter(isManagedConnectorName);
+    if (store.getMeta(MANAGED_CONNECTORS_DESIRED_KEY) !== undefined) {
+      return current;
+    }
+    const inferredSet = new Set<string>();
+    for (const connector of store.listConnectors()) {
+      if (isManagedConnectorName(connector.name)) inferredSet.add(connector.name);
+      if (connector.spec.startsWith('unix:')) {
+        const specName = connector.spec.slice('unix:'.length);
+        if (isManagedConnectorName(specName)) inferredSet.add(specName);
+      }
+    }
+    for (const app of store.listApps()) {
+      if (app.connector && isManagedConnectorName(app.connector)) {
+        inferredSet.add(app.connector);
+      }
+    }
+    const inferred = [...inferredSet].sort();
+    store.setMeta(MANAGED_CONNECTORS_DESIRED_KEY, JSON.stringify(inferred));
+    return inferred;
+  }
+
   function beginShutdown() {
     shuttingDown = true;
     restoreController?.abort();
+    for (const controller of restoreAborts.values()) controller.abort();
     for (const controller of starting.values()) controller.abort();
   }
 
@@ -658,9 +723,16 @@ export function createManagedConnectors({
 
   const usedBy = (name: string) => store.listApps().filter(app => app.connector === name).map(app => app.name);
 
+  function getState(name: string): ManagedConnectorState {
+    if (running.has(name)) return 'running';
+    if (probing.has(name) || starting.has(name) || restoring.has(name) || (manualStartPending.get(name) ?? 0) > 0) return 'starting';
+    return 'stopped';
+  }
+
   function viewOf(spec: ManagedConnectorSpec): ManagedConnectorView {
     const stored = store.getConnector(spec.name);
-    if (running.has(spec.name) && stored) {
+    const state = getState(spec.name);
+    if (state === 'running' && stored) {
       return {
         name: spec.name,
         builtin: true,
@@ -676,17 +748,33 @@ export function createManagedConnectors({
         read_at: stored.read_at,
       };
     }
+    const lastError = state === 'stopped' ? lastErrors.get(spec.name) : undefined;
     return {
       name: spec.name,
       builtin: true,
       managed: true,
-      state: 'stopped',
+      state: state === 'starting' ? 'starting' : 'stopped',
       protocol: 'http',
       description: spec.description,
       capabilities: [...spec.capabilities],
       cmds: [],
       used_by: usedBy(spec.name),
+      ...(lastError ? { last_error: lastError } : {}),
     };
+  }
+
+  function emitChange(spec: ManagedConnectorSpec) {
+    const view = viewOf(spec);
+    const key = `${view.state}:${view.last_error ?? ''}`;
+    if (lastEmitted.get(spec.name) === key) return;
+    lastEmitted.set(spec.name, key);
+    if (!onChange) return;
+    try {
+      onChange(view);
+    } catch (error) {
+      const detail = redactLogMessage(error instanceof Error ? error.message : String(error));
+      log?.write('error', 'managed-connectors', `通知官方连接器 ${spec.name} 状态变更失败：${detail}`);
+    }
   }
 
   async function waitForOpenApi(name: string, exited?: Promise<number | null>, getStderr?: () => string, signal?: AbortSignal) {
@@ -722,17 +810,24 @@ export function createManagedConnectors({
 
   async function startInternal(
     name: string,
-    options?: { meta?: { caller?: string; request_id?: string | null }; restoreSignal?: AbortSignal },
+    options?: {
+      meta?: { caller?: string; request_id?: string | null };
+      restoreSignal?: AbortSignal;
+      suppressErrorState?: boolean;
+      onLockAcquired?: () => void;
+    },
   ): Promise<ManagedConnectorView | undefined> {
     const spec = managedConnectorSpec(name);
     if (!spec) throw new CmdError('NOT_FOUND', `官方连接器不存在：${name}`);
-    const { meta, restoreSignal } = options ?? {};
+    const { meta, restoreSignal, suppressErrorState = false, onLockAcquired } = options ?? {};
     if (shuttingDown) {
+      onLockAcquired?.();
       if (restoreSignal) return undefined;
       throw new ManagedConnectorError(`官方连接器 ${name} 启动已取消`, { logged: true });
     }
     return serialized(name, async () => {
       if (shuttingDown) {
+        onLockAcquired?.();
         if (restoreSignal) return undefined;
         throw new ManagedConnectorError(`官方连接器 ${name} 启动已取消`, { logged: true });
       }
@@ -750,6 +845,7 @@ export function createManagedConnectors({
           tokens.delete(name);
         }
         if (healthy) {
+          onLockAcquired?.();
           if (!restoreSignal) store.setManagedConnectorDesired(name, true);
           return viewOf(spec);
         }
@@ -768,6 +864,9 @@ export function createManagedConnectors({
       }
       starting.set(name, controller);
       probing.add(name);
+      onLockAcquired?.();
+      lastErrors.delete(name);
+      emitChange(spec);
       let started: { exited?: Promise<number | null>; stderr?: () => string } | void = undefined;
       try {
         if (shuttingDown || controller.signal.aborted) {
@@ -831,13 +930,19 @@ export function createManagedConnectors({
         }
         tokens.set(name, token);
         running.add(name);
+        lastErrors.delete(name);
         pendingCleanup.delete(name);
         if (!restoreSignal) store.setManagedConnectorDesired(name, true);
+        if (starting.get(name) === controller) starting.delete(name);
+        probing.delete(name);
         log?.write('info', 'managed-connectors', `官方连接器 ${name} 已启动`);
+        emitChange(spec);
         return viewOf(spec);
       } catch (error) {
         running.delete(name);
         tokens.delete(name);
+        if (starting.get(name) === controller) starting.delete(name);
+        probing.delete(name);
         try {
           await driver.stop({ name, containerName, socketPath });
           pendingCleanup.delete(name);
@@ -853,8 +958,19 @@ export function createManagedConnectors({
           const stderrDetail = started?.stderr ? sanitizeStderr(started.stderr(), [token]) : '';
           log?.write('error', 'managed-connectors', `官方连接器 ${name} 启动失败${stderrDetail ? `：${stderrDetail}` : ''}`);
         }
-        if (error instanceof CmdError) throw error;
-        throw new ManagedConnectorError(error instanceof Error ? error.message : `官方连接器 ${name} 启动失败`);
+        const sanitized = sanitizeErrorMessage(error, [token]);
+        const cancelled = shuttingDown || controller.signal.aborted;
+        if (!suppressErrorState && !cancelled) {
+          lastErrors.set(name, sanitized);
+        }
+        emitChange(spec);
+        if (error instanceof CmdError) {
+          if (error.message.includes(token)) {
+            throw new ManagedConnectorError(sanitized, { logged: error instanceof ManagedConnectorError ? error.logged : false });
+          }
+          throw error;
+        }
+        throw new ManagedConnectorError(sanitized);
       } finally {
         restoreSignal?.removeEventListener('abort', onRestoreAbort);
         if (starting.get(name) === controller) starting.delete(name);
@@ -864,15 +980,37 @@ export function createManagedConnectors({
   }
 
   async function start(name: string, meta?: { caller?: string; request_id?: string | null }): Promise<ManagedConnectorView> {
-    const view = await startInternal(name, { meta });
-    if (!view) throw new ManagedConnectorError(`官方连接器 ${name} 启动已取消`, { logged: true });
-    return view;
+    const spec = managedConnectorSpec(name);
+    if (!spec) throw new CmdError('NOT_FOUND', `官方连接器不存在：${name}`);
+    let pendingHeld = false;
+    const releasePending = () => {
+      if (!pendingHeld) return;
+      pendingHeld = false;
+      const count = (manualStartPending.get(name) ?? 0) - 1;
+      if (count > 0) manualStartPending.set(name, count);
+      else manualStartPending.delete(name);
+    };
+    if (!shuttingDown) {
+      manualStartPending.set(name, (manualStartPending.get(name) ?? 0) + 1);
+      pendingHeld = true;
+      restoring.delete(name);
+      restoreAborts.get(name)?.abort();
+    }
+    try {
+      const view = await startInternal(name, { meta, onLockAcquired: releasePending });
+      if (!view) throw new ManagedConnectorError(`官方连接器 ${name} 启动已取消`, { logged: true });
+      return view;
+    } finally {
+      releasePending();
+    }
   }
 
   async function stopRuntime(name: string, { clearDesired }: { clearDesired: boolean }): Promise<ManagedConnectorView> {
     const spec = managedConnectorSpec(name);
     if (!spec) throw new CmdError('NOT_FOUND', `官方连接器不存在：${name}`);
     if (clearDesired) store.setManagedConnectorDesired(name, false);
+    restoring.delete(name);
+    restoreAborts.get(name)?.abort();
     starting.get(name)?.abort();
     return serialized(name, async () => {
       if (clearDesired) store.setManagedConnectorDesired(name, false);
@@ -880,7 +1018,9 @@ export function createManagedConnectors({
       const containerName = containerNameFor(name);
       running.delete(name);
       probing.delete(name);
+      restoring.delete(name);
       tokens.delete(name);
+      lastErrors.delete(name);
       try {
         await driver.stop({ name, containerName, socketPath });
         pendingCleanup.delete(name);
@@ -890,11 +1030,13 @@ export function createManagedConnectors({
           const detail = redactLogMessage(error instanceof Error ? error.message : String(error));
           log?.write('error', 'managed-connectors', `官方连接器 ${name} 停止清理失败：${detail}`);
         }
+        emitChange(spec);
         throw error;
       } finally {
         try { unlinkSocketSafe(socketPath, socketsDir); } catch {}
       }
       log?.write('info', 'managed-connectors', `官方连接器 ${name} 已停止`);
+      emitChange(spec);
       return viewOf(spec);
     });
   }
@@ -908,7 +1050,7 @@ export function createManagedConnectors({
     if (restorePromise) return restorePromise;
     let desired: string[];
     try {
-      desired = store.listDesiredManagedConnectors().filter(isManagedConnectorName);
+      desired = resolveDesiredManagedConnectors();
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
       log?.write('error', 'managed-connectors', `读取官方连接器期望运行态失败：${redactLogMessage(reason)}`);
@@ -919,16 +1061,67 @@ export function createManagedConnectors({
     restoreController = controller;
     const restored: string[] = [];
     const failed: string[] = [];
+    for (const name of desired) {
+      if (!running.has(name)) {
+        restoring.add(name);
+        lastErrors.delete(name);
+        const spec = managedConnectorSpec(name);
+        if (spec) emitChange(spec);
+      }
+    }
     const run = (async () => {
       await Promise.all(desired.map(async name => {
+        const spec = managedConnectorSpec(name)!;
+        const itemController = new AbortController();
+        const onGlobalAbort = () => itemController.abort();
+        if (controller.signal.aborted) itemController.abort();
+        else controller.signal.addEventListener('abort', onGlobalAbort, { once: true });
+        restoreAborts.set(name, itemController);
+        let lastError: unknown;
+        let succeeded = false;
         try {
-          const view = await startInternal(name, { restoreSignal: controller.signal });
-          if (view?.state === 'running') restored.push(name);
-        } catch (error) {
-          if (shuttingDown || controller.signal.aborted || !isDesiredSafe(name)) return;
+          for (let attempt = 0; attempt <= restoreRetryDelaysMs.length; attempt++) {
+            if (shuttingDown || itemController.signal.aborted || !isDesiredSafe(name)) return;
+            try {
+              const view = await startInternal(name, { restoreSignal: itemController.signal, suppressErrorState: true });
+              if (view?.state === 'running') {
+                succeeded = true;
+                restored.push(name);
+              }
+              return;
+            } catch (error) {
+              lastError = error;
+              if (shuttingDown || itemController.signal.aborted || !isDesiredSafe(name)) return;
+              const delayMs = restoreRetryDelaysMs[attempt];
+              if (delayMs === undefined) break;
+              const reason = sanitizeErrorMessage(error);
+              log?.write('warn', 'managed-connectors', `启动自动恢复官方连接器 ${name} 失败，${delayMs}ms 后重试（第 ${attempt + 1}/${restoreRetryDelaysMs.length} 次）：${reason}`);
+              try {
+                await sleep(delayMs, undefined, { signal: itemController.signal });
+              } catch {
+                return;
+              }
+            }
+          }
+          if (
+            shuttingDown
+            || itemController.signal.aborted
+            || !isDesiredSafe(name)
+            || starting.has(name)
+            || running.has(name)
+            || (manualStartPending.get(name) ?? 0) > 0
+          ) return;
           failed.push(name);
-          const reason = error instanceof Error ? error.message : String(error);
-          log?.write('error', 'managed-connectors', `启动自动恢复官方连接器 ${name} 失败：${redactLogMessage(reason)}`);
+          const reason = sanitizeErrorMessage(lastError);
+          lastErrors.set(name, reason);
+          log?.write('error', 'managed-connectors', `启动自动恢复官方连接器 ${name} 失败：${reason}`);
+        } finally {
+          controller.signal.removeEventListener('abort', onGlobalAbort);
+          if (restoreAborts.get(name) === itemController) restoreAborts.delete(name);
+          restoring.delete(name);
+          if (!succeeded && !starting.has(name) && !running.has(name) && (manualStartPending.get(name) ?? 0) === 0) {
+            emitChange(spec);
+          }
         }
       }));
       return { restored, failed };
@@ -944,9 +1137,10 @@ export function createManagedConnectors({
 
   async function stopAll() {
     restoreController?.abort();
+    for (const controller of restoreAborts.values()) controller.abort();
     for (const name of starting.keys()) starting.get(name)?.abort();
     await restorePromise?.catch(() => {});
-    const active = [...new Set([...running, ...probing, ...starting.keys(), ...pendingCleanup])];
+    const active = [...new Set([...running, ...probing, ...restoring, ...starting.keys(), ...manualStartPending.keys(), ...pendingCleanup])];
     for (const name of active) starting.get(name)?.abort();
     await Promise.all(active.map(name => stopRuntime(name, { clearDesired: false }).catch(() => {})));
   }
@@ -956,7 +1150,7 @@ export function createManagedConnectors({
     socketsDir,
     isManaged: isManagedConnectorName,
     isRunning: (name: string) => running.has(name),
-    getState: (name: string): 'running' | 'stopped' => (running.has(name) ? 'running' : 'stopped'),
+    getState,
     resolveSocket,
     workspaceToken,
     listViews: () => MANAGED_CONNECTOR_SPECS.map(viewOf),

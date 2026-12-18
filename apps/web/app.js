@@ -2592,6 +2592,19 @@ function connect(startupReads) {
       const at = engines?.findIndex(e => e.id === engine.id) ?? -1;
       if (at >= 0) { engines[at] = engine; changed = true; }
       if (engine.status !== 'installing') invalidateData('engines', 'browsers', 'apps');
+    } else if (data.type === 'connector.status' && data.connector) {
+      const conn = data.connector, list = P.data.connectors?.value;
+      const at = list?.findIndex(c => c.name === conn.name) ?? -1;
+      const prevState = at >= 0 ? list[at]?.state : undefined;
+      if (at >= 0) {
+        list[at] = conn;
+        if (P.view === 'settings' && (P.set === 'connectors' || P.set === 'apps')) changed = true;
+      }
+      if (prevState !== conn.state && P.st?.connectors?.errs?.[conn.name]) {
+        P.st.connectors.errs = { ...P.st.connectors.errs, [conn.name]: '' };
+        if (P.view === 'settings' && P.set === 'connectors') changed = true;
+      }
+      invalidateData('connectors', 'apps');
     } else if (data.type === 'ui.control.updated') {
       P.uiControlOwner = data.owner === 'user' ? 'user' : 'agent';
       P.uiControlChannelId = data.channel_id ?? null;

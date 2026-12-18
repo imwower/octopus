@@ -19,7 +19,9 @@ import {
   createManagedConnectors,
   dockerManagedConnectorRuntime,
   managedConnectorSpec,
+  resolveDockerBinary,
   type ManagedConnectorRuntime,
+  type ManagedConnectorView,
 } from './managed-connectors.ts';
 import { createMcpConnector } from './mcp-connector.ts';
 import { createTurns } from './runner.ts';
@@ -1061,6 +1063,8 @@ function openManagedFixture(
     runtime?: ManagedConnectorRuntime;
     log?: { write: (level: 'info' | 'warn' | 'error', source: string, message: string) => void };
     ensureWorkspaceVolume?: (opts?: { signal?: AbortSignal; timeout?: number }) => Promise<void>;
+    onChange?: (view: ManagedConnectorView) => void;
+    restoreRetryDelaysMs?: readonly number[];
     autoStop?: boolean;
   },
 ) {
@@ -1080,6 +1084,8 @@ function openManagedFixture(
     log: options.log as never,
     runtime: options.runtime ?? fake!.runtime,
     ensureWorkspaceVolume: options.ensureWorkspaceVolume,
+    onChange: options.onChange,
+    restoreRetryDelaysMs: options.restoreRetryDelaysMs ?? [10, 20],
     readyTimeoutMs: 2_000,
     readyPollMs: 15,
   });
@@ -1404,4 +1410,432 @@ test('已健康运行的连接器在持久化期望态失败时不得被误停�
   assert.equal(managed.getState('git'), 'running', '持久化失败不得将健康连接器置为 stopped');
   assert.equal(fake.startCalls.length, 1, '持久化失败不得触发重启');
   assert.equal(fake.stopCalls.length, 0, '持久化失败不得停止健康容器');
+});
+
+test('旧库未初始化 managed_connectors.desired 时从已持久化连接器与应用自动回填，显式 stop 后为 [] 不再自启', async t => {
+  // 1) 仅有旧 connectors 表记录（unix:git），desired 未写入 -> 自动回填并恢复 git
+  {
+    const dir = mkdtempSync(join(tmpdir(), 'oct-mc-backfill-conn-'));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const { store, managed, fake } = openManagedFixture(t, { dir });
+    const now = new Date().toISOString();
+    store.addConnector({
+      name: 'git',
+      protocol: 'http',
+      spec: 'unix:git',
+      options_schema: { auth: { mode: 'optional', types: ['token'] } },
+      version: '1.0.0',
+      description: 'legacy git',
+      created_at: now,
+      updated_at: now,
+      read_at: now,
+    });
+    assert.equal(store.getMeta('managed_connectors.desired'), undefined);
+
+    const res = await managed.restoreRunning();
+    assert.deepEqual(res, { restored: ['git'], failed: [] });
+    assert.equal(store.getMeta('managed_connectors.desired'), '["git"]');
+    assert.deepEqual(store.listDesiredManagedConnectors(), ['git']);
+    assert.deepEqual(fake!.startCalls, ['git']);
+    assert.equal(managed.getState('git'), 'running');
+  }
+
+  // 2) 有旧应用（git_octopus 绑定 git、ssh_ops 绑定 ssh），desired 未写入 -> 自动回填并恢复全部
+  {
+    const dir = mkdtempSync(join(tmpdir(), 'oct-mc-backfill-app-'));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const { store, managed, fake } = openManagedFixture(t, { dir });
+    const now = new Date().toISOString();
+    store.addApp({
+      name: 'git_octopus',
+      kind: 'connector',
+      connector: 'git',
+      credential: null,
+      config: {},
+      enabled: true,
+      created_at: now,
+      updated_at: now,
+    });
+    store.addApp({
+      name: 'ssh_ops',
+      kind: 'connector',
+      connector: 'ssh',
+      credential: null,
+      config: {},
+      enabled: true,
+      created_at: now,
+      updated_at: now,
+    });
+    assert.equal(store.getMeta('managed_connectors.desired'), undefined);
+
+    const res = await managed.restoreRunning();
+    assert.deepEqual([...res.restored].sort(), ['git', 'ssh']);
+    assert.deepEqual(res.failed, []);
+    assert.equal(store.getMeta('managed_connectors.desired'), '["git","ssh"]');
+    assert.deepEqual([...fake!.startCalls].sort(), ['git', 'ssh']);
+  }
+
+  // 3) 显式 stop 后 desired 为 '[]'，即使库里仍有 connectors 行和 git_octopus 应用也不得再自动启动
+  {
+    const dir = mkdtempSync(join(tmpdir(), 'oct-mc-backfill-stopped-'));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const dbPath = join(dir, 'octopus.sqlite');
+    const first = openManagedFixture(t, { dir, dbPath, autoStop: false });
+    await first.managed.start('git');
+    const now = new Date().toISOString();
+    first.store.addApp({
+      name: 'git_octopus',
+      kind: 'connector',
+      connector: 'git',
+      credential: null,
+      config: {},
+      enabled: true,
+      created_at: now,
+      updated_at: now,
+    });
+    await first.managed.stop('git');
+    assert.equal(first.store.getMeta('managed_connectors.desired'), '[]');
+    await first.managed.stopAll();
+    first.closeStore();
+
+    const second = openManagedFixture(t, { dir, dbPath });
+    const res = await second.managed.restoreRunning();
+    assert.deepEqual(res, { restored: [], failed: [] });
+    assert.equal(second.managed.getState('git'), 'stopped');
+    assert.deepEqual(second.fake!.startCalls, []);
+  }
+});
+
+test('启动与恢复在途返回 state=starting，状态切换触发 onChange 且失败记录脱敏 last_error', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'oct-mc-starting-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  let releaseStart!: () => void;
+  let enteredStart!: () => void;
+  let blockNext = true;
+  let failNext = false;
+  let enteredPromise = new Promise<void>(r => { enteredStart = r; });
+  let releasePromise = new Promise<void>(r => { releaseStart = r; });
+
+  const fake = createFakeUdsRuntime({
+    async onStart(input) {
+      if (input.name !== 'git') return;
+      if (blockNext) {
+        blockNext = false;
+        enteredStart();
+        await releasePromise;
+      }
+      if (failNext) {
+        throw new Error('Docker daemon unreachable Bearer secret-err-tok https://internal.example/v1');
+      }
+    },
+  });
+
+  const events: { name: string; state: string; last_error?: string }[] = [];
+  const { store, managed } = openManagedFixture(t, {
+    dir,
+    fake,
+    restoreRetryDelaysMs: [],
+    onChange: view => {
+      events.push({ name: view.name, state: view.state, last_error: view.last_error });
+    },
+  });
+
+  // 1) restoreRunning 在途：viewOf 与 getState 必须返回 starting，而不是 stopped
+  store.setManagedConnectorDesired('git', true);
+  const restorePromise = managed.restoreRunning();
+  await enteredPromise;
+
+  assert.equal(managed.getState('git'), 'starting');
+  const startingView = managed.listViews().find(v => v.name === 'git')!;
+  assert.equal(startingView.state, 'starting');
+  assert.equal(startingView.last_error, undefined);
+  assert.deepEqual(events, [{ name: 'git', state: 'starting', last_error: undefined }]);
+
+  releaseStart();
+  const restored = await restorePromise;
+  assert.deepEqual(restored, { restored: ['git'], failed: [] });
+  assert.equal(managed.getState('git'), 'running');
+  assert.deepEqual(events.map(e => e.state), ['starting', 'running']);
+
+  // 2) 停止：running -> stopped
+  await managed.stop('git');
+  assert.equal(managed.getState('git'), 'stopped');
+  assert.deepEqual(events.map(e => e.state), ['starting', 'running', 'stopped']);
+
+  // 3) 手动 start 失败：starting -> stopped 且带脱敏 last_error
+  failNext = true;
+  blockNext = true;
+  enteredPromise = new Promise<void>(r => { enteredStart = r; });
+  releasePromise = new Promise<void>(r => { releaseStart = r; });
+  const startPromise = managed.start('git');
+  await enteredPromise;
+  assert.equal(managed.getState('git'), 'starting');
+  assert.equal(managed.listViews().find(v => v.name === 'git')!.state, 'starting');
+
+  releaseStart();
+  await assert.rejects(() => startPromise, /Docker daemon unreachable/);
+  const failedView = managed.listViews().find(v => v.name === 'git')!;
+  assert.equal(failedView.state, 'stopped');
+  assert.ok(failedView.last_error && failedView.last_error.includes('Docker daemon unreachable'));
+  assert.equal(failedView.last_error.includes('secret-err-tok'), false, 'last_error 必须脱敏密钥');
+  assert.equal(failedView.last_error.includes('internal.example'), false, 'last_error 必须脱敏 URL');
+  assert.equal(events.at(-1)?.state, 'stopped');
+  assert.equal(events.at(-1)?.last_error, failedView.last_error);
+
+  // 4) 再次启动成功时清除 last_error
+  failNext = false;
+  await managed.start('git');
+  const recoveredView = managed.listViews().find(v => v.name === 'git')!;
+  assert.equal(recoveredView.state, 'running');
+  assert.equal(recoveredView.last_error, undefined);
+});
+
+test('restoreRunning 有界退避重试：第 2 次重试成功且全程保持 starting，退避期 stop / stopAll 立即中止', async t => {
+  // 1) 前 2 次失败、第 3 次（第 2 次重试）成功
+  {
+    const dir = mkdtempSync(join(tmpdir(), 'oct-mc-retry-ok-'));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    let attempts = 0;
+    const statesDuringAttempts: string[] = [];
+    const events: { state: string; last_error?: string }[] = [];
+    const fake = createFakeUdsRuntime({
+      async onStart(input) {
+        if (input.name !== 'git') return;
+        attempts += 1;
+        statesDuringAttempts.push(managed.getState('git'));
+        if (attempts < 3) throw new Error(`docker warming up #${attempts}`);
+      },
+    });
+    const { store, managed } = openManagedFixture(t, {
+      dir,
+      fake,
+      restoreRetryDelaysMs: [15, 25],
+      onChange: view => {
+        if (view.name === 'git') events.push({ state: view.state, last_error: view.last_error });
+      },
+    });
+    store.setManagedConnectorDesired('git', true);
+
+    const res = await managed.restoreRunning();
+    assert.deepEqual(res, { restored: ['git'], failed: [] });
+    assert.equal(attempts, 3, '应在初次失败后经 2 次重试成功');
+    assert.deepEqual(statesDuringAttempts, ['starting', 'starting', 'starting']);
+    assert.deepEqual(events, [
+      { state: 'starting', last_error: undefined },
+      { state: 'running', last_error: undefined },
+    ], '重试退避期间不得闪烁 stopped');
+  }
+
+  // 2) 退避睡眠期显式 stop('git') 或 stopAll() 立即中止且不等待长退避
+  for (const mode of ['stop', 'stopAll'] as const) {
+    const dir = mkdtempSync(join(tmpdir(), `oct-mc-retry-abort-${mode}-`));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    let firstFailed!: () => void;
+    const failedOnce = new Promise<void>(r => { firstFailed = r; });
+    let attempts = 0;
+    const fake = createFakeUdsRuntime({
+      async onStart(input) {
+        if (input.name !== 'git') return;
+        attempts += 1;
+        firstFailed();
+        throw new Error('docker still booting');
+      },
+    });
+    const { store, managed } = openManagedFixture(t, {
+      dir,
+      fake,
+      restoreRetryDelaysMs: [60_000],
+    });
+    store.setManagedConnectorDesired('git', true);
+
+    const restorePromise = managed.restoreRunning();
+    await failedOnce;
+    // 等待一轮 microtask 让 restoreRunning 进入退避 sleep，验证此时状态仍为 starting
+    await new Promise(r => setTimeout(r, 25));
+    assert.equal(managed.getState('git'), 'starting');
+
+    const t0 = Date.now();
+    if (mode === 'stop') {
+      await managed.stop('git');
+    } else {
+      await managed.stopAll();
+    }
+    const res = await restorePromise;
+    assert.ok(Date.now() - t0 < 2_000, `${mode} 应立即中止 60s 退避等待`);
+    assert.equal(attempts, 1, '中止后不得触发后续重试');
+    assert.deepEqual(res, { restored: [], failed: [] });
+    const view = managed.listViews().find(v => v.name === 'git')!;
+    assert.equal(view.state, 'stopped');
+    assert.equal(view.last_error, undefined, '主动中止不得残留 last_error');
+    assert.deepEqual(
+      store.listDesiredManagedConnectors(),
+      mode === 'stop' ? [] : ['git'],
+      mode === 'stop' ? '显式 stop 应清除 desired' : 'stopAll 应保留 desired',
+    );
+  }
+});
+
+test('resolveDockerBinary 按 DOCKER_BIN -> PATH -> 常见路径 -> docker 顺序解析', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'oct-mc-docker-bin-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const pathDir = join(dir, 'path-bin');
+  const fallbackDir = join(dir, 'fallback-bin');
+  mkdirSync(pathDir, { recursive: true });
+  mkdirSync(fallbackDir, { recursive: true });
+  const pathDocker = join(pathDir, 'docker');
+  const fallbackDocker = join(fallbackDir, 'docker');
+  writeFileSync(pathDocker, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  writeFileSync(fallbackDocker, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+
+  assert.equal(resolveDockerBinary({ envBin: '/custom/docker', path: pathDir, fallbackPaths: [fallbackDocker] }), '/custom/docker');
+  assert.equal(resolveDockerBinary({ envBin: '', path: pathDir, fallbackPaths: [fallbackDocker] }), pathDocker);
+  assert.equal(resolveDockerBinary({ envBin: '', path: '/nonexistent-launchd-path', fallbackPaths: ['/nonexistent/docker', fallbackDocker] }), fallbackDocker);
+  assert.equal(resolveDockerBinary({ envBin: '', path: '', fallbackPaths: ['/nonexistent/docker'] }), 'docker');
+});
+
+test('restoreRunning 退避期手动 start 立即接管：成功不重复唤醒，失败暴露 stopped 与 last_error', async t => {
+  // 1) 手动 start 成功：中止 60s 退避、不触发第 3 次启动、不闪烁 stopped
+  {
+    const dir = mkdtempSync(join(tmpdir(), 'oct-mc-manual-win-'));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    let firstFailed!: () => void;
+    const failedOnce = new Promise<void>(r => { firstFailed = r; });
+    let attempts = 0;
+    const fake = createFakeUdsRuntime({
+      async onStart(input) {
+        if (input.name !== 'git') return;
+        attempts += 1;
+        if (attempts === 1) {
+          firstFailed();
+          throw new Error('docker warming up');
+        }
+      },
+    });
+    const transitions: string[] = [];
+    const { store, managed } = openManagedFixture(t, {
+      dir,
+      fake,
+      restoreRetryDelaysMs: [60_000],
+      onChange(view) {
+        if (view.name === 'git') transitions.push(view.state);
+      },
+    });
+    store.setManagedConnectorDesired('git', true);
+
+    const restorePromise = managed.restoreRunning();
+    await failedOnce;
+    await new Promise(r => setTimeout(r, 25));
+    assert.equal(managed.getState('git'), 'starting');
+
+    const t0 = Date.now();
+    const view = await managed.start('git');
+    const restoreRes = await restorePromise;
+    assert.ok(Date.now() - t0 < 2_000, '手动 start 应立即中止 60s 退避');
+    assert.equal(view.state, 'running');
+    assert.equal(managed.getState('git'), 'running');
+    assert.equal(attempts, 2, '退避中止后不得再触发多余启动');
+    assert.deepEqual(restoreRes, { restored: [], failed: [] });
+    assert.deepEqual(transitions, ['starting', 'running'], '接管期间不得闪烁 stopped');
+  }
+
+  // 2) 手动 start 失败：不被残留 restoring 掩盖为 starting，也不被 restoreRunning 覆盖错误
+  {
+    const dir = mkdtempSync(join(tmpdir(), 'oct-mc-manual-fail-'));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    let firstFailed!: () => void;
+    const failedOnce = new Promise<void>(r => { firstFailed = r; });
+    let attempts = 0;
+    const fake = createFakeUdsRuntime({
+      async onStart(input) {
+        if (input.name !== 'git') return;
+        attempts += 1;
+        if (attempts === 1) {
+          firstFailed();
+          throw new Error('restore attempt error');
+        }
+        throw new Error('manual start failed');
+      },
+    });
+    const { store, managed } = openManagedFixture(t, {
+      dir,
+      fake,
+      restoreRetryDelaysMs: [60_000],
+    });
+    store.setManagedConnectorDesired('git', true);
+
+    const restorePromise = managed.restoreRunning();
+    await failedOnce;
+    await new Promise(r => setTimeout(r, 25));
+    assert.equal(managed.getState('git'), 'starting');
+
+    const t0 = Date.now();
+    await assert.rejects(() => managed.start('git'), /manual start failed/);
+    const restoreRes = await restorePromise;
+    assert.ok(Date.now() - t0 < 2_000, '手动 start 失败同样应立即结束退避');
+    assert.equal(attempts, 2);
+    assert.deepEqual(restoreRes, { restored: [], failed: [] });
+    const view = managed.listViews().find(v => v.name === 'git')!;
+    assert.equal(view.state, 'stopped', '手动失败后必须切回 stopped 而非卡在 starting');
+    assert.equal(view.last_error, 'manual start failed', '应保留手动 start 的错误而非被 restore 覆盖');
+  }
+});
+
+test('last_error 严格脱敏 64 位十六进制桥接令牌、宿主机路径并截断超长文本', async t => {
+  for (const mode of ['manual', 'restore'] as const) {
+    const dir = mkdtempSync(join(tmpdir(), `oct-mc-redact-${mode}-`));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    let leakedToken = '';
+    let leakedSocket = '';
+    const fake = createFakeUdsRuntime({
+      async onStart(input) {
+        if (input.name !== 'git') return;
+        leakedToken = input.workspaceToken;
+        leakedSocket = input.socketPath;
+        throw new Error(
+          `bridge failed token=${input.workspaceToken} raw=${input.workspaceToken} sock=${input.socketPath} `
+          + `user=/Users/alice/secret/repo home=/home/bob/.ssh/id_rsa var=/var/folders/aa/bb tmp=/tmp/leak.sock `
+          + 'X'.repeat(400),
+        );
+      },
+    });
+    const { store, managed } = openManagedFixture(t, {
+      dir,
+      fake,
+      restoreRetryDelaysMs: [],
+    });
+
+    if (mode === 'manual') {
+      let caught: unknown;
+      try {
+        await managed.start('git');
+      } catch (error) {
+        caught = error;
+      }
+      assert.ok(caught instanceof Error, 'manual start 应抛出错误');
+      assert.equal(caught.message.includes(leakedToken), false, '抛出异常不得含 64 位桥接令牌');
+      assert.equal(caught.message.includes(leakedSocket), false, '抛出异常不得含 socket 路径');
+      assert.equal(caught.message.includes('/Users/alice'), false, '抛出异常不得含 /Users 路径');
+    } else {
+      store.setManagedConnectorDesired('git', true);
+      const res = await managed.restoreRunning();
+      assert.deepEqual(res, { restored: [], failed: ['git'] });
+    }
+
+    assert.match(leakedToken, /^[0-9a-f]{64}$/);
+    const view = managed.listViews().find(v => v.name === 'git')!;
+    assert.equal(view.state, 'stopped');
+    assert.ok(view.last_error, `${mode} 模式应记录脱敏后的 last_error`);
+    assert.equal(view.last_error.includes(leakedToken), false, 'last_error 不得泄露 64 位桥接令牌');
+    assert.equal(view.last_error.includes(leakedSocket), false, 'last_error 不得泄露 socketsDir 路径');
+    assert.equal(view.last_error.includes(dir), false, 'last_error 不得泄露 stateDir 路径');
+    assert.equal(view.last_error.includes('/Users/alice'), false, 'last_error 不得泄露 /Users 路径');
+    assert.equal(view.last_error.includes('/home/bob'), false, 'last_error 不得泄露 /home 路径');
+    assert.equal(view.last_error.includes('/var/folders'), false, 'last_error 不得泄露 /var 路径');
+    assert.equal(view.last_error.includes('/tmp/leak'), false, 'last_error 不得泄露 /tmp 路径');
+    assert.ok(view.last_error.includes('[REDACTED]'), '应使用 [REDACTED] 替换令牌');
+    assert.ok(view.last_error.includes('[path]'), '应使用 [path] 替换宿主机路径');
+    assert.ok(view.last_error.length <= 240, `last_error 长度应截断到 240 以内，实际 ${view.last_error.length}`);
+    assert.ok(view.last_error.endsWith('…'), '超长 last_error 应以省略号收尾');
+  }
 });
