@@ -5376,6 +5376,18 @@ test('Site-Wide Motion Polish：骨架暗色 token 对齐、退场幽灵、tl-ap
   assert.equal(realBox.classList.contains('is-ind-ready'), false, '首帧挂载前不应直接过渡，避免从 0 飞入');
   while (rafQueue.length) rafQueue.shift()();
   assert.equal(realBox.classList.contains('is-ind-ready'), true, '下一帧启用弹簧过渡');
+
+  // 5. 胶囊式 .seg-tabs.pg-tabs 不启用下划线滑动指示器，也不重置 position: static 破坏包含块
+  const pgTabsBox = mkBox(['seg-tabs', 'pg-tabs'], { left: 20, top: 0, width: 80, height: 30 });
+  runSync({ querySelectorAll: () => [pgTabsBox] });
+  assert.equal(pgTabsBox.classList.contains('has-ind'), false, '胶囊式 .seg-tabs.pg-tabs 不应激活下划线指示器');
+  assert.equal(pgTabsBox._props.size, 0);
+  const plainSegTabs = mkBox(['seg-tabs'], { left: 20, top: 0, width: 80, height: 36 }, { left: 10, top: 0, width: 300, height: 36 });
+  runSync({ querySelectorAll: () => [plainSegTabs] });
+  assert.equal(plainSegTabs.classList.contains('has-ind'), true, '普通 .seg-tabs 应继续激活滑动下划线');
+  assert.match(appCss, /\.seg-tabs\.pg-tabs\s*\{[^}]*position:\s*relative;/);
+  assert.doesNotMatch(appCss, /\.seg-tabs\.pg-tabs\s*\{[^}]*position:\s*static;/);
+  assert.match(appCss, /\.seg-tabs\.pg-tabs::after\s*\{\s*content:\s*none;\s*\}/);
 });
 
 test('Live Control 回归：host-safe 级联、最小化去重 chip、matchesPresenceChannel、stripGhostAttrs/readModal 与 .main ResizeObserver', () => {

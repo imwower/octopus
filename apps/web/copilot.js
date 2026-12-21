@@ -851,7 +851,7 @@ window.OCTO_COPILOT = (() => {
         const activeTab = items.find(it => it.id === activeId) || items[0];
         const nav = items.map(it => `<button type="button" role="tab" aria-selected="${it.id === activeTab.id}" data-act="cview-tab" data-tab-key="${esc(tabKey)}" data-tab-id="${esc(it.id)}"><span translate="no">${esc(it.label)}</span></button>`).join('');
         const body = (activeTab.blocks ?? []).map((b, i) => renderViewBlock(b, ctx, `${path}.${activeTab.id}.${i}`)).join('');
-        return `<div class="cview-tabs"><div class="seg seg-tabs" role="tablist">${nav}</div><div class="cview-tab-pane">${body}</div></div>`;
+        return `<div class="cview-tabs"><div class="seg-tabs" role="tablist">${nav}</div><div class="cview-tab-pane">${body}</div></div>`;
       }
       case 'hero': {
         const tone = HERO_TONES.has(block.tone) ? block.tone : 'default';

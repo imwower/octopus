@@ -981,7 +981,8 @@ button.pg-item-main:focus-visible { outline-offset: -2px; }
 .role-toggle { text-decoration: none; color: var(--muted); }
 .role-toggle:hover { color: var(--ink); }
 /* 分段切换：浅灰底槽，选中项是浮起的白块 */
-.seg-tabs.pg-tabs { gap: 0; margin: 8px; padding: 2px; border: 0; border-radius: var(--r-md); background: var(--sunken); position: static; }
+.seg-tabs.pg-tabs { gap: 0; margin: 8px; padding: 2px; border: 0; border-radius: var(--r-md); background: var(--sunken); position: relative; }
+.seg-tabs.pg-tabs::after { content: none; }
 .seg-tabs.pg-tabs button { min-height: 30px; border: 0; border-radius: calc(var(--r-md) - 2px); color: var(--muted); }
 @media (max-width: 760px) { .seg-tabs.pg-tabs button { min-height: 44px; } }
 .seg-tabs.pg-tabs.ps-tabs { display: flex; width: fit-content; margin: 0; }

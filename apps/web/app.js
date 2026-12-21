@@ -3403,11 +3403,15 @@ function applyIndicatorRect(box, rect) {
 function syncSlidingIndicators(containerRoot = $('#root')) {
   if (!containerRoot?.querySelectorAll) return;
   const roots = [containerRoot, genShell?.stage].filter(Boolean);
-  const boxes = roots.flatMap(node => Array.from(node.querySelectorAll?.('.seg, .seg-tabs, .tabs') ?? []));
+  const boxes = roots.flatMap(node => Array.from(node.querySelectorAll?.('.seg, .seg-tabs:not(.pg-tabs), .tabs') ?? []));
   const reduced = prefersReducedMotion();
   boxes.forEach((box, idx) => {
     const isTabs = Boolean(box.classList?.contains?.('tabs'));
     const isSegTabs = Boolean(box.classList?.contains?.('seg-tabs'));
+    if (isSegTabs && box.classList?.contains?.('pg-tabs')) {
+      box.classList?.remove?.('has-ind', 'is-ind-ready');
+      return;
+    }
     const active = isTabs
       ? box.querySelector?.('.tab.is-active')
       : isSegTabs
