@@ -2,7 +2,7 @@
 
 // status 为 0 表示没有收到响应：操作可能到了 daemon，也可能没有。uncertain 是 daemon 明说不知道写操作有没有完成。
 export class ApiError extends Error {
-  constructor(status, code, { retryAfter = NaN, uncertain = false, detail = '', usedBy } = {}) {
+  constructor(status, code, { retryAfter = NaN, uncertain = false, detail = '', usedBy, canRequest = false } = {}) {
     super(code);
     this.status = status;
     this.code = code;
@@ -10,6 +10,7 @@ export class ApiError extends Error {
     this.uncertain = uncertain;
     this.detail = detail;
     this.usedBy = usedBy;
+    this.canRequest = canRequest;
   }
 }
 
@@ -33,7 +34,7 @@ export function createApi({ fetch, onSessionEnd }) {
     }
     if (!response.ok) {
       throw new ApiError(response.status, data?.error?.code ?? 'BAD_RESPONSE', {
-        retryAfter: Number(response.headers.get('retry-after')), uncertain: data?.error?.uncertain === true, detail: String(data?.error?.message ?? ''), usedBy: data?.error?.used_by,
+        retryAfter: Number(response.headers.get('retry-after')), uncertain: data?.error?.uncertain === true, detail: String(data?.error?.message ?? ''), usedBy: data?.error?.used_by, canRequest: data?.error?.can_request === true,
       });
     }
     return data;

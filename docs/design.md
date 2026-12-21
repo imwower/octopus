@@ -858,6 +858,26 @@ daemon 从认证上下文解析调用者，不接受参数自报身份；按 `ho
 - 根密文保存在 `credentials/<id>/v<version>.json`。`credentials/<id>/v<version>.runtime.json` 原子写入 `access_token`、`refreshed_at`、可选的 `expires_at` 和轮换后的 `refresh_token`（如有）。目录 `0700`，两类文件均为 `0600`，删除凭证时清目录。SQLite 只存刷新摘要 `refresh_status`、`refresh_error`、`token_expires_at`、`refreshed_at`，不含秘密值。
 - 审计仅按规范化参数计算 HMAC-SHA256 指纹（独立 `0600` 本机密钥），用于同 `request_id` 参数比对；不落密文，脱敏未接入时拒绝启动。绑定、变更与删除规则见第 6 节。凭证不进 cmd 结果、消息、日志或 artifact。连接器只获准调用的凭证引用，不通过环境传递；通用连接测试、关闭占用连接仍是目标。模型密钥独立由 daemon 管理（第 6.7 节）。
 
+### 7.2 全局用户、多人群聊与统一按需/预授权模型
+
+- **双身份用户模型（`users`）**：全系统仅设两种用户身份——`owner`（管理员）与 `member`（普通成员），不引入复杂 RBAC 角色矩阵，也不引入多 Agent 群聊（每个频道固定 1 个可见 `main` + 后台 `worker` + 跨节点 `peer`）。首次启动时将默认账号 `admin` 及 `admin-password.json` 无缝迁移为首位 `owner`。认证支持分账号密码哈希与独立暴力破解限流桶；`/login` 返回 `{ account, user_id, display_name, role, expires_at }`；`user.disable` 与 `user.reset_password` 立即作废目标会话并断开其活跃 `/ws` 连接；系统保护最后一名活跃 `owner` 不可被禁用或降级，且不允许 `owner` 禁用自己。
+- **用户与成员命令**：
+  - 仅 `owner`：`user.list`、`user.create`（支持事务内原子写入 `pregrants`）、`user.update`、`user.reset_password`、`user.disable`、`user.enable`、`rule.grant`、`rule.revoke`、`approval.decide`、`project.update`、`project.delete`、`desktop.restart`、`desktop.recycle`、以及账号/凭证/应用/连接器/系统配置管理命令；HTTP 敏感端点（`POST /api/credentials/:id/reveal`、`DELETE /api/projects/:id`、`/browser/vnc/:id`）同样严格限于 `owner`。
+  - 活跃登录用户：`user.me`、`user.set_password`、`approval.request_grant`、`channel.members`；`user.directory` 向 `owner` 及已创建项目的普通成员开放。
+  - 频道成员管理（`channel_members`）：`channel.member_add`（`owner` 可同时原子写入 `pregrants`）、`channel.member_remove` 对 `owner` 和该项目创建者开放（内部项目 `kind = 'internal'` 如 `octopus` 禁止添加 `member`）。历史频道启动迁移回填默认 `admin`，保持成员数 1、行为 100% 兼容。
+- **原生多人群聊与触发模式**：
+  - `channels.trigger_mode` 支持 `'normal'`（默认）与 `'muted'`。`'muted'` 模式下所有人发言仅落库（`to: 'channel'`、`status: 'done'`）并推送给频道成员，不唤醒 `main`。
+  - `'normal'` 模式下：单人频道（`channel_members` 人数 ≤ 1）直接唤醒 `main`；多人群聊（人数 > 1）仅在发言显式 `@` 机器人（`mentions` 含 `'main'` 或正文词边界出现 `@main`/`@主控`/`@机器人`/`@octopus`/`@bot`）或 `reply_to` `main` 的消息时唤醒 `main`。未触发发言以 `status: 'done'` 落库并广播，在下次 `@` 唤醒时以分隔块 `[群聊背景消息...]` 注入 `turnPrompt` 作为只读背景。消息视图与提示附带服务端核验的 `sender_name`、`sender_role`、`mentions`、`triggered_by`。
+- **统一按需审批与预授权模型（同一 `rules` 表）**：
+  - `rules` 扩展 `grantee_type`（`'owner' | 'user' | 'channel'`）、`grantee_id`、`app`、`created_by`、`expires_at`、`source`（`'approval' | 'pregrant'`），旧规则迁移为 `grantee_type = 'owner'` 且绝不泄漏给 `member`。支持精确 `cmd`、应用级 `*` 与只读通配 `*:read`，命中过期规则视为失效。
+  - 普通成员触发轮次时，仅频道内常规对话与协调命令（`inbox.*`、`outbox.send`、`channel.post/read/dialogue/list`、`history.*`、`artifact.list/get/save`、`canvas.list/get`、`agent.sleep/progress/list/get`、`worker.spawn/update/stop`、`project.get`、`target.list`）直接放行；其余所有工具/应用/连接器调用（包括只读 `GET`/`read`、`shell.*`、`fs.*`、`browser.*`、`fetch.*`、`peer.delegate`、`schedule.*`、`desktop.*`、`canvas.create/update`）均须命中该成员或其所在频道的有效规则，否则一律走审批（`'ask'`），绝不继承 `owner` 规则或项目 `auto_run`（`releaseAuto` 亦不放行成员审批）。
+  - 多管理员采用或签（OR-sign）：任一活跃 `owner` 可通过 `approval.decide` 决策（支持 `'once' | 'project' | 'all' | 'channel' | 'reject'`、`note`/`reason`、`grant_scope_mode: 'cmd' | 'app' | 'app_read'`、`expires_at`），记录 `decided_by` 与 `reject_reason`。`approval.list` 与 `rule.list` 对 `member` 严格收敛到本人申请与自身/所在频道规则。
+- **建项目/建频道门禁与自建项目护栏**：
+  - `member` 调用 `project.create` 或向他人项目调用 `channel.create` 时，若无对应授权则返回 `PERMISSION_DENIED`（带 `can_request: true`），可经 `approval.request_grant` 向管理员发起申请并在批准后生效。
+  - `member` 自建的项目强制 `auto_run = false`、`created_by = member.id`，自动将创建者加入默认频道；创建者可在自有项目直接建频道与增删成员（不能带 `pregrants`），但不可开启 `auto_run`、不可自批（`approval.decide`）或自授工具权限（`rule.grant`）；`owner` 始终保留完整可见与控制权。
+- **防提权硬门禁**：
+  - `messages`、`agent_turns`、`agent_sleep` 全链路因果透传 `triggered_by`（含 `main -> outbox.send -> worker` 与休眠恢复）；运行器批量领取与 `inbox.read` 动态吸收严禁将 `member` 消息与 `owner`、无主消息或其他 `member` 混批，防止借助 `owner` 或 `worker` 绕过权限门禁；所有 `/ws` 广播（消息、审批、记录、画布、资源、频道变更等）按调用者角色与频道成员身份逐帧过滤。
+
 ## 8. Agent 运行
 
 - Agent 由宿主 CLI 或 daemon 原生工具循环驱动（第 6.7 节），业务工具统一走 loopback `/mcp`。main 没有 desktop，不执行 `shell.*`、`fs.*`、`browser.*` 或 `artifact.save`。只有 daemon 管理容器。Docker 或镜像不可用时报错，不退回宿主执行。

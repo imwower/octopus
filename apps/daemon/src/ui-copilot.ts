@@ -2,7 +2,7 @@
 import { randomBytes } from 'node:crypto';
 import { z } from 'zod';
 import { CmdError } from '@octopus/catalog';
-import { callerOf, parseAgent, roleOf } from './address.ts';
+import { callerOf, parseAgent, RESTRICTED_TRIGGERER, roleOf, userCaller } from './address.ts';
 import { distributeEvent } from './events.ts';
 import {
   assertNoPrototypePollution, checkBlockTreeLimits, parseWithCmdError, UI_EXEC_ALLOWLIST, UI_MAX_LONG,
@@ -2058,7 +2058,7 @@ export function registerUiCopilotCmds(
     store: Store;
     mailbox: Mailbox;
     bridge: UiBridge;
-    turns?: Pick<Turns, 'users'>;
+    turns?: Pick<Turns, 'users'> & Partial<Pick<Turns, 'triggeredBy'>>;
     now?: () => Date;
     rpcTimeoutMs?: number;
   },
@@ -2147,6 +2147,14 @@ export function registerUiCopilotCmds(
     if (role === 'user') return { userId: caller, channelId: null, role };
     const agent = parseAgent(caller);
     if (!agent) throw new CmdError('FORBIDDEN', '非法 Agent 地址');
+    const turnTriggeredBy = turns?.triggeredBy?.(caller);
+    if (turnTriggeredBy === RESTRICTED_TRIGGERER) {
+      throw new CmdError('FORBIDDEN', '当前轮次包含多位用户的消息，无法唯一确认页面协助所属用户');
+    }
+    if (turnTriggeredBy) {
+      const acct = store.getUser(turnTriggeredBy)?.account ?? turnTriggeredBy;
+      return { userId: userCaller(acct), channelId: agent.channel, role };
+    }
     const turnUsers = turns?.users(caller);
     if (turnUsers && turnUsers.length === 1) {
       return { userId: turnUsers[0], channelId: agent.channel, role };
@@ -2155,11 +2163,12 @@ export function registerUiCopilotCmds(
       throw new CmdError('FORBIDDEN', '当前轮次包含多位用户的消息，无法唯一确认页面协助所属用户');
     }
     const channelUsers = store.channelUsers(agent.channel);
+    const memberCount = store.channelMemberCount(agent.channel);
     if (channelUsers.length === 0) {
       throw new CmdError('FORBIDDEN', '无法确定当前页面协助所属用户，请先由用户在频道发起指令');
     }
-    if (options?.strictMultiUser && channelUsers.length > 1) {
-      throw new CmdError('FORBIDDEN', '多用户频道缺乏当前轮次用户绑定，禁止读取其他用户的界面版本');
+    if (options?.strictMultiUser && (memberCount > 1 || channelUsers.length > 1)) {
+      throw new CmdError('FORBIDDEN', '多用户频道缺乏当前轮次用户绑定，禁止跨用户操作或读取其他用户的界面状态');
     }
     const channelUser = store.lastChannelUser(agent.channel);
     if (channelUser) return { userId: channelUser, channelId: agent.channel, role };
@@ -2560,8 +2569,8 @@ export function registerUiCopilotCmds(
     }),
     roles: ['user'],
     risk: 'read',
-    execute({ project, include_revoked = false }) {
-      if (!store.getProject(project)) {
+    execute({ project, include_revoked = false }, { caller }) {
+      if (!store.getProject(project) || !store.canUserSeeProject(caller, project)) {
         throw new CmdError('NOT_FOUND', `项目不存在：${project}`);
       }
       const capabilities = store.listUiCapabilities(project, { activeOnly: !include_revoked });
@@ -2572,17 +2581,18 @@ export function registerUiCopilotCmds(
   register({
     name: 'ui.capability_revoke',
     transactional: true,
-    description: '立即撤销指定项目的单条已批准界面能力，并推送最新 UI 状态使打开的页面即时降级。仅限登录用户执行。',
+    description: '立即撤销指定项目的单条已批准界面能力，并推送最新 UI 状态使打开的页面即时降级。仅限管理员执行。',
     schema: z.strictObject({
       id: text.max(80),
       project: text.max(80).optional(),
     }),
     roles: ['user'],
+    ownerOnly: true,
     risk: 'internal',
     execute({ id, project }, { caller, request_id, afterCommit }) {
       const { revoked, capability, state } = store.transaction(() => {
         const existing = store.getUiCapability(id);
-        if (!existing || (project !== undefined && existing.project !== project)) {
+        if (!existing || (project !== undefined && existing.project !== project) || !store.canUserSeeProject(caller, existing.project)) {
           throw new CmdError('NOT_FOUND', '界面能力授权记录不存在');
         }
         if (existing.revoked_at !== null) {
@@ -2865,7 +2875,7 @@ export function registerUiCopilotCmds(
     roles: ['user', 'main', 'worker'],
     risk: 'read',
     async execute({ include_elements = true }, { caller }) {
-      const { userId } = resolveTargetUser(caller);
+      const { userId } = resolveTargetUser(caller, { strictMultiUser: true });
       return await bridge.callClient(userId, 'ui.snapshot', { include_elements }, rpcTimeoutMs);
     },
   });
@@ -2883,7 +2893,7 @@ export function registerUiCopilotCmds(
     risk: 'internal',
     async execute({ route, modal, label, fx }, { caller }) {
       if (!isAllowedNavigateRoute(route)) throw new CmdError('INVALID_ARGUMENTS', `不允许导航到非白名单路由：${route}`);
-      const { userId, channelId, role } = resolveTargetUser(caller);
+      const { userId, channelId, role } = resolveTargetUser(caller, { strictMultiUser: true });
       if (channelId !== null && route.startsWith('#channel/')) {
         const targetCh = route.slice('#channel/'.length).split('/')[0];
         const me = callerOf(store, caller);
@@ -2939,7 +2949,7 @@ export function registerUiCopilotCmds(
       if (human_only === true || ((action === 'click' || action === 'toggle') && HUMAN_ONLY_TARGET_RE.test(target))) {
         throw new CmdError('FORBIDDEN', `目标 ${target} 属于真人审批门禁操作，请改用 ui.confirm 交由用户确认`);
       }
-      const { userId, channelId, role } = resolveTargetUser(caller);
+      const { userId, channelId, role } = resolveTargetUser(caller, { strictMultiUser: true });
       assertAgentUiControl(userId, role);
       const presenceFx = normalizePresenceFx(fx);
       bridge.emitPresence(userId, {
@@ -3002,7 +3012,7 @@ export function registerUiCopilotCmds(
           throw new CmdError('FORBIDDEN', '不能向其他项目的频道发送确认卡');
         }
       }
-      const { userId, role } = resolveTargetUser(caller);
+      const { userId, role } = resolveTargetUser(caller, { strictMultiUser: true });
       if (targetChannel !== me.channel) {
         const targetChannelUser = store.lastChannelUser(targetChannel);
         if (targetChannelUser && targetChannelUser !== userId) {

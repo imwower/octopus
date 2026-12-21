@@ -476,7 +476,7 @@ export function registerEventCmds(
   },
 ) {
   add({
-    name: 'event.emit', description: '发布本项目自定义事件。', risk: 'internal', roles: ['main', 'user'],
+    name: 'event.emit', description: '发布本项目自定义事件。', risk: 'internal', roles: ['main', 'user'], ownerOnly: true,
     schema: z.strictObject({ project: z.string().min(1).optional(), ...fields }),
     execute(args, { caller, request_id }) {
       const agent = locateAgent(store, caller);
@@ -500,7 +500,7 @@ export function registerEventCmds(
   const id = z.uuid();
   add({
     name: 'event.types', description: '列出可订阅的本地事件类型与数据结构。',
-    roles: ['user'], risk: 'read', schema: z.strictObject({}),
+    roles: ['user'], ownerOnly: true, risk: 'read', schema: z.strictObject({}),
     execute: () => ({ types: [...systemTypes.map(type => ({ type, schema: z.toJSONSchema(type === 'connector.updated' ? connectorUpdate : type === 'credential.refresh_failed' ? credentialRefreshFailed : eventPayload) })),
       ...store.listConnectors().flatMap(entry => (entry.options_schema.events ?? []).map(type => {
         const details = connectorEventDetails(entry, type);
@@ -509,7 +509,7 @@ export function registerEventCmds(
   });
   add({
     name: 'event.subscribe', description: '创建本机或项目事件订阅，返回状态快照或项目订阅记录。',
-    roles: ['user'], risk: 'internal', schema: z.union([z.strictObject({ type: remoteType }), projectSubscription.strict()]),
+    roles: ['user'], ownerOnly: true, risk: 'internal', schema: z.union([z.strictObject({ type: remoteType }), projectSubscription.strict()]),
     async execute(args, { caller, signal }) {
       if ('project_id' in args) {
         if (store.getChannel(args.channel_id)?.project !== args.project_id) throw new CmdError('NOT_FOUND', '项目下没有此频道');
@@ -525,7 +525,7 @@ export function registerEventCmds(
   });
   add({
     name: 'event.list', description: '按项目、频道和游标查询事件。',
-    roles: ['user'], risk: 'read', schema: z.strictObject({ project_id: z.string().optional(), channel_id: z.string().optional(), after: cursor.default(0), limit: z.int().min(1).max(100).default(25) }),
+    roles: ['user'], ownerOnly: true, risk: 'read', schema: z.strictObject({ project_id: z.string().optional(), channel_id: z.string().optional(), after: cursor.default(0), limit: z.int().min(1).max(100).default(25) }),
     execute: ({ project_id, channel_id, after, limit }, { caller }) => {
       if (channel_id !== undefined && (project_id === undefined || store.getChannel(channel_id)?.project !== project_id)) {
         throw new CmdError('NOT_FOUND', '项目下没有此频道');
@@ -536,12 +536,12 @@ export function registerEventCmds(
   });
   add({
     name: 'event.subscriptions', description: '列出自己的事件订阅和确认游标。',
-    roles: ['user'], risk: 'read', schema: z.strictObject({}),
+    roles: ['user'], ownerOnly: true, risk: 'read', schema: z.strictObject({}),
     execute: (_args, { caller }) => ({ subscriptions: [...store.events.list(caller), ...store.events.listOwned(caller)] }),
   });
   add({
     name: 'event.read', description: '从已确认游标后读取本地事件。',
-    roles: ['user'], risk: 'read', schema: z.strictObject({ id, limit: z.int().min(1).max(100).default(25) }),
+    roles: ['user'], ownerOnly: true, risk: 'read', schema: z.strictObject({ id, limit: z.int().min(1).max(100).default(25) }),
     execute: ({ id, limit }, { caller }) => {
       const sub = store.events.ownProject(caller, id);
       return sub ? { cursor: sub.cursor, events: store.events.readProject(sub, limit, caller) } : store.events.read(caller, id, limit);
@@ -549,7 +549,7 @@ export function registerEventCmds(
   });
   add({
     name: 'event.ack', description: '依序确认订阅的下一条事件。',
-    roles: ['user'], risk: 'internal', schema: z.strictObject({ id, cursor }),
+    roles: ['user'], ownerOnly: true, risk: 'internal', schema: z.strictObject({ id, cursor }),
     execute: ({ id, cursor }, { caller }) => store.transaction(() => {
       const sub = store.events.ownProject(caller, id);
       if (!sub) return { subscription: store.events.ack(caller, id, cursor) };
@@ -562,7 +562,7 @@ export function registerEventCmds(
   });
   add({
     name: 'event.unsubscribe', description: '取消自己的本地事件订阅。',
-    roles: ['user'], risk: 'internal', schema: z.strictObject({ id }),
+    roles: ['user'], ownerOnly: true, risk: 'internal', schema: z.strictObject({ id }),
     execute: ({ id }, { caller }) => {
       if (store.transaction(() => store.events.removeProject(caller, id))) return { id };
       store.events.remove(caller, id);
@@ -571,7 +571,7 @@ export function registerEventCmds(
   });
   add({
     name: EVENT_INGEST_KEY_ISSUE, description: '为可发布事件的应用签发新入站令牌，原令牌随即失效。',
-    roles: ['user'], risk: 'internal', schema: z.strictObject({ app: z.string().min(1) }),
+    roles: ['user'], ownerOnly: true, risk: 'internal', schema: z.strictObject({ app: z.string().min(1) }),
     execute: ({ app }) => {
       if (!eventApp(store, app)) throw new CmdError('NOT_FOUND', '应用未启用事件发布');
       return store.events.issueKey(app);
@@ -579,7 +579,7 @@ export function registerEventCmds(
   });
   add({
     name: 'event.ingest_key_revoke', description: '吊销应用的事件入站令牌。',
-    roles: ['user'], risk: 'internal', schema: z.strictObject({ app: z.string().min(1) }),
+    roles: ['user'], ownerOnly: true, risk: 'internal', schema: z.strictObject({ app: z.string().min(1) }),
     execute: ({ app }) => { store.events.revokeKey(app); return { app }; },
   });
 }

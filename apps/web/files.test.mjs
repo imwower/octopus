@@ -21,7 +21,7 @@ const here = new URL('./', import.meta.url);
 const read = file => readFileSync(new URL(file, here));
 
 test('apps/web 共享核心前端资产与 logo 均完整存在', () => {
-  for (const file of ['kit.css', 'app.css', 'i18n.js', 'gen-ui.js', 'capture.js', 'copilot.js', 'canvas.js', 'assets/logo.png', 'assets/logo-small.png', 'pages/apps.js', 'pages/connectors.js']) {
+  for (const file of ['kit.css', 'app.css', 'i18n.js', 'gen-ui.js', 'capture.js', 'copilot.js', 'canvas.js', 'assets/logo.png', 'assets/logo-small.png', 'pages/apps.js', 'pages/connectors.js', 'pages/users.js']) {
     assert.ok(existsSync(new URL(file, here)), `缺少 apps/web/${file}`);
   }
 });
@@ -5730,5 +5730,48 @@ test('截屏冻结动画、剥离退场幽灵、镜像根节点属性/自定义�
   ]) {
     assert.equal(L.tr(zh, 'en'), en, `en: ${zh}`);
     assert.equal(L.tr(zh, 'ja'), ja, `ja: ${zh}`);
+  }
+});
+
+test('全局用户、多人群聊与按需授权：三语文案覆盖且 EN/JA 无中文残留', () => {
+  const i18nCtx = vm.createContext({ window: {} });
+  vm.runInContext(read('i18n.js').toString(), i18nCtx);
+  const L = i18nCtx.window.OCTO_I18N;
+  const samples = [
+    ['用户', 'User', 'ユーザー'],
+    ['开通账号', 'Create account', 'アカウント作成'],
+    ['预授权应用与功能', 'Pre-grant apps & commands', 'アプリとコマンドを事前許可'],
+    ['预授权此成员的项目应用与功能', 'Pre-grant project apps and capabilities for this member', 'このメンバーにプロジェクトのアプリと機能を事前許可'],
+    ['我的授权', 'My grants', '自分の権限'],
+    ['触发模式', 'Trigger mode', 'トリガーモード'],
+    ['正常（单人直接回复 / 多人需 @机器人）', 'Normal (direct in 1:1 / @bot in group)', '通常（1対1は直接応答／グループは @bot で応答）'],
+    ['静音（人工接管，暂停回复）', 'Muted (human takeover, assistant paused)', 'ミュート（手動対応中・応答停止）'],
+    ['助手已静音（人工接管中）', 'Assistant muted (human takeover)', 'アシスタントはミュート中（手動対応中）'],
+    ['群聊：直接发送仅成员可见，@机器人 唤醒助手', 'Group chat: messages are visible to members; use @bot to wake the assistant', 'グループチャット：そのまま送信するとメンバーのみに表示され、@bot でアシスタントを起動します'],
+    ['有效期至', 'Expires', '有効期限'],
+    ['尚无已获批的授权规则', 'No approved permission rules yet', '承認済みの権限ルールはまだありません'],
+    ['@机器人', '@bot', '@bot'],
+    ['申请创建项目', 'Request project creation', 'プロジェクト作成を申請'],
+    ['申请创建频道', 'Request channel creation', 'チャンネル作成を申請'],
+    ['Owner', 'Owner', 'Owner'],
+    ['审批授权', 'Approved', '承認済み'],
+    ['仅 Owner 可管理用户', 'Only owners can manage users', 'ユーザー管理は Owner のみ可能です'],
+    ['仅 Owner 可管理项目', 'Only owners can manage projects', 'プロジェクト管理は Owner のみ可能です'],
+    ['已提交申请，等待 Owner 审批', 'Request submitted. Waiting for owner approval.', '申請を送信しました。Owner の承認をお待ちください。'],
+    ['等待 Owner 审批…', 'Waiting for owner approval…', 'Owner の承認待ち…'],
+    ['同意并授权', 'Approve & grant', '承認して許可'],
+    ['授权给此人', 'Grant to user', 'このユーザーに許可'],
+    ['授权给本频道', 'Grant to channel', 'このチャンネルに許可'],
+    ['3 条授权', '3 grants', '権限 3 件'],
+    ['2 位成员', '2 members', 'メンバー 2 人'],
+    ['2人', '2', '2人'],
+    ['Alice 申请创建项目权限', 'Alice requests permission to create projects', 'Alice がプロジェクト作成権限を申請しています'],
+    ['Alice 申请创建频道权限', 'Alice requests permission to create channels', 'Alice がチャンネル作成権限を申請しています'],
+    ['Alice 申请 shop 的 http.get 权限', 'Alice requests http.get permission on shop', 'Alice が shop の http.get 権限を申請しています'],
+  ];
+  for (const [zh, en, ja] of samples) {
+    assert.equal(L.tr(zh, 'en'), en, `en: ${zh}`);
+    assert.equal(L.tr(zh, 'ja'), ja, `ja: ${zh}`);
+    assert.doesNotMatch(L.tr(zh, 'en'), /[㐀-鿿]/, `en 中文残留: ${zh}`);
   }
 });

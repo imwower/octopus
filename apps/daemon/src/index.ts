@@ -13,9 +13,9 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { Duplex, Readable, Writable } from 'node:stream';
 import { CmdError, createCatalog, type Cmd, type DisabledReason, type Dynamic, type ExecuteResult, type Failure } from '@octopus/catalog';
-import { roleOf, type Role } from './address.ts';
+import { roleOf, userAccountOf, type Role } from './address.ts';
 import { ADMIN, createAgentTokens, type Auth } from './auth.ts';
-import type { Risk } from './approval.ts';
+import type { GrantCommandPolicy, Risk } from './approval.ts';
 import type { RevealedCredential } from './credential.ts';
 import type { Mailbox } from './mailbox.ts';
 import type { Log } from './log.ts';
@@ -160,13 +160,14 @@ export async function streamUploadToTemp(
 // risk 是决策表的风险级别，reason 是需要确认时写给用户的原因（可选，第 7 节）；describe 里带 risk。
 // details 是 describe 按调用者另带的内容（如 worker.spawn 的可选模型和属性，第 8.2 节）。
 export type DaemonCmd<S extends Cmd['schema']> = Cmd<S> & {
-  roles: readonly Role[]; grantable?: boolean; hostOnly?: boolean; risk: Risk; reason?: string; canvasReadable?: boolean; details?: (caller: string) => Record<string, unknown>;
+  roles: readonly Role[]; ownerOnly?: boolean; grantable?: boolean; hostOnly?: boolean; risk: Risk; reason?: string; canvasReadable?: boolean; details?: (caller: string) => Record<string, unknown>;
 };
 
 const statusByCode: Record<Failure['error']['code'], number> = {
   NOT_FOUND: 404,
   INVALID_ARGUMENTS: 400,
   FORBIDDEN: 403,
+  PERMISSION_DENIED: 403,
   CMD_DISABLED: 403,
   CONFLICT: 409,
   IDEMPOTENCY_CONFLICT: 409,
@@ -381,7 +382,7 @@ function decodeSafeParam(raw: string): string | null {
 // 一个实例服务所有调用者：用户凭登录会话，Agent 凭 daemon 签发的令牌，都由服务端认定，不从请求内容读取。
 // 带 vnc 时 /browser/vnc/<id> 升级为二进制 WebSocket，和 /ws 一样只认同源的用户会话。
 export function createDaemon({ auth, mailbox, web, pingMs, turns, onMcpCall, onAgentTool, onSocketOpen, uiBridge, uiStore, log, peer, dynamic, enabled, disabledReason, visible = () => true, discoverScope, version = () => BUILTIN_VERSION, modelProxy, vnc, assets, maxUploadBytes, revealCredential }: {
-  auth: Auth; mailbox?: Mailbox; web?: string; pingMs?: number; turns?: Pick<Turns, 'allows' | 'listed' | 'called' | 'handled'> & Partial<Pick<Turns, 'channelPosted' | 'markPeerCompleted' | 'markDispatchedWork' | 'settle' | 'settleChannelPost' | 'settleOutbox' | 'markProgressed' | 'markWaitingApproval' | 'newQueued' | 'isSleeping'>>; onMcpCall?: (call: McpCall) => void; log?: Pick<Log, 'write'>; modelProxy?: ModelProxy;
+  auth: Auth; mailbox?: Mailbox; web?: string; pingMs?: number; turns?: Pick<Turns, 'allows' | 'listed' | 'called' | 'handled'> & Partial<Pick<Turns, 'channelPosted' | 'markPeerCompleted' | 'markDispatchedWork' | 'settle' | 'settleChannelPost' | 'settleOutbox' | 'markProgressed' | 'markWaitingApproval' | 'newQueued' | 'isSleeping' | 'triggeredBy'>>; onMcpCall?: (call: McpCall) => void; log?: Pick<Log, 'write'>; modelProxy?: ModelProxy;
   assets?: { store: Store; root: string };
   maxUploadBytes?: () => number;
   revealCredential?: (id: string) => RevealedCredential | null;
@@ -397,13 +398,35 @@ export function createDaemon({ auth, mailbox, web, pingMs, turns, onMcpCall, onA
   discoverScope?: (caller: string) => { visible(name: string): boolean; enabled(name: string): boolean; disabledReason(name: string): DisabledReason | undefined };
   version?: (name: string) => string;
 }) {
-  const permitted = new Map<string, { roles: readonly Role[]; grantable: boolean; hostOnly: boolean; risk: Risk; reason?: string; canvasReadable: boolean; summary: string; details?: (caller: string) => Record<string, unknown> }>();
+  const permitted = new Map<string, { roles: readonly Role[]; ownerOnly: boolean; grantable: boolean; hostOnly: boolean; risk: Risk; reason?: string; canvasReadable: boolean; summary: string; details?: (caller: string) => Record<string, unknown> }>();
   const policyOf = (name: string) => permitted.get(name) ?? dynamic?.risk(name);
+  const resolvedStore = uiStore ?? assets?.store;
+  const isOwner = (caller: string) =>
+    mailbox ? mailbox.isOwner(caller) : (resolvedStore ? resolvedStore.isOwner(caller) : roleOf(caller) === 'user');
+  const isOwnerTurn = (caller: string) => {
+    const triggeredBy = turns?.triggeredBy?.(caller)
+      ?? mailbox?.openTurnTriggeredBy?.(caller)
+      ?? resolvedStore?.openTurn(caller)?.triggered_by
+      ?? null;
+    if (triggeredBy === null) return true;
+    if (mailbox?.isOwnerId) return mailbox.isOwnerId(triggeredBy);
+    if (resolvedStore) return resolvedStore.isOwnerId(triggeredBy);
+    return false;
+  };
+  const isActiveUser = (caller: string) =>
+    mailbox ? mailbox.isActiveUser(caller) : (resolvedStore ? resolvedStore.isActiveUser(caller) : roleOf(caller) === 'user');
+  const commandPolicy: GrantCommandPolicy = (name: string) => {
+    const staticEntry = permitted.get(name);
+    if (staticEntry) return { exists: true, ownerOnly: staticEntry.ownerOnly || staticEntry.hostOnly };
+    const dynRisk = dynamic?.risk(name);
+    if (dynRisk) return { exists: true, ownerOnly: false };
+    return { exists: false, ownerOnly: false };
+  };
   const base = createCatalog({
     journal: mailbox?.journal(name => {
       const cmd = policyOf(name);
       if (!cmd) throw new Error(`cmd 没有登记：${name}`);
-      return { risk: cmd.risk, reason: cmd.reason };
+      return { risk: cmd.risk, reason: cmd.reason, ownerOnly: 'ownerOnly' in cmd ? Boolean(cmd.ownerOnly) : false };
     }),
     allows(caller, name) {
       const role = roleOf(caller);
@@ -412,6 +435,10 @@ export function createDaemon({ auth, mailbox, web, pingMs, turns, onMcpCall, onA
       // 不是注册的 cmd 就可能是扩展程序的命令：只给授予了程序名前缀的 worker（第 7 节）。
       if (!cmd) return role === 'worker' && (mailbox?.admits(caller, name, true) ?? true) && turnAllows && visible(caller, name);
       if (role === undefined || !cmd.roles.includes(role)) return false;
+      if (cmd.ownerOnly) {
+        if (role === 'user' && !isOwner(caller)) return false;
+        if (role !== 'user' && !isOwnerTurn(caller)) return false;
+      }
       if (cmd.hostOnly && !(mailbox?.inHostProject(caller) ?? false)) return false;
       return (mailbox?.admits(caller, name, cmd.grantable) ?? true) && turnAllows && visible(caller, name);
     },
@@ -424,6 +451,7 @@ export function createDaemon({ auth, mailbox, web, pingMs, turns, onMcpCall, onA
   const running = new Map<string, Set<Promise<unknown>>>();
   function callerScope(caller: string) {
     const role = roleOf(caller);
+    const callerIsOwner = role === 'user' ? isOwner(caller) : isOwnerTurn(caller);
     const admits = mailbox ? mailbox.admitsFor(caller) : () => true;
     let hostChecked = false;
     let inHost = false;
@@ -443,6 +471,7 @@ export function createDaemon({ auth, mailbox, web, pingMs, turns, onMcpCall, onA
         const cmd = permitted.get(name);
         if (!cmd) return role === 'worker' && admits(name, true) && (turns?.allows(caller, name) ?? true) && isVisible(name);
         if (role === undefined || !cmd.roles.includes(role)) return false;
+        if (cmd.ownerOnly && !callerIsOwner) return false;
         if (cmd.hostOnly && !checkHost()) return false;
         return admits(name, cmd.grantable) && (turns?.allows(caller, name) ?? true) && isVisible(name);
       },
@@ -490,10 +519,10 @@ export function createDaemon({ auth, mailbox, web, pingMs, turns, onMcpCall, onA
     // 重启时按只读谓词收尾（mailbox 启动时，还没注册），两处不一致会把只读调用记成结果不明或反过来。
     if ((cmd.risk === 'read') !== (mailbox?.readOnly ?? (name => READ_ONLY.includes(name)))(cmd.name)) throw new Error(`${cmd.name} 的风险级别和只读清单不一致`);
     base.register(cmd);
-    permitted.set(cmd.name, { roles: cmd.roles, grantable: cmd.grantable ?? false, hostOnly: cmd.hostOnly ?? false, risk: cmd.risk, reason: cmd.reason, canvasReadable: cmd.canvasReadable ?? false, summary: cmd.description.split('\n')[0], details: cmd.details });
+    permitted.set(cmd.name, { roles: cmd.roles, ownerOnly: cmd.ownerOnly ?? false, grantable: cmd.grantable ?? false, hostOnly: cmd.hostOnly ?? false, risk: cmd.risk, reason: cmd.reason, canvasReadable: cmd.canvasReadable ?? false, summary: cmd.description.split('\n')[0], details: cmd.details });
   }
   // 注册的全部 cmd：app.list 按前缀归到各内置服务名下，connector.list 按程序名前缀取程序的命令。
-  const cmds = () => [...permitted].map(([name, { summary, risk }]) => ({ name, summary, risk }));
+  const cmds = () => [...permitted].map(([name, { summary, risk, ownerOnly, hostOnly }]) => ({ name, summary, risk, ownerOnly: ownerOnly || hostOnly }));
   function hasEnabledCmd(prefix: string, caller: string): boolean {
     if (roleOf(caller) === undefined) return false;
     const scope = callerScope(caller);
@@ -502,7 +531,7 @@ export function createDaemon({ auth, mailbox, web, pingMs, turns, onMcpCall, onA
     }
     return false;
   }
-  mailbox?.register(register, { executeUi: base.executeInTransaction, uiError: (message, project) => log?.write('error', 'ui', message, project) });
+  mailbox?.register(register, { executeUi: base.executeInTransaction, uiError: (message, project) => log?.write('error', 'ui', message, project), commandPolicy });
   const canvasDirectStore = uiStore ?? assets?.store;
   const canvasDirect = canvasDirectStore && mailbox ? createCanvasDirect({
     store: canvasDirectStore,
@@ -513,6 +542,7 @@ export function createDaemon({ auth, mailbox, web, pingMs, turns, onMcpCall, onA
         return {
           exists: true,
           risk: staticEntry.risk,
+          ownerOnly: staticEntry.ownerOnly,
           hostOnly: staticEntry.hostOnly,
           canvasReadable: staticEntry.canvasReadable,
           enabled: (caller, host) => (enabled ? enabled(name, caller, host) : true),
@@ -523,6 +553,7 @@ export function createDaemon({ auth, mailbox, web, pingMs, turns, onMcpCall, onA
         return {
           exists: true,
           risk: dynRisk.risk,
+          ownerOnly: false,
           hostOnly: false,
           canvasReadable: dynamic?.canvasReadable?.(name) ?? false,
           enabled: (caller, host) => (enabled ? enabled(name, caller, host) : true),
@@ -537,7 +568,7 @@ export function createDaemon({ auth, mailbox, web, pingMs, turns, onMcpCall, onA
   function registerSettingsCatalog() {
     register({
       name: 'connector.command_info', description: '查看命令声明的角色和输入结构。',
-      schema: z.strictObject({ name: z.string().min(1) }), roles: ['user'], risk: 'read',
+      schema: z.strictObject({ name: z.string().min(1) }), roles: ['user'], ownerOnly: true, risk: 'read',
       execute({ name }, { caller }) {
         const entry = permitted.get(name);
         if (entry?.hostOnly) return { roles: [], input_schema: null };
@@ -548,6 +579,7 @@ export function createDaemon({ auth, mailbox, web, pingMs, turns, onMcpCall, onA
     });
   }
   const sockets = createSockets({ pingMs });
+  auth.onRevoke?.(() => sockets.sweep());
   mailbox?.subscribe(message => {
     const { channel } = message;
     if (channel !== null) sockets.push(JSON.stringify({ type: 'message', message }), caller => mailbox.canRead(caller, channel));
@@ -556,19 +588,31 @@ export function createDaemon({ auth, mailbox, web, pingMs, turns, onMcpCall, onA
     const { channel } = message;
     if (channel !== null) sockets.push(JSON.stringify({ type: 'message.update', message }), caller => mailbox.canRead(caller, channel));
   });
-  // 确认状态变化只推 id、状态、项目和频道，界面据此重读 approval.list（第 7 节）。/ws 只接受用户会话。
-  mailbox?.onApproval(approval => sockets.push(JSON.stringify({ type: 'approval', approval }), () => true));
-  // 非只读执行有结果时通知项目和频道（第 4.2.1 节）。
-  mailbox?.onFinished((project, channel) => sockets.push(JSON.stringify({ type: 'record', project, channel }), () => true));
-  const emitAsset = (channel: string) => sockets.push(JSON.stringify({ type: 'asset', channel }), caller => mailbox?.canRead(caller, channel) ?? roleOf(caller) === 'user');
-  const emitConn = (channel: string) => sockets.push(JSON.stringify({ type: 'conn', channel }), caller => mailbox?.canRead(caller, channel) ?? roleOf(caller) === 'user');
+  // 确认状态变化只推给管理员（owner）及发起申请的本人，不泄露给无关成员。
+  mailbox?.onApproval(approval => sockets.push(
+    JSON.stringify({ type: 'approval', approval }),
+    caller => isOwner(caller) || (approval.requested_by != null && userAccountOf(caller) === approval.requested_by && isActiveUser(caller)),
+  ));
+  // 非只读执行有结果时通知管理员及该频道可见成员。
+  mailbox?.onFinished((project, channel) => sockets.push(
+    JSON.stringify({ type: 'record', project, channel }),
+    caller => isOwner(caller) || (channel !== null && (mailbox?.canRead(caller, channel) ?? false)),
+  ));
+  const emitAsset = (channel: string) => sockets.push(JSON.stringify({ type: 'asset', channel }), caller => mailbox?.canRead(caller, channel) ?? isOwner(caller));
+  const emitConn = (channel: string) => sockets.push(JSON.stringify({ type: 'conn', channel }), caller => mailbox?.canRead(caller, channel) ?? isOwner(caller));
   const emitCanvas = (event: CanvasUpdatedEvent) => sockets.push(
     JSON.stringify({ type: 'canvas.updated', ...event }),
-    caller => mailbox?.canRead(caller, event.channel) ?? roleOf(caller) === 'user',
+    caller => mailbox?.canRead(caller, event.channel) ?? isOwner(caller),
   );
-  const emitAlert = () => sockets.push(JSON.stringify({ type: 'system.alert' }), caller => roleOf(caller) === 'user');
-  const emitChannelUpdated = (channel: unknown) => sockets.push(JSON.stringify({ type: 'channel.updated', channel }), () => true);
-  const emitConnectorStatus = (connector: unknown) => sockets.push(JSON.stringify({ type: 'connector.status', connector }), caller => roleOf(caller) === 'user');
+  const emitAlert = () => sockets.push(JSON.stringify({ type: 'system.alert' }), caller => isOwner(caller));
+  const emitChannelUpdated = (channel: unknown) => {
+    const channelId = isObject(channel) && typeof channel.id === 'string' ? channel.id : null;
+    sockets.push(
+      JSON.stringify({ type: 'channel.updated', channel }),
+      caller => isOwner(caller) || (channelId !== null && (mailbox?.canRead(caller, channelId) ?? false)),
+    );
+  };
+  const emitConnectorStatus = (connector: unknown) => sockets.push(JSON.stringify({ type: 'connector.status', connector }), caller => isOwner(caller));
 
   // 带 Authorization 头时只认 Agent 令牌，否则看会话 cookie。Agent 的调用带上令牌的 signal，令牌作废即中止。
   function identify(request: IncomingMessage): { caller: string; signal?: AbortSignal } | undefined {
@@ -657,7 +701,9 @@ export function createDaemon({ auth, mailbox, web, pingMs, turns, onMcpCall, onA
     }
     const result = await auth.login(account, password);
     // 只记已有的账号：输入框里的原文可能是误填的密码。
-    const who = account === ADMIN ? `账号 ${ADMIN}` : '未知账号';
+    const normAccount = account.trim().toLowerCase();
+    const knownAccount = normAccount === ADMIN || resolvedStore?.getUserByAccount(normAccount) !== undefined;
+    const who = knownAccount ? `账号 ${normAccount}` : '未知账号';
     if ('locked_ms' in result) {
       log?.write('warn', 'auth', `登录被暂时锁定：${who}`);
       response.setHeader('retry-after', String(Math.ceil(result.locked_ms / 1000)));
@@ -669,7 +715,13 @@ export function createDaemon({ auth, mailbox, web, pingMs, turns, onMcpCall, onA
       error(response, 401, 'LOGIN_FAILED', '账号或密码错误');
     } else {
       response.setHeader('set-cookie', sessionCookie(request, result.session, result.max_age));
-      send(response, 200, { account, expires_at: result.expires_at });
+      send(response, 200, {
+        account: result.account,
+        user_id: result.user_id,
+        display_name: result.display_name,
+        role: result.role,
+        expires_at: result.expires_at,
+      });
     }
   }
 
@@ -879,12 +931,13 @@ export function createDaemon({ auth, mailbox, web, pingMs, turns, onMcpCall, onA
     const cmd = (name === 'describe' || name === 'execute') && typeof input.name === 'string' && policyOf(input.name) ? input.name : undefined;
     if (cmd === undefined || /^[a-z][a-z0-9_.-]{0,79}$/i.test(cmd)) onAgentTool?.(identity.caller, toolSummary(name, cmd, input.arguments));
     const { status, body: result, waiting } = await dispatch(name, input, identity, 'mcp');
-    const hashInput = input.name === 'user.set_password'
+    const isSecretUserCmd = (cmdName: unknown) => cmdName === 'user.set_password' || cmdName === 'user.reset_password' || cmdName === 'user.create';
+    const hashInput = isSecretUserCmd(input.name)
       ? null
       : name === 'execute'
         ? input.arguments ?? null
         : name === 'execute_batch' && Array.isArray(input.calls)
-          ? input.calls.map(c => isObject(c) ? { name: c.name, arguments: c.name === 'user.set_password' ? null : c.arguments ?? null } : null)
+          ? input.calls.map(c => isObject(c) ? { name: c.name, arguments: isSecretUserCmd(c.name) ? null : c.arguments ?? null } : null)
           : input;
     onMcpCall?.({
       caller: identity.caller,
@@ -963,7 +1016,7 @@ export function createDaemon({ auth, mailbox, web, pingMs, turns, onMcpCall, onA
   // 来访节点只用给 worker 的、非宿主权限的 cmd，以及扩展程序的命令（第 6.8 节）。
   async function serveAsset({ store, root }: NonNullable<typeof assets>, url: URL, request: IncomingMessage, response: ServerResponse) {
     const identity = identify(request);
-    if (!identity || roleOf(identity.caller) !== 'user') return error(response, 401, 'UNAUTHENTICATED', '请先登录');
+    if (!identity || roleOf(identity.caller) !== 'user' || !store.isActiveUser(identity.caller)) return error(response, 401, 'UNAUTHENTICATED', '请先登录');
     const upload = url.pathname === '/assets';
     const method = upload ? 'POST' : 'GET';
     if (request.method !== method) {
@@ -973,7 +1026,7 @@ export function createDaemon({ auth, mailbox, web, pingMs, turns, onMcpCall, onA
     if (upload) {
       if (!sameOrigin(request)) return error(response, 403, 'FORBIDDEN', '来源不允许');
       const channel = resourceChannel(store, url.searchParams.get('channel') ?? '');
-      if (!channel || (mailbox && !mailbox.canRead(identity.caller, channel.id))) return invalid(response, '频道不存在');
+      if (!channel || !(mailbox ? mailbox.canRead(identity.caller, channel.id) : store.canUserReadChannel(identity.caller, channel.id))) return invalid(response, '频道不存在');
       const name = url.searchParams.get('name') ?? '';
       const limit = maxUploadBytes ? maxUploadBytes() : getMaxUploadBytes(store);
       const streamed = await streamUploadToTemp(request, root, limit);
@@ -1001,7 +1054,7 @@ export function createDaemon({ auth, mailbox, web, pingMs, turns, onMcpCall, onA
     response.setHeader('x-content-type-options', 'nosniff');
     response.setHeader('cache-control', 'private, max-age=3600');
     const missing = () => error(response, 404, 'NOT_FOUND', '附件不存在');
-    if (!artifact || !channel || channel.project !== artifact.project || (mailbox && !mailbox.canRead(identity.caller, channel.id))) return missing();
+    if (!artifact || !channel || channel.project !== artifact.project || !(mailbox ? mailbox.canRead(identity.caller, channel.id) : store.canUserReadChannel(identity.caller, channel.id))) return missing();
     const path = artifactPath(root, artifact.file);
     let handle;
     try {
@@ -1048,7 +1101,7 @@ export function createDaemon({ auth, mailbox, web, pingMs, turns, onMcpCall, onA
     }
   }
 
-  function requireSameOriginAdmin(
+  function requireSameOriginUser(
     req: IncomingMessage,
     res: ServerResponse,
     opts: {
@@ -1058,6 +1111,7 @@ export function createDaemon({ auth, mailbox, web, pingMs, turns, onMcpCall, onA
       checkSameOrigin?: boolean;
       rejectAuthHeader?: 'always' | 'if_valid';
       forbiddenMessage: string;
+      ownerOnly?: boolean;
     },
   ) {
     res.setHeader('cache-control', 'no-store');
@@ -1084,11 +1138,30 @@ export function createDaemon({ auth, mailbox, web, pingMs, turns, onMcpCall, onA
       error(res, 401, 'UNAUTHENTICATED', '请先登录');
       return undefined;
     }
-    if (roleOf(identity.caller) !== 'user') {
+    if (roleOf(identity.caller) !== 'user' || !isActiveUser(identity.caller)) {
+      error(res, 403, 'FORBIDDEN', opts.forbiddenMessage);
+      return undefined;
+    }
+    if (opts.ownerOnly && !isOwner(identity.caller)) {
       error(res, 403, 'FORBIDDEN', opts.forbiddenMessage);
       return undefined;
     }
     return identity;
+  }
+
+  function requireSameOriginAdmin(
+    req: IncomingMessage,
+    res: ServerResponse,
+    opts: {
+      methods?: readonly string[];
+      allowHeader?: string;
+      methodMessage?: string;
+      checkSameOrigin?: boolean;
+      rejectAuthHeader?: 'always' | 'if_valid';
+      forbiddenMessage: string;
+    },
+  ) {
+    return requireSameOriginUser(req, res, { ...opts, ownerOnly: true });
   }
 
   const server = createServer(async (request, response) => {
@@ -1105,7 +1178,7 @@ export function createDaemon({ auth, mailbox, web, pingMs, turns, onMcpCall, onA
         if (request.method !== 'GET') return error(response, 405, 'METHOD_NOT_ALLOWED', '请使用 GET');
         const token = sessionToken(request);
         const caller = request.headers.authorization === undefined && token ? auth.caller(token) : undefined;
-        if (!caller || roleOf(caller) !== 'user') return error(response, 401, 'UNAUTHENTICATED', '请先登录');
+        if (!caller || roleOf(caller) !== 'user' || !isActiveUser(caller)) return error(response, 401, 'UNAUTHENTICATED', '请先登录');
         const url = new URL(path, 'http://localhost');
         const match = /^\/api\/peers\/([a-z][a-z0-9-]*)\/artifacts\/([^/]+)$/.exec(url.pathname);
         let ref: string | undefined;
@@ -1173,9 +1246,13 @@ export function createDaemon({ auth, mailbox, web, pingMs, turns, onMcpCall, onA
       const deleteProjectMatch = PROJECT_DELETE_PATH.exec(path);
       const deleteChannelMatch = deleteProjectMatch ? null : CHANNEL_DELETE_PATH.exec(path);
       if (deleteProjectMatch || deleteChannelMatch) {
-        const identity = requireSameOriginAdmin(request, response, {
-          methods: ['DELETE'], checkSameOrigin: true, forbiddenMessage: '仅限管理员执行删除操作',
-        });
+        const identity = deleteProjectMatch
+          ? requireSameOriginAdmin(request, response, {
+              methods: ['DELETE'], checkSameOrigin: true, forbiddenMessage: '仅限管理员执行删除操作',
+            })
+          : requireSameOriginUser(request, response, {
+              methods: ['DELETE'], checkSameOrigin: true, forbiddenMessage: '仅限管理员或项目创建者执行删除操作',
+            });
         if (!identity) return;
         const id = decodeSafeParam((deleteProjectMatch ?? deleteChannelMatch)![1]);
         if (!id) {
@@ -1201,7 +1278,7 @@ export function createDaemon({ auth, mailbox, web, pingMs, turns, onMcpCall, onA
       const activeUiStore = uiStore ?? assets?.store;
       if (activeUiStore && /^\/ui\/(?:custom\.css|sandbox)(?:[?]|$)/.test(path)) {
         const url = new URL(path, 'http://localhost');
-        const identity = requireSameOriginAdmin(request, response, {
+        const identity = requireSameOriginUser(request, response, {
           methods: ['GET', 'HEAD'], forbiddenMessage: '仅限已登录用户访问个人界面资源',
         });
         if (!identity) return;
@@ -1266,7 +1343,7 @@ export function createDaemon({ auth, mailbox, web, pingMs, turns, onMcpCall, onA
       if (activeUiStore && /^\/canvas\/(?:sandbox|download)(?:[?]|$)/.test(path)) {
         const url = new URL(path, 'http://localhost');
         response.setHeader('referrer-policy', 'no-referrer');
-        const identity = requireSameOriginAdmin(request, response, {
+        const identity = requireSameOriginUser(request, response, {
           methods: ['GET', 'HEAD'], forbiddenMessage: '仅限已登录用户访问画布资源',
         });
         if (!identity) return;
@@ -1336,7 +1413,7 @@ export function createDaemon({ auth, mailbox, web, pingMs, turns, onMcpCall, onA
         return;
       }
       if (canvasDirect && path === CANVAS_CALL_PATH) {
-        const identity = requireSameOriginAdmin(request, response, {
+        const identity = requireSameOriginUser(request, response, {
           methods: ['POST'], checkSameOrigin: true, rejectAuthHeader: 'always', forbiddenMessage: '画布直调仅限已登录用户会话',
         });
         if (!identity) return;
@@ -1381,7 +1458,7 @@ export function createDaemon({ auth, mailbox, web, pingMs, turns, onMcpCall, onA
       const grantsMatch = canvasDirect && CANVAS_GRANTS_PATH.exec(path);
       if (grantsMatch && canvasDirect) {
         const grantIdRaw = grantsMatch[1];
-        const identity = requireSameOriginAdmin(request, response, {
+        const identity = requireSameOriginUser(request, response, {
           rejectAuthHeader: 'always', forbiddenMessage: '画布授权管理仅限已登录用户会话',
         });
         if (!identity) return;
@@ -1497,8 +1574,10 @@ export function createDaemon({ auth, mailbox, web, pingMs, turns, onMcpCall, onA
     if (request.url !== PUSH_PATH && !(vnc && vncPath)) refuseUpgrade(socket, 404, 'Not Found');
     else if (!sameOrigin(request)) refuseUpgrade(socket, 403, 'Forbidden');
     else if (caller === undefined || token === undefined) refuseUpgrade(socket, 401, 'Unauthorized');
-    else if (vnc && vncPath) void openVnc(vnc, vncPath[1], request, socket, head, { caller, valid: () => auth.caller(token) === caller });
-    else {
+    else if (vnc && vncPath) {
+      if (!isOwner(caller)) refuseUpgrade(socket, 403, 'Forbidden');
+      else void openVnc(vnc, vncPath[1], request, socket, head, { caller, valid: () => auth.caller(token) === caller && isOwner(caller) });
+    } else {
       const connectionId = randomUUID();
       const send = sockets.accept(
         request,
@@ -1552,8 +1631,8 @@ export function createDaemon({ auth, mailbox, web, pingMs, turns, onMcpCall, onA
     }
   }
 
-  const emitBrowserEngine = (event: BrowserEngineEvent) => sockets.push(JSON.stringify(event), () => true);
-  return { server, register, catalog, agents, agentTools, sockets, settled, cmds, hasEnabledCmd, registerSettingsCatalog, emitBrowserEngine, emitAsset, emitConn, emitCanvas, emitAlert, emitChannelUpdated, emitConnectorStatus };
+  const emitBrowserEngine = (event: BrowserEngineEvent) => sockets.push(JSON.stringify(event), caller => isOwner(caller));
+  return { server, register, catalog, agents, agentTools, sockets, settled, cmds, hasEnabledCmd, commandPolicy, registerSettingsCatalog, emitBrowserEngine, emitAsset, emitConn, emitCanvas, emitAlert, emitChannelUpdated, emitConnectorStatus };
 }
 
 export type Daemon = ReturnType<typeof createDaemon>;

@@ -114,7 +114,11 @@ export function accountPages(ctx) {
   }
 
   function accountCard() {
-    return `<section class="card"><div class="card-head"><h2>账号</h2></div><div class="pad-s"><div class="item-row"><span class="item-name item-main" translate="no">admin</span>
+    const me = ctx.P.me;
+    const name = me?.display_name || me?.account || 'admin';
+    const showAccount = me?.account && me.account !== name;
+    const roleTag = me?.role ? `<span class="tag">${me.role === 'owner' ? 'Owner' : '成员'}</span>` : '';
+    return `<section class="card"><div class="card-head"><h2>账号</h2></div><div class="pad-s"><div class="item-row"><span class="item-main"><span class="user-title"><span class="item-name" translate="no">${esc(name)}</span>${showAccount ? ` <code class="muted small" translate="no">@${esc(me.account)}</code>` : ''} ${roleTag}</span></span>
       ${st().pwDone ? '<span class="muted" role="status">密码已修改</span>' : ''}<button class="btn sm" id="pw-open" data-ai-id="accounts.password" data-ai-human-only="true" data-act="pw-open">修改密码</button><button class="btn sm" id="logout-btn" data-ai-id="accounts.logout" data-ai-human-only="true" data-act="logout">退出登录</button></div></div></section>`;
   }
 
@@ -191,7 +195,7 @@ export function accountPages(ctx) {
     body: field('pwCurrent', '当前密码', { req: true, type: 'password', secret: true, ac: 'current-password' }, m)
       + field('pwNew', '新密码', { req: true, type: 'password', secret: true, ac: 'new-password' }, m)
       + field('pwConfirm', '确认新密码', { req: true, type: 'password', secret: true, ac: 'new-password' }, m)
-      + '<input type="text" autocomplete="username" value="admin" hidden>',
+      + `<input type="text" autocomplete="username" value="${esc(ctx.P.me?.account || 'admin')}" hidden>`,
     actions: `<button class="btn primary" data-act="pw-save" data-ai-id="accounts.password.save" data-ai-human-only="true" ${m.busy ? 'disabled' : ''}>保存</button>`,
   });
   async function savePassword() {

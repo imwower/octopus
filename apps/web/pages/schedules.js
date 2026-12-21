@@ -1,3 +1,4 @@
+import { isOwner } from '../model.js';
 import { esc, markdown } from '../ui.js';
 import { scheduleKinds, scheduleOverlap, scheduleNotify } from './schedule-labels.js';
 
@@ -31,12 +32,12 @@ function revealCollapsedRun(key) {
 }
 const schedulePill = status => `<span class="pill ${scheduleStates[status][0]}">${scheduleStates[status][1]}</span>`;
 const scheduleText = value => `<span translate="no">${esc(value)}</span>`;
-function schedulePage({ schedules, selected, runs, channels, time, error, approvals, expandedRuns, slotHtml = '' }) {
+function schedulePage({ schedules, selected, runs, channels, time, error, approvals, expandedRuns, slotHtml = '', owner = true }) {
   const when = value => value == null ? '—' : time(value);
   const channel = id => scheduleText(channels.find(entry => entry.id === id)?.name ?? '—');
   const list = schedules.map(item => {
     const active = item.id === selected?.id;
-    return `<li class="schedule-item${active ? ' is-selected' : ''}"><button type="button" class="schedule-select" data-act="schedule-select" data-id="${esc(item.id)}" aria-current="${active}"><span class="schedule-name">${scheduleText(item.name)}</span><span class="schedule-meta small"><span class="tag">${scheduleKinds[item.trigger_kind]}</span>${channel(item.channel_id)}${schedulePill(item.last_status)}${item.next_run_at != null ? when(item.next_run_at) : ''}</span></button><label class="schedule-switch"><input class="toggle" type="checkbox" role="switch" data-ai-id="schedules.toggle.${esc(item.id)}" data-ai-human-only="true" aria-label="启用计划 ${esc(item.name)}" data-act="schedule-toggle" data-id="${esc(item.id)}"${item.enabled ? ' checked' : ''}></label></li>`;
+    return `<li class="schedule-item${active ? ' is-selected' : ''}"><button type="button" class="schedule-select" data-act="schedule-select" data-id="${esc(item.id)}" aria-current="${active}"><span class="schedule-name">${scheduleText(item.name)}</span><span class="schedule-meta small"><span class="tag">${scheduleKinds[item.trigger_kind]}</span>${channel(item.channel_id)}${schedulePill(item.last_status)}${item.next_run_at != null ? when(item.next_run_at) : ''}</span></button>${owner ? `<label class="schedule-switch"><input class="toggle" type="checkbox" role="switch" data-ai-id="schedules.toggle.${esc(item.id)}" data-ai-human-only="true" aria-label="启用计划 ${esc(item.name)}" data-act="schedule-toggle" data-id="${esc(item.id)}"${item.enabled ? ' checked' : ''}></label>` : ''}</li>`;
   }).join('');
   let details = '';
   if (selected) {
@@ -53,7 +54,7 @@ function schedulePage({ schedules, selected, runs, channels, time, error, approv
         : '';
       return `<li class="schedule-run"><div class="schedule-run-head">${when(run.started_at)}${schedulePill(run.status)}</div>${summary}</li>`;
     }).join('');
-    details = `<div class="schedule-detail"><section class="card"><div class="card-head item-row"><h2>${scheduleText(name)}</h2><div class="schedule-actions"><button class="btn sm" data-act="schedule-run" data-id="${esc(id)}" data-ai-human-only="true"${selected.last_status === 'paused_app_disabled' ? ' disabled' : ''}>立即运行</button><button class="btn sm" data-act="schedule-toggle" data-id="${esc(id)}" data-v="${!selected.enabled}" data-ai-human-only="true">${selected.enabled ? '暂停' : '启用'}</button><button class="btn sm danger" data-act="schedule-delete" data-id="${esc(id)}" data-ai-human-only="true">删除</button></div></div>
+    details = `<div class="schedule-detail"><section class="card"><div class="card-head item-row"><h2>${scheduleText(name)}</h2>${owner ? `<div class="schedule-actions"><button class="btn sm" data-act="schedule-run" data-id="${esc(id)}" data-ai-human-only="true"${selected.last_status === 'paused_app_disabled' ? ' disabled' : ''}>立即运行</button><button class="btn sm" data-act="schedule-toggle" data-id="${esc(id)}" data-v="${!selected.enabled}" data-ai-human-only="true">${selected.enabled ? '暂停' : '启用'}</button><button class="btn sm danger" data-act="schedule-delete" data-id="${esc(id)}" data-ai-human-only="true">删除</button></div>` : ''}</div>
       <dl class="schedule-facts"><div class="schedule-fact"><dt>目标频道</dt><dd>${channel(selected.channel_id)}</dd></div><div class="schedule-fact schedule-fact-wide"><dt>触发方式</dt><dd><span class="tag">${scheduleKinds[trigger_kind]}</span>${trigger}</dd></div>${showNextRun ? `<div class="schedule-fact"><dt>下次运行</dt><dd>${when(selected.next_run_at)}</dd></div>` : ''}<div class="schedule-fact"><dt>并发策略</dt><dd>${scheduleOverlap[overlap_policy]}</dd></div><div class="schedule-fact"><dt>汇报策略</dt><dd>${scheduleNotify[notify_mode]}</dd></div></dl>
       ${filters.length ? `<div class="schedule-section"><div class="schedule-section-label">筛选条件</div><div class="schedule-filters">${filters.map(([key, value]) => `<span class="schedule-filter" translate="no"><span class="schedule-filter-key">${esc(key)}</span><span class="schedule-filter-sep">=</span><code class="schedule-filter-val">${esc(JSON.stringify(value))}</code></span>`).join('')}</div></div>` : ''}
       <div class="schedule-section"><div class="schedule-section-label">任务说明</div><div class="schedule-prompt" translate="no">${esc(prompt)}</div></div></section>
@@ -78,9 +79,10 @@ export function schedulesPages(ctx, scheduleApprovals) {
     const item = selected();
     const detail = item && state().deleting !== item.id && ctx.data(detailKey(pid, item.id)).value;
     return schedulePage({ schedules: result.values[0].schedules, selected: item, runs: detail?.runs ?? item?.recent_runs ?? [],
-      channels: ctx.channelsOf(pid), time: ctx.time, error: state().error, approvals, expandedRuns: state().expandedRuns, slotHtml: ctx.slotWidgets?.('schedules.top', { projectId: pid }) ?? '' });
+      channels: ctx.channelsOf(pid), time: ctx.time, error: state().error, approvals, expandedRuns: state().expandedRuns, slotHtml: ctx.slotWidgets?.('schedules.top', { projectId: pid }) ?? '', owner: isOwner(ctx.P) });
   }
   async function action(name, id, args = {}, pid = project()) {
+    if (!isOwner(ctx.P)) return false;
     const page = ctx.P;
     const st = state();
     if (st.busy) return false;

@@ -5,7 +5,7 @@ import { pauseCode } from './turn-failure.ts';
 import { createHash, randomBytes } from 'node:crypto';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import { z } from 'zod';
-import { agentAddress, parseAgent } from './address.ts';
+import { agentAddress, parseAgent, RESTRICTED_TRIGGERER, userAccountOf } from './address.ts';
 import { openEvents } from './events.ts';
 import { openSchedules } from './schedule-store.ts';
 import { openNodeTokens } from './node-tokens.ts';
@@ -72,7 +72,13 @@ const rowSchema = z.object({
   ui_answer: z.string().nullable().transform(value => value === null ? null : JSON.parse(value) as UiAnswer),
   ui_response: z.string().nullable().transform(value => value === null ? null : JSON.parse(value) as UiResponse),
   canvas: z.string().nullable().transform(value => value === null ? null : JSON.parse(value) as MessageCanvasRef),
+  triggered_by: z.string().nullable(),
+  decided_by: z.string().nullable(),
+  reject_reason: z.string().nullable(),
+  mentions: json(z.array(z.string())).nullable(),
 });
+export const channelTriggerModes = ['normal', 'muted'] as const;
+export type ChannelTriggerMode = typeof channelTriggerModes[number];
 const channelSchema = z.object({
   id: z.string(),
   project: z.string(),
@@ -81,6 +87,7 @@ const channelSchema = z.object({
   is_default: z.boolean(),
   archived_at: z.number().nullable(),
   pinned_at: z.number().nullable(),
+  trigger_mode: z.enum(channelTriggerModes),
   source: z.object({ kind: z.string() }).catchall(z.string()).optional(),
 });
 const channelRowSchema = z.object({
@@ -91,13 +98,46 @@ const channelRowSchema = z.object({
   is_default: z.number().optional().transform(v => v === 1),
   archived_at: z.number().nullable().optional().transform(v => v ?? null),
   pinned_at: z.number().nullable().optional().transform(v => v ?? null),
+  trigger_mode: z.enum(channelTriggerModes).nullable().optional().transform(v => v ?? 'normal'),
   source_json: z.string().nullable().optional(),
 });
 // 项目（第 1.1 节）：id 就是频道表 project 列的值，本期名称与 id 相同、不改名。auto_run 为项目级自动执行开关（第 7 节）。
 export const projectKinds = ['user', 'internal'] as const;
 const projectSchema = z.object({
-  id: z.string(), name: z.string(), kind: z.enum(projectKinds), auto_run: z.number().transform(n => n === 1), created_at: z.string(),
+  id: z.string(), name: z.string(), kind: z.enum(projectKinds), auto_run: z.number().transform(n => n === 1), created_by: z.string().nullable().optional().transform(v => v || 'admin'), created_at: z.string(),
 });
+export const userRoles = ['owner', 'member'] as const;
+export type UserRole = typeof userRoles[number];
+export const userStatuses = ['active', 'disabled'] as const;
+export type UserStatus = typeof userStatuses[number];
+const userSchema = z.object({
+  id: z.string(),
+  account: z.string(),
+  display_name: z.string(),
+  role: z.enum(userRoles),
+  password_hash: z.string().nullable(),
+  status: z.enum(userStatuses),
+  external_ids: json(z.record(z.string(), z.string())),
+  created_at: z.string(),
+  updated_at: z.string(),
+  last_login_at: z.string().nullable(),
+});
+export type User = z.output<typeof userSchema>;
+export type PublicUser = Omit<User, 'password_hash'>;
+const channelMemberSchema = z.object({
+  channel: z.string(),
+  user_id: z.string(),
+  added_by: z.string(),
+  added_at: z.string(),
+});
+export type ChannelMember = z.output<typeof channelMemberSchema>;
+const channelMemberDetailSchema = channelMemberSchema.extend({
+  account: z.string(),
+  display_name: z.string(),
+  role: z.enum(userRoles),
+  status: z.enum(userStatuses),
+});
+export type ChannelMemberDetail = z.output<typeof channelMemberDetailSchema>;
 // 产物的归属由 daemon 按保存者的可信身份写入；file 是后端目录里的文件名，只在 daemon 内部用（第 4.5 节）。
 const artifactSchema = z.object({ ref: z.string(), file: z.string(), project: z.string(), channel: z.string(), name: z.string(), size: z.number(), saved_by: z.string(), saved_at: z.string(), source: z.enum(['user', 'agent']), mime: z.string().nullable(), message_id: z.number().nullable() });
 
@@ -149,18 +189,57 @@ const turnSchema = z.object({
   // CLI 结果里的回合数和 token 数（JSON），不存模型的回复
   usage: z.string().nullable(),
   error: z.string().nullable(),
+  triggered_by: z.string().nullable().optional().transform(v => v ?? null),
 });
 
 export type Row = z.output<typeof rowSchema>;
 export type Channel = z.output<typeof channelSchema>;
 export type Project = z.output<typeof projectSchema>;
-// 确认规则（第 7 节）：scope 为 project 时只在 project 内有效，为 all 时 project 为空；target_id 为空的规则只按 cmd 匹配。
+export const ruleGranteeTypes = ['owner', 'user', 'channel'] as const;
+export type RuleGranteeType = typeof ruleGranteeTypes[number];
+export const ruleSources = ['approval', 'pregrant'] as const;
+export type RuleSource = typeof ruleSources[number];
+// 确认规则（第 7 节）：统一承载 owner 规则与普通成员/频道的预授权及按需授权规则。
 const ruleSchema = z.object({
-  id: z.number(), scope: z.enum(['project', 'all']), project: z.string().nullable(), cmd: z.string(), target_id: z.string().nullable(),
+  id: z.number(),
+  scope: z.enum(['project', 'all']),
+  project: z.string().nullable(),
+  cmd: z.string(),
+  target_id: z.string().nullable(),
+  grantee_type: z.enum(ruleGranteeTypes).nullable().optional().transform(v => v ?? 'owner'),
+  grantee_id: z.string().nullable().optional().transform(v => v ?? null),
+  app: z.string().nullable().optional().transform(v => v ?? null),
+  created_by: z.string().nullable().optional().transform(v => v ?? null),
+  expires_at: z.string().nullable().optional().transform(v => v ?? null),
+  source: z.enum(ruleSources).nullable().optional().transform(v => v ?? 'approval'),
   // 由哪条执行记录的确认写入
-  created_from: z.number().nullable(), created_at: z.string(), last_used_at: z.string().nullable(),
+  created_from: z.number().nullable(),
+  created_at: z.string(),
+  last_used_at: z.string().nullable(),
 });
 export type Rule = z.output<typeof ruleSchema>;
+export type NewRuleInput = {
+  scope: Rule['scope'];
+  project: string | null;
+  cmd: string;
+  target_id: string | null;
+  grantee_type?: RuleGranteeType;
+  grantee_id?: string | null;
+  app?: string | null;
+  created_by?: string | null;
+  expires_at?: string | null;
+  source?: RuleSource;
+  created_from: number | null;
+  created_at: string;
+};
+export interface RuleMatchOptions {
+  granteeType?: 'owner' | 'member';
+  userId?: string | null;
+  channelId?: string | null;
+  app?: string | null;
+  isReadOnly?: boolean;
+  nowIso?: string;
+}
 // 凭证记录（第 6 节）：只保存纯认证材料元数据（密码、令牌、密钥、自定义请求头），不含目标地址或范围。
 // 凭证内容不在库里：只记版本，密文在状态目录的版本文件里（credential.ts）。has_secret 为密码、令牌或密钥有没有填，header_names 是自定义请求头的名称。
 // 凭证是全局的，供服务绑定使用（第 6 节）。
@@ -472,7 +551,7 @@ export type AppCmd = z.output<typeof appCmdSchema>;
 export type AgentRecord = z.output<typeof agentSchema>;
 export type AgentChange = Partial<Pick<AgentRecord, 'session_id' | 'model' | 'grants' | 'targets' | 'pause_code' | 'pause_message' | 'failures' | 'retries' | 'unhandled_count' | 'paused_report' | 'stopped_at' | 'sweep_failed_at' | 'emergency_locked'>>;
 export type Sleep = { address: string; until: string };
-export type SleepContext = { chain_id: string | null; peer_run_id: string | null };
+export type SleepContext = { chain_id: string | null; peer_run_id: string | null; triggered_by?: string | null };
 export type Turn = z.output<typeof turnSchema>;
 export type TurnEnd = Pick<Turn, 'finished_at' | 'outcome' | 'usage' | 'error'>;
 export interface ChainAgentStats {
@@ -535,11 +614,11 @@ export interface ChainStats {
 }
 export type Artifact = z.output<typeof artifactSchema>;
 type CallFields = 'cmd' | 'target' | 'state' | 'authorization' | 'credential_id' | 'credential_version' | 'outcome' | 'finished_at' | 'replay';
-type OptionalFields = 'attachments' | CallFields | 'origin' | 'reply_to' | 'receipt_id' | 'event_type' | 'event_object' | 'ui' | 'ui_answer' | 'ui_response' | 'canvas' | 'peer_run_id';
+type OptionalFields = 'attachments' | CallFields | 'origin' | 'reply_to' | 'receipt_id' | 'event_type' | 'event_object' | 'ui' | 'ui_answer' | 'ui_response' | 'canvas' | 'peer_run_id' | 'triggered_by' | 'decided_by' | 'reject_reason' | 'mentions';
 export type NewRow = Omit<Row, 'id' | 'claimed_at' | 'pause' | OptionalFields> & Partial<Pick<Row, OptionalFields>> & { pause?: PauseNotice };
-export type Change = Partial<Pick<Row, 'status' | 'claimed_at' | 'body' | 'state' | 'authorization' | 'credential_version' | 'outcome' | 'finished_at' | 'replay'>>;
-// project 为调用者所在项目，user 查不属于项目的全局记录时为 null；带 self 时为 worker、chat 的范围：本频道的时间线（hops 为 0 的消息和系统通知，第 5 节），calls 为 true 时加上本频道的执行记录，再加上自己收发的信箱消息（第 5.1 节）。
-export type Scope = { project: string | null } | { project: string; channel: string; self: string; calls: boolean };
+export type Change = Partial<Pick<Row, 'status' | 'claimed_at' | 'body' | 'state' | 'authorization' | 'credential_version' | 'outcome' | 'finished_at' | 'replay' | 'decided_by' | 'reject_reason'>>;
+// project 为调用者所在项目，user 查不属于项目的全局记录时为 null；带 channels 时限制为指定频道集合（普通成员可见范围）；带 self 时为 worker 的范围。
+export type Scope = { project: string | null; channels?: readonly string[] } | { project: string; channel: string; self: string; calls: boolean };
 export interface Filter {
   id?: number;
   cmd?: string;
@@ -592,6 +671,20 @@ const COLUMN_MIGRATIONS: readonly [string, string, string][] = [
   ['credentials', 'refresh_error', 'TEXT'],
   ['credentials', 'token_expires_at', 'TEXT'],
   ['credentials', 'refreshed_at', 'TEXT'],
+  ['projects', 'created_by', "TEXT NOT NULL DEFAULT 'admin'"],
+  ['channels', 'trigger_mode', "TEXT NOT NULL DEFAULT 'normal'"],
+  ['rules', 'grantee_type', "TEXT NOT NULL DEFAULT 'owner'"],
+  ['rules', 'grantee_id', 'TEXT'],
+  ['rules', 'app', 'TEXT'],
+  ['rules', 'created_by', 'TEXT'],
+  ['rules', 'expires_at', 'TEXT'],
+  ['rules', 'source', "TEXT NOT NULL DEFAULT 'approval'"],
+  ['messages', 'triggered_by', 'TEXT'],
+  ['messages', 'decided_by', 'TEXT'],
+  ['messages', 'reject_reason', 'TEXT'],
+  ['messages', 'mentions', 'TEXT'],
+  ['agent_turns', 'triggered_by', 'TEXT'],
+  ['agent_sleep', 'triggered_by', 'TEXT'],
 ];
 
 const SCHEMA = `
@@ -599,11 +692,24 @@ CREATE TABLE IF NOT EXISTS meta (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS users (
+  id TEXT PRIMARY KEY,
+  account TEXT NOT NULL UNIQUE,
+  display_name TEXT NOT NULL,
+  role TEXT NOT NULL CHECK (role IN ('owner', 'member')),
+  password_hash TEXT,
+  status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'disabled')),
+  external_ids TEXT NOT NULL DEFAULT '{}',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  last_login_at TEXT
+);
 CREATE TABLE IF NOT EXISTS projects (
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL,
   kind TEXT NOT NULL,
   auto_run INTEGER NOT NULL,
+  created_by TEXT NOT NULL DEFAULT 'admin',
   created_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS project_apps (
@@ -624,9 +730,18 @@ CREATE TABLE IF NOT EXISTS channels (
   id TEXT PRIMARY KEY,
   project TEXT NOT NULL,
   name TEXT NOT NULL,
-  created_at TEXT NOT NULL
+  created_at TEXT NOT NULL,
+  trigger_mode TEXT NOT NULL DEFAULT 'normal'
 );
 CREATE UNIQUE INDEX IF NOT EXISTS channels_name ON channels (project, name);
+CREATE TABLE IF NOT EXISTS channel_members (
+  channel TEXT NOT NULL,
+  user_id TEXT NOT NULL,
+  added_by TEXT NOT NULL,
+  added_at TEXT NOT NULL,
+  PRIMARY KEY (channel, user_id)
+);
+CREATE INDEX IF NOT EXISTS channel_members_user ON channel_members (user_id, channel);
 CREATE TABLE IF NOT EXISTS artifacts (
   ref TEXT PRIMARY KEY,
   file TEXT NOT NULL,
@@ -675,7 +790,11 @@ CREATE TABLE IF NOT EXISTS messages (
   ui TEXT,
   ui_answer TEXT,
   ui_response TEXT,
-  canvas TEXT
+  canvas TEXT,
+  triggered_by TEXT,
+  decided_by TEXT,
+  reject_reason TEXT,
+  mentions TEXT
 );
 CREATE INDEX IF NOT EXISTS messages_inbox ON messages ("to", status);
 CREATE INDEX IF NOT EXISTS messages_chain ON messages (chain_id);
@@ -729,7 +848,8 @@ CREATE TABLE IF NOT EXISTS agent_sleep (
   woken_by INTEGER,
   settled_ids TEXT,
   chain_id TEXT,
-  peer_run_id TEXT
+  peer_run_id TEXT,
+  triggered_by TEXT
 );
 CREATE TABLE IF NOT EXISTS agent_turns (
   id INTEGER PRIMARY KEY,
@@ -745,7 +865,8 @@ CREATE TABLE IF NOT EXISTS agent_turns (
   finished_at TEXT,
   outcome TEXT,
   usage TEXT,
-  error TEXT
+  error TEXT,
+  triggered_by TEXT
 );
 CREATE INDEX IF NOT EXISTS agent_turns_address ON agent_turns (address, finished_at);
 CREATE INDEX IF NOT EXISTS agent_turns_address_started ON agent_turns (address, started_at, id);
@@ -755,6 +876,12 @@ CREATE TABLE IF NOT EXISTS rules (
   project TEXT,
   cmd TEXT NOT NULL,
   target_id TEXT,
+  grantee_type TEXT NOT NULL DEFAULT 'owner',
+  grantee_id TEXT,
+  app TEXT,
+  created_by TEXT,
+  expires_at TEXT,
+  source TEXT NOT NULL DEFAULT 'approval',
   created_from INTEGER,
   created_at TEXT NOT NULL,
   last_used_at TEXT
@@ -961,6 +1088,10 @@ function mapRow(raw: unknown): Row {
     ui_answer: typeof uiAnswerRaw === 'string' ? JSON.parse(uiAnswerRaw) as UiAnswer : null,
     ui_response: typeof uiResponseRaw === 'string' ? JSON.parse(uiResponseRaw) as UiResponse : null,
     canvas: typeof canvasRaw === 'string' ? JSON.parse(canvasRaw) as MessageCanvasRef : null,
+    triggered_by: (r.triggered_by as string | null) ?? null,
+    decided_by: (r.decided_by as string | null) ?? null,
+    reject_reason: (r.reject_reason as string | null) ?? null,
+    mentions: typeof r.mentions === 'string' ? JSON.parse(r.mentions) as string[] : null,
   };
 }
 
@@ -970,8 +1101,30 @@ function scopeFilter(scope: Scope): { where: string[]; params: SQLInputValue[] }
   if ('self' in scope) {
     where.push(`((channel = ? AND (kind = 'report' OR (kind = 'message' AND hops = 0)${scope.calls ? " OR kind = 'call'" : ''})) OR (kind = 'message' AND ("from" = ? OR "to" = ?)))`);
     params.push(scope.channel, scope.self, scope.self);
+  } else if (scope.channels !== undefined) {
+    if (scope.channels.length === 0) {
+      where.push('1 = 0');
+    } else {
+      where.push(`channel IN (${scope.channels.map(() => '?').join(', ')})`);
+      params.push(...scope.channels);
+    }
   }
   return { where, params };
+}
+
+export function normalizeExpiresAt(raw: string | null | undefined): string | null {
+  if (raw === null || raw === undefined) return null;
+  const ms = Date.parse(raw);
+  if (!Number.isFinite(ms)) throw new CmdError('INVALID_ARGUMENTS', 'expires_at 格式无效');
+  return new Date(ms).toISOString();
+}
+
+export function isRuleExpired(expiresAt: string | null, nowIso: string): boolean {
+  if (expiresAt === null) return false;
+  const expMs = Date.parse(expiresAt);
+  const nowMs = Date.parse(nowIso);
+  if (!Number.isFinite(expMs)) return true;
+  return expMs <= (Number.isFinite(nowMs) ? nowMs : Date.now());
 }
 
 const SCHEMA_VERSION = 'connector_app_v1';
@@ -1000,8 +1153,15 @@ export function openStore(path: string) {
     }
     db.exec("UPDATE channels SET is_default = 1 WHERE name = 'default' AND NOT EXISTS (SELECT 1 FROM channels c2 WHERE c2.project = channels.project AND c2.is_default = 1)");
     db.exec('CREATE INDEX IF NOT EXISTS canvases_project_pinned_updated ON canvases (project, pinned, updated_at DESC)');
-    // 一次性幂等启动迁移：收敛历史 3 角色库遗留的 chat 记录到 main，避免运行期散落 chat 分支。
+    db.exec('CREATE INDEX IF NOT EXISTS rules_grantee ON rules (grantee_type, grantee_id, cmd)');
+    // 一次性幂等启动迁移：初始化默认 owner（admin）、回填项目创建者/频道成员/规则归属，并收敛历史 chat 记录到 main。
     db.exec(`
+      INSERT OR IGNORE INTO users (id, account, display_name, role, password_hash, status, external_ids, created_at, updated_at)
+      VALUES ('admin', 'admin', 'Admin', 'owner', NULL, 'active', '{}', strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
+      UPDATE projects SET created_by = 'admin' WHERE created_by IS NULL OR created_by = '';
+      UPDATE channels SET trigger_mode = 'normal' WHERE trigger_mode IS NULL OR trigger_mode = '';
+      UPDATE rules SET grantee_type = 'owner' WHERE grantee_type IS NULL OR grantee_type = '';
+      UPDATE rules SET source = 'approval' WHERE source IS NULL OR source = '';
       UPDATE messages SET origin = 'main' WHERE origin = 'chat';
       UPDATE messages
         SET "to" = 'main.' || substr("to", 6),
@@ -1025,6 +1185,17 @@ export function openStore(path: string) {
       DELETE FROM native_openai_history WHERE agent LIKE 'chat.%';
       DELETE FROM agents WHERE role = 'chat' OR address LIKE 'chat.%';
     `);
+    const membersBackfilled = db.prepare("SELECT value FROM meta WHERE key = 'channel_members_backfilled_v1'").get();
+    if (!membersBackfilled) {
+      db.exec(`
+        INSERT OR IGNORE INTO channel_members (channel, user_id, added_by, added_at)
+        SELECT c.id, COALESCE(NULLIF(p.created_by, ''), 'admin'), 'system', c.created_at
+        FROM channels c
+        LEFT JOIN projects p ON p.id = c.project
+        WHERE NOT EXISTS (SELECT 1 FROM channel_members cm WHERE cm.channel = c.id);
+      `);
+      db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('channel_members_backfilled_v1', '1')").run();
+    }
     db.prepare("INSERT OR IGNORE INTO meta (key, value) VALUES ('schema_version', ?)").run(SCHEMA_VERSION);
     db.exec('COMMIT');
   } catch (error) {
@@ -1074,19 +1245,45 @@ export function openStore(path: string) {
     return source_json ? channelSchema.parse({ ...rest, source: JSON.parse(source_json) }) : channelSchema.parse(rest);
   };
   const project = (r: unknown) => projectSchema.parse(r);
+  const user = (r: unknown) => userSchema.parse(r);
+  const channelMemberDetail = (r: unknown) => channelMemberDetailSchema.parse(r);
   const rule = (r: unknown) => ruleSchema.parse(r);
   const credential = (r: unknown) => credentialSchema.parse(r);
   const artifact = (r: unknown) => artifactSchema.parse(r);
   const agent = (r: unknown) => agentSchema.parse(r);
   const turn = (r: unknown) => turnSchema.parse(r);
   const statements = {
+    getUser: db.prepare('SELECT * FROM users WHERE id = ?'),
+    getUserByAccount: db.prepare('SELECT * FROM users WHERE account = ?'),
+    listUsers: db.prepare('SELECT * FROM users ORDER BY created_at, id'),
+    addUser: db.prepare('INSERT INTO users (id, account, display_name, role, password_hash, status, external_ids, created_at, updated_at, last_login_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *'),
+    activeOwnerCount: db.prepare("SELECT COUNT(*) AS n FROM users WHERE role = 'owner' AND status = 'active'"),
+    addChannelMember: db.prepare('INSERT OR IGNORE INTO channel_members (channel, user_id, added_by, added_at) VALUES (?, ?, ?, ?)'),
+    removeChannelMember: db.prepare('DELETE FROM channel_members WHERE channel = ? AND user_id = ?'),
+    isChannelMember: db.prepare('SELECT 1 FROM channel_members WHERE channel = ? AND user_id = ?'),
+    listChannelMembers: db.prepare(`
+      SELECT cm.channel, cm.user_id, cm.added_by, cm.added_at, u.account, u.display_name, u.role, u.status
+      FROM channel_members cm
+      JOIN users u ON u.id = cm.user_id
+      WHERE cm.channel = ?
+      ORDER BY cm.added_at, cm.user_id
+    `),
+    channelMemberCount: db.prepare('SELECT COUNT(*) AS n FROM channel_members WHERE channel = ?'),
+    allChannelMemberCounts: db.prepare('SELECT channel, COUNT(*) AS n FROM channel_members GROUP BY channel'),
+    userChannelIds: db.prepare('SELECT channel FROM channel_members WHERE user_id = ?'),
+    userInProject: db.prepare(`
+      SELECT 1 FROM channel_members cm
+      JOIN channels c ON c.id = cm.channel
+      WHERE cm.user_id = ? AND c.project = ?
+      LIMIT 1
+    `),
     getNativeOpenAiHistory: db.prepare('SELECT messages FROM native_openai_history WHERE agent = ? AND provider_id = ? AND session_id = ?'),
     setNativeOpenAiHistory: db.prepare(`INSERT INTO native_openai_history (agent, provider_id, session_id, messages) VALUES (?, ?, ?, ?)
       ON CONFLICT (agent, provider_id) DO UPDATE SET session_id = excluded.session_id, messages = excluded.messages`),
     deleteNativeOpenAiHistoryByAgent: db.prepare('DELETE FROM native_openai_history WHERE agent = ?'),
     deleteNativeOpenAiHistoryByProvider: db.prepare('DELETE FROM native_openai_history WHERE provider_id = ?'),
-    addProject: db.prepare('INSERT INTO projects (id, name, kind, auto_run, created_at) VALUES (?, ?, ?, ?, ?)'),
-    ensureProject: db.prepare(`INSERT INTO projects (id, name, kind, auto_run, created_at) VALUES (?, ?, 'user', 0, ?) ON CONFLICT (id) DO NOTHING`),
+    addProject: db.prepare('INSERT INTO projects (id, name, kind, auto_run, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?)'),
+    ensureProject: db.prepare(`INSERT INTO projects (id, name, kind, auto_run, created_by, created_at) VALUES (?, ?, 'user', 0, 'admin', ?) ON CONFLICT (id) DO NOTHING`),
     getProject: db.prepare('SELECT * FROM projects WHERE id = ?'),
     listProjects: db.prepare('SELECT * FROM projects WHERE kind = ? ORDER BY id'),
     allProjects: db.prepare('SELECT * FROM projects ORDER BY id'),
@@ -1107,13 +1304,13 @@ export function openStore(path: string) {
     appStates: db.prepare(`SELECT p.app, COALESCE(s.enabled, 1) * COALESCE(o.enabled, p.enabled) AS enabled FROM project_apps p
       LEFT JOIN apps s ON s.name = p.app LEFT JOIN channel_apps o ON o.app = p.app AND o.channel = ? WHERE p.project = ? ORDER BY p.app`),
     appProjects: db.prepare('SELECT project FROM project_apps WHERE app = ? ORDER BY project'),
-    addRule: db.prepare('INSERT INTO rules (scope, project, cmd, target_id, created_from, created_at) VALUES (?, ?, ?, ?, ?, ?) RETURNING *'),
-    matchRule: db.prepare(`SELECT * FROM rules WHERE (scope = 'all' OR project = ?) AND cmd = ? AND COALESCE(target_id, '') = ? ORDER BY id LIMIT 1`),
+    addRule: db.prepare('INSERT INTO rules (scope, project, cmd, target_id, grantee_type, grantee_id, app, created_by, expires_at, source, created_from, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *'),
     listRules: db.prepare('SELECT * FROM rules ORDER BY id'),
     deleteRule: db.prepare('DELETE FROM rules WHERE id = ?'),
     touchRule: db.prepare('UPDATE rules SET last_used_at = ? WHERE id = ?'),
     deleteRulesFor: db.prepare('DELETE FROM rules WHERE target_id = ?'),
     deleteRulesForTargetCmd: db.prepare('DELETE FROM rules WHERE target_id = ? AND cmd = ?'),
+    deleteRulesForChannel: db.prepare("DELETE FROM rules WHERE grantee_type = 'channel' AND grantee_id = ?"),
     addCredential: db.prepare(`INSERT INTO credentials (id, name, type, fields, version, has_secret, header_names, status, created_at, updated_at, last_used_at, refresh_status, refresh_error, token_expires_at, refreshed_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`),
     getCredential: db.prepare('SELECT * FROM credentials WHERE id = ?'),
@@ -1127,7 +1324,7 @@ export function openStore(path: string) {
     browserEngineDisabled: db.prepare('SELECT 1 FROM disabled_browser_engines WHERE id = ?'),
     disableBrowserEngine: db.prepare('INSERT INTO disabled_browser_engines (id) VALUES (?) ON CONFLICT (id) DO NOTHING'),
     enableBrowserEngine: db.prepare('DELETE FROM disabled_browser_engines WHERE id = ?'),
-    addChannel: db.prepare('INSERT INTO channels (id, project, name, created_at, source_json, is_default, archived_at, pinned_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'),
+    addChannel: db.prepare('INSERT INTO channels (id, project, name, created_at, source_json, is_default, archived_at, pinned_at, trigger_mode) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'),
     getChannel: db.prepare('SELECT * FROM channels WHERE id = ?'),
     listChannels: db.prepare('SELECT * FROM channels WHERE project = ? ORDER BY id'),
     allChannels: db.prepare('SELECT * FROM channels ORDER BY project, id'),
@@ -1160,11 +1357,11 @@ export function openStore(path: string) {
     findCall: db.prepare(`SELECT * FROM messages WHERE kind = 'call' AND "from" = ? AND cmd = ? AND request_id = ?`),
     waitingCalls: db.prepare(`SELECT ${MESSAGE_LIST_COLUMNS} FROM messages WHERE kind = 'call' AND state = 'waiting' ORDER BY id`),
     uncertainCalls: db.prepare(`SELECT ${MESSAGE_LIST_COLUMNS} FROM messages WHERE kind = 'call' AND "from" = ? AND outcome = 'uncertain' AND created_at > ? ORDER BY id`),
-    setSleep: db.prepare('INSERT INTO agent_sleep (address, wake_at, settled_ids, chain_id, peer_run_id) VALUES (?, ?, ?, ?, ?) ON CONFLICT (address) DO UPDATE SET wake_at = excluded.wake_at, woken_by = NULL, settled_ids = excluded.settled_ids, chain_id = excluded.chain_id, peer_run_id = excluded.peer_run_id'),
+    setSleep: db.prepare('INSERT INTO agent_sleep (address, wake_at, settled_ids, chain_id, peer_run_id, triggered_by) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (address) DO UPDATE SET wake_at = excluded.wake_at, woken_by = NULL, settled_ids = excluded.settled_ids, chain_id = excluded.chain_id, peer_run_id = excluded.peer_run_id, triggered_by = excluded.triggered_by'),
     clearSleep: db.prepare('DELETE FROM agent_sleep WHERE address = ?'),
     sleepOf: db.prepare('SELECT wake_at AS until FROM agent_sleep WHERE address = ?'),
     sleepSettledIds: db.prepare('SELECT settled_ids FROM agent_sleep WHERE address = ?'),
-    sleepContext: db.prepare('SELECT chain_id, peer_run_id FROM agent_sleep WHERE address = ?'),
+    sleepContext: db.prepare('SELECT chain_id, peer_run_id, triggered_by FROM agent_sleep WHERE address = ?'),
     sleepWokenBy: db.prepare('SELECT woken_by FROM agent_sleep WHERE address = ?'),
     markSleepWoken: db.prepare('UPDATE agent_sleep SET woken_by = ? WHERE address = ?'),
     markRead: db.prepare(`INSERT INTO channel_reads (reader, channel, last_read) VALUES (?, ?, ?)
@@ -1184,7 +1381,7 @@ export function openStore(path: string) {
     sleepUntil: db.prepare(`SELECT s.wake_at AS until FROM agent_sleep s JOIN agents a ON a.address = s.address
       WHERE s.address = ? AND s.woken_by IS NULL AND a.paused_report IS NULL AND a.stopped_at IS NULL
       AND NOT EXISTS (SELECT 1 FROM agent_turns t WHERE t.address = s.address AND t.finished_at IS NULL)`),
-    addTurn: db.prepare('INSERT INTO agent_turns (address, message_ids, started_at) VALUES (?, ?, ?) RETURNING *'),
+    addTurn: db.prepare('INSERT INTO agent_turns (address, message_ids, started_at, triggered_by) VALUES (?, ?, ?, ?) RETURNING *'),
     openTurn: db.prepare('SELECT * FROM agent_turns WHERE address = ? AND finished_at IS NULL ORDER BY id LIMIT 1'),
     openTurns: db.prepare('SELECT * FROM agent_turns WHERE finished_at IS NULL ORDER BY id'),
     lastTurn: db.prepare('SELECT * FROM agent_turns WHERE address = ? ORDER BY id DESC LIMIT 1'),
@@ -1458,7 +1655,9 @@ export function openStore(path: string) {
         if (parsed.success) candidateFiles.add(parsed.data.file);
       }
       db.prepare('DELETE FROM channel_apps WHERE channel = ?').run(id);
+      db.prepare('DELETE FROM channel_members WHERE channel = ?').run(id);
       db.prepare('DELETE FROM channel_reads WHERE channel = ?').run(id);
+      statements.deleteRulesForChannel.run(id);
       if (hasTable('canvas_grants')) db.prepare('DELETE FROM canvas_grants WHERE channel = ?').run(id);
       db.prepare('DELETE FROM canvas_versions WHERE canvas_id IN (SELECT id FROM canvases WHERE channel = ?)').run(id);
       db.prepare('DELETE FROM canvases WHERE channel = ?').run(id);
@@ -1516,8 +1715,8 @@ export function openStore(path: string) {
     },
     transaction,
     inTransaction: () => db.isTransaction,
-    addProject({ id, name, kind, auto_run, created_at }: Project) {
-      statements.addProject.run(id, name, kind, auto_run ? 1 : 0, created_at);
+    addProject({ id, name, kind, auto_run, created_by = 'admin', created_at }: Omit<Project, 'created_by'> & Partial<Pick<Project, 'created_by'>>) {
+      statements.addProject.run(id, name, kind, auto_run ? 1 : 0, created_by, created_at);
     },
     deleteProject(id: string): { deleted: boolean; artifactFiles: string[] } {
       const existing = statements.getProject.get(id);
@@ -1633,15 +1832,184 @@ export function openStore(path: string) {
       if (DEFAULT_PROJECT_APPS.includes(app)) return listProjects().map(p => p.id);
       return statements.appProjects.all(app).map(r => z.object({ project: z.string() }).parse(r).project);
     },
-    addRule({ scope, project: proj, cmd, target_id, created_from, created_at }: Omit<Rule, 'id' | 'last_used_at'>): Rule {
-      return rule(statements.addRule.get(scope, proj, cmd, target_id, created_from, created_at));
+    getUser(id: string): User | undefined {
+      const r = statements.getUser.get(id);
+      return r && user(r);
     },
-    matchRule(proj: string, cmd: string, target: string | null): Rule | undefined {
-      const r = statements.matchRule.get(proj, cmd, target ?? '');
-      return r && rule(r);
+    getUserByAccount(account: string): User | undefined {
+      const r = statements.getUserByAccount.get(account.trim().toLowerCase());
+      return r && user(r);
+    },
+    getUserByCaller(caller: string): User | undefined {
+      const account = userAccountOf(caller);
+      if (!account) return undefined;
+      const r = statements.getUserByAccount.get(account.trim().toLowerCase());
+      return r && user(r);
+    },
+    listUsers(): User[] {
+      return statements.listUsers.all().map(user);
+    },
+    addUser(input: Omit<User, 'last_login_at'> & { last_login_at?: string | null }): User {
+      return user(statements.addUser.get(
+        input.id,
+        input.account,
+        input.display_name,
+        input.role,
+        input.password_hash,
+        input.status,
+        JSON.stringify(input.external_ids),
+        input.created_at,
+        input.updated_at,
+        input.last_login_at ?? null,
+      ));
+    },
+    updateUser(id: string, change: Partial<Pick<User, 'display_name' | 'role' | 'password_hash' | 'status' | 'external_ids' | 'updated_at' | 'last_login_at'>>): User | undefined {
+      if (Object.keys(change).length) updateByKey('users', 'id', id, change);
+      const r = statements.getUser.get(id);
+      return r && user(r);
+    },
+    activeOwnerCount(): number {
+      return z.object({ n: z.number() }).parse(statements.activeOwnerCount.get()).n;
+    },
+    isOwner(caller: string): boolean {
+      const account = userAccountOf(caller);
+      if (!account) return false;
+      const r = statements.getUserByAccount.get(account.trim().toLowerCase());
+      if (!r) return false;
+      const found = user(r);
+      return found.status === 'active' && found.role === 'owner';
+    },
+    isOwnerId(userId: string): boolean {
+      if (userId === RESTRICTED_TRIGGERER) return false;
+      const normalized = userId.startsWith('user:') ? userId.slice(5) : userId;
+      if (!normalized || normalized === RESTRICTED_TRIGGERER) return false;
+      const r = statements.getUser.get(normalized) ?? statements.getUserByAccount.get(normalized.trim().toLowerCase());
+      if (!r) return false;
+      const found = user(r);
+      return found.status === 'active' && found.role === 'owner';
+    },
+    isActiveUser(caller: string): boolean {
+      const account = userAccountOf(caller);
+      if (!account) return false;
+      const r = statements.getUserByAccount.get(account.trim().toLowerCase());
+      if (!r) return false;
+      return user(r).status === 'active';
+    },
+    addChannelMember(ch: string, userId: string, addedBy: string, addedAt: string): boolean {
+      return Number(statements.addChannelMember.run(ch, userId, addedBy, addedAt).changes) > 0;
+    },
+    removeChannelMember(ch: string, userId: string): boolean {
+      return Number(statements.removeChannelMember.run(ch, userId).changes) > 0;
+    },
+    isChannelMember(ch: string, userId: string): boolean {
+      return statements.isChannelMember.get(ch, userId) !== undefined;
+    },
+    listChannelMembers(ch: string): ChannelMemberDetail[] {
+      return statements.listChannelMembers.all(ch).map(channelMemberDetail);
+    },
+    channelMemberCount(ch: string): number {
+      return z.object({ n: z.number() }).parse(statements.channelMemberCount.get(ch)).n;
+    },
+    allChannelMemberCounts(): Map<string, number> {
+      const counts = new Map<string, number>();
+      for (const raw of statements.allChannelMemberCounts.all()) {
+        const r = raw as { channel: string; n: number };
+        counts.set(r.channel, r.n);
+      }
+      return counts;
+    },
+    userChannelIds(userId: string): Set<string> {
+      return new Set(statements.userChannelIds.all(userId).map(r => (r as { channel: string }).channel));
+    },
+    canUserReadChannel(caller: string, chId: string): boolean {
+      const account = userAccountOf(caller);
+      if (!account) return false;
+      const rawUser = statements.getUserByAccount.get(account.trim().toLowerCase());
+      if (!rawUser) return false;
+      const foundUser = user(rawUser);
+      if (foundUser.status !== 'active') return false;
+      const foundChannel = getChannel(chId);
+      if (!foundChannel) return false;
+      if (foundUser.role === 'owner') return true;
+      const proj = statements.getProject.get(foundChannel.project);
+      if (proj && project(proj).kind === 'internal') return false;
+      return statements.isChannelMember.get(chId, foundUser.id) !== undefined;
+    },
+    canUserSeeProject(caller: string, projId: string): boolean {
+      const account = userAccountOf(caller);
+      if (!account) return false;
+      const rawUser = statements.getUserByAccount.get(account.trim().toLowerCase());
+      if (!rawUser) return false;
+      const foundUser = user(rawUser);
+      if (foundUser.status !== 'active') return false;
+      const rawProj = statements.getProject.get(projId);
+      if (!rawProj) return false;
+      const foundProj = project(rawProj);
+      if (foundUser.role === 'owner') return true;
+      if (foundProj.kind === 'internal') return false;
+      if (foundProj.created_by === foundUser.id) return true;
+      return statements.userInProject.get(foundUser.id, projId) !== undefined;
+    },
+    addRule({
+      scope, project: proj, cmd, target_id,
+      grantee_type = 'owner', grantee_id = null, app = null, created_by = null, expires_at = null, source = 'approval',
+      created_from, created_at,
+    }: NewRuleInput): Rule {
+      const normalizedExpiresAt = normalizeExpiresAt(expires_at);
+      return rule(statements.addRule.get(
+        scope, proj, cmd, target_id, grantee_type, grantee_id, app, created_by, normalizedExpiresAt, source, created_from, created_at,
+      ));
+    },
+    matchRule(proj: string | null, cmd: string, target: string | null, opts?: RuleMatchOptions): Rule | undefined {
+      const mode = opts?.granteeType ?? 'owner';
+      const nowIso = opts?.nowIso ?? new Date().toISOString();
+      if (mode === 'member' && opts?.userId === RESTRICTED_TRIGGERER) return undefined;
+      const all = statements.listRules.all().map(rule);
+      for (const r of all) {
+        if (isRuleExpired(r.expires_at, nowIso)) continue;
+        if (r.scope !== 'all' && (proj === null || r.project !== proj)) continue;
+        if (mode === 'owner') {
+          if (r.grantee_type !== 'owner') continue;
+          const cmdMatch = r.cmd === cmd
+            || (r.cmd === '*' && r.app !== null && opts?.app === r.app)
+            || (r.cmd === '*:read' && r.app !== null && opts?.app === r.app && opts?.isReadOnly === true);
+          if (!cmdMatch) continue;
+          if (r.cmd === cmd && r.app !== null && opts?.app != null && r.app !== opts.app) continue;
+          if (r.target_id !== null) {
+            if (target === null || r.target_id !== target) continue;
+          } else if (r.cmd === cmd && target !== null) {
+            continue;
+          }
+          return r;
+        }
+        // Member path: NEVER matches owner rules!
+        if (r.grantee_type === 'owner') continue;
+        const granteeMatch = (r.grantee_type === 'user' && opts?.userId != null && r.grantee_id === opts.userId)
+          || (r.grantee_type === 'channel' && opts?.channelId != null && r.grantee_id === opts.channelId);
+        if (!granteeMatch) continue;
+        const cmdMatch = r.cmd === cmd
+          || (r.cmd === '*' && r.app !== null && opts?.app === r.app)
+          || (r.cmd === '*:read' && r.app !== null && opts?.app === r.app && opts?.isReadOnly === true);
+        if (!cmdMatch) continue;
+        if (r.cmd === cmd && r.app !== null && opts?.app != null && r.app !== opts.app) continue;
+        if (r.target_id !== null) {
+          if (target === null || r.target_id !== target) continue;
+        } else if (r.cmd === cmd && r.source !== 'pregrant' && target !== null && target.startsWith('app:')) {
+          continue;
+        }
+        return r;
+      }
+      return undefined;
     },
     listRules(): Rule[] {
       return statements.listRules.all().map(rule);
+    },
+    listRulesForUser(userId: string, channelIds?: ReadonlySet<string>): Rule[] {
+      const chSet = channelIds ?? new Set(statements.userChannelIds.all(userId).map(r => (r as { channel: string }).channel));
+      return statements.listRules.all().map(rule).filter(r =>
+        (r.grantee_type === 'user' && r.grantee_id === userId)
+        || (r.grantee_type === 'channel' && r.grantee_id !== null && chSet.has(r.grantee_id)),
+      );
     },
     deleteRule(id: number): boolean {
       return Number(statements.deleteRule.run(id).changes) > 0;
@@ -1712,12 +2080,17 @@ export function openStore(path: string) {
       (enabled ? statements.enableBrowserEngine : statements.disableBrowserEngine).run(id);
       bumpConfig();
     },
-    addChannel({ id, project: proj, name, created_at, source, is_default, archived_at = null, pinned_at = null }: Omit<Channel, 'is_default' | 'archived_at' | 'pinned_at'> & Partial<Pick<Channel, 'is_default' | 'archived_at' | 'pinned_at'>>) {
+    addChannel(
+      { id, project: proj, name, created_at, source, is_default, archived_at = null, pinned_at = null, trigger_mode = 'normal' }: Omit<Channel, 'is_default' | 'archived_at' | 'pinned_at' | 'trigger_mode'> & Partial<Pick<Channel, 'is_default' | 'archived_at' | 'pinned_at' | 'trigger_mode'>>,
+      creatorUserId?: string,
+    ) {
       statements.ensureProject.run(proj, proj, created_at);
       const isDefault = is_default ?? (name === 'default');
-      statements.addChannel.run(id, proj, name, created_at, source ? JSON.stringify(source) : null, isDefault ? 1 : 0, archived_at, pinned_at);
+      statements.addChannel.run(id, proj, name, created_at, source ? JSON.stringify(source) : null, isDefault ? 1 : 0, archived_at, pinned_at, trigger_mode);
+      const initialMember = creatorUserId ?? (statements.getProject.get(proj) ? project(statements.getProject.get(proj)).created_by : 'admin');
+      statements.addChannelMember.run(id, initialMember || 'admin', 'system', created_at);
     },
-    updateChannel(id: string, change: { name?: string; archived_at?: number | null; pinned_at?: number | null }): Channel | undefined {
+    updateChannel(id: string, change: { name?: string; archived_at?: number | null; pinned_at?: number | null; trigger_mode?: ChannelTriggerMode }): Channel | undefined {
       if (Object.keys(change).length) updateByKey('channels', 'id', id, change, { bump: true });
       return getChannel(id);
     },
@@ -1753,7 +2126,7 @@ export function openStore(path: string) {
       return z.object({ n: z.number() }).parse(statements.countArtifactsByFile.get(file)).n;
     },
     insert(fields: NewRow): Row {
-      const { pause, attachments, ui, ui_answer, ui_response, canvas, ...message } = fields;
+      const { pause, attachments, ui, ui_answer, ui_response, canvas, mentions, ...message } = fields;
       const values: Partial<Record<string, SQLInputValue>> = {
         ...message,
         attachments: attachments ? JSON.stringify(attachments) : null,
@@ -1762,8 +2135,15 @@ export function openStore(path: string) {
         ui_answer: ui_answer ? JSON.stringify(ui_answer) : null,
         ui_response: ui_response ? JSON.stringify(ui_response) : null,
         canvas: canvas ? JSON.stringify(canvas) : null,
+        mentions: mentions ? JSON.stringify(mentions) : null,
       };
       return row(statements.insert.get(...COLUMNS.map(c => values[c] ?? null)));
+    },
+    recentChannelBackground(ch: string, excludeIds: ReadonlySet<number>, limit = 20): Row[] {
+      const lastMain = db.prepare(`SELECT MAX(id) AS id FROM messages WHERE channel = ? AND kind = 'message' AND hops = 0 AND origin = 'main'`).get(ch) as { id: number | null } | undefined;
+      const afterId = lastMain?.id ?? 0;
+      const rows = cachedStmt(`SELECT ${MESSAGE_LIST_COLUMNS} FROM messages WHERE channel = ? AND kind = 'message' AND hops = 0 AND origin = 'user' AND "to" = 'channel' AND status = 'done' AND id > ? ORDER BY id DESC LIMIT ?`).all(ch, afterId, limit).map(row);
+      return rows.filter(r => !excludeIds.has(r.id)).reverse();
     },
     update(id: number, change: Change) {
       updateByKey('messages', 'id', id, change);
@@ -1845,6 +2225,7 @@ export function openStore(path: string) {
         settledIds === null ? null : JSON.stringify(settledIds),
         context?.chain_id ?? null,
         context?.peer_run_id ?? null,
+        context?.triggered_by ?? null,
       );
     },
     clearSleep(address: string) {
@@ -1860,10 +2241,15 @@ export function openStore(path: string) {
       const raw = z.object({ settled_ids: z.string().nullable() }).parse(r).settled_ids;
       return raw === null ? null : z.array(z.number()).parse(JSON.parse(raw));
     },
-    sleepContext(address: string): SleepContext | undefined {
+    sleepContext(address: string): { chain_id: string | null; peer_run_id: string | null } | undefined {
       const r = statements.sleepContext.get(address);
       if (!r) return undefined;
       return z.object({ chain_id: z.string().nullable(), peer_run_id: z.string().nullable() }).parse(r);
+    },
+    sleepTriggeredBy(address: string): string | null | undefined {
+      const r = statements.sleepContext.get(address);
+      if (!r) return undefined;
+      return z.object({ triggered_by: z.string().nullable().optional().transform(v => v ?? null) }).parse(r).triggered_by;
     },
     sleepWokenBy(address: string): number | null | undefined {
       const r = statements.sleepWokenBy.get(address);
@@ -1996,8 +2382,8 @@ export function openStore(path: string) {
     uncertainCalls(caller: string, after: string | null): Row[] {
       return statements.uncertainCalls.all(caller, after ?? '').map(row);
     },
-    addTurn({ address, message_ids, started_at }: Pick<Turn, 'address' | 'message_ids' | 'started_at'>): Turn {
-      return turn(statements.addTurn.get(address, JSON.stringify(message_ids), started_at));
+    addTurn({ address, message_ids, started_at, triggered_by = null }: Pick<Turn, 'address' | 'message_ids' | 'started_at'> & { triggered_by?: string | null }): Turn {
+      return turn(statements.addTurn.get(address, JSON.stringify(message_ids), started_at, triggered_by));
     },
     openTurn(address: string): Turn | undefined {
       const r = statements.openTurn.get(address);

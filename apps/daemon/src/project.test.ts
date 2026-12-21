@@ -35,8 +35,8 @@ test('createProject：名称规则、重名、保留名，建出 user 项目和 
   const at = new Date('2026-11-04T10:00:00.000Z');
   const created_at = at.toISOString();
   assert.deepEqual(createProject(store, '  Acme  Web ', { now: at }), {
-    project: { id: 'acme-web', name: 'acme-web', kind: 'user', auto_run: false, created_at },
-    channel: { id: 'ch1', project: 'acme-web', name: 'default', created_at, is_default: true, archived_at: null, pinned_at: null },
+    project: { id: 'acme-web', name: 'acme-web', kind: 'user', auto_run: false, created_at, created_by: 'admin' },
+    channel: { id: 'ch1', project: 'acme-web', name: 'default', created_at, is_default: true, archived_at: null, pinned_at: null, trigger_mode: 'normal' },
   });
   assert.equal(createProject(store, '2nd', { now: at }).channel.id, 'ch2');
   for (const [name, message] of [
@@ -62,8 +62,8 @@ test('内部项目 octopus：初始化时建一次，自动执行打开、带 de
   const at = new Date('2026-11-05T10:00:00.000Z');
   assert.equal(ensureOctopusProject(store, path, at), undefined);
   assert.equal(ensureOctopusProject(store, path, new Date('2026-11-06T10:00:00.000Z')), undefined);
-  assert.deepEqual(store.getProject('octopus'), { id: 'octopus', name: 'octopus', kind: 'internal', auto_run: true, created_at: at.toISOString() });
-  assert.deepEqual(store.listChannels('octopus'), [{ id: 'ch2', project: 'octopus', name: 'default', created_at: at.toISOString(), is_default: true, archived_at: null, pinned_at: null }]);
+  assert.deepEqual(store.getProject('octopus'), { id: 'octopus', name: 'octopus', kind: 'internal', auto_run: true, created_at: at.toISOString(), created_by: 'admin' });
+  assert.deepEqual(store.listChannels('octopus'), [{ id: 'ch2', project: 'octopus', name: 'default', created_at: at.toISOString(), is_default: true, archived_at: null, pinned_at: null, trigger_mode: 'normal' }]);
   assert.deepEqual(store.listProjects('internal').map(p => p.id), ['octopus']);
   assert.deepEqual(store.listProjects('user').map(p => p.id), ['acme']);
 });
@@ -240,6 +240,8 @@ const channelItem = z.strictObject({
   is_default: z.boolean(),
   archived_at: z.number().nullable(),
   pinned_at: z.number().nullable(),
+  trigger_mode: z.enum(['normal', 'muted']),
+  member_count: z.number(),
   unread: z.number(),
   apps: z.record(z.string(), z.boolean()),
 });

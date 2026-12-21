@@ -128,6 +128,13 @@ async function setupEnv(t: import('node:test').TestContext, { rpcTimeoutMs = 150
   store.addProject({ id: 'p1', name: 'p1', kind: 'user', auto_run: false, created_at: nowStr });
   store.addChannel({ id: 'ch1', project: 'p1', name: 'general', created_at: nowStr });
   store.addChannel({ id: 'ch2', project: 'p1', name: 'empty', created_at: nowStr });
+  for (const account of ['alice', 'bob', 'other']) {
+    store.addUser({
+      id: account, account, display_name: account, role: 'owner',
+      password_hash: '', status: 'active', external_ids: {},
+      created_at: nowStr, updated_at: nowStr,
+    });
+  }
 
   const passwords = openPasswords(dir);
   await passwords.set('secret-pass-123');
@@ -2119,6 +2126,11 @@ test('界面能力统一模型：待审批卡片持久化到 SQLite，daemon 重
   const nowStr = '2026-12-08T00:00:00.000Z';
   store1.addProject({ id: 'p1', name: 'p1', kind: 'user', auto_run: false, created_at: nowStr });
   store1.addChannel({ id: 'ch1', project: 'p1', name: 'general', created_at: nowStr });
+  store1.addUser({
+    id: 'guest', account: 'guest', display_name: 'guest', role: 'owner',
+    password_hash: '', status: 'active', external_ids: {},
+    created_at: nowStr, updated_at: nowStr,
+  });
   const auth1 = createAuth({ passwords });
   const turns1 = createTurns(store1);
   const mailbox1 = createMailbox({ store: store1, turns: turns1 });

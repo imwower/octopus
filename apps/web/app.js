@@ -6,6 +6,7 @@ import {
   HTML_LANG, uuid, digest, decisionsOf, normName, channelNameError, loginError, timelineKind, countsUnread, agentName,
   fmtDur, firstUnreadId, tabLabels, approvalTitle, approvalTargetLabel, agentState, groupAlertErrors, alertSummary,
   isIsoTimestamp, maxIsoTimestamp, visibleAlerts, isAlertBannerDismissed, workerStopErrorText,
+  isOwner, myCallerOf, detectBotMentions,
 } from './model.js';
 import { esc, I, field, markdown, streamMarkdown, attachmentList, composerSize, syncAttrs, lightbox } from './ui.js';
 import { pauseReasonText } from './pause-i18n.js';
@@ -13,6 +14,7 @@ import { alertMessageText } from './alert-i18n.js';
 import { systemPages } from './pages/system.js';
 import { configPages } from './pages/config.js';
 import { accountPages } from './pages/accounts.js';
+import { userPages } from './pages/users.js';
 import { credentialPages } from './pages/credentials.js';
 import { connectorPages } from './pages/connectors.js';
 import { appPages } from './pages/apps.js';
@@ -51,12 +53,12 @@ const formatUploadLimit = bytes => {
 // 登录后的全部页面状态；登出或会话过期时整个换掉，草稿不保留。
 function freshPage() {
   return {
-    loaded: false, failed: false, host: '', maxUploadBytes: DEFAULT_MAX_UPLOAD_BYTES, projects: [], channels: [], projectId: null, projPanel: false, drawer: false, sideCollapsed: false,
+    loaded: false, failed: false, me: null, toast: '', host: '', maxUploadBytes: DEFAULT_MAX_UPLOAD_BYTES, projects: [], channels: [], projectId: null, projPanel: false, drawer: false, sideCollapsed: false,
     view: 'channel', set: 'general', tabs: [], active: null, lastUsed: {}, timelines: {}, streams: new Map(), heldStreams: new Set(), agents: new Map(), agentsFailed: {}, agentReads: new Map(),
     alerts: null, alertDismissedAt: prefs.get('alerts.dismissed') ?? '', alertDismissedKeys: new Set(), alertDismissingKeys: new Set(), alertDismissingAll: false, alertErr: '', alertsReqSeq: 0, stoppingWorkers: new Set(), workerStopErr: {},
     agentActivity: new Map(), runMsg: {}, sendErr: {}, uiErr: {}, uiDraft: {}, uiAnswers: new Map(), writes: {},
     approvals: null, apprFailed: false, rules: null, rulesFailed: false, decided: new Map(), recent: [], apprTab: 'pending',
-    apprSel: null, apprIdx: 0, apprDetail: false, scope: {}, deny: {}, busy: {}, apprErr: {}, sheet: null, confirm: null, ruleErr: null,
+    apprSel: null, apprIdx: 0, apprDetail: false, scope: {}, memberGrant: {}, deny: {}, busy: {}, apprErr: {}, sheet: null, confirm: null, ruleErr: null,
     calls: new Map(), mdCache: new Map(), modal: null, offline: false, socket: null, attempts: 0, reconnectTimer: null, syncTimer: null, retryTimer: null, retryAt: null, navOpen: false,
     data: {}, visibleData: new Set(), st: {}, psProject: null, back: 'channel',
     uiState: null, uiPreview: null, uiRev: 0, uiSessionId: `uis_${Math.random().toString(36).slice(2, 10)}`, uiEscape: C?.isEscapeMode?.(location.search) ?? false, uiDegraded: false, uiActionErr: '',
@@ -159,16 +161,18 @@ async function refreshSystemLimits() {
 
 async function loadPage() {
   const page = P, initial = !P.loaded;
-  const shellReads = [refreshApprovals(), refreshRules(), refreshAlerts(), refreshSystemLimits()];
+  const shellReads = [refreshApprovals(), refreshRules()];
   let uiState;
   try {
-    const [{ projects }, { host, channels }, versions] = await Promise.all([
+    const [{ projects }, { host, channels }, versions, me] = await Promise.all([
       cmd('project.list'),
       cmd('channel.list'),
       cmd('ui.version_list').catch(() => null),
+      cmd('user.me', {}),
     ]);
     if (page !== P) return;
-    Object.assign(P, { projects: sortProjects(projects), channels, host, loaded: true, failed: false });
+    Object.assign(P, { me: me ?? null, projects: sortProjects(projects), channels, host, loaded: true, failed: false });
+    if (isOwner(P)) shellReads.push(refreshAlerts(), refreshSystemLimits());
     uiState = versions;
     if (uiState) applyUiState(uiState, { initial });
     if (!projectOf(P.projectId)) P.projectId = P.projects[0]?.id ?? null;
@@ -431,6 +435,8 @@ const SOURCES = {
   eventSubscriptions: async () => (await cmd('event.subscriptions')).subscriptions,
   browsers: () => cmd('browsers.list'),
   engines: async () => (await cmd('browsers.engines')).engines,
+  users: async () => (await cmd('user.list')).users,
+  userDirectory: async () => (await cmd('user.directory')).users,
 };
 
 // ---------- 系统 UI 实时控制与千人千面运行时 ----------
@@ -888,9 +894,11 @@ async function sendMessage(ch, body, { includeDraftAttachments = false } = {}) {
   delete P.sendErr[ch];
   const page = P;
   try {
+    const mentions = detectBotMentions(text);
     const row = await write(`post:${ch}`, 'channel.post', {
       channel: ch,
       ...(text ? { body: text } : {}),
+      ...(mentions ? { mentions } : {}),
       ...(attachments.length ? { attachments: attachments.map(file => file.ref) } : {}),
     });
     if (page !== P) return false;
@@ -1276,12 +1284,14 @@ function syncCopilotDock() {
   const tl = ch ? P.timelines[ch] : null;
   const t = ch ? tabOf(ch) : null;
   const messages = mode === 'dock' ? (tl?.rows ?? []).map(r => {
-    const kind = timelineKind(r);
+    const kind = timelineKind(r, myCallerOf(P));
     return {
       id: r.id,
       kind,
       origin: r.origin,
       from: r.from,
+      sender_name: r.sender_name,
+      sender_role: r.sender_role,
       body: kind === 'notice' ? noticeText(r) : r.body,
       created_at: r.created_at,
       timeText: r.created_at ? fmtTime(r.created_at) : '',
@@ -2002,6 +2012,7 @@ const KEYED = {
   schedule: args => { const [project_id, id] = args.split(':'); return () => cmd('schedule.get', { project_id, id }); },
   projectOptions: args => { const [project, name] = args.split(':'); return () => cmd('app.project_options', { name, project }); },
   peerApp: name => () => cmd('app.get', { name }),
+  channelMembers: channel => () => cmd('channel.members', { channel }),
 };
 const invalidateSchedules = project => invalidateData(...Object.keys(P.data).filter(key => project ? key === `schedules:${project}` || key.startsWith(`schedule:${project}:`) : /^schedules?:/.test(key)));
 const sourceOf = key => SOURCES[key] ?? KEYED[key.split(':')[0]]?.(key.slice(key.indexOf(':') + 1));
@@ -2173,7 +2184,7 @@ async function readNew(ch) {
         tl.after = Math.max(tl.after, cursor ?? 0, messages.at(-1)?.id ?? 0);
         tl.hasOlder = !!has_more;
         tl.nextBefore = next_before ?? (has_more && tl.rows.length ? tl.rows[0].id : null);
-        tl.firstUnread = firstUnreadId(tl.rows, channelOf(ch)?.unread ?? 0);
+        tl.firstUnread = firstUnreadId(tl.rows, channelOf(ch)?.unread ?? 0, myCallerOf(P));
         tl.loaded = true;
         tl.failed = false;
       } else {
@@ -2372,7 +2383,7 @@ function applyDeletion(scope, id, result) {
     }
     for (const cache of [P.timelines, P.canvasesByChannel, P.runMsg, P.sendErr, P.uiErr, P.uiDraft, P.agentsFailed]) delete cache[ch];
     for (const cache of [P.streams, P.heldStreams, P.agentActivity, P.agentReads, P.st.channelActivity]) cache?.delete(ch);
-    for (const key of [`roles:${project}:${ch}`, `activity:${ch}`, `conns:${ch}`, `assets:${ch}`]) delete P.data[key];
+    for (const key of [`roles:${project}:${ch}`, `activity:${ch}`, `conns:${ch}`, `assets:${ch}`, `channelMembers:${ch}`]) delete P.data[key];
   }
   if (isProject) {
     P.projects = P.projects.filter(p => p.id !== id);
@@ -2386,17 +2397,34 @@ function applyDeletion(scope, id, result) {
     const pinned = P.pinnedCanvasesByProject[project];
     if (pinned) pinned.items = pinned.items.filter(c => !removed.has(c.channel));
     if (removed.has(P.lastUsed[project])) delete P.lastUsed[project];
-    void loadProjectPinnedCanvases(project, { force: true });
     if (P.st.project?.rec.ch === id) P.st.project.rec.ch = 'all';
-    void refresh(`records:${project}`, `schedules:${project}`);
+    if (channelsOf(project).length) {
+      void loadProjectPinnedCanvases(project, { force: true });
+      void refresh(`records:${project}`, `schedules:${project}`);
+    } else {
+      delete P.pinnedCanvasesByProject[project];
+    }
   }
   if (navigate) {
-    const candidates = activeChannelsOf(isProject ? 'octopus' : project);
-    const next = candidates.find(c => isDefaultChannel(c)) ?? candidates[0] ?? defaultChannelOf('octopus') ?? P.channels.find(c => c.project === 'octopus');
+    const preferredProject = isProject
+      ? (projectOf('octopus') ? 'octopus' : P.projects[0]?.id ?? null)
+      : project;
+    const candidates = preferredProject ? activeChannelsOf(preferredProject) : [];
+    const next = candidates.find(c => isDefaultChannel(c))
+      ?? candidates[0]
+      ?? (projectOf('octopus') ? (defaultChannelOf('octopus') ?? P.channels.find(c => c.project === 'octopus' && !isArchivedChannel(c))) : null)
+      ?? P.channels.find(c => !isArchivedChannel(c))
+      ?? P.channels[0]
+      ?? null;
     if (next) { openTab(next.id); S.focus = '#composer'; }
   }
   if (removed.has(P.active)) P.active = null;
-  if (isProject && P.projectId === id) P.projectId = channelOf(P.active)?.project ?? 'octopus';
+  if (isProject && P.projectId === id) {
+    P.projectId = channelOf(P.active)?.project ?? (projectOf('octopus') ? 'octopus' : P.projects[0]?.id ?? null);
+  } else if (!isProject && !channelOf(P.active) && P.projectId === project && !channelsOf(project).length) {
+    const fallbackProj = P.projects.find(p => channelsOf(p.id).length)?.id ?? P.projects[0]?.id ?? null;
+    if (fallbackProj) P.projectId = fallbackProj;
+  }
   render();
   return true;
 }
@@ -2446,10 +2474,16 @@ function addChannel(channel) {
   P.channels.push({ unread: 0, archived_at: null, pinned_at: null, ...channel });
   return true;
 }
-function applyChannelUpdate(updated) {
+function applyChannelUpdate(updated, { onUnknown } = {}) {
   if (!updated?.id) return false;
   const existing = channelOf(updated.id);
-  if (!existing) return addChannel(updated);
+  if (!existing) {
+    if (!isOwner(P)) {
+      onUnknown?.();
+      return false;
+    }
+    return addChannel(updated);
+  }
   const wasArchived = isArchivedChannel(existing);
   Object.assign(existing, updated);
   const nowArchived = isArchivedChannel(existing);
@@ -2483,7 +2517,7 @@ function receive(row) {
     P.streams.delete(row.channel);
     if (activeComposing() && P.view === 'channel' && P.active === row.channel) P.heldStreams.add(row.channel);
   }
-  const unread = countsUnread(row);
+  const unread = countsUnread(row, myCallerOf(P));
   if (unread) {
     c.unread += 1;
     P.directoryRefresh?.unreadChanged.add(c.id);
@@ -2551,7 +2585,7 @@ function connect(startupReads) {
       changed = receive(data.message);
       const { channel, event_type, event_object } = data.message;
       if (event_type?.startsWith('schedule.') || event_object?.startsWith('run_')) invalidateSchedules(channelOf(channel)?.project);
-      if (data.message.kind === 'report') refreshAlerts();
+      if (data.message.kind === 'report' && isOwner(P)) refreshAlerts();
       if (data.message.chain_id) ACTIVITY.invalidateChain(channel, data.message.chain_id);
       invalidateData(`records:${channelOf(channel)?.project}`, `activity:${channel}`, `assets:${channel}`);
       if (P.copilotActive && channel === dockChannel()) {
@@ -2597,7 +2631,7 @@ function connect(startupReads) {
       changed = agentFrame(data);
       if (changed) {
         invalidateData('agents', `activity:${data.channel}`, `conns:${data.channel}`, 'desktops');
-        refreshAlerts();
+        if (isOwner(P)) refreshAlerts();
       }
     } else if (data.type === 'agent.activity') {
       changed = activityFrame(data);
@@ -2615,10 +2649,21 @@ function connect(startupReads) {
       invalidateData(`assets:${data.channel}`, ...(proj ? [`projectAssets:${proj}`] : []));
     }
     else if (data.type === 'conn') invalidateData(`conns:${data.channel}`);
-    else if (data.type === 'system.alert') refreshAlerts();
+    else if (data.type === 'system.alert') { if (isOwner(P)) refreshAlerts(); }
     else if (data.type === 'project') changed = addProject(data.project);
     else if (data.type === 'channel') changed = addChannel(data.channel);
-    else if (data.type === 'channel.updated') changed = applyChannelUpdate(data.channel);
+    else if (data.type === 'channel.updated') changed = applyChannelUpdate(data.channel, { onUnknown: () => void refreshDirectory(() => page === P) });
+    else if (data.type === 'channel.members_updated') {
+      const existing = channelOf(data.channel);
+      if (existing && typeof data.member_count === 'number') existing.member_count = data.member_count;
+      invalidateData(`channelMembers:${data.channel}`);
+      if (!isOwner(P)) {
+        const removedSelf = Array.isArray(data.members) && P.me?.id && !data.members.some(m => m.user_id === P.me.id);
+        if (removedSelf && existing) applyDeletion('channel', data.channel);
+        if (!existing || removedSelf) void refreshDirectory(() => page === P);
+      }
+      changed = true;
+    }
     else if (data.type === 'project.deleted') changed = applyDeletion('project', data.id);
     else if (data.type === 'channel.deleted') changed = applyDeletion('channel', data.id);
     else if (data.type === 'browser.engine' && data.engine) {
@@ -2744,13 +2789,31 @@ async function catchUp(socket) {
   const live = () => page === P && P.socket === socket;
   let ok = false;
   try {
+    const prevOwner = isOwner(P);
+    const me = await cmd('user.me', {});
+    if (!live()) return;
+    if (me) P.me = me;
     await refreshDirectory(live);
     if (!live()) return;
+    const nowOwner = isOwner(P);
+    if (prevOwner && !nowOwner) {
+      P.alerts = null;
+      for (const key of ['users', 'apps', 'credentials', 'connectors', 'providers', 'roles', 'tokens', 'logs']) delete P.data[key];
+      for (const key of Object.keys(P.data)) {
+        if (key.startsWith('roles:') || key.startsWith('uiCaps:')) delete P.data[key];
+      }
+      if (BROWSERS.overlayOpen()) BROWSERS.close();
+      if (P.view === 'project-settings' || (P.view === 'settings' && P.set !== 'general')) {
+        P.active = null;
+        P.projectId = P.projects[0]?.id ?? null;
+        go({ dataset: { view: 'channel' } });
+      }
+    }
     const reads = catchUpTimelines(live);
     ACTIVITY.invalidateChains();
     invalidateData(...Object.keys(P.data));
     const uiSync = cmd('ui.version_list').then(st => { if (live() && st) applyUiState(st); return true; }, () => false);
-    refreshAlerts();
+    if (nowOwner) refreshAlerts();
     const results = await Promise.all([...reads, refreshApprovals(), refreshRules(), refreshAgents({ project: P.projectId }), uiSync]);
     ok = results.every(Boolean) && await refreshStaleCards();
   } catch (error) {
@@ -2925,9 +2988,18 @@ function streamFrame(data) {
 
 // 确认状态变化：重读列表；别处处理掉的卡片按执行记录重读结果。
 async function approvalFrame({ state }) {
+  const page = P;
   await refreshApprovals();
   if (state === 'waiting') return;
   refreshRules();
+  if (!isOwner(P)) {
+    void cmd('user.me', {}).then(me => {
+      if (page === P && me) {
+        P.me = me;
+        queueRender({ background: true });
+      }
+    }, () => {});
+  }
   refreshStaleCards();
 }
 
@@ -2952,6 +3024,7 @@ function endSession() {
   C?.unmountSandboxes?.();
   S.page = P = freshPage();
   socket?.close();
+  if (location.hash) history.replaceState(null, '', location.pathname + location.search);
   S.phase = 'login';
   syncTheme();
   S.login = { busy: false, err: null, user: S.login.user, pass: '' };
@@ -2999,10 +3072,12 @@ function sidebar(entering = false, projPanelEntering = false, sideExpanding = fa
   const n = pendingList().length;
   const spec = currentSpec();
   const views = visibleCustomViews(spec, p?.id ?? P.projectId);
+  const owner = isOwner(P);
+  const canManageProj = owner || (p?.created_by && p.created_by === P.me?.id);
   const navMap = {
     approvals: !isHidden('sidebar.approvals') ? `<button class="nav-item" data-act="go" data-view="approvals" data-ai-id="nav.approvals" aria-current="${P.view === 'approvals' ? 'page' : 'false'}">${I.check}审批${n ? `<span class="count warn" aria-label="${n} 个待审批">${n}</span>` : ''}</button>` : '',
-    schedules: p && !isHidden('sidebar.schedules') ? `<button class="nav-item" data-act="go" data-view="schedules" data-ai-id="nav.schedules" aria-current="${P.view === 'schedules' ? 'page' : 'false'}">${I.listLeft}计划</button>` : '',
-    'project-settings': p ? `<button class="nav-item" data-act="go" data-view="project-settings" data-ai-id="nav.project-settings" aria-current="${P.view === 'project-settings' && P.psProject === p.id ? 'page' : 'false'}">${I.sliders}管理</button>` : '',
+    schedules: p && owner && !isHidden('sidebar.schedules') ? `<button class="nav-item" data-act="go" data-view="schedules" data-ai-id="nav.schedules" aria-current="${P.view === 'schedules' ? 'page' : 'false'}">${I.listLeft}计划</button>` : '',
+    'project-settings': p && owner ? `<button class="nav-item" data-act="go" data-view="project-settings" data-ai-id="nav.project-settings" aria-current="${P.view === 'project-settings' && P.psProject === p.id ? 'page' : 'false'}">${I.sliders}管理</button>` : '',
   };
   for (const v of views) {
     navMap[`view:${v.id}`] = `<button class="nav-item" data-act="go" data-view="custom-view" data-view-id="${esc(v.id)}" data-ai-id="nav.view.${esc(v.id)}" aria-current="${P.view === 'custom-view' && P.viewId === v.id ? 'page' : 'false'}">${C.viewIcon(v.icon)}<span class="ellip" translate="no">${esc(v.title)}</span></button>`;
@@ -3024,8 +3099,10 @@ function sidebar(entering = false, projPanelEntering = false, sideExpanding = fa
       ${p ? `<div class="nav-sect"><span>频道</span><button class="icon" id="newch-btn" data-act="newch" aria-label="新建频道">${I.plus}</button></div>
       ${activeChannelsOf(p.id).map(c => {
         const pinned = isPinnedChannel(c);
+        const groupBadge = (c.member_count ?? 0) > 1 ? `<span class="ch-badge" aria-label="${c.member_count} 位成员">${c.member_count}人</span>` : '';
+        const mutedBadge = c.trigger_mode === 'muted' ? '<span class="ch-badge is-muted" aria-label="已静音">静音</span>' : '';
         return `<div class="nav-ch-row${pinned ? ' is-pinned' : ''}"><button class="nav-item ch" data-act="open" data-id="${esc(c.id)}" aria-current="${P.view === 'channel' && P.active === c.id && !P.canvasStage ? 'page' : 'false'}">
-        <span class="hash">#</span><span class="ellip" translate="no">${esc(c.name)}</span>${isRunning(c.id) ? '<span class="pulse channel-running" aria-label="处理中"></span>' : ''}${c.unread ? `<span class="count" aria-label="${c.unread} 条未读">${c.unread}</span>` : ''}</button><button type="button" class="icon ch-pin-btn" data-act="ch-pin" data-id="${esc(c.id)}" aria-label="${pinned ? '取消固定' : '固定频道'}" aria-pressed="${pinned}"${P.busy[`ch-pin:${c.id}`] ? ' disabled' : ''}>${I.pin}</button></div>`;
+        <span class="hash">#</span><span class="ellip" translate="no">${esc(c.name)}</span>${groupBadge}${mutedBadge}${isRunning(c.id) ? '<span class="pulse channel-running" aria-label="处理中"></span>' : ''}${c.unread ? `<span class="count" aria-label="${c.unread} 条未读">${c.unread}</span>` : ''}</button>${canManageProj ? `<button type="button" class="icon ch-pin-btn" data-act="ch-pin" data-id="${esc(c.id)}" aria-label="${pinned ? '取消固定' : '固定频道'}" aria-pressed="${pinned}"${P.busy[`ch-pin:${c.id}`] ? ' disabled' : ''}>${I.pin}</button>` : ''}</div>`;
       }).join('')}
       ${(() => {
         const pinned = P.pinnedCanvasesByProject[p.id]?.items ?? [];
@@ -3041,10 +3118,11 @@ function sidebar(entering = false, projPanelEntering = false, sideExpanding = fa
 // 用户项目在上，分隔线下是内部项目。
 function projectPanel(entering = false) {
   const opt = p => `<li><button class="project-opt" data-act="proj" data-id="${esc(p.id)}" aria-current="${p.id === P.projectId}"><span class="ellip" translate="no">${esc(p.name)}</span>${internalTag(p)}</button></li>`;
+  const internalProjects = P.projects.filter(p => p.kind === 'internal');
   return `<div class="project-panel${entering ? ' is-entering' : ''}" id="proj-panel">
     <ul>${P.projects.filter(p => p.kind !== 'internal').map(opt).join('')}</ul>
-    <ul class="project-internal" aria-label="内部">${P.projects.filter(p => p.kind === 'internal').map(opt).join('')}</ul>
-    <div class="project-foot"><button class="btn ghost sm project-new" data-act="newproj">${I.plus}新建项目</button></div>
+    ${internalProjects.length ? `<ul class="project-internal" aria-label="内部">${internalProjects.map(opt).join('')}</ul>` : ''}
+    <div class="project-foot"><button class="btn ghost sm project-new" id="newproj-btn" data-act="newproj">${I.plus}新建项目</button></div>
   </div>`;
 }
 function tabsHtml() {
@@ -3105,26 +3183,40 @@ function timelineContent(ch) {
 function channelView(timeline) {
   if (!P.active) return '<div class="empty"><h2>没有打开的频道</h2><p>从侧栏选一个频道打开。</p></div>';
   const ch = P.active, chObj = channelOf(ch), t = tabOf(ch), archived = isArchivedChannel(chObj);
+  const proj = chObj ? projectOf(chObj.project) : null;
+  const canUnarchive = isOwner(P) || (proj?.created_by && proj.created_by === P.me?.id);
+  const isGroup = (chObj?.member_count ?? 0) > 1;
+  const isMuted = chObj?.trigger_mode === 'muted';
+  const groupBar = isMuted
+    ? '<div class="composer-group-bar is-muted"><span class="pill s-idle">助手已静音（人工接管中）</span></div>'
+    : isGroup
+      ? '<div class="composer-group-bar"><span class="muted small">群聊：直接发送仅成员可见，@机器人 唤醒助手</span></div>'
+      : '';
+  const mentionBtn = isGroup && !isMuted
+    ? '<button type="button" class="btn ghost sm composer-mention" data-act="mention-bot" aria-label="提及机器人">@机器人</button>'
+    : '';
   return `${slotWidgets('channel.top', { projectId: chObj?.project ?? P.projectId, channel: chObj ?? null })}<div class="scroll" id="tl-scroll" data-ch="${esc(ch)}">${timeline}</div>
     <div class="composer">
-      ${archived ? `<div class="composer-archived"><span class="muted small">此频道已归档，仅可只读查看。</span><button type="button" class="btn sm" data-act="ch-unarchive" data-id="${esc(ch)}"${P.busy[`ch-arch:${ch}`] ? ' disabled' : ''}>恢复频道</button></div>` : `
+      ${archived ? `<div class="composer-archived"><span class="muted small">此频道已归档，仅可只读查看。</span>${canUnarchive ? `<button type="button" class="btn sm" data-act="ch-unarchive" data-id="${esc(ch)}"${P.busy[`ch-arch:${ch}`] ? ' disabled' : ''}>恢复频道</button>` : ''}</div>` : `
       ${attachmentList(t.attachments, true)}
       ${runbar(ch)}
+      ${groupBar}
       ${P.sendErr[ch] ? '<span class="field-err" role="alert">发送失败，请重试。</span>' : ''}
       ${t.uploadError ? `<span class="field-err" role="alert">${t.uploadError}</span>` : ''}
         <div class="composer-box">
           <button class="icon composer-attach${t.attachments?.some(file => file.pending) ? ' is-uploading' : ''}" data-act="attachment-pick" aria-label="添加附件">${I.plus}</button>
           <input id="attachment-picker" type="file" multiple hidden>
         <textarea id="composer" data-cid="${esc(ch)}" rows="1" placeholder="发消息…" aria-label="发消息" data-ai-id="channel.composer">${esc(t.draft)}</textarea>
+        ${mentionBtn}
         <button class="btn primary sm" data-act="send"${canSend(t) && !P.busy[`post:${ch}`] ? '' : ' disabled'}>发送</button>
       </div>`}
     </div>`;
 }
 
 function timelineItem(row, decisions) {
-  const kind = timelineKind(row);
+  const kind = timelineKind(row, myCallerOf(P));
   if (kind === 'notice') return noticeItem(row);
-  if (kind === 'me' || kind === 'chat') {
+  if (kind === 'me' || kind === 'other' || kind === 'chat') {
     const uiHtml = row.ui && window.OCTO_GENUI
       ? window.OCTO_GENUI.renderUiBlock(row.ui, { messageId: row.id, answer: row.ui_answer, busy: Boolean(P.busy[`ui:${row.id}`]), error: P.uiErr[row.id], draft: P.uiDraft[row.id] })
       : '';
@@ -3132,8 +3224,11 @@ function timelineItem(row, decisions) {
       ? CV.renderCanvasCard(row.canvas, { sandboxUrl: canvasSandboxUrl(row.canvas.id, row.canvas.version, 'inline') })
       : '';
     const sysI18n = row.ui?._system_i18n === true;
-    return `<div class="msg${kind === 'me' ? ' me' : ''}" data-mark="${row.id}"${row.id === timelineOf(row.channel).firstUnread ? ' id="first-unread"' : ''}><div class="msg-col">
-      <span class="meta">${time(row.created_at)}</span><div class="bubble"><div class="md"${sysI18n ? '' : ' translate="no"'}>${renderMarkdown(row)}</div>${uiHtml}${canvasHtml}${attachmentList(row.attachments)}</div></div></div>`;
+    const senderHeader = kind === 'other'
+      ? `<strong class="msg-sender" translate="no">${esc(row.sender_name || row.from.replace(/^user:/, ''))}</strong>${row.sender_role === 'owner' ? '<span class="tag msg-role">Owner</span>' : ''}`
+      : '';
+    return `<div class="msg${kind === 'me' ? ' me' : kind === 'other' ? ' other' : ''}" data-mark="${row.id}"${row.id === timelineOf(row.channel).firstUnread ? ' id="first-unread"' : ''}><div class="msg-col">
+      <span class="meta">${senderHeader}${time(row.created_at)}</span><div class="bubble"><div class="md"${sysI18n ? '' : ' translate="no"'}>${renderMarkdown(row)}</div>${uiHtml}${canvasHtml}${attachmentList(row.attachments)}</div></div></div>`;
   }
   const card = APPR.cardOf(row, decisions);
   if (!card) return '';
@@ -3279,11 +3374,11 @@ async function write(key, name, args) {
 
 
 // ---------- 设置 ----------
-// 按功能分三组八项（ui.md 第 2 节）；各页在 pages/ 下。
+// 按功能分三组（ui.md 第 2 节）；各页在 pages/ 下。普通成员仅见“常规”。
 const SET_GROUPS = [
   ['基础', [['general', '常规']]],
   ['工作空间', [['projects', '项目'], ['providers', '模型'], ['roles', '角色']]],
-  ['能力与安全', [['apps', '应用'], ['connectors', '连接器'], ['credentials', '凭证'], ['tokens', '令牌']]],
+  ['能力与安全', [['users', '用户'], ['apps', '应用'], ['connectors', '连接器'], ['credentials', '凭证'], ['tokens', '令牌']]],
 ];
 const SETS = SET_GROUPS.flatMap(([, items]) => items);
 const LEGACY_SET = {
@@ -3291,7 +3386,9 @@ const LEGACY_SET = {
   project: 'projects', config: 'providers', models: 'providers',
   security: 'credentials',
 };
+const visibleSetGroups = () => (isOwner(P) ? SET_GROUPS : [SET_GROUPS[0]]);
 const normalizeSet = k => {
+  if (!isOwner(P)) return 'general';
   const mapped = Object.hasOwn(LEGACY_SET, k) ? LEGACY_SET[k] : k;
   return SETS.some(([id]) => id === mapped) ? mapped : 'general';
 };
@@ -3302,11 +3399,13 @@ const prefsCard = () => `<section class="card"><div class="card-head"><h2>个人
       <div class="pref">主题<div class="seg">${THEMES.map(([v, l]) => `<button data-act="theme" data-v="${v}" aria-pressed="${S.theme === v}">${l}</button>`).join('')}</div></div>
     </div></section>`;
 function settingsView(navEntering = false) {
+  const groups = visibleSetGroups();
   const set = normalizeSet(P.set);
+  P.set = set;
   const cur = SETS.find(([k]) => k === set)[1];
   const nav = `<nav class="settings-nav${P.navOpen ? ' open' : ''}" aria-label="设置" data-pl>
     <button class="settings-nav-btn" id="settings-nav-btn" data-act="set-nav" aria-expanded="${P.navOpen}" aria-controls="settings-nav-list"><span>${cur}</span><span class="role-caret" aria-hidden="true"></span></button>
-    <ul id="settings-nav-list" class="settings-nav-list${navEntering ? ' is-entering' : ''}">${SET_GROUPS.map(([grp, items], gi) => `<li class="nav-grp-title${gi ? ' nav-grp' : ''}" role="presentation">${grp}</li>${items.map(([k, l]) => `<li><button id="setting-tab-${k}" data-act="go" data-view="settings" data-set="${k}" data-ai-id="settings.${k}" aria-current="${set === k ? 'page' : 'false'}">${l}</button></li>`).join('')}`).join('')}</ul></nav>`;
+    <ul id="settings-nav-list" class="settings-nav-list${navEntering ? ' is-entering' : ''}">${groups.map(([grp, items], gi) => `<li class="nav-grp-title${gi ? ' nav-grp' : ''}" role="presentation">${grp}</li>${items.map(([k, l]) => `<li><button id="setting-tab-${k}" data-act="go" data-view="settings" data-set="${k}" data-ai-id="settings.${k}" aria-current="${set === k ? 'page' : 'false'}">${l}</button></li>`).join('')}`).join('')}</ul></nav>`;
   return `<div class="settings-layout">${nav}<div class="settings-content">${VIEWS[set]()}</div></div>`;
 }
 
@@ -3605,9 +3704,59 @@ function alertsModal() {
   const actions = `<button class="btn" data-act="modal-close">关闭</button>${paused.length > 0 || errors.length > 0 ? `<button class="btn primary" id="sys-alert-dismiss-all" data-act="alert-dismiss-all"${P.alertDismissingAll ? ' disabled' : ''}>全部忽略</button>` : ''}`;
   return { title: '系统异常', close: true, cancel: false, modalClass: 'modal-md', fixed: true, body, actions };
 }
+function requestGrantModal(m) {
+  const title = m.reqCmd === 'project.create' ? '申请创建项目' : m.reqCmd === 'channel.create' ? '申请创建频道' : '按需申请权限';
+  const projName = m.reqProject ? (projectOf(m.reqProject)?.name ?? m.reqProject) : '';
+  const body = `<p class="muted small">当前账号暂无该操作权限，提交后需等待 Owner 审批。</p>`
+    + (projName ? `<p class="muted small">目标项目：<span translate="no">${esc(projName)}</span></p>` : '')
+    + field('grantReason', '申请理由（可选）', { multi: true, ph: '例如：需要新建协作空间推进任务' }, m);
+  return {
+    title,
+    modalClass: 'modal-sm',
+    body,
+    actions: `<button class="btn primary" data-act="request-grant-ok"${m.busy ? ' disabled' : ''}>提交申请</button>`,
+  };
+}
+function openRequestGrantModal({ cmd: reqCmd, project = null, channel = null }, trigger = null) {
+  P.toast = '';
+  openModal({ kind: 'request-grant', reqCmd, reqProject: project, reqChannel: channel }, trigger);
+  S.focus = '#f-grantReason';
+}
+function canCreateChannel(projectId) {
+  if (isOwner(P)) return true;
+  const p = projectOf(projectId);
+  if (p?.created_by && p.created_by === P.me?.id) return true;
+  const nowMs = Date.now();
+  const grants = Array.isArray(P.rules) ? P.rules : (P.me?.grants ?? []);
+  return grants.some(r =>
+    r.cmd === 'channel.create'
+    && (r.scope === 'all' || r.project === projectId)
+    && (!r.expires_at || Date.parse(r.expires_at) > nowMs),
+  );
+}
+async function submitRequestGrant() {
+  const m = P.modal;
+  if (!m || m.kind !== 'request-grant' || m.busy) return;
+  readModal();
+  const reason = (m.form.grantReason ?? '').trim();
+  const args = {
+    cmd: m.reqCmd,
+    ...(m.reqProject ? { project: m.reqProject } : {}),
+    ...(m.reqChannel ? { channel: m.reqChannel } : {}),
+    ...(reason ? { reason } : {}),
+  };
+  await submit(m, `request-grant:${m.reqCmd}:${m.reqProject ?? ''}`, 'approval.request_grant', args, {
+    done() {
+      P.toast = '已提交申请，等待 Owner 审批';
+      refreshApprovals();
+    },
+    fail() { failModal({ _: '无法提交申请，请重试。' }, '.modal .btn.primary'); },
+  });
+}
 function modal(m, entering = false) {
   const r = m.kind === 'newch'
     ? { title: '新建频道', body: field('chname', '频道名称', { req: true }, m), actions: `<button class="btn primary" data-act="newch-ok" ${m.busy ? 'disabled' : ''}>创建</button>` }
+    : m.kind === 'request-grant' ? requestGrantModal(m)
     : m.kind === 'alerts' ? alertsModal()
     : MODALS[m.kind](m);
   const err = !r.foot && m.errs._ ? `<p class="field-err" role="alert">${esc(m.errs._)}</p>` : '';
@@ -3621,7 +3770,7 @@ function modal(m, entering = false) {
     ${head}${r.wide || r.fixed ? `<div class="modal-body">${body}</div>` : body}${foot}</div></div>`;
 }
 // 草稿有没有改过：界面状态（错误、提交中、展开、当前分类、搜索词）不算，空输入不算。
-const draftOf = m => JSON.stringify(m, (k, v) => (['errs', 'busy', 'clean', 'back', 'ret', 'tab', 'step', 'more', 'q', 'filter', 'open', 'listTop', 'listTopByTab', 'resetListTop', 'original', 'origApps', 'edits', 'editor', 'writes', 'focusQ', 'keyFile', 'keyReading', 'keyReadSeq', 'secretVisible', 'secretDirty', 'revealedSecret', 'revealedHeaders', 'hdrVisible', 'hdrDirty', 'revealBusy', 'revealSeq', 'revealErr', 'advOpen', 'rsecVisible', 'rsecDirty', 'revealedRefreshSecrets'].includes(k) ? undefined
+const draftOf = m => JSON.stringify(m, (k, v) => (['errs', 'busy', 'clean', 'back', 'ret', 'tab', 'step', 'more', 'q', 'filter', 'open', 'listTop', 'listTopByTab', 'resetListTop', 'original', 'origApps', 'origTriggerMode', 'edits', 'editor', 'writes', 'focusQ', 'keyFile', 'keyReading', 'keyReadSeq', 'secretVisible', 'secretDirty', 'revealedSecret', 'revealedHeaders', 'hdrVisible', 'hdrDirty', 'revealBusy', 'revealSeq', 'revealErr', 'advOpen', 'rsecVisible', 'rsecDirty', 'revealedRefreshSecrets', 'memberBusy', 'memberErr', 'grantBusy', 'grantErr', 'infoSaved'].includes(k) ? undefined
   : k === 'form' ? Object.fromEntries(Object.entries(v).filter(([, x]) => x !== '' && x != null)) : v));
 function openModal(m, trigger) {
   clearComposing();
@@ -3700,6 +3849,10 @@ async function createChannel() {
     },
     // daemon 的错误映射成用户能处理的提示；没想到的写通用提示，细节在控制台。
     fail(error) {
+      if (error instanceof ApiError && (error.code === 'PERMISSION_DENIED' || error.canRequest)) {
+        openRequestGrantModal({ cmd: 'channel.create', project: m.pid });
+        return;
+      }
       const dup = error instanceof ApiError && error.code === 'INVALID_ARGUMENTS' && /已存在/.test(error.detail);
       failModal({ chname: dup ? '已有同名频道' : '无法创建，请重试。' });
     },
@@ -3801,7 +3954,8 @@ async function send() {
   delete P.sendErr[ch];
   const page = P;
   try {
-    const row = await write(`post:${ch}`, 'channel.post', { channel: ch, ...(body ? { body } : {}), ...(attachments.length ? { attachments: attachments.map(file => file.ref) } : {}) });
+    const mentions = detectBotMentions(body);
+    const row = await write(`post:${ch}`, 'channel.post', { channel: ch, ...(body ? { body } : {}), ...(mentions ? { mentions } : {}), ...(attachments.length ? { attachments: attachments.map(file => file.ref) } : {}) });
     if (page !== P) return;
     if (t.draft.trim() === body) {
       t.draft = '';
@@ -4000,6 +4154,10 @@ async function controlAgents(mode, ch = P.active) {
 }
 
 function go({ dataset: d }) {
+  if (d.view === 'project-settings' && !isOwner(P)) {
+    if (!projectOf(P.projectId)) P.projectId = P.projects[0]?.id ?? null;
+    return go({ dataset: { view: 'channel' } });
+  }
   const nextSet = d.view === 'settings' && d.set ? normalizeSet(d.set) : null;
   const switching = P.view !== d.view
     || (nextSet && P.set !== nextSet)
@@ -4150,7 +4308,39 @@ const ACT = {
   'appr-retry': () => { P.apprFailed = false; refreshApprovals(); },
   'rules-retry': () => { P.rulesFailed = false; refreshRules(); },
   retry: () => { P.failed = false; loadPage(); },
-  newch: el => openModal({ kind: 'newch', pid: el?.dataset?.pid || P.projectId }, el),
+  newch: el => {
+    const pid = el?.dataset?.pid || P.projectId;
+    if (!canCreateChannel(pid)) {
+      openRequestGrantModal({ cmd: 'channel.create', project: pid }, el);
+      return;
+    }
+    openModal({ kind: 'newch', pid }, el);
+  },
+  'request-grant-ok': () => { void submitRequestGrant(); return false; },
+  'toast-dismiss': () => { P.toast = ''; },
+  'mention-bot': () => {
+    const ch = P.active, t = ch ? tabOf(ch) : null;
+    if (!t) return false;
+    clearComposing();
+    const el = $('#composer');
+    const token = S.lang === 'zh' ? '@机器人 ' : '@bot ';
+    if (el && typeof el.selectionStart === 'number') {
+      const start = el.selectionStart, end = el.selectionEnd ?? start;
+      const val = el.value ?? t.draft ?? '';
+      const prefix = start > 0 && !/\s$/.test(val.slice(0, start)) ? ' ' : '';
+      const next = `${val.slice(0, start)}${prefix}${token}${val.slice(end)}`;
+      el.value = next;
+      t.draft = next;
+      const caret = start + prefix.length + token.length;
+      try { el.focus(); el.setSelectionRange?.(caret, caret); } catch { /* ignore */ }
+      updateComposer(el, false, ch);
+      return false;
+    }
+    const base = t.draft ?? '';
+    t.draft = base && !/\s$/.test(base) ? `${base} ${token}` : `${base}${token}`;
+    S.focus = '#composer';
+    return true;
+  },
   'ch-pin': el => {
     const id = el.dataset.id, c = channelOf(id), page = P;
     if (!c || isArchivedChannel(c) || P.busy[`ch-pin:${id}`]) return false;
@@ -4305,7 +4495,7 @@ const ctx = {
   openDrawerTool: (id, name) => ACTIVITY.openTool(id, name),
   hasProviderPause: ch => agentsOf(ch).some(a => agentState(a) === 'paused' && providerPause(a)),
   S, get P() { return P; }, cmd, revealCredential: id => api.revealCredential(id), write, submit, render, queueRender, gone, state, data, refresh, need, time, fmtTime, failBlock, skeleton, prefsCard,
-  openModal, closeModal, readModal, failModal, refreshRoles, go: dataset => go({ dataset }), act: (name, el) => ACT[name](el), projectOf, channelOf, channelsOf, activeChannelsOf, isArchivedChannel, isPinnedChannel, isDefaultChannel, applyChannelUpdate, curProject, pendingList,
+  openModal, closeModal, readModal, failModal, openRequestGrantModal, refreshRoles, go: dataset => go({ dataset }), act: (name, el) => ACT[name](el), projectOf, channelOf, channelsOf, activeChannelsOf, isArchivedChannel, isPinnedChannel, isDefaultChannel, applyChannelUpdate, curProject, pendingList,
   addProject, openTab, deleteScope: api.deleteScope, applyDeletion, refreshAgents, refreshAlerts, refreshRules, refreshApprovals, sortProjects, pendingOf, needCall, tabOf,
   applyUiState, startUiPreview, exitUiPreview, slotWidgets, isHidden, maxUploadBytes, syncHealthLimits,
 };
@@ -4316,7 +4506,7 @@ const DRAWER_TOOLS = {
 };
 const ACTIVITY = activityPanel(ctx, DRAWER_TOOLS);
 const ACCOUNTS = accountPages(ctx);
-const PAGES = [APPR, ACTIVITY, BROWSERS, ACCOUNTS, systemPages(ctx, ACCOUNTS), credentialPages(ctx), ...[configPages, connectorPages, appPages, projectPages].map(make => make(ctx)), schedulesPages(ctx, APPR.scheduleApprovals)];
+const PAGES = [APPR, ACTIVITY, BROWSERS, ACCOUNTS, userPages(ctx), systemPages(ctx, ACCOUNTS), credentialPages(ctx), ...[configPages, connectorPages, appPages, projectPages].map(make => make(ctx)), schedulesPages(ctx, APPR.scheduleApprovals)];
 const VIEWS = Object.assign({}, ...PAGES.map(p => p.views));
 const MODALS = Object.assign({}, ...PAGES.map(p => p.modals ?? {}));
 const KEYS = Object.assign({}, ...PAGES.map(p => p.keys ?? {}));
@@ -4373,7 +4563,8 @@ function view(timeline, { canvasStageEntering = false, settingsNavEntering = fal
   const banner = P.offline ? '<div class="offline" role="status">连接已断开，正在重连</div>'
     : stale ? '<div class="offline" role="alert">暂时无法读取最新数据 <button class="btn sm" data-act="data-retry">重试</button></div>'
     : P.uiDegraded ? '<div class="offline" role="alert">已恢复默认界面 <button class="btn sm" data-act="ui-degrade-retry" data-ai-human-only="true">重试</button></div>'
-    : P.uiActionErr ? `<div class="offline" role="alert"><span>${esc(P.uiActionErr)}</span> <button type="button" class="btn sm" data-act="ui-action-err-dismiss">关闭</button></div>` : '';
+    : P.uiActionErr ? `<div class="offline" role="alert"><span>${esc(P.uiActionErr)}</span> <button type="button" class="btn sm" data-act="ui-action-err-dismiss">关闭</button></div>`
+    : P.toast ? `<div class="toast-banner" role="status"><span>${esc(P.toast)}</span> <button type="button" class="btn sm" data-act="toast-dismiss">关闭</button></div>` : '';
   const alertBar = alertBanner();
   return banner + alertBar + html;
 }
@@ -4405,6 +4596,7 @@ function stopWorker(addr, ch) {
 }
 
 function alertBanner() {
+  if (!isOwner(P)) return '';
   const current = visibleAlerts(P.alerts, P.alertDismissedAt, P.alertDismissedKeys);
   if (!current || !current.count) return '';
   if (isAlertBannerDismissed(current, P.alertDismissedAt, P.alertDismissedKeys)) return '';
@@ -4575,6 +4767,16 @@ function patchComposerBox(oldBox, nextBox) {
     if (oldTa.value !== nextTa.value) oldTa.value = nextTa.value;
   }
   const oldBtn = oldBox.querySelector('[data-act="send"]'), nextBtn = nextBox.querySelector('[data-act="send"]');
+  const oldMention = oldBox.querySelector('.composer-mention'), nextMention = nextBox.querySelector('.composer-mention');
+  if (oldMention && !nextMention) {
+    oldMention.remove();
+  } else if (!oldMention && nextMention && oldBtn) {
+    oldBox.insertBefore(nextMention, oldBtn);
+  } else if (oldMention && nextMention) {
+    if (oldMention.textContent !== nextMention.textContent) oldMention.textContent = nextMention.textContent;
+    const ml = nextMention.getAttribute('aria-label');
+    if (ml != null) oldMention.setAttribute('aria-label', ml);
+  }
   if (oldBtn && nextBtn) {
     oldBtn.disabled = nextBtn.disabled;
     if (oldBtn.textContent !== nextBtn.textContent) oldBtn.textContent = nextBtn.textContent;
@@ -5405,19 +5607,34 @@ function currentHash() {
 function route(hash) {
   const [view, raw = '', tab] = hash.slice(1).split('/'), id = hashPart(raw);
   const open = dataset => go({ dataset });
+  const openDefault = () => {
+    P.active = null;
+    P.projectId = P.projects[0]?.id ?? null;
+    open({ view: 'channel' });
+  };
   if (view === 'view' && id) {
     open({ view: 'custom-view', viewId: id });
   } else if (view === 'browsers') {
-    if (!P.active && P.view === 'channel') { P.projectId = P.projects[0]?.id ?? null; open({ view: 'channel' }); }
-    BROWSERS.open(id, true);
-  } else if ((view === 'apps' || view === 'programs') && id === 'browser') ACT['svc-open']({ dataset: { v: id } });
-  else if (view === 'approvals' || view === 'rules') open({ view: 'approvals', tab: view === 'rules' ? 'rules' : 'pending' });
+    if (!isOwner(P)) {
+      openDefault();
+    } else {
+      if (!P.active && P.view === 'channel') { P.projectId = P.projects[0]?.id ?? null; open({ view: 'channel' }); }
+      BROWSERS.open(id, true);
+    }
+  } else if ((view === 'apps' || view === 'programs') && id === 'browser') {
+    if (!isOwner(P)) openDefault();
+    else ACT['svc-open']({ dataset: { v: id } });
+  } else if (view === 'approvals' || view === 'rules') open({ view: 'approvals', tab: view === 'rules' ? 'rules' : 'pending' });
   else if (view === 'schedules' && (!raw || projectOf(id))) { if (id) P.projectId = id; open({ view }); }
   else if (view === 'settings') open({ view: 'settings', set: normalizeSet(id || 'general') });
   else if (Object.hasOwn(LEGACY_SET, view) || SETS.some(([k]) => k === view)) open({ view: 'settings', set: normalizeSet(view) });
   else if (view === 'project-settings' && (!raw || projectOf(id))) {
-    open({ view, pid: id || P.projects[0]?.id });
-    ACT['ps-tab']({ dataset: { v: ['ch', 'app', 'res', 'role', 'rec'].includes(tab) ? tab : 'ch' } });
+    if (!isOwner(P)) {
+      openDefault();
+    } else {
+      open({ view, pid: id || P.projects[0]?.id });
+      ACT['ps-tab']({ dataset: { v: ['ch', 'app', 'res', 'role', 'rec'].includes(tab) ? tab : 'ch' } });
+    }
   } else if (view === 'channel' && channelOf(id)) {
     openTab(id);
   } else if (view === 'channel-settings') {
@@ -5435,14 +5652,10 @@ function route(hash) {
       openTab(target);
       ACT['run-model']({ id: 'run-model', dataset: { cid: target, tab: csTab } });
     } else {
-      P.active = null;
-      P.projectId = P.projects[0]?.id ?? null;
-      open({ view: 'channel' });
+      openDefault();
     }
   } else {
-    P.active = null;
-    P.projectId = P.projects[0]?.id ?? null;
-    open({ view: 'channel' });
+    openDefault();
   }
   closeStaleChannelSettings(P.view === 'channel' && !BROWSERS.overlayOpen() ? P.active : null);
 }

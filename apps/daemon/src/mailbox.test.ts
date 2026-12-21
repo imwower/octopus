@@ -301,7 +301,7 @@ test('查询不跨项目', async t => {
   enlistAgent(w.store, 'w1.cx.local');
   const m = await send(w.as('main.ch1.local'), { to: 'w1.ch1.local', body: 'p1 的消息' });
   const other = w.as('main.cx.local');
-  assert.deepEqual(ok(await other('channel.list', {})), { host: 'local', channels: [{ id: 'cx', project: 'p2', name: 'cx', created_at: '2026-11-02T10:00:00.000Z', is_default: false, archived_at: null, pinned_at: null }] });
+  assert.deepEqual(ok(await other('channel.list', {})), { host: 'local', channels: [{ id: 'cx', project: 'p2', name: 'cx', created_at: '2026-11-02T10:00:00.000Z', is_default: false, archived_at: null, pinned_at: null, trigger_mode: 'normal' }] });
   const result = found.parse(ok(await other('history.search', {})));
   assert.ok(result.messages.every(x => x.from.endsWith('.cx.local')), JSON.stringify(result));
   assert.equal(found.parse(ok(await other('history.search', { channel: 'ch1' }))).total, 0);
@@ -809,6 +809,11 @@ test('已读位置与未读数：只计时间线上的消息和通知，不计�
   const report = w.store.transaction(() => w.mailbox.systemEvent('ch1', '已停止', { type: 'worker.stopped', object: 'agent:w1.ch1.local' }));
   assert.deepEqual(await unread(), { ch1: 2, ch2: 0, cx: 0 });
   // 别的用户的消息算未读，本人的不算
+  w.store.addUser({
+    id: 'guest', account: 'guest', display_name: 'Guest', role: 'owner',
+    password_hash: '', status: 'active', external_ids: {},
+    created_at: '2026-11-02T10:00:00.000Z', updated_at: '2026-11-02T10:00:00.000Z',
+  });
   const other = w.as('user:guest');
   assert.deepEqual(await unread(other), { ch1: 3, ch2: 0, cx: 0 });
 

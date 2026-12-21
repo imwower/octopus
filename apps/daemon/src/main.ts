@@ -119,7 +119,7 @@ const browser = createBrowser({ store, artifacts, emitAsset: channel => { daemon
 const apps = createApps({ store, connectors, managedConnectors: managed, peerSummary: name => peer.summary(name), peerDiscover: (name, signal) => peer.discover(name, signal), projectOptions: { peer: (app, project, signal) => peer.projectOptions(app.name, project, signal) }, cmds: () => daemon.cmds(), browserEngineStatus: browser.engineStatus, turnChains: turns.chains });
 const mailbox = createMailbox({ store, turns, approvalRoute: (...args) => peer.approvalRoute(...args), peerSummary: name => peer.summary(name), peerDiscover: (name, signal) => peer.discover(name, signal), peerSeedEventCursor: (name, project, signal) => peer.seedEventCursor(name, project, signal), redact: redactCredentialArgs(secrets), readOnly: apps.readOnly, resolveTarget: apps.resolveTarget, resolveConnectionChannel: id => shell.channelOf(id), scheduleError: (message, project) => logs.write('error', 'schedules', message, project) });
 const onMcpCall = process.env.OCTOPUS_MCP_TRACE === '1' ? (call: McpCall) => console.log(`mcp-call ${JSON.stringify(call)}`) : undefined;
-const auth = createAuth({ passwords });
+const auth = createAuth({ passwords, store });
 const providers = openProviders(dir);
 const modelProxy = createModelProxy({ repository: providers.repository, keys: providers.keys, providerOf: turns.provider, failureFor: turns.proxyFailure });
 const uiBridge = createUiBridge();
@@ -138,7 +138,7 @@ const daemon = createDaemon({
     for (const frame of runner.streamSnapshots(caller)) send(frame);
   },
 });
-registerUserCmds(daemon.register, auth);
+registerUserCmds(daemon.register, auth, store, { onSessionRevoked: () => daemon.sockets.sweep(), commandPolicy: daemon.commandPolicy });
 registerUiCopilotCmds(daemon.register, { store, mailbox, bridge: uiBridge, turns });
 registerCanvasCmds(daemon.register, { store, mailbox, emitCanvas: daemon.emitCanvas, uiBridge });
 const models = openAgentModels(dir, providers);
@@ -177,7 +177,7 @@ const clearRecoveredPauses = () => {
   if (runner.clearRecoveredNoModelPauses().length) daemon.emitAlert();
 };
 registerRoleCmds(daemon.register, config, { onChanged: clearRecoveredPauses });
-registerManageCmds(daemon.register, store, desktops, config, daemon.sockets, { apps, mailbox, shell, browser, daemon, turns: runner, artifacts });
+registerManageCmds(daemon.register, store, desktops, config, daemon.sockets, { apps, mailbox, shell, browser, daemon, turns: runner, artifacts, commandPolicy: daemon.commandPolicy });
 registerAccountCmds(daemon.register, providers, claudeCheckRunner(), {
   references(id) {
     const prefix = `${id}/`;

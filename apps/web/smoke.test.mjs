@@ -1502,7 +1502,7 @@ describe('设置各页和项目设置都走真实的 cmd 入口', () => {
   }, { timeout: 60000 });
   after(async () => { for (const f of cleanups.reverse()) await f(); });
 
-  test("常规页、3 组 8 Tab 导航与旧路由兼容", { timeout: 30000 }, async () => {
+  test("常规页、3 组 9 Tab 导航与旧路由兼容", { timeout: 30000 }, async () => {
     await other('account.discover', {});
     go('general');
     await b.until(/已运行 0 天/, '常规页');
@@ -1515,9 +1515,9 @@ describe('设置各页和项目设置都走真实的 cmd 入口', () => {
     assert.match(b.html(), /github\.com\/imwower\/octopus/);
     // 页面的 CSP 不允许行内 style
     assert.doesNotMatch(b.html(), /\sstyle\s*=/);
-    // 3 组 8 项设置导航
+    // 3 组 9 项设置导航（新增用户页签）
     assert.deepEqual([...b.html().matchAll(/class="nav-grp-title[^"]*"[^>]*>([^<]+)</g)].map(m => m[1]), ['基础', '工作空间', '能力与安全']);
-    assert.deepEqual([...b.html().matchAll(/id="setting-tab-(\w+)"/g)].map(m => m[1]), ['general', 'projects', 'providers', 'roles', 'apps', 'connectors', 'credentials', 'tokens']);
+    assert.deepEqual([...b.html().matchAll(/id="setting-tab-(\w+)"/g)].map(m => m[1]), ['general', 'projects', 'providers', 'roles', 'users', 'apps', 'connectors', 'credentials', 'tokens']);
 
     // 旧路由平滑回退到常规 / 凭证 / 令牌
     for (const legacy of ['system', 'about', 'account', 'accounts', 'agents', 'logs']) {
@@ -7032,4 +7032,235 @@ test('常规设置单文件上传上限：环境变量同步、越界校验、�
   assert.match(b.html(), /role="alert">单个附件不能超过 25 MiB</);
   b.win.OCTO_CAPTURE.screenshot = origShot;
   assert.deepEqual(b.problems, []);
+});
+
+test('全局用户、多人群聊与统一预授权/审批端到端烟测', { timeout: 60000 }, async t => {
+  const { base, other } = await startDaemon(t, { seedApprovals: false });
+
+  // 1. owner 登录 -> 进入「设置 · 用户」开通普通成员 alice 并预授权 fetch *:read
+  const ownerCmds = [];
+  const ownerUi = boot(base, {
+    hash: '#users',
+    intercept(name, response, args) {
+      if (name) ownerCmds.push([name, args, response.status]);
+      return response;
+    },
+  });
+  await ownerUi.until(/id="login-user"/, 'owner 登录页');
+  ownerUi.fields['#login-pass'] = PASSWORD;
+  ownerUi.act('login');
+  await ownerUi.until(/id="user-add-btn"[^>]*>开通账号<\/button>/, 'owner 进入用户页');
+  assert.match(ownerUi.html(), /id="setting-tab-users"[^>]*aria-current="page"/);
+
+  ownerUi.act('user-add');
+  await ownerUi.until(/id="f-uAccount"/, '开通账号弹窗');
+  ownerUi.input({ field: 'uAccount' }, 'alice');
+  ownerUi.input({ field: 'uDisplayName' }, '爱丽丝');
+  ownerUi.input({ field: 'uPassword' }, 'alice-pass-123');
+  ownerUi.act('ucpg-toggle');
+  await ownerUi.until(/data-act="ucpg-mode" data-app="fetch" data-v="read"/, '展开预授权选择器');
+  ownerUi.act('ucpg-mode', { app: 'fetch', v: 'read' });
+  ownerUi.act('user-create-ok');
+  await ownerUi.until(/data-user-id="alice"[^]*爱丽丝[^]*@alice[^]*1 条授权/, 'alice 创建成功并带 1 条预授权');
+
+  // 2. owner 打开 acme-web 默认频道设置 -> 成员页签拉入 alice（附加 channel.create 预授权）-> 切换 trigger_mode
+  const { channels } = await other('channel.list');
+  const acmeCh = channels.find(c => c.project === 'acme-web');
+  ownerUi.act('open', { id: acmeCh.id });
+  await ownerUi.until(/id="composer"/, 'owner 打开 acme-web 频道');
+  ownerUi.act('run-model', { cid: acmeCh.id, tab: 'members' });
+  await ownerUi.until(/id="cs-member-pick"[^]*爱丽丝/, '频道设置成员页签加载候选成员');
+  ownerUi.act('cmspg-toggle');
+  ownerUi.act('cmspg-cap', { v: 'channel.create' });
+  ownerUi.act('cs-member-add');
+  await ownerUi.until(/data-act="cs-member-remove" data-uid="alice"/, 'alice 已加入频道');
+  ownerUi.inputId('cs-trigger-mode', 'muted');
+  assert.match(ownerUi.html(), /data-act="cs-save" >保存<\/button>/);
+  ownerUi.act('cs-save');
+  await ownerUi.until(() => ownerCmds.some(([n, a]) => n === 'channel.update' && a?.trigger_mode === 'muted'), '提交 trigger_mode=muted');
+  await ownerUi.until(/助手已静音（人工接管中）/, '频道切换静音并显示提示');
+  ownerUi.act('run-model', { cid: acmeCh.id, tab: 'members' });
+  await ownerUi.until(/id="cs-trigger-mode"/, '再次打开成员页签');
+  ownerUi.inputId('cs-trigger-mode', 'normal');
+  ownerUi.act('cs-save');
+  await ownerUi.until(/群聊：直接发送仅成员可见，@机器人 唤醒助手/, '恢复正常群聊模式并显示提示与 @机器人 按钮');
+  assert.match(ownerUi.html(), /data-act="mention-bot"[^>]*>@机器人<\/button>/);
+  assert.match(ownerUi.html(), /class="ch-badge"[^>]*>2人<\/span>/);
+
+  // owner 在群里先发一条消息，供 alice 视角验证 .msg.other
+  await other('channel.post', { channel: acmeCh.id, body: '欢迎加入群聊' });
+
+  // 3. 普通成员 alice 登录 -> 验证受限设置导航、账号卡片、我的授权、仅见已加入频道、多人气泡与 @机器人 发送
+  const sentPosts = [];
+  const memberUi = boot(base, {
+    intercept(name, response, args) {
+      if (name === 'channel.post') sentPosts.push(args);
+      return response;
+    },
+  });
+  await memberUi.until(/id="login-user"/, 'member 登录页');
+  memberUi.fields['#login-user'] = 'alice';
+  memberUi.fields['#login-pass'] = 'alice-pass-123';
+  memberUi.act('login');
+  await memberUi.until(/id="composer"/, 'member 进入默认已加入频道');
+  // 仅见已加入的 acme-web，看不到 billing 或 octopus
+  assert.doesNotMatch(memberUi.html(), /translate="no">billing<|translate="no">octopus</);
+  // 多人时间线：admin 消息渲染为 .msg.other + Owner 标签
+  await memberUi.until(/class="msg other"[^]*class="msg-sender"[^>]*>Admin<\/strong><span class="tag msg-role">Owner<\/span>[^]*欢迎加入群聊/, 'member 看到 admin 消息为左侧 other 气泡');
+  // 点击 @机器人 插入并发送 mentions: ['main']
+  memberUi.act('mention-bot');
+  memberUi.fields['#composer'] = '@机器人 帮我看下进展';
+  memberUi.act('send');
+  await memberUi.until(/class="msg me"[^]*@机器人 帮我看下进展/, 'member 自己的消息渲染在右侧 me 气泡');
+  assert.deepEqual(sentPosts.at(-1)?.mentions, ['main']);
+
+  // member 打开设置页：仅见「常规」，不显示 owner 专属页签与上传上限，显示「我的授权」与真实显示名
+  memberUi.act('go', { view: 'settings', set: 'general' });
+  await memberUi.until(/id="my-grants-card"[^]*我的授权/, 'member 常规页显示我的授权卡片');
+  assert.match(memberUi.html(), /translate="no">爱丽丝<\/span> <code class="muted small" translate="no">@alice<\/code> <span class="tag">成员<\/span>/);
+  assert.doesNotMatch(memberUi.html(), /id="setting-tab-(users|projects|providers|roles|apps|connectors|credentials|tokens)"|id="sys-upload-limit"/);
+
+  // 4. member 无建项目权限时点新建项目 -> 弹出按需申请弹窗 -> 提交 approval.request_grant -> 显示确认横幅
+  memberUi.act('newproj');
+  await memberUi.until(/id="m-title">申请创建项目<\/h2>/, '无建项目权限弹出按需申请弹窗');
+  memberUi.input({ field: 'grantReason' }, '需要建立新协作项目');
+  memberUi.act('request-grant-ok');
+  await memberUi.until(/已提交申请，等待 Owner 审批/, '提交按需申请后显示确认提示');
+
+  // member 查看待审批页：待审批卡片只读，无审批/拒绝按钮
+  memberUi.act('go', { view: 'approvals' });
+  await memberUi.until(/等待 Owner 审批…/, 'member 审批卡片为只读状态');
+  assert.doesNotMatch(memberUi.html(), /data-act="appr-(once|grant-user|grant-channel|deny)"/);
+
+  // 5. owner 打开待审批页 -> 看到爱丽丝的申请与「同意并授权」（无「同意这次」）-> 批准 -> 在规则页看到并撤销
+  ownerUi.act('go', { view: 'approvals' });
+  await ownerUi.until(/爱丽丝 申请创建项目权限/, 'owner 看到爱丽丝的建项目申请');
+  assert.match(ownerUi.html(), /<dt>申请人<\/dt><dd><span translate="no">爱丽丝<\/span><\/dd>/);
+  assert.match(ownerUi.html(), /data-act="appr-grant-user"[^>]*>同意并授权<\/button>/);
+  assert.doesNotMatch(ownerUi.html(), /data-act="appr-once"/);
+  const reqIdMatch = /data-act="appr-grant-user" data-id="(\d+)"/.exec(ownerUi.html());
+  assert.ok(reqIdMatch, '找到申请 ID');
+  ownerUi.act('appr-grant-user', { id: reqIdMatch[1] });
+  await ownerUi.until(/刚处理的[^]*已始终同意/, 'owner 批准并移入刚处理的列表');
+  ownerUi.act('appr-sel', { id: reqIdMatch[1] });
+  await ownerUi.until(/<dt>处理人<\/dt>[^]*已授予对应权限/, '详情卡展示处理人与已授予对应权限');
+  ownerUi.act('appr-tab', { v: 'rules' });
+  await ownerUi.until(/<code>project\.create<\/code>[^]*用户：<\/span><span translate="no">爱丽丝<\/span>/, '规则列表展示用户归属');
+  const ruleIdMatch = /id="rule-revoke-(\d+)"/.exec(ownerUi.html());
+  assert.ok(ruleIdMatch, '找到规则撤销按钮');
+  ownerUi.act('rule-revoke', { id: ruleIdMatch[1] });
+  ownerUi.act('rule-revoke-ok', { id: ruleIdMatch[1] });
+  await ownerUi.until(() => !ownerUi.html().includes(`id="rule-revoke-${ruleIdMatch[1]}"`), 'owner 成功撤销规则');
+
+  // 6. 再次提交申请并由 owner 带理由拒绝
+  memberUi.act('newproj');
+  await memberUi.until(/id="m-title">申请创建项目<\/h2>/, '再次弹出申请弹窗');
+  memberUi.act('request-grant-ok');
+  await memberUi.until(/^(?![^]*id="m-title")[^]*已提交申请，等待 Owner 审批/, '提交第二条申请');
+  ownerUi.act('go', { view: 'approvals', tab: 'pending' });
+  await ownerUi.until(() => {
+    const ids = [...ownerUi.html().matchAll(/id="appr-i-(\d+)"/g)].map(m => m[1]);
+    return ids.some(id => id !== reqIdMatch[1]);
+  }, 'owner 收到第二条申请');
+  const denyId = [...ownerUi.html().matchAll(/id="appr-i-(\d+)"/g)].map(m => m[1]).find(id => id !== reqIdMatch[1]);
+  ownerUi.act('appr-sel', { id: denyId });
+  await ownerUi.until(new RegExp(`data-act="appr-deny" data-id="${denyId}"`), '选中第二条待审批请求');
+  ownerUi.act('appr-deny', { id: denyId });
+  ownerUi.input({ deny: denyId }, '暂不需要新建项目');
+  ownerUi.act('deny-ok', { id: denyId });
+  await ownerUi.until(new RegExp(`id="appr-i-${denyId}"[^]*已拒绝`), 'owner 拒绝并移入刚处理的列表');
+  ownerUi.act('appr-sel', { id: denyId });
+  await ownerUi.until(/拒绝原因[^]*暂不需要新建项目/, '详情卡展示拒绝原因');
+
+  assert.deepEqual(ownerUi.problems, []);
+  assert.deepEqual(memberUi.problems, []);
+});
+
+test('Batch B 端到端回归：预授权过滤、退登清 hash、member 路由拦截、实时解锁新建项目零 app.list 与移出频道防复活', { timeout: 60000 }, async t => {
+  const { base, other } = await startDaemon(t, { seedApprovals: false });
+
+  // 准备：开通 alice，拉入 acme-web 与 billing 两个项目的默认频道
+  await other('user.create', { account: 'alice', display_name: '爱丽丝', role: 'member', password: 'alice-pass-123' });
+  const { channels } = await other('channel.list');
+  const acmeCh = channels.find(c => c.project === 'acme-web');
+  const billingCh = channels.find(c => c.project === 'billing');
+  await other('channel.member_add', { channel: acmeCh.id, user_id: 'alice' });
+  await other('channel.member_add', { channel: billingCh.id, user_id: 'alice' });
+
+  // 1. owner 在 #users 检查真实 app.list 预授权选择器排除 daemon / schedules，随后在 #project-settings 登出确认 hash 清空
+  const ownerUi = boot(base, { hash: '#users' });
+  await ownerUi.until(/id="login-user"/, 'owner 登录页');
+  ownerUi.fields['#login-pass'] = PASSWORD;
+  ownerUi.act('login');
+  await ownerUi.until(/id="user-add-btn"/, 'owner 进入用户页');
+  ownerUi.act('user-add');
+  await ownerUi.until(/id="ucpg-toggle"/, '开通账号弹窗');
+  ownerUi.act('ucpg-toggle');
+  await ownerUi.until(/data-act="ucpg-mode" data-app="fetch"/, '预授权列表加载真实 app.list');
+  assert.doesNotMatch(ownerUi.html(), /data-app="(daemon|schedules|credential|user|rule|approval|system)"/, '真实 app.list 预授权选择器必须排除系统/管理应用');
+  ownerUi.act('modal-close');
+  ownerUi.hash('#project-settings/acme-web');
+  await ownerUi.until(/data-act="ps-tab"/, 'owner 进入项目设置');
+  assert.match(ownerUi.location.hash, /^#project-settings\//);
+  ownerUi.act('logout');
+  await ownerUi.until(/id="login-user"/, 'owner 登出回到登录页');
+  assert.equal(ownerUi.location.hash, '', '登出必须清空 location.hash');
+
+  // 2. member 访问 #project-settings、#browsers、#apps/browser 均重定向到可见频道，且侧栏隐藏计划与频道固定按钮
+  const memberCmds = [];
+  const memberUi = boot(base, {
+    hash: '#project-settings/acme-web',
+    intercept(name, response, args) {
+      if (name) memberCmds.push([name, args, response.status]);
+      return response;
+    },
+  });
+  await memberUi.until(/id="login-user"/, 'member 登录页');
+  memberUi.fields['#login-user'] = 'alice';
+  memberUi.fields['#login-pass'] = 'alice-pass-123';
+  memberUi.act('login');
+  await memberUi.until(/id="composer"/, 'member 被重定向回可见频道而非留在 project-settings');
+  assert.doesNotMatch(memberUi.location.hash, /^#(project-settings|browsers|apps\/browser)/);
+  assert.doesNotMatch(memberUi.html(), /data-ai-id="nav\.schedules"|class="icon ch-pin-btn"/, '普通成员侧栏隐藏计划入口与固定频道按钮');
+  memberUi.hash('#browsers');
+  await memberUi.until(/id="composer"/, 'member 访问 #browsers 被拦截回频道');
+  memberUi.hash('#apps/browser');
+  await memberUi.until(/id="composer"/, 'member 访问 #apps/browser 被拦截回频道');
+  assert.equal(memberCmds.some(([n]) => n === 'app.list'), false, 'member 路由拦截期间不得触发 app.list');
+
+  // 3. member 申请 project.create -> owner 批准 -> WS approval 推送即时解锁 #newproj-btn，且打开新建项目零 app.list 调用
+  await memberUi.until(() => memberUi.socket(), 'member WS 连接');
+  memberUi.socket().onopen();
+  await memberUi.quiet();
+  memberUi.act('newproj');
+  await memberUi.until(/id="m-title">申请创建项目<\/h2>/, '未授权时弹出申请创建项目');
+  memberUi.act('request-grant-ok');
+  await memberUi.until(/已提交申请，等待 Owner 审批/, '提交建项目申请');
+  const { approvals } = await other('approval.list');
+  const req = approvals.find(a => a.cmd === 'project.create' && a.requested_by === 'alice');
+  assert.ok(req, 'approval.list 包含 alice 的 project.create 申请');
+  assert.equal(req.requested_by_role, 'member', 'approval.list 必须返回 requested_by_role');
+  await other('approval.decide', { id: req.id, decision: 'all' });
+  memberUi.push({ type: 'approval', approval: { id: req.id, state: 'approved', project: null, channel: null } });
+  await memberUi.until(() => memberCmds.filter(([n]) => n === 'rule.list').length >= 2 && memberCmds.filter(([n]) => n === 'user.me').length >= 2, 'approvalFrame 刷新规则与 user.me');
+  await memberUi.quiet();
+  memberUi.act('newproj');
+  await memberUi.until(/id="m-title">新建项目<\/h2>/, '审批通过后实时解锁新建项目弹窗');
+  assert.equal(memberCmds.some(([n]) => n === 'app.list'), false, '获批 member 打开新建项目不得调用 ownerOnly 的 app.list');
+  memberUi.act('modal-close');
+
+  // 4. member 在 acme-web 频道被移出后立即回退到剩余可见的 billing 频道（非 octopus），且后续 channel.updated 不复活已移出频道
+  memberUi.act('open', { id: acmeCh.id });
+  await memberUi.until(() => memberUi.location.hash === `#channel/${encodeURIComponent(acmeCh.id)}`, 'member 切到 acme-web 频道');
+  await other('channel.member_remove', { channel: acmeCh.id, user_id: 'alice' });
+  memberUi.push({ type: 'channel.members_updated', channel: acmeCh.id, member_count: 1, members: [{ user_id: 'admin' }] });
+  await memberUi.until(() => memberUi.location.hash === `#channel/${encodeURIComponent(billingCh.id)}`, '被移出频道后自动回退到剩余可见频道 billing');
+  assert.doesNotMatch(memberUi.html(), /translate="no">acme-web</, '已移出频道所属项目不再显示');
+  memberUi.push({ type: 'channel.updated', channel: { id: acmeCh.id, project: 'acme-web', name: acmeCh.name, member_count: 1 } });
+  await memberUi.quiet();
+  assert.equal(memberUi.location.hash, `#channel/${encodeURIComponent(billingCh.id)}`, 'channel.updated 不得复活已移出频道');
+  assert.doesNotMatch(memberUi.html(), new RegExp(`data-act="open" data-id="${acmeCh.id}"`), '侧栏不得复活已移出频道');
+
+  assert.deepEqual(ownerUi.problems, []);
+  assert.deepEqual(memberUi.problems, []);
 });

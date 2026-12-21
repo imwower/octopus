@@ -1342,6 +1342,54 @@ button.conn:active:not(:disabled) { transform: scale(0.99); }
 .app-steps { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px; margin: 0; padding: 4px; border: 1px solid var(--line); border-radius: var(--r-md); background: var(--sunken); list-style: none; }
 .app-steps li { display: grid; }
 .app-step-label, .app-steps .btn { display: flex; align-items: center; justify-content: center; gap: 4px; padding: 6px 8px; min-height: var(--ctrl-h); border-radius: calc(var(--r-md) - 2px); font-size: 13px; text-align: center; line-height: 1.25; }
+
+/* 多人群聊、用户管理与预授权 */
+.toast-banner { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; padding: 8px 28px; background: var(--accent-soft); color: var(--accent-text); border-bottom: 1px solid var(--line); font-size: 13px; }
+.ch-badge { flex: none; padding: 1px 6px; border-radius: 999px; background: var(--sunken); color: var(--muted); font-size: 11px; font-weight: 500; line-height: 1.4; white-space: nowrap; }
+.ch-badge.is-muted { background: var(--warn-soft); color: var(--warn); }
+.msg.other { justify-content: flex-start; }
+.msg.other .meta { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.msg-sender { color: var(--ink); font-weight: 600; }
+.msg-role { font-size: 11px; }
+.msg.other .bubble { background: var(--sunken); border-color: var(--line-strong); }
+.composer-group-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; width: 100%; max-width: var(--conversation-width); margin: 0 auto; padding: 2px 4px; }
+.composer-mention { flex: none; white-space: nowrap; }
+.user-title { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.user-tags { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 2px; }
+.user-row.is-off .item-name { color: var(--muted); }
+.user-detail-sec { display: grid; gap: 10px; }
+.user-detail-sec + .user-detail-sec { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--line); }
+.user-detail-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.pregrant-box { display: grid; gap: 8px; padding-top: 4px; }
+.pregrant-toggle { display: inline-flex; align-items: center; gap: 6px; justify-self: start; font-weight: 500; }
+.pregrant-toggle[aria-expanded="true"] .role-caret { transform: rotate(90deg); }
+.pregrant-body { display: grid; gap: 12px; padding: 12px; border: 1px solid var(--line); border-radius: var(--r-box-md); background: var(--sunken); }
+.pg-app-list > li { padding: 10px 12px; background: var(--surface); }
+.pg-app-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; }
+.pg-app-name { font-weight: 600; }
+.pg-mode-seg { flex-wrap: wrap; }
+.pg-custom-cmds { display: flex; flex-wrap: wrap; gap: 6px 12px; padding-top: 6px; border-top: 1px solid var(--line); }
+.pg-cmd-check { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; }
+.user-grant-add { display: grid; gap: 8px; margin-top: 4px; }
+.user-grant-add-acts { justify-content: flex-end; }
+.cs-members-pane { display: grid; gap: 14px; padding-top: 8px; }
+.cs-trigger-readonly { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 12px; border: 1px solid var(--line); border-radius: var(--r-box-md); background: var(--sunken); }
+.cs-member-sec, .cs-member-add { display: grid; gap: 8px; }
+.cs-member-add-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.cs-member-add-row .sel { flex: 1 1 200px; min-width: 0; }
+.appr-readonly { padding-top: 8px; border-top: 1px solid var(--line); }
+@container (max-width: 720px) {
+  .r-grantee { grid-column: 1 / -1; }
+}
+@media (max-width: 760px) {
+  .toast-banner { padding-inline: 16px; }
+  .composer-mention { min-height: 36px; }
+  .cs-member-add-row .sel, .cs-member-add-row .btn { min-height: 44px; }
+}
+@media (max-width: 640px) {
+  .composer-mention { min-height: 44px; align-self: center; }
+  .pregrant-toggle, .pg-mode-seg button, .pg-cmd-check, .user-row .item-actions .btn, #cs-trigger-mode, .cs-members-pane .sel { min-height: 44px; }
+}
 .app-step-label { color: var(--muted); }
 .app-step-label[aria-current="step"] { color: var(--accent-text); background: var(--raised); box-shadow: var(--seg-lift); font-weight: 600; }
 .app-steps .btn { white-space: normal; }

@@ -574,7 +574,7 @@ export function createBrowser({ store, artifacts, container, emit = () => {}, em
         name: 'browsers.engines',
         description: '列出容器浏览器引擎的安装和启用状态。',
         schema: z.strictObject({}),
-        roles: ['user'], risk: 'read',
+        roles: ['user'], ownerOnly: true, risk: 'read',
         async execute() {
           await refreshInstalled();
           return { engines: BROWSER_ENGINES.map(engineView) };
@@ -585,7 +585,7 @@ export function createBrowser({ store, artifacts, container, emit = () => {}, em
         name: 'browsers.engine_update',
         description: '启用或停用一个浏览器引擎。停用时用它的浏览器服务上等待中的请求失效，运行中的服务容器一并关闭。',
         schema: z.strictObject({ id: text, enabled: z.boolean() }),
-        roles: ['user'], risk: 'internal',
+        roles: ['user'], ownerOnly: true, risk: 'internal',
         async execute({ id, enabled }) {
           const engine = knownEngine(id);
           if (installs.get(id)?.state === 'running') {
@@ -615,7 +615,7 @@ export function createBrowser({ store, artifacts, container, emit = () => {}, em
         name: 'browsers.engine_install',
         description: '后台构建容器浏览器引擎的镜像。',
         schema: z.strictObject({ id: text }),
-        roles: ['user'], risk: 'internal',
+        roles: ['user'], ownerOnly: true, risk: 'internal',
         async execute({ id }) {
           const engine = knownEngine(id);
           dockerUp = await container.dockerAvailable();
@@ -635,7 +635,7 @@ export function createBrowser({ store, artifacts, container, emit = () => {}, em
         name: 'browsers.list',
         description: '列出可用浏览器与运行中的标签页和弹窗。',
         schema: z.strictObject({}),
-        roles: ['user'], risk: 'read',
+        roles: ['user'], ownerOnly: true, risk: 'read',
         async execute() {
           await refreshInstalled();
           const live = liveApps(await ownedContainers());
@@ -652,7 +652,7 @@ export function createBrowser({ store, artifacts, container, emit = () => {}, em
         name: 'browsers.activate_page',
         description: '将运行中浏览器的指定页面或弹窗切到前景。',
         schema: takeoverPage,
-        roles: ['user'], risk: 'internal',
+        roles: ['user'], ownerOnly: true, risk: 'internal',
         execute: ({ target, page_id }) => controlPage(target, page_id, 'activate_page', activatedResult),
       });
 
@@ -660,7 +660,7 @@ export function createBrowser({ store, artifacts, container, emit = () => {}, em
         name: 'browsers.close_page',
         description: '关闭运行中浏览器的指定页面或弹窗。',
         schema: takeoverPage,
-        roles: ['user'], risk: 'internal',
+        roles: ['user'], ownerOnly: true, risk: 'internal',
         execute: ({ target, page_id }) => controlPage(target, page_id, 'close_page', closedResult),
       });
 
@@ -668,7 +668,7 @@ export function createBrowser({ store, artifacts, container, emit = () => {}, em
         name: 'browsers.start',
         description: '启动一个浏览器服务。',
         schema: z.strictObject({ name: text }),
-        roles: ['user'], risk: 'internal',
+        roles: ['user'], ownerOnly: true, risk: 'internal',
         async execute({ name }) {
           browserAppNamed(name);
           await refreshInstalled();
@@ -683,7 +683,7 @@ export function createBrowser({ store, artifacts, container, emit = () => {}, em
         name: 'browsers.stop',
         description: '停止一个浏览器服务；Agent 打开的页面都关闭，保留的登录态还在。',
         schema: z.strictObject({ name: text }),
-        roles: ['user'], risk: 'internal',
+        roles: ['user'], ownerOnly: true, risk: 'internal',
         async execute({ name }) {
           const found = browserAppNamed(name);
           await serviceTask(name, () => stopApp(name));
@@ -695,7 +695,7 @@ export function createBrowser({ store, artifacts, container, emit = () => {}, em
         name: 'browsers.clear_profile',
         description: '清空一个保留登录态的浏览器服务的登录态：服务停止，已登录的网站需要重新登录。',
         schema: z.strictObject({ name: text }),
-        roles: ['user'], risk: 'internal',
+        roles: ['user'], ownerOnly: true, risk: 'internal',
         async execute({ name }) {
           const found = browserAppNamed(name);
           await serviceTask(name, async () => {

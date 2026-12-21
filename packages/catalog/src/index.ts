@@ -13,7 +13,7 @@ export interface Cmd<S extends z.ZodType = z.ZodType> {
 // signal 由调用方给出：中止表示这次调用的资格已作废（如发起它的那一轮已结束），cmd 在有副作用的步骤之前检查。
 export interface Call { caller: string; request_id?: string; signal?: AbortSignal; afterCommit?: (notify: () => void) => void; fromUiRespond?: boolean; uiRespondChannel?: string; uiRespondMessageId?: number }
 
-export const errorCodes = ['NOT_FOUND', 'INVALID_ARGUMENTS', 'FORBIDDEN', 'CMD_DISABLED', 'CONFLICT', 'IDEMPOTENCY_CONFLICT', 'EXECUTION_FAILED', 'CURRENT_PASSWORD_INCORRECT', 'TOO_MANY_ATTEMPTS'] as const;
+export const errorCodes = ['NOT_FOUND', 'INVALID_ARGUMENTS', 'FORBIDDEN', 'PERMISSION_DENIED', 'CMD_DISABLED', 'CONFLICT', 'IDEMPOTENCY_CONFLICT', 'EXECUTION_FAILED', 'CURRENT_PASSWORD_INCORRECT', 'TOO_MANY_ATTEMPTS'] as const;
 export type ErrorCode = typeof errorCodes[number];
 export const disabledReasons = ['app_disabled', 'project_disabled', 'cmd_disabled'] as const;
 export type DisabledReason = typeof disabledReasons[number];
@@ -25,14 +25,16 @@ export class CmdError extends Error {
   readonly used_by?: string[];
   readonly disabled_reason?: DisabledReason;
   readonly upstreamStatus?: number;
+  readonly can_request?: boolean;
   constructor(
     code: ErrorCode,
     message: string,
-    { uncertain = false, used_by, disabled_reason, upstreamStatus }: {
+    { uncertain = false, used_by, disabled_reason, upstreamStatus, can_request }: {
       uncertain?: boolean;
       used_by?: string[];
       disabled_reason?: DisabledReason;
       upstreamStatus?: number;
+      can_request?: boolean;
     } = {},
   ) {
     super(message);
@@ -41,10 +43,11 @@ export class CmdError extends Error {
     this.used_by = used_by;
     this.disabled_reason = disabled_reason;
     this.upstreamStatus = upstreamStatus;
+    this.can_request = can_request;
   }
 }
 // note 是用户拒绝时写给调用者的说明（第 7 节），只由执行记录一方给出。
-export type Failure = { error: { code: ErrorCode; message: string; uncertain?: true; note?: string; used_by?: string[]; disabled_reason?: DisabledReason } };
+export type Failure = { error: { code: ErrorCode; message: string; uncertain?: true; note?: string; used_by?: string[]; disabled_reason?: DisabledReason; can_request?: boolean } };
 export type ExecuteResult = { result: unknown } | Failure;
 
 export interface ExecuteRequest {
@@ -131,7 +134,7 @@ export function createCatalog({ journal = memoryJournal(), allows = () => true, 
       return { result: await work() };
     } catch (e) {
       if (e instanceof CmdError) return { error: {
-        code: e.code, message: e.message, ...(e.uncertain ? { uncertain: true } : {}), ...(e.used_by ? { used_by: e.used_by } : {}), ...(e.disabled_reason ? { disabled_reason: e.disabled_reason } : {}),
+        code: e.code, message: e.message, ...(e.uncertain ? { uncertain: true } : {}), ...(e.used_by ? { used_by: e.used_by } : {}), ...(e.disabled_reason ? { disabled_reason: e.disabled_reason } : {}), ...(e.can_request !== undefined ? { can_request: e.can_request } : {}),
       } };
       return fail('EXECUTION_FAILED', e instanceof Error ? e.message : String(e));
     }

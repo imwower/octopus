@@ -3,7 +3,8 @@ import { projectOptionValues, validateProjectOptions } from './connector.ts';
 import { rmSync } from 'node:fs';
 import { z } from 'zod';
 import { CmdError } from '@octopus/catalog';
-import { agentAddress, callerOf, LOCAL, parseAgent, type Agent } from './address.ts';
+import { agentAddress, callerOf, LOCAL, parseAgent, roleOf, userAccountOf, userCaller, type Agent } from './address.ts';
+import { validateGrantableCommand, type GrantCommandPolicy } from './approval.ts';
 import { artifactPath } from './artifact.ts';
 import { projectRolesSchema, type AgentConfig } from './agent-config.ts';
 import { desktopId, type Desktops } from './desktop.ts';
@@ -13,7 +14,7 @@ import type { Mailbox } from './mailbox.ts';
 import type { Shell } from './shell.ts';
 import { appTargetId, staticAppOf, type Apps } from './apps.ts';
 import { computeRetryAt, DEFAULT_BACKOFF_MS } from './runner.ts';
-import { DEFAULT_PROJECT_APPS, projectKinds, type AgentRecord, type Channel, type Project, type Row, type App, type Store } from './store.ts';
+import { channelTriggerModes, DEFAULT_PROJECT_APPS, normalizeExpiresAt, projectKinds, type AgentRecord, type Channel, type Project, type Row, type Rule, type App, type Store } from './store.ts';
 
 const text = z.string().trim().min(1);
 
@@ -27,17 +28,17 @@ const normalize = (input: string) => input.trim().toLowerCase().replace(/\s+/g, 
 const NAME_MAX = 64;
 
 // 频道 id 取本库已有的最大编号 + 1（design.md 第 3 节）。
-function addChannel(store: Store, project: string, name: string, created_at: string, is_default = false) {
+function addChannel(store: Store, project: string, name: string, created_at: string, is_default = false, creatorUserId?: string) {
   const used = store.listChannels().map(c => Number(/^ch(\d+)$/.exec(c.id)?.[1] ?? 0));
-  const channel: Channel = { id: `ch${Math.max(0, ...used) + 1}`, project, name, created_at, is_default, archived_at: null, pinned_at: null };
-  store.addChannel(channel);
+  const channel: Channel = { id: `ch${Math.max(0, ...used) + 1}`, project, name, created_at, is_default, archived_at: null, pinned_at: null, trigger_mode: 'normal' };
+  store.addChannel(channel, creatorUserId);
   return channel;
 }
 
 // 建项目和它的 default 频道。
 function addProject(store: Store, project: Project) {
   store.addProject(project);
-  return { project, channel: addChannel(store, project.id, 'default', project.created_at, true) };
+  return { project, channel: addChannel(store, project.id, 'default', project.created_at, true, project.created_by) };
 }
 
 // 所选服务（第 6.2.4 节）：都要是已有的用户服务，不能重复。
@@ -49,8 +50,8 @@ function checkApps(store: Store, apps: readonly string[]) {
 
 // 用户建项目的唯一路径，project.create 和 pnpm admin project-create 共用。名称规则见 ui.md 第 2.2 节，本期名称就是项目 id。
 // roles 写项目的角色覆盖（存在文件里，进不了库的事务）：放在事务的最后一步，校验或写入失败时项目不建；提交失败时恢复原文件。
-export function createProject(store: Store, input: string, { now = new Date(), apps = [], roles }: {
-  now?: Date; apps?: readonly string[]; roles?: (project: string) => () => void;
+export function createProject(store: Store, input: string, { now = new Date(), apps = [], roles, createdBy = 'admin' }: {
+  now?: Date; apps?: readonly string[]; roles?: (project: string) => () => void; createdBy?: string;
 } = {}) {
   const id = normalize(input);
   if (!id) throw new CmdError('INVALID_ARGUMENTS', '项目名称不能为空');
@@ -62,7 +63,7 @@ export function createProject(store: Store, input: string, { now = new Date(), a
     return store.transaction(() => {
       if (store.getProject(id)) throw new CmdError('INVALID_ARGUMENTS', `项目已存在：${id}`);
       checkApps(store, apps);
-      const created = addProject(store, { id, name: id, kind: 'user', auto_run: false, created_at: now.toISOString() });
+      const created = addProject(store, { id, name: id, kind: 'user', auto_run: false, created_by: createdBy, created_at: now.toISOString() });
       store.setProjectApps(id, apps);
       restore = roles?.(id);
       return created;
@@ -87,7 +88,7 @@ export function ensureOctopusProject(store: Store, db: string, now = new Date())
       return `数据库 ${db} 里已有名为 ${OCTOPUS} 的普通项目，和系统的内部项目 ${OCTOPUS} 重名；daemon 不会改动这个项目，没有启动。\n`
         + `处理方法：先备份这个文件，再用 OCTOPUS_DB 指定一个新的数据库文件启动；旧项目的记录留在备份里。`;
     }
-    addProject(store, { id: OCTOPUS, name: OCTOPUS, kind: 'internal', auto_run: true, created_at: now.toISOString() });
+    addProject(store, { id: OCTOPUS, name: OCTOPUS, kind: 'internal', auto_run: true, created_by: 'admin', created_at: now.toISOString() });
     return undefined;
   });
 }
@@ -113,18 +114,30 @@ export function registerManageCmds(
     artifacts?: string;
     backoffMs?: readonly number[];
     now?: () => Date;
+    commandPolicy?: GrantCommandPolicy;
   },
 ) {
   const backoffMs = scope?.backoffMs ?? DEFAULT_BACKOFF_MS;
   const now = scope?.now ?? (() => new Date());
   const deletingChannels = new Set<string>();
-  const push = (event:
-    | { type: 'project'; project: unknown }
-    | { type: 'project.deleted'; id: string }
-    | { type: 'channel'; channel: unknown }
-    | { type: 'channel.updated'; channel: unknown }
-    | { type: 'channel.deleted'; id: string; project: string }
-  ) => sockets.push(JSON.stringify(event), () => true);
+  const push = (
+    event:
+      | { type: 'project'; project: unknown }
+      | { type: 'project.deleted'; id: string }
+      | { type: 'channel'; channel: unknown }
+      | { type: 'channel.updated'; channel: unknown }
+      | { type: 'channel.deleted'; id: string; project: string }
+      | { type: 'channel.members_updated'; channel: string; project: string; member_count: number; members: unknown[] },
+    visible: (caller: string) => boolean,
+  ) => sockets.push(JSON.stringify(event), visible);
+  const channelVisible = (channelId: string, extraCallers?: ReadonlySet<string>) => (caller: string) =>
+    store.isOwner(caller)
+    || store.canUserReadChannel(caller, channelId)
+    || (extraCallers?.has(caller) ?? false);
+  const projectVisible = (projectId: string, extraCallers?: ReadonlySet<string>) => (caller: string) =>
+    store.isOwner(caller)
+    || store.canUserSeeProject(caller, projectId)
+    || (extraCallers?.has(caller) ?? false);
 
   function removeArtifactFiles(files: readonly string[]) {
     if (!scope?.artifacts) return;
@@ -273,9 +286,13 @@ export function registerManageCmds(
     });
   }
 
-  // 调用者能看到的频道：user 全部，main 本项目，worker 本频道。
-  function visibleChannels(me: Agent | 'user') {
-    if (me === 'user') return store.listChannels();
+  // 调用者能看到的频道：owner 全部，member 仅所属频道，main 本项目，worker 本频道。
+  function visibleChannels(caller: string) {
+    if (roleOf(caller) === 'user') {
+      return store.listChannels().filter(c => store.canUserReadChannel(caller, c.id));
+    }
+    const me = callerOf(store, caller);
+    if (me === 'user') return [];
     const channels = store.listChannels(me.project);
     return me.role === 'main' ? channels : channels.filter(c => c.id === me.channel);
   }
@@ -322,7 +339,7 @@ export function registerManageCmds(
     schema: z.strictObject({ role: z.enum(['main', 'worker']).optional(), project: text.optional(), channel: text.optional() }),
     roles: ['user', 'main', 'worker'], risk: 'read',
     execute({ role, project, channel }, { caller }) {
-      const channels = visibleChannels(callerOf(store, caller)).filter(c => (project === undefined || c.project === project) && (channel === undefined || c.id === channel));
+      const channels = visibleChannels(caller).filter(c => (project === undefined || c.project === project) && (channel === undefined || c.id === channel));
       const names = (['main'] as const).filter(name => role === undefined || role === name);
       if (!channels.length) return { agents: [] };
       const allAgents = store.allAgents();
@@ -366,7 +383,7 @@ export function registerManageCmds(
     roles: ['user', 'main', 'worker'], risk: 'read',
     execute({ address }, { caller }) {
       const parsed = parseAgent(address);
-      const channel = visibleChannels(callerOf(store, caller)).find(c => c.id === parsed?.channel);
+      const channel = visibleChannels(caller).find(c => c.id === parsed?.channel);
       const missing = () => new CmdError('INVALID_ARGUMENTS', `Agent 不存在：${address}`);
       if (!parsed || !channel || address !== agentAddress(parsed.name, channel.id)) throw missing();
       if (parsed.role !== 'worker') return view(parsed.role, channel);
@@ -378,11 +395,11 @@ export function registerManageCmds(
 
   add({
     name: 'project.list',
-    description: '列出项目，可按分类筛选：user 为用户建的项目，internal 为系统的内部项目。',
+    description: '列出项目，可按分类筛选：user 为用户建的项目，internal 为系统的内部项目。owner 看全部，普通成员仅看自己所属或创建的项目。',
     schema: z.strictObject({ kind: z.enum(projectKinds).optional() }),
     roles: ['user'], risk: 'read',
-    execute({ kind }) {
-      const projects = store.listProjects(kind);
+    execute({ kind }, { caller }) {
+      const projects = store.listProjects(kind).filter(p => store.canUserSeeProject(caller, p.id));
       if (!projects.length) return { projects: [] };
       const existingApps = new Set<string>([...DEFAULT_PROJECT_APPS, ...store.listApps().map(a => a.name)]);
       const allProjectApps = store.allProjectApps();
@@ -410,9 +427,12 @@ export function registerManageCmds(
       const me = callerOf(store, caller);
       const wanted = id ?? (me === 'user' ? undefined : me.project);
       if (wanted === undefined) throw new CmdError('INVALID_ARGUMENTS', '须提供项目 id');
-      const project = me === 'user' || me.project === wanted ? store.getProject(wanted) : undefined;
+      const project = me === 'user'
+        ? (store.canUserSeeProject(caller, wanted) ? store.getProject(wanted) : undefined)
+        : (me.project === wanted ? store.getProject(wanted) : undefined);
       if (!project) throw new CmdError('INVALID_ARGUMENTS', `项目不存在：${wanted}`);
-      const channels = store.listChannels(project.id);
+      const allChannels = store.listChannels(project.id);
+      const channels = me === 'user' ? allChannels.filter(c => store.canUserReadChannel(caller, c.id)) : allChannels;
       const result = { ...projectView(project), channels };
       if (!summary) return result;
       const workerChannels = me === 'user' ? channels : channels.filter(c => c.id === me.channel);
@@ -424,58 +444,240 @@ export function registerManageCmds(
 
   add({
     name: 'project.create',
-    description: '新建一个用户项目，同时建好它的 default 频道。\n名称只能用小写字母、数字和 -（空格会换成 -，大写转小写），同一 host 下不重名；octopus、conductor 是系统保留名。\n'
-      + 'apps 是本项目选用的普通服务名，内置 browser 默认启用，Agent 只能用选中的服务里的命令和凭证。\n'
-      + 'roles 可同时写本项目的角色覆盖，每项同 role.update 的参数去掉 project，同一角色只能出现一次；有一项不合法时整个不创建。',
+    description: '新建一个用户项目，同时建好它的 default 频道。owner 可直接创建；普通成员须持有 project.create 预授权规则，否则返回 PERMISSION_DENIED（can_request: true）。',
     schema: z.strictObject({ name: text, apps: z.array(text).default([]), roles: projectRolesSchema.optional() }),
     roles: ['user'], risk: 'internal',
-    execute({ name, apps, roles }) {
-      const { project, channel } = createProject(store, name, { apps, roles: roles && (id => config.createProjectRoles(id, roles)) });
-      const created = { ...projectView(project), channels: [{ ...channel, unread: 0, apps: {} }] };
-      push({ type: 'project', project: created });
+    execute({ name, apps, roles }, { caller }) {
+      const actor = store.getUserByCaller(caller);
+      if (!actor || actor.status !== 'active') throw new CmdError('FORBIDDEN', '当前用户不可用');
+      const isOwner = actor.role === 'owner';
+      const atIso = now().toISOString();
+      let matchedRule: Rule | undefined;
+      if (!isOwner) {
+        matchedRule = store.matchRule(null, 'project.create', null, { granteeType: 'member', userId: actor.id, nowIso: atIso });
+        if (!matchedRule) {
+          throw new CmdError('PERMISSION_DENIED', '需要管理员授权才能创建项目', { can_request: true });
+        }
+        if (roles !== undefined) {
+          throw new CmdError('FORBIDDEN', '只有管理员可以配置项目角色覆盖');
+        }
+        if (apps.length > 0) {
+          throw new CmdError('FORBIDDEN', '只有管理员可以在创建项目时绑定全局应用');
+        }
+      }
+      const { project, channel } = createProject(store, name, {
+        now: now(),
+        apps,
+        roles: roles && (id => config.createProjectRoles(id, roles)),
+        createdBy: actor.id,
+      });
+      if (matchedRule) store.touchRule(matchedRule.id, atIso);
+      const created = { ...projectView(project), channels: [{ ...channel, unread: 0, apps: {}, member_count: store.channelMemberCount(channel.id) }] };
+      push({ type: 'project', project: created }, projectVisible(project.id, new Set([caller])));
       return created;
     },
   });
 
   add({
     name: 'channel.create',
-    description: '在项目里新建一个频道，返回的频道和 channel.list 的一项相同。\n名称去掉首尾空格、转成小写，空格换成 -，最长 64 个字符，不能含控制字符；同一项目内不重名，不同项目可以重名。',
+    description: '在项目里新建一个频道。owner 可直接创建；普通成员可在自己创建的项目下直接创建，或凭 channel.create 授权创建，否则返回 PERMISSION_DENIED（can_request: true）。',
     schema: z.strictObject({ project: text, name: text }),
     roles: ['user'], risk: 'internal',
-    execute({ project, name }) {
-      const channel = store.transaction(() => {
-        if (!store.getProject(project)) throw new CmdError('INVALID_ARGUMENTS', `项目不存在：${project}`);
+    execute({ project, name }, { caller }) {
+      const actor = store.getUserByCaller(caller);
+      if (!actor || actor.status !== 'active') throw new CmdError('FORBIDDEN', '当前用户不可用');
+      const isOwner = actor.role === 'owner';
+      const atIso = now().toISOString();
+      const { channel, matchedRule } = store.transaction(() => {
+        const proj = store.getProject(project);
+        if (!proj || (!isOwner && proj.kind === 'internal')) throw new CmdError('INVALID_ARGUMENTS', `项目不存在：${project}`);
+        let matchedRule: Rule | undefined;
+        if (!isOwner && proj.created_by !== actor.id) {
+          matchedRule = store.matchRule(proj.id, 'channel.create', null, { granteeType: 'member', userId: actor.id, nowIso: atIso });
+          if (!matchedRule) {
+            throw new CmdError('PERMISSION_DENIED', '需要管理员授权才能在该项目创建频道', { can_request: true });
+          }
+        }
         const wanted = normalize(name);
         if (wanted.length > NAME_MAX) throw new CmdError('INVALID_ARGUMENTS', `频道名称最长 ${NAME_MAX} 个字符`);
         if (/\p{Cc}/u.test(wanted)) throw new CmdError('INVALID_ARGUMENTS', '频道名称不能含控制字符');
         if (store.listChannels(project).some(c => c.name === wanted)) throw new CmdError('INVALID_ARGUMENTS', `频道已存在：${wanted}`);
-        return addChannel(store, project, wanted, new Date().toISOString());
+        const created = addChannel(store, project, wanted, atIso, false, actor.id);
+        if (matchedRule) store.touchRule(matchedRule.id, atIso);
+        return { channel: created, matchedRule };
       });
-      const created = { ...channel, unread: 0, apps: {} };
-      push({ type: 'channel', channel: created });
+      void matchedRule;
+      const created = { ...channel, unread: 0, apps: {}, member_count: store.channelMemberCount(channel.id) };
+      push({ type: 'channel', channel: created }, channelVisible(channel.id, new Set([caller])));
       return created;
+    },
+  });
+
+  const channelPregrantSchema = z.strictObject({
+    scope: z.enum(['project', 'all', 'channel']).default('project'),
+    app: text.optional(),
+    cmd: text,
+    target_id: text.optional(),
+    expires_at: z.iso.datetime({ offset: true }).optional(),
+  });
+
+  const memberView = (channelId: string) => store.listChannelMembers(channelId).map(m => ({
+    user_id: m.user_id,
+    account: m.account,
+    display_name: m.display_name,
+    role: m.role,
+    status: m.status,
+    added_by: m.added_by,
+    added_at: m.added_at,
+  }));
+
+  add({
+    name: 'channel.members',
+    description: '列出频道的成员列表、触发模式与成员角色（仅限有权查看该频道的用户）。',
+    schema: z.strictObject({ channel: text }),
+    roles: ['user'], risk: 'read',
+    execute({ channel }, { caller }) {
+      const found = store.getChannel(channel);
+      if (!found || !store.canUserReadChannel(caller, found.id)) {
+        throw new CmdError('INVALID_ARGUMENTS', `频道不存在：${channel}`);
+      }
+      return {
+        channel: found.id,
+        project: found.project,
+        trigger_mode: found.trigger_mode,
+        members: memberView(found.id),
+      };
+    },
+  });
+
+  add({
+    name: 'channel.member_add',
+    description: '向频道添加人类成员（owner 或项目创建者可操作；内部项目禁止添加普通成员；仅 owner 可同时写入 pregrants 预授权）。',
+    schema: z.strictObject({
+      channel: text,
+      user_id: text,
+      pregrants: z.array(channelPregrantSchema).max(50).optional(),
+    }),
+    roles: ['user'], risk: 'internal',
+    execute({ channel, user_id, pregrants }, { caller }) {
+      const actor = store.getUserByCaller(caller);
+      if (!actor || actor.status !== 'active') throw new CmdError('FORBIDDEN', '当前用户不可用');
+      const isOwner = actor.role === 'owner';
+      if (pregrants && pregrants.length > 0 && !isOwner) {
+        throw new CmdError('FORBIDDEN', '只有管理员可以在拉人时设置预授权规则');
+      }
+      const atIso = now().toISOString();
+      const { found, targetUser, added, grants } = store.transaction(() => {
+        const found = store.getChannel(channel);
+        if (!found || (!isOwner && !store.canUserReadChannel(caller, found.id))) {
+          throw new CmdError('INVALID_ARGUMENTS', `频道不存在：${channel}`);
+        }
+        const proj = store.getProject(found.project);
+        if (!proj) throw new CmdError('INVALID_ARGUMENTS', `项目不存在：${found.project}`);
+        if (!isOwner && proj.created_by !== actor.id) {
+          throw new CmdError('FORBIDDEN', '只有管理员或项目创建者可以管理频道成员');
+        }
+        const targetUser = store.getUser(user_id);
+        if (!targetUser || targetUser.status !== 'active') {
+          throw new CmdError('NOT_FOUND', `用户不存在或已禁用：${user_id}`);
+        }
+        if (proj.kind === 'internal' && targetUser.role !== 'owner') {
+          throw new CmdError('FORBIDDEN', '内部项目不允许添加普通成员');
+        }
+        for (const item of pregrants ?? []) {
+          validateGrantableCommand(item.cmd, item.app, scope?.commandPolicy);
+          normalizeExpiresAt(item.expires_at);
+          if (proj.kind === 'internal') {
+            throw new CmdError('FORBIDDEN', '不能对内部项目授予普通成员权限');
+          }
+        }
+        const added = store.addChannelMember(found.id, targetUser.id, actor.id, atIso);
+        const grants: Rule[] = [];
+        for (const item of pregrants ?? []) {
+          const isChScope = item.scope === 'channel';
+          grants.push(store.addRule({
+            scope: item.scope === 'all' ? 'all' : 'project',
+            project: item.scope === 'all' ? null : found.project,
+            cmd: item.cmd,
+            target_id: item.target_id ?? null,
+            grantee_type: isChScope ? 'channel' : 'user',
+            grantee_id: isChScope ? found.id : targetUser.id,
+            app: item.app ?? null,
+            created_by: actor.id,
+            expires_at: item.expires_at ?? null,
+            source: 'pregrant',
+            created_from: null,
+            created_at: atIso,
+          }));
+        }
+        return { found, targetUser, added, grants };
+      });
+      const members = memberView(found.id);
+      const member_count = members.length;
+      const recipients = new Set([userCaller(targetUser.account)]);
+      push({ type: 'channel.members_updated', channel: found.id, project: found.project, member_count, members }, channelVisible(found.id, recipients));
+      push({ type: 'channel.updated', channel: { ...found, apps: store.channelApps(found.id), member_count } }, channelVisible(found.id, recipients));
+      return { channel: found.id, user_id: targetUser.id, added, member_count, members, grants };
+    },
+  });
+
+  add({
+    name: 'channel.member_remove',
+    description: '从频道移除成员（owner 或项目创建者可操作），并实时推送成员变更给受影响用户的连接。',
+    schema: z.strictObject({ channel: text, user_id: text }),
+    roles: ['user'], risk: 'internal',
+    execute({ channel, user_id }, { caller }) {
+      const actor = store.getUserByCaller(caller);
+      if (!actor || actor.status !== 'active') throw new CmdError('FORBIDDEN', '当前用户不可用');
+      const isOwner = actor.role === 'owner';
+      const found = store.getChannel(channel);
+      if (!found || (!isOwner && !store.canUserReadChannel(caller, found.id))) {
+        throw new CmdError('INVALID_ARGUMENTS', `频道不存在：${channel}`);
+      }
+      const proj = store.getProject(found.project);
+      if (!proj) throw new CmdError('INVALID_ARGUMENTS', `项目不存在：${found.project}`);
+      if (!isOwner && proj.created_by !== actor.id) {
+        throw new CmdError('FORBIDDEN', '只有管理员或项目创建者可以管理频道成员');
+      }
+      const removedUser = store.getUser(user_id);
+      const removed = store.removeChannelMember(found.id, user_id);
+      const members = memberView(found.id);
+      const member_count = members.length;
+      const extra = removedUser ? new Set([userCaller(removedUser.account)]) : undefined;
+      push({ type: 'channel.members_updated', channel: found.id, project: found.project, member_count, members }, channelVisible(found.id, extra));
+      push({ type: 'channel.updated', channel: { ...found, apps: store.channelApps(found.id), member_count } }, channelVisible(found.id, extra));
+      return { channel: found.id, user_id, removed, member_count, members };
     },
   });
 
   add({
     name: 'channel.update',
-    description: '修改频道设置（第 6.2.4 节）：支持改名（name，规范化后最长 64 字符、项目内不重名，允许对默认频道改名）、固定开关（pinned，已归档频道不可固定）以及对本项目服务的覆盖设置（apps，整组替换，没列的沿用项目）。\n'
-      + '禁用服务使本频道用不了的等待中请求失效。返回更新后的频道与 apps。',
+    description: '修改频道设置（第 6.2.4 节）：支持改名（name）、固定开关（pinned）、机器人触发模式（trigger_mode：normal 正常 / muted 静默）以及对本项目服务的覆盖设置（apps，仅限 owner）。',
     schema: z.strictObject({
       id: text,
       apps: z.record(text, z.boolean()).optional(),
       name: text.optional(),
       pinned: z.boolean().optional(),
+      trigger_mode: z.enum(channelTriggerModes).optional(),
     }),
     roles: ['user'], risk: 'internal',
-    execute({ id, apps, name, pinned }) {
-      if (apps === undefined && name === undefined && pinned === undefined) {
+    execute({ id, apps, name, pinned, trigger_mode }, { caller }) {
+      if (apps === undefined && name === undefined && pinned === undefined && trigger_mode === undefined) {
         throw new CmdError('INVALID_ARGUMENTS', '须提供至少一项要修改的内容');
+      }
+      const actor = store.getUserByCaller(caller);
+      if (!actor || actor.status !== 'active') throw new CmdError('FORBIDDEN', '当前用户不可用');
+      const isOwner = actor.role === 'owner';
+      if (apps !== undefined && !isOwner) {
+        throw new CmdError('FORBIDDEN', '只有管理员可以修改频道服务开关');
       }
       const result = store.transaction(() => {
         const channel = store.getChannel(id);
-        if (!channel) throw new CmdError('INVALID_ARGUMENTS', `频道不存在：${id}`);
-        const patch: { name?: string; pinned_at?: number | null } = {};
+        if (!channel || (!isOwner && !store.canUserReadChannel(caller, id))) throw new CmdError('INVALID_ARGUMENTS', `频道不存在：${id}`);
+        if (!isOwner && store.getProject(channel.project)?.created_by !== actor.id) {
+          throw new CmdError('FORBIDDEN', '只有管理员或项目创建者可以修改频道设置');
+        }
+        const patch: { name?: string; pinned_at?: number | null; trigger_mode?: typeof channelTriggerModes[number] } = {};
         if (name !== undefined) {
           const wanted = normalize(name);
           if (!wanted) throw new CmdError('INVALID_ARGUMENTS', '频道名称不能为空');
@@ -489,6 +691,9 @@ export function registerManageCmds(
         if (pinned !== undefined) {
           if (pinned && channel.archived_at !== null) throw new CmdError('CONFLICT', '已归档频道不能固定');
           patch.pinned_at = pinned ? now().getTime() : null;
+        }
+        if (trigger_mode !== undefined && trigger_mode !== channel.trigger_mode) {
+          patch.trigger_mode = trigger_mode;
         }
         const updated = Object.keys(patch).length ? store.updateChannel(id, patch)! : channel;
         let expired: ReturnType<typeof expireFor> | undefined;
@@ -507,8 +712,8 @@ export function registerManageCmds(
         return { channel: updated, expired };
       });
       result.expired?.after();
-      const view = { ...result.channel, apps: store.channelApps(id) };
-      push({ type: 'channel.updated', channel: view });
+      const view = { ...result.channel, apps: store.channelApps(id), member_count: store.channelMemberCount(id) };
+      push({ type: 'channel.updated', channel: view }, channelVisible(id));
       return { ...view, ...(result.expired ? { expired_requests: result.expired.expired } : {}) };
     },
   });
@@ -518,9 +723,15 @@ export function registerManageCmds(
     description: '归档一个非默认频道：先落库写入 archived_at、清除固定并暂停该频道已启用的计划，再停止运行中的 Agent/worker 并释放工作台与浏览器会话；保留频道消息、画布与产物只读。默认频道不能归档。',
     schema: z.strictObject({ id: text }),
     roles: ['user'], risk: 'internal',
-    async execute({ id }) {
+    async execute({ id }, { caller }) {
+      const actor = store.getUserByCaller(caller);
+      if (!actor || actor.status !== 'active') throw new CmdError('FORBIDDEN', '当前用户不可用');
+      const isOwner = actor.role === 'owner';
       const channel = store.getChannel(id);
-      if (!channel) throw new CmdError('INVALID_ARGUMENTS', `频道不存在：${id}`);
+      if (!channel || (!isOwner && !store.canUserReadChannel(caller, id))) throw new CmdError('INVALID_ARGUMENTS', `频道不存在：${id}`);
+      if (!isOwner && store.getProject(channel.project)?.created_by !== actor.id) {
+        throw new CmdError('FORBIDDEN', '只有管理员或项目创建者可以归档频道');
+      }
       if (channel.is_default) throw new CmdError('FORBIDDEN', '默认频道不能归档');
       if (deletingChannels.has(id)) throw new CmdError('CONFLICT', `频道正在处理中：${id}`);
       deletingChannels.add(id);
@@ -537,8 +748,8 @@ export function registerManageCmds(
           return { updated: next, paused_schedules: paused };
         });
         if (paused_schedules > 0) store.events.invalidateProjectSubscriptions();
-        const view = { ...updated, apps: store.channelApps(id) };
-        push({ type: 'channel.updated', channel: view });
+        const view = { ...updated, apps: store.channelApps(id), member_count: store.channelMemberCount(id) };
+        push({ type: 'channel.updated', channel: view }, channelVisible(id));
         await teardownChannelResources(id, { archive: true, strict: true });
         return { ...view, paused_schedules };
       } finally {
@@ -552,9 +763,15 @@ export function registerManageCmds(
     description: '恢复已归档频道：清除 archived_at 并允许 main 重新处理新消息，原已停止的 worker 与已暂停的计划保持不变。',
     schema: z.strictObject({ id: text }),
     roles: ['user'], risk: 'internal',
-    execute({ id }) {
+    execute({ id }, { caller }) {
+      const actor = store.getUserByCaller(caller);
+      if (!actor || actor.status !== 'active') throw new CmdError('FORBIDDEN', '当前用户不可用');
+      const isOwner = actor.role === 'owner';
       const channel = store.getChannel(id);
-      if (!channel) throw new CmdError('INVALID_ARGUMENTS', `频道不存在：${id}`);
+      if (!channel || (!isOwner && !store.canUserReadChannel(caller, id))) throw new CmdError('INVALID_ARGUMENTS', `频道不存在：${id}`);
+      if (!isOwner && store.getProject(channel.project)?.created_by !== actor.id) {
+        throw new CmdError('FORBIDDEN', '只有管理员或项目创建者可以恢复频道');
+      }
       if (deletingChannels.has(id)) throw new CmdError('CONFLICT', `频道正在处理中：${id}`);
       const updated = store.transaction(() => {
         for (const a of store.listAgents(id)) {
@@ -564,21 +781,18 @@ export function registerManageCmds(
         }
         return channel.archived_at === null ? channel : store.updateChannel(id, { archived_at: null })!;
       });
-      const view = { ...updated, apps: store.channelApps(id) };
-      push({ type: 'channel.updated', channel: view });
+      const view = { ...updated, apps: store.channelApps(id), member_count: store.channelMemberCount(id) };
+      push({ type: 'channel.updated', channel: view }, channelVisible(id));
       return view;
     },
   });
 
   add({
     name: 'project.update',
-    description: '修改项目设置，不传的项不变。auto_run 为自动执行：打开后影响外部或不可逆的操作不再逐次确认，只记录；重启、回收工作台仍要确认。\n'
-      + '从关到开时，放行本项目允许自动执行的待确认请求，返回 released_requests。\n'
-      + 'apps 是选用的服务名（整组替换），留下的保持启用状态、新加的启用；disabled_apps 是禁用的服务（整组替换，可包含内置应用），禁用的服务 Agent 照样看得到、用不了。\n'
-      + '去掉或禁用一个服务时，本项目里因此用不了的等待中请求失效。',
+    description: '修改项目设置（仅限 owner），不传的项不变。auto_run 为自动执行：打开后影响外部或不可逆的操作不再逐次确认，只记录；重启、回收工作台仍要确认。',
     schema: z.strictObject({ id: text, auto_run: z.boolean().optional(), apps: z.array(text).optional(), disabled_apps: z.array(text).optional(), project_options: z.record(z.string(), projectOptionValues).optional() })
       .refine(input => input.auto_run !== undefined || input.apps !== undefined || input.disabled_apps !== undefined || input.project_options !== undefined, '须提供 auto_run、apps、disabled_apps 或 project_options'),
-    roles: ['user'], risk: 'internal',
+    roles: ['user'], ownerOnly: true, risk: 'internal',
     execute({ id, auto_run, apps, disabled_apps, project_options }) {
       let released: ReturnType<Mailbox['releaseAuto']> | undefined;
       const changed = store.transaction(() => {
@@ -638,11 +852,18 @@ export function registerManageCmds(
     description: '删除一个非默认频道：先停止该频道关联的 Agent/worker、释放工作台容器与浏览器会话，再事务清理频道记录。默认频道不能删除。',
     schema: z.strictObject({ id: text }),
     roles: ['user'], risk: 'internal',
-    async execute({ id }) {
+    async execute({ id }, { caller }) {
+      const actor = store.getUserByCaller(caller);
+      if (!actor || actor.status !== 'active') throw new CmdError('FORBIDDEN', '当前用户不可用');
+      const isOwner = actor.role === 'owner';
       const channel = store.getChannel(id);
-      if (!channel) throw new CmdError('INVALID_ARGUMENTS', `频道不存在：${id}`);
+      if (!channel || (!isOwner && !store.canUserReadChannel(caller, id))) throw new CmdError('INVALID_ARGUMENTS', `频道不存在：${id}`);
+      if (!isOwner && store.getProject(channel.project)?.created_by !== actor.id) {
+        throw new CmdError('FORBIDDEN', '只有管理员或项目创建者可以删除频道');
+      }
       if (channel.is_default) throw new CmdError('FORBIDDEN', '默认频道不能删除');
       if (deletingChannels.has(id)) throw new CmdError('CONFLICT', `频道正在删除中：${id}`);
+      const affectedCallers = new Set(store.listChannelMembers(id).map(m => userCaller(m.account)));
       deletingChannels.add(id);
       try {
         const addresses = await teardownChannelResources(id);
@@ -650,7 +871,7 @@ export function registerManageCmds(
         await cleanupChannelMemory(addresses);
         removeArtifactFiles(artifactFiles);
         config.deleteChannel?.(id);
-        push({ type: 'channel.deleted', id, project: channel.project });
+        push({ type: 'channel.deleted', id, project: channel.project }, c => store.isOwner(c) || affectedCallers.has(c));
         return { id, project: channel.project, deleted: true };
       } finally {
         deletingChannels.delete(id);
@@ -660,9 +881,9 @@ export function registerManageCmds(
 
   add({
     name: 'project.delete',
-    description: '删除一个普通项目及其全部频道、Agent、工作台容器、共享卷子路径与关联记录。内置项目（如 octopus）不能删除。',
+    description: '删除一个普通项目及其全部频道、Agent、工作台容器、共享卷子路径与关联记录（仅限 owner）。内置项目（如 octopus）不能删除。',
     schema: z.strictObject({ id: text }),
-    roles: ['user'], risk: 'internal',
+    roles: ['user'], ownerOnly: true, risk: 'internal',
     async execute({ id }) {
       const project = store.getProject(id);
       if (!project) throw new CmdError('INVALID_ARGUMENTS', `项目不存在：${id}`);
@@ -673,6 +894,7 @@ export function registerManageCmds(
       if (channels.some(ch => deletingChannels.has(ch.id))) {
         throw new CmdError('CONFLICT', `项目 ${id} 下有频道正在删除中`);
       }
+      const affectedCallers = new Set<string>(channels.flatMap(ch => store.listChannelMembers(ch.id).map(m => userCaller(m.account))));
       for (const ch of channels) deletingChannels.add(ch.id);
       try {
         const allAddresses: string[] = [];
@@ -684,7 +906,7 @@ export function registerManageCmds(
         await cleanupChannelMemory(allAddresses);
         removeArtifactFiles(artifactFiles);
         config.deleteProject?.(id, channels.map(c => c.id));
-        push({ type: 'project.deleted', id });
+        push({ type: 'project.deleted', id }, c => store.isOwner(c) || affectedCallers.has(c));
         return { id, deleted: true, deleted_channels: channels.map(c => c.id) };
       } finally {
         for (const ch of channels) deletingChannels.delete(ch.id);
@@ -692,10 +914,14 @@ export function registerManageCmds(
     },
   });
 
-  // 调用者能看到的 desktop：user 全部，main 本项目。
-  async function visibleDesktops(me: Agent | 'user', project = me === 'user' ? undefined : me.project) {
+  // 调用者能看到的 desktop：owner 全部，member 仅所属频道，main 本项目。
+  async function visibleDesktops(caller: string) {
+    const me = callerOf(store, caller);
     const views = (await desktops.list()).map(({ id, channel, owner, status }) => ({ id, project: store.getChannel(channel)?.project ?? null, channel, owner, status }));
-    return project === undefined ? views : views.filter(d => d.project === project);
+    if (me !== 'user') return views.filter(d => d.project === me.project);
+    if (store.isOwner(caller)) return views;
+    const allowedChannels = new Set(visibleChannels(caller).map(c => c.id));
+    return views.filter(d => allowedChannels.has(d.channel));
   }
 
   add({
@@ -704,7 +930,7 @@ export function registerManageCmds(
     schema: z.strictObject({}),
     roles: ['user', 'main'], risk: 'read',
     async execute(_args, { caller }) {
-      return { desktops: await visibleDesktops(callerOf(store, caller)) };
+      return { desktops: await visibleDesktops(caller) };
     },
   });
 
@@ -714,7 +940,7 @@ export function registerManageCmds(
     schema: z.strictObject({ id: text }),
     roles: ['user', 'main'], risk: 'read',
     async execute({ id }, { caller }) {
-      const desktop = (await visibleDesktops(callerOf(store, caller))).find(d => d.id === id);
+      const desktop = (await visibleDesktops(caller)).find(d => d.id === id);
       if (!desktop) throw new CmdError('INVALID_ARGUMENTS', `工作台不存在：${id}`);
       return desktop;
     },
@@ -726,7 +952,7 @@ export function registerManageCmds(
     schema: z.strictObject({ id: text.optional() }),
     roles: ['user', 'main'], risk: 'read',
     async execute({ id }, { caller }) {
-      const visible = await visibleDesktops(callerOf(store, caller));
+      const visible = await visibleDesktops(caller);
       const targets = id === undefined ? visible : visible.filter(d => d.id === id);
       if (id !== undefined && !targets.length) throw new CmdError('INVALID_ARGUMENTS', `工作台不存在：${id}`);
       const results = await Promise.all(targets.map(async d => {
@@ -741,10 +967,10 @@ export function registerManageCmds(
     name: 'desktop.restart',
     description: '重启一个工作台（desktop）容器，刷新运行中缓存并关闭旧的 fs 桥接进程。会中断该工作台上的活跃 shell 会话。',
     schema: z.strictObject({ id: text }),
-    roles: ['user', 'main'], risk: 'interrupt', reason: '会中断正在运行的 Agent 工作台会话',
+    roles: ['user', 'main'], ownerOnly: true, risk: 'interrupt', reason: '会中断正在运行的 Agent 工作台会话',
     async execute({ id }, { caller }) {
       const me = callerOf(store, caller);
-      const desktop = (await visibleDesktops(me)).find(d => d.id === id);
+      const desktop = (await visibleDesktops(caller)).find(d => d.id === id);
       if (!desktop) throw new CmdError('INVALID_ARGUMENTS', `工作台不存在：${id}`);
       if (me !== 'user' && desktop.owner && store.openTurn(desktop.owner)) {
         throw new CmdError('FORBIDDEN', '不能重启正在执行任务的 worker 工作台');
@@ -760,10 +986,9 @@ export function registerManageCmds(
     name: 'desktop.recycle',
     description: '安全回收空闲或异常的工作台（desktop）容器，清理工作区子路径、运行缓存与 fs 桥接进程；关联 worker 正在执行任务、有待审批请求或未处理消息时拒绝回收。',
     schema: z.strictObject({ id: text }),
-    roles: ['user', 'main'], risk: 'interrupt', reason: '会回收工作台并清理其中的临时文件',
+    roles: ['user', 'main'], ownerOnly: true, risk: 'interrupt', reason: '会回收工作台并清理其中的临时文件',
     async execute({ id }, { caller }) {
-      const me = callerOf(store, caller);
-      const desktop = (await visibleDesktops(me)).find(d => d.id === id);
+      const desktop = (await visibleDesktops(caller)).find(d => d.id === id);
       if (!desktop) throw new CmdError('INVALID_ARGUMENTS', `工作台不存在：${id}`);
       if (desktop.owner) {
         if (store.openTurn(desktop.owner)) {

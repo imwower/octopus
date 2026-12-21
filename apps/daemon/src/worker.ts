@@ -2,7 +2,7 @@
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { CmdError } from '@octopus/catalog';
-import { agentAddress, agentOf, callerOf, locateAgent, parseAgent } from './address.ts';
+import { agentAddress, agentOf, callerOf, locateAgent, parseAgent, userAccountOf } from './address.ts';
 import { isQuotaCooling, type ProviderRepository } from './ai-provider.ts';
 import type { AgentModels } from './agent-models.ts';
 import type { AgentConfig } from './agent-config.ts';
@@ -121,6 +121,9 @@ export function registerWorkerCmds(add: Register, { store, mailbox, models, prov
     if (!worker || worker.role !== 'worker' || !existing || (me !== 'user' && me.project !== worker.project)) {
       throw new CmdError('INVALID_ARGUMENTS', `worker 不存在：${address}`);
     }
+    if (me === 'user' && !store.canUserReadChannel(caller, worker.channel)) {
+      throw new CmdError('INVALID_ARGUMENTS', `worker 不存在：${address}`);
+    }
     if (me !== 'user' && me.channel !== worker.channel) {
       throw new CmdError('FORBIDDEN', `只能${actionLabel}本频道的 worker`);
     }
@@ -235,7 +238,10 @@ export function registerWorkerCmds(add: Register, { store, mailbox, models, prov
     roles: ['main', 'user'], risk: 'internal',
     details: describeWorkerModels,
     execute({ address, model, grants, targets }, { caller }) {
-      const { worker, existing } = requireWorker(caller, address, '修改');
+      const { me, worker, existing } = requireWorker(caller, address, '修改');
+      if (me === 'user' && (grants !== undefined || targets !== undefined) && !store.isOwner(caller)) {
+        throw new CmdError('FORBIDDEN', '只有管理员可以修改 worker 的授予权限和目标');
+      }
       if (existing.stopped_at !== null) throw new CmdError('INVALID_ARGUMENTS', `worker 已停止，不能修改：${address}`);
       if (store.openTurn(address)) throw new CmdError('CONFLICT', `worker 正在运行中，请等待当前轮次结束或先暂停/停止后再修改：${address}`);
       if (grants !== undefined) validateGrants(grants);
@@ -313,7 +319,14 @@ export function registerWorkerCmds(add: Register, { store, mailbox, models, prov
           store.updateAgent(address, { stopped_at: now().toISOString() });
           store.closeInbox(address);
         }
-        const report = fresh && me === 'user' ? mailbox.systemEvent(worker.channel, '已停止', { type: 'worker.stopped', object: `agent:${address}` }) : undefined;
+        const report = fresh && me === 'user'
+          ? mailbox.systemEvent(worker.channel, '已停止', {
+              type: 'worker.stopped',
+              object: `agent:${address}`,
+              caller,
+              triggered_by: userAccountOf(caller) ?? null,
+            })
+          : undefined;
         return { report, dropped: mailbox.dropApprovals({ from: address }) };
       });
       if (stop.report) mailbox.publish(stop.report);

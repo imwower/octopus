@@ -6,9 +6,9 @@ import type { PauseNotice } from './store.ts';
 import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { CmdError, disabledReasons, errorCodes, type Call, type ExecuteResult, type Failure, type Journal } from '@octopus/catalog';
-import { agentAddress, agentOf, callerOf, LOCAL, locateAgent, originOf, parseAgent, parseCanvas, roleOf, sanitizeChannelBody, type Agent } from './address.ts';
-export { sanitizeChannelBody };
-import { approvalPreview, createApprovals, ruleRef, sanitizeApprovalValue, verdict, type ApprovalChange, type Policy, type RuleRef } from './approval.ts';
+import { agentAddress, agentOf, callerOf, LOCAL, locateAgent, originOf, parseAgent, parseCanvas, roleOf, rowTriggerer, sanitizeChannelBody, userAccountOf, userCaller, type Agent } from './address.ts';
+export { rowTriggerer, sanitizeChannelBody };
+import { appOfCmd, approvalPreview, createApprovals, ruleRef, sanitizeApprovalValue, verdict, type ApprovalChange, type GrantCommandPolicy, type Policy, type RuleRef } from './approval.ts';
 import { isBrowserTargetId, staticAppOf, type ResolvedTarget } from './apps.ts';
 import { browserDomainPolicy, checkBrowserUrl, isBrowserUrlWhitelisted } from './browser.ts';
 import { MCP_MAX_TEXT, type Register } from './index.ts';
@@ -38,7 +38,7 @@ export interface MailboxOptions {
   peerDiscover?: PeerDiscover;
   peerSeedEventCursor?: PeerSeedEventCursor;
   // 运行器记着每一轮消息的链路，轮内的 outbox.send 按它取 chain_id（第 8.2 节）。不经运行器的测试不传。
-  turns?: Pick<Turns, 'chains' | 'messageIds' | 'trigger'> & Partial<Pick<Turns, 'markRead' | 'absorb' | 'settle' | 'lockOutboxSettlement' | 'markProgressed' | 'channelPosted' | 'peerRunForChain' | 'unambiguousPeerRun' | 'recordWorkerDispatch' | 'isRemoteOnlyPeerTurn'>>;
+  turns?: Pick<Turns, 'chains' | 'messageIds' | 'trigger'> & Partial<Pick<Turns, 'markRead' | 'absorb' | 'settle' | 'lockOutboxSettlement' | 'markProgressed' | 'channelPosted' | 'peerRunForChain' | 'unambiguousPeerRun' | 'recordWorkerDispatch' | 'isRemoteOnlyPeerTurn' | 'triggeredBy'>>;
   maxWorkers?: number;
   claimTimeoutMs?: number;
   now?: () => Date;
@@ -58,9 +58,21 @@ const DIALOGUE_MAX_TEXT = 36_000;
 const ERROR_SUMMARY_MAX = 160;
 const ERROR_INPUT_BOUND = 512;
 
+const ASCII_BOT_MENTION_RE = /(?:^|[^a-zA-Z0-9_.-])@(?:main|octopus|bot)(?=$|[^a-zA-Z0-9_.-])/i;
+const CJK_BOT_MENTION_RE = /(?:^|[^a-zA-Z0-9_.-])@(?:主控|机器人)/;
+
+export function mentionsBot(body: string, explicitMentions?: readonly string[] | null): boolean {
+  if (explicitMentions?.some(m => {
+    const norm = m.trim().toLowerCase();
+    return norm === 'main' || norm === 'bot' || norm === 'octopus' || norm === '主控' || norm === '机器人';
+  })) return true;
+  return ASCII_BOT_MENTION_RE.test(body) || CJK_BOT_MENTION_RE.test(body);
+}
+
 const ERROR_CODE_LABELS: Record<string, string> = {
   DENIED: '无权执行此操作',
   FORBIDDEN: '无权执行此操作',
+  PERMISSION_DENIED: '需要管理员授权',
   TIMEOUT: '执行超时',
   INVALID_ARGUMENTS: '参数无效',
   UNAUTHORIZED: '身份验证失败',
@@ -459,8 +471,13 @@ export function createMailbox({ store, turns, maxWorkers = 5, claimTimeoutMs = 1
 
   const locate = (address: string) => locateAgent(store, address);
 
-  // 调用者能看到的频道：user 全部，main 本项目，worker 本频道。
-  const canSee = (me: Agent | 'user', channel: Channel) => me === 'user' || (me.role === 'main' ? channel.project === me.project : channel.id === me.channel);
+  // 调用者能看到的频道：owner 全部，普通成员仅所属频道（不含内部项目），main 本项目，worker 本频道。
+  const canSeeCaller = (caller: string, channel: Channel) => {
+    if (roleOf(caller) === 'user') return store.canUserReadChannel(caller, channel.id);
+    const agent = locate(caller);
+    if (!agent) return false;
+    return agent.role === 'main' ? channel.project === agent.project : channel.id === agent.channel;
+  };
 
   // 频道时间线上新增的消息（用户消息、main 回复、历史 chat 回复、系统通知）。提交后才通知，回滚的不会推出去。
   const listeners = new Set<(message: ReturnType<typeof view>) => void>();
@@ -481,12 +498,12 @@ export function createMailbox({ store, turns, maxWorkers = 5, claimTimeoutMs = 1
     for (const listener of updates) listener(message);
   }
 
-  function projectEvent(channel: string, body: string, type: string, object: string | null, pause?: PauseNotice) {
+  function projectEvent(channel: string, body: string, type: string, object: string | null, pause?: PauseNotice, triggeredBy?: string | null) {
     const found = store.getChannel(channel);
     if (!found) throw new Error('事件频道不存在');
     return store.insert({ project: found.project, channel, from: 'daemon', to: agentAddress('main', channel), kind: 'report', body,
       status: 'done', request_id: null, chain_id: null, hops: 0, created_at: now().toISOString(),
-      origin: 'system', event_type: type, event_object: object, pause });
+      origin: 'system', event_type: type, event_object: object, pause, triggered_by: triggeredBy ?? null });
   }
 
   const schedules = createSchedules(store, (channel, body, type, object) => {
@@ -498,6 +515,7 @@ export function createMailbox({ store, turns, maxWorkers = 5, claimTimeoutMs = 1
   type SystemNotice = {
     object: string; pause?: PauseNotice; deliver?: boolean; targets?: string[];
     payload?: Record<string, string | number | boolean | null>; caller?: string; request_id?: string | null;
+    triggered_by?: string | null;
   };
   type ScheduleNotice = SystemNotice & { type: 'schedule.fired'; dedupe_key?: string };
   type CallbackNotice = SystemNotice & { type: Exclude<SystemEventType, 'connector.updated' | 'schedule.fired'> };
@@ -506,7 +524,13 @@ export function createMailbox({ store, turns, maxWorkers = 5, claimTimeoutMs = 1
   function systemEvent(channel: string, body: string, event: ScheduleNotice | CallbackNotice) {
     const found = store.getChannel(channel);
     if (!found) throw new Error('事件频道不存在');
-    const written = store.events.append(event.type, { ...event.payload, object: event.object, body, ...(event.pause ? { pause: event.pause } : {}) }, {
+    const written = store.events.append(event.type, {
+      ...event.payload,
+      object: event.object,
+      body,
+      ...(event.pause ? { pause: event.pause } : {}),
+      ...(event.triggered_by ? { triggered_by: event.triggered_by } : {}),
+    }, {
       project: found.project, channel, at: now().toISOString(), origin: { caller: event.caller ?? 'daemon', request_id: event.request_id ?? null, cause_id: null },
       dedupe_key: event.type === 'schedule.fired' ? event.dedupe_key : undefined,
     });
@@ -525,7 +549,7 @@ export function createMailbox({ store, turns, maxWorkers = 5, claimTimeoutMs = 1
     schedules.receive(written.event);
     distributeEvent(store, written.event, () => {});
     const label = event.type === 'approval.resolved' ? '确认请求已处理' : body;
-    return projectEvent(channel, label, event.type, event.object, event.pause);
+    return projectEvent(channel, label, event.type, event.object, event.pause, event.triggered_by ?? null);
   }
 
   function connectorUpdated(name: string, version: string, caller: string, request_id: string | null) {
@@ -746,23 +770,37 @@ export function createMailbox({ store, turns, maxWorkers = 5, claimTimeoutMs = 1
       id: row.id, kind: row.kind, from: row.from, to: row.to, status: row.status, channel: row.channel,
       chain_id: row.chain_id, hops: row.hops, request_id: row.request_id, created_at: row.created_at, claimed_at: row.claimed_at,
       origin: row.origin, reply_to: row.reply_to, event_type: row.event_type, event_object: row.event_object,
+      ...(row.triggered_by ? { triggered_by: row.triggered_by } : {}),
     };
-    if (row.kind !== 'call') return {
-      ...base,
-      body: reader !== 'user' && row.ui_response?.execution?.mode === 'executed'
-        ? `${row.body}。系统已直接执行完成（executed），无需再次调用 ${row.ui_response.execution.cmd}。` : row.body,
-      ...(row.kind === 'message' ? { attachments: messageAttachments(store, row) } : {}),
-      ...(row.receipt_id !== null && reader !== 'user' ? { receipt_sent: true } : {}),
-      ...(row.pause ? { pause: row.pause } : {}),
-      ...(row.ui ? { ui: uiForDisplay(row.ui) } : {}),
-      ...(row.ui_answer ? { ui_answer: row.ui_answer } : {}),
-      ...(row.ui_response ? { ui_response: row.ui_response } : {}),
-      ...(row.canvas ? { canvas: row.canvas } : {}),
-    };
+    if (row.kind !== 'call') {
+      const senderUser = (row.origin === 'user' || row.from.startsWith('user:')) ? store.getUserByCaller(row.from) : undefined;
+      const senderMeta = (row.origin === 'user' || row.from.startsWith('user:'))
+        ? {
+            sender_name: senderUser?.display_name ?? userAccountOf(row.from) ?? row.from,
+            sender_role: senderUser?.role ?? 'member',
+          }
+        : {};
+      return {
+        ...base,
+        ...senderMeta,
+        ...(row.mentions && row.mentions.length ? { mentions: row.mentions } : {}),
+        body: reader !== 'user' && row.ui_response?.execution?.mode === 'executed'
+          ? `${row.body}。系统已直接执行完成（executed），无需再次调用 ${row.ui_response.execution.cmd}。` : row.body,
+        ...(row.kind === 'message' ? { attachments: messageAttachments(store, row) } : {}),
+        ...(row.receipt_id !== null && reader !== 'user' ? { receipt_sent: true } : {}),
+        ...(row.pause ? { pause: row.pause } : {}),
+        ...(row.ui ? { ui: uiForDisplay(row.ui) } : {}),
+        ...(row.ui_answer ? { ui_answer: row.ui_answer } : {}),
+        ...(row.ui_response ? { ui_response: row.ui_response } : {}),
+        ...(row.canvas ? { canvas: row.canvas } : {}),
+      };
+    }
     const body = callBody.parse(JSON.parse(row.body));
     const call = {
       ...base, cmd: row.cmd, target: row.target, state: row.state, authorization: row.authorization,
       credential_id: row.credential_id, credential_version: row.credential_version, outcome: row.outcome, finished_at: row.finished_at,
+      ...(row.decided_by ? { decided_by: row.decided_by } : {}),
+      ...(row.reject_reason ? { reject_reason: row.reject_reason } : {}),
       ...(body.rule ? { rule: body.rule } : {}), ...(body.schedule_summary ? { schedule_summary: body.schedule_summary } : {}), result: body.result, error: body.error,
     };
     if (hidesBody(reader, row)) return call;
@@ -928,10 +966,18 @@ export function createMailbox({ store, turns, maxWorkers = 5, claimTimeoutMs = 1
             ? ([...rows].reverse().find(r => r.kind === 'message' && r.peer_run_id !== null)?.peer_run_id ?? null)
             : null;
       const at = now().toISOString();
+      const activeTriggeredBy = turns?.triggeredBy?.(caller);
+      const chainTriggeredBy = activeTriggeredBy !== undefined
+        ? activeTriggeredBy
+        : (store.openTurn(caller)?.triggered_by
+          ?? [...rows].reverse().find(r => r.triggered_by !== null)?.triggered_by
+          ?? [...rows].reverse().find(r => r.origin === 'user')?.from.replace(/^user:/, '')
+          ?? null);
       const sent = store.insert({
         project: from.project, channel: recipient.channel, from: from.address, to, kind: 'message', body, status: 'queued',
         request_id: request_id ?? null, chain_id: chain, peer_run_id: peerRunId, hops, created_at: at,
         origin: from.role, reply_to: replied, receipt_id: null, attachments: null,
+        triggered_by: chainTriggeredBy,
       });
       if (scheduleRun && scheduleRun.dispatched === null) {
         schedules.dispatched(trigger!.id, trigger!.subscription_id, sent.id);
@@ -1052,12 +1098,29 @@ export function createMailbox({ store, turns, maxWorkers = 5, claimTimeoutMs = 1
     },
     canRead(caller: string, channel: string) {
       const found = store.getChannel(channel);
-      return found !== undefined && canSee(callerOf(store, caller), found);
+      return found !== undefined && canSeeCaller(caller, found);
+    },
+    isOwner(caller: string) {
+      return store.isOwner(caller);
+    },
+    isOwnerId(userId: string) {
+      return store.isOwnerId(userId);
+    },
+    openTurnTriggeredBy(caller: string) {
+      return store.openTurn(caller)?.triggered_by ?? null;
+    },
+    triggeredBy(caller: string) {
+      return turns?.triggeredBy?.(caller) ?? store.openTurn(caller)?.triggered_by ?? null;
+    },
+    isActiveUser(caller: string) {
+      return store.isActiveUser(caller);
+    },
+    canSeeProject(caller: string, project: string) {
+      return store.canUserSeeProject(caller, project);
     },
     postUiConfirm(caller: string, channel: string, body: string, ui: UiSpec, userId: string) {
-      const me = callerOf(store, caller);
       const found = store.getChannel(channel);
-      if (!found || !canSee(me, found)) throw new CmdError('INVALID_ARGUMENTS', `频道不存在：${channel}`);
+      if (!found || !canSeeCaller(caller, found)) throw new CmdError('INVALID_ARGUMENTS', `频道不存在：${channel}`);
       const validated = bindUi(validateUiSpec(ui), found, userId);
       const row = store.insert({
         project: found.project,
@@ -1186,7 +1249,7 @@ export function createMailbox({ store, turns, maxWorkers = 5, claimTimeoutMs = 1
           const { risk } = cmdPolicy;
           let { reason } = cmdPolicy;
           let allowAuto = true;
-          let host = name === 'user.set_password' ? null : targetOf(args);
+          let host = (name === 'user.set_password' || name === 'user.reset_password' || name === 'user.create') ? null : targetOf(args);
           // 先定目标再找规则、等确认：目标不对的不进确认，这一跳直接记失败（第 7 节）。
           let resolved: ResolvedTarget | undefined;
           let refused: Failure | undefined;
@@ -1222,8 +1285,30 @@ export function createMailbox({ store, turns, maxWorkers = 5, claimTimeoutMs = 1
           const judged = agent?.project;
           const turnPeerRun = agent ? turns?.unambiguousPeerRun?.(caller) : undefined;
           const externalApproval = agent && approvalRoute?.(agent.channel, turnPeerRun);
-          const localDecision = judged !== undefined && !refused ? verdict(store, risk, judged, name, resolved?.target_id ?? host, { allowAuto }) : { authorization: 'direct' as const };
-          const decided = externalApproval === 'auto' && localDecision === 'ask' && risk === 'external' && allowAuto ? { authorization: 'auto' as const } : localDecision;
+          const turnTriggeredBy = agent
+            ? (turns?.triggeredBy?.(caller) ?? store.openTurn(caller)?.triggered_by ?? null)
+            : (roleOf(caller) === 'user' ? (userAccountOf(caller) ?? null) : null);
+          const isMemberTriggered = turnTriggeredBy !== null && !store.isOwnerId(turnTriggeredBy);
+          if (!refused && cmdPolicy.ownerOnly && agent && isMemberTriggered) {
+            refused = { error: { code: 'FORBIDDEN', message: '该命令仅限管理员或管理员触发的轮次执行' } };
+          }
+          const targetKey = resolved?.target_id ?? host;
+          const callApp = appOfCmd(name, targetKey);
+          const isReadOnly = readOnly(name);
+          const atIso = now().toISOString();
+          const localDecision = judged !== undefined && !refused
+            ? verdict(store, risk, judged, name, targetKey, {
+                allowAuto,
+                triggeredBy: turnTriggeredBy,
+                channel: agent?.channel ?? null,
+                app: callApp,
+                isReadOnly,
+                nowIso: atIso,
+              })
+            : { authorization: 'direct' as const };
+          const decided = !isMemberTriggered && externalApproval === 'auto' && localDecision === 'ask' && risk === 'external' && allowAuto
+            ? { authorization: 'auto' as const }
+            : localDecision;
           const resolvedChannel = name === 'conn.close'
             ? (() => {
                 const parsed = z.object({ id: text, channel_id: text.optional() }).safeParse(args);
@@ -1236,7 +1321,14 @@ export function createMailbox({ store, turns, maxWorkers = 5, claimTimeoutMs = 1
           const project = agent || target ? undefined : store.getProject(targetProject[name]?.(args) ?? '');
           const roleProject = roleArgs?.project !== undefined && store.listChannels(roleArgs.project).length ? roleArgs.project : null;
           // 等确认的请求带上确认信息，daemon 重启后 approval.list 仍从记录列出（第 7 节）。
-          const approval = decided === 'ask' && (risk === 'external' || risk === 'interrupt') ? approvals.meta(caller, risk, reason) : undefined;
+          const approval = decided === 'ask'
+            ? approvals.meta(caller, risk, reason, {
+                requested_by: turnTriggeredBy,
+                app: callApp,
+                is_read_only: isReadOnly,
+                request_kind: 'tool',
+              })
+            : undefined;
           const chains = approval && agent ? turns?.chains(caller) : undefined;
           const chain = chains?.length === 1 ? chains[0] : null;
           const callPeerRunId = turnPeerRun !== undefined
@@ -1249,8 +1341,9 @@ export function createMailbox({ store, turns, maxWorkers = 5, claimTimeoutMs = 1
             body: JSON.stringify({ arguments: publicArgs, ...scheduleFields(), ...(approval ? { approval: { ...approval, ...(externalApproval === 'delegate' ? { routed: true } : {}) } } : {}) }), replay: privateRole && request_id !== undefined ? JSON.stringify({ arguments: args }) : null,
             status: 'done', request_id: request_id ?? null, chain_id: chain, peer_run_id: callPeerRunId, hops: 0, target: host,
             credential_id: resolved?.target_id ?? null, credential_version: resolved?.credential?.version ?? null,
-            created_at: now().toISOString(), cmd: name, state: decided === 'ask' ? 'waiting' : 'executing',
+            created_at: atIso, cmd: name, state: decided === 'ask' ? 'waiting' : 'executing',
             authorization: decided === 'ask' ? null : decided.authorization, origin: originOf(caller) ?? null,
+            triggered_by: turnTriggeredBy,
           });
           // 放行它的规则写进这一跳的记录（第 7 节），规则撤销后记录里仍在。
           rule = decided === 'ask' ? undefined : decided.rule;
@@ -1276,8 +1369,8 @@ export function createMailbox({ store, turns, maxWorkers = 5, claimTimeoutMs = 1
       };
     },
 
-    register(add: Register, { executeUi, uiError }: { executeUi: (name: string, args: unknown, call: Call) => unknown; uiError?: (message: string, project: string) => void }) {
-      approvals.register(add);
+    register(add: Register, { executeUi, uiError, commandPolicy }: { executeUi: (name: string, args: unknown, call: Call) => unknown; uiError?: (message: string, project: string) => void; commandPolicy?: GrantCommandPolicy }) {
+      approvals.register(add, { commandPolicy });
       schedules.register(add);
       add({
         name: 'outbox.send',
@@ -1303,14 +1396,34 @@ export function createMailbox({ store, turns, maxWorkers = 5, claimTimeoutMs = 1
           if (active !== undefined) {
             const room = Math.max(0, 20 - active.length);
             if (room > 0) {
+              const turnTriggerer = turns?.triggeredBy?.(caller);
+              const compatibleTriggerer = (row: Row) => {
+                if (turnTriggerer === undefined) return true;
+                const next = rowTriggerer(row);
+                if (next === turnTriggerer) return true;
+                // 仅允许系统/节点无用户归属消息（null）与同一活跃 owner 合并；普通成员严禁与 owner、null 或其他成员混批。
+                if (turnTriggerer === null && next !== null && store.isOwnerId(next)) return true;
+                if (next === null && turnTriggerer !== null && store.isOwnerId(turnTriggerer)) return true;
+                return false;
+              };
               store.transaction(() => {
-                const fresh = (ids === undefined
+                const candidates = ids === undefined
                   ? store.inbox(caller).filter(row => !active!.includes(row.id))
                   : ids.flatMap(id => {
                       if (active!.includes(id)) return [];
                       const row = store.get(id);
                       return row && row.kind !== 'call' && row.to === caller && row.status === 'queued' ? [row] : [];
-                    })).slice(0, room);
+                    });
+                // 禁止在活跃轮次中吸收不同触发用户（triggered_by）的新信件，防止权限混杂/提权。
+                const fresh: Row[] = [];
+                for (const row of candidates) {
+                  if (!compatibleTriggerer(row)) {
+                    if (ids === undefined) break;
+                    continue;
+                  }
+                  fresh.push(row);
+                  if (fresh.length >= room) break;
+                }
                 if (!fresh.length) return;
                 const claimed_at = now().toISOString();
                 for (const row of fresh) store.update(row.id, { status: 'claimed', claimed_at });
@@ -1383,8 +1496,24 @@ export function createMailbox({ store, turns, maxWorkers = 5, claimTimeoutMs = 1
           if (before !== undefined && offset !== undefined) throw new CmdError('INVALID_ARGUMENTS', 'before 和 offset 不能同时使用');
           const me = callerOf(store, caller);
           if (me !== 'user' && project !== undefined) throw new CmdError('INVALID_ARGUMENTS', 'project 只供界面指定，Agent 的范围由所在频道决定');
-          if (project !== undefined && !store.getProject(project)) throw new CmdError('INVALID_ARGUMENTS', `项目不存在：${project}`);
-          const scope = me === 'user' ? { project: project ?? null } : recordScope(me);
+          let scope: Scope;
+          if (me === 'user') {
+            if (store.isOwner(caller)) {
+              if (project !== undefined && !store.getProject(project)) throw new CmdError('INVALID_ARGUMENTS', `项目不存在：${project}`);
+              scope = { project: project ?? null };
+            } else {
+              const user = store.getUserByCaller(caller);
+              if (!user || user.status !== 'active') throw new CmdError('FORBIDDEN', '当前用户不可用');
+              if (project === undefined) throw new CmdError('FORBIDDEN', '只有管理员可以查看全局记录');
+              if (!store.canUserSeeProject(caller, project)) throw new CmdError('INVALID_ARGUMENTS', `项目不存在：${project}`);
+              if (filter.channel !== undefined && !store.canUserReadChannel(caller, filter.channel)) {
+                throw new CmdError('INVALID_ARGUMENTS', `频道不存在：${filter.channel}`);
+              }
+              scope = { project, channels: [...store.userChannelIds(user.id)] };
+            }
+          } else {
+            scope = recordScope(me);
+          }
           if (before !== undefined || searchView === 'activity') {
             const { rows, has_more } = store.search(
               scope,
@@ -1410,8 +1539,16 @@ export function createMailbox({ store, turns, maxWorkers = 5, claimTimeoutMs = 1
         roles: ['user', 'main', 'worker'], risk: 'read',
         execute({ id }, { caller }) {
           const me = callerOf(store, caller);
-          // user 能读所有项目和全局记录（同 history.search 的范围）；私有参数和完整结果本来就不在 body 里，只在 replay。
-          const row = me === 'user' ? store.get(id) : store.search(recordScope(me), { id }, { limit: 1, offset: 0, order: 'desc' }).rows[0];
+          // owner 能读所有项目和全局记录；普通成员仅能读所属频道内的记录。
+          let row: Row | undefined;
+          if (me === 'user') {
+            const found = store.get(id);
+            if (found && (store.isOwner(caller) || (found.channel !== null && store.canUserReadChannel(caller, found.channel)))) {
+              row = found;
+            }
+          } else {
+            row = store.search(recordScope(me), { id }, { limit: 1, offset: 0, order: 'desc' }).rows[0];
+          }
           if (!row) throw new CmdError('INVALID_ARGUMENTS', `消息不存在：${id}`);
           return view(row, me);
         },
@@ -1426,7 +1563,12 @@ export function createMailbox({ store, turns, maxWorkers = 5, claimTimeoutMs = 1
           const me = callerOf(store, caller);
           const allRows = store.chain(chain_id);
           if (!allRows.length) throw new CmdError('INVALID_ARGUMENTS', `链路不存在：${chain_id}`);
-          if (me === 'user') return store.chainStats(chain_id, allRows);
+          if (me === 'user') {
+            if (store.isOwner(caller)) return store.chainStats(chain_id, allRows);
+            const visible = allRows.filter(r => r.channel !== null && store.canUserReadChannel(caller, r.channel));
+            if (!visible.length) throw new CmdError('INVALID_ARGUMENTS', `链路不存在：${chain_id}`);
+            return store.chainStats(chain_id, visible);
+          }
           const scope = recordScope(me);
           const visibleRows = allRows.filter(r => {
             if (r.project !== scope.project) return false;
@@ -1449,7 +1591,17 @@ export function createMailbox({ store, turns, maxWorkers = 5, claimTimeoutMs = 1
           if (me !== 'user') return { host: LOCAL, channels: store.listChannels(me.project) };
           const unread = store.unreadByChannel(caller);
           const appsByChannel = store.allChannelApps();
-          return { host: LOCAL, channels: store.listChannels().map(c => ({ ...c, unread: unread.get(c.id) ?? 0, apps: appsByChannel.get(c.id) ?? {} })) };
+          const memberCounts = store.allChannelMemberCounts();
+          const channels = store.listChannels().filter(c => store.canUserReadChannel(caller, c.id));
+          return {
+            host: LOCAL,
+            channels: channels.map(c => ({
+              ...c,
+              unread: unread.get(c.id) ?? 0,
+              apps: appsByChannel.get(c.id) ?? {},
+              member_count: memberCounts.get(c.id) ?? 0,
+            })),
+          };
         },
       });
 
@@ -1460,7 +1612,7 @@ export function createMailbox({ store, turns, maxWorkers = 5, claimTimeoutMs = 1
         roles: ['user'], risk: 'internal',
         execute({ channel, id }, { caller }) {
           const found = store.getChannel(channel);
-          if (!found) throw new CmdError('INVALID_ARGUMENTS', `频道不存在：${channel}`);
+          if (!found || !canSeeCaller(caller, found)) throw new CmdError('INVALID_ARGUMENTS', `频道不存在：${channel}`);
           const row = store.get(id);
           // 只认时间线上的行：执行记录和内部消息用户看不到，不算读到。
           if (!row || row.channel !== channel || !(row.kind === 'report' || (row.kind === 'message' && row.hops === 0))) throw new CmdError('INVALID_ARGUMENTS', `消息不存在：${id}`);
@@ -1483,7 +1635,7 @@ export function createMailbox({ store, turns, maxWorkers = 5, claimTimeoutMs = 1
           if (after !== undefined && before !== undefined) throw new CmdError('INVALID_ARGUMENTS', 'after 和 before 不能同时使用');
           const me = callerOf(store, caller);
           const found = store.getChannel(channel);
-          if (!found || !canSee(me, found)) throw new CmdError('INVALID_ARGUMENTS', `频道不存在：${channel}`);
+          if (!found || !canSeeCaller(caller, found)) throw new CmdError('INVALID_ARGUMENTS', `频道不存在：${channel}`);
           const scope = { project: found.project };
           const viewOpts = readView === 'chat' ? { sanitizeCall: true } : undefined;
           const reverse = before !== undefined || (readView === 'chat' && after === undefined);
@@ -1532,7 +1684,7 @@ export function createMailbox({ store, turns, maxWorkers = 5, claimTimeoutMs = 1
           if (me === 'user') {
             if (channel === undefined) throw new CmdError('INVALID_ARGUMENTS', '请指定频道');
             found = store.getChannel(channel);
-            if (!found) throw new CmdError('INVALID_ARGUMENTS', `频道不存在：${channel}`);
+            if (!found || !canSeeCaller(caller, found)) throw new CmdError('INVALID_ARGUMENTS', `频道不存在：${channel}`);
           } else {
             const target = channel ?? me.channel;
             found = store.getChannel(target);
@@ -1552,6 +1704,7 @@ export function createMailbox({ store, turns, maxWorkers = 5, claimTimeoutMs = 1
           attachments: z.array(text).max(10).optional(),
           reply_to: z.int().positive().optional(),
           chain_id: text.optional(),
+          mentions: z.array(text).max(20).optional(),
           ui: z.unknown().optional(),
           canvas: z.strictObject({
             id: text.max(80),
@@ -1559,10 +1712,10 @@ export function createMailbox({ store, turns, maxWorkers = 5, claimTimeoutMs = 1
           }).optional(),
         }),
         roles: ['user', 'main'], risk: 'internal',
-        execute({ channel, body = '', attachments = [], reply_to, chain_id: givenChain, ui, canvas }, { caller, request_id }) {
+        execute({ channel, body = '', attachments = [], reply_to, chain_id: givenChain, mentions, ui, canvas }, { caller, request_id }) {
           const me = callerOf(store, caller);
           const found = store.getChannel(channel);
-          if (!found || !canSee(me, found)) throw new CmdError('INVALID_ARGUMENTS', `频道不存在：${channel}`);
+          if (!found || !canSeeCaller(caller, found)) throw new CmdError('INVALID_ARGUMENTS', `频道不存在：${channel}`);
           if (me !== 'user' && channel !== me.channel) throw new CmdError('FORBIDDEN', '只能向当前频道发送消息');
           if (found.archived_at !== null) throw new CmdError('CONFLICT', '频道已归档，请先恢复后再发送消息');
           const fromUser = me === 'user';
@@ -1571,12 +1724,15 @@ export function createMailbox({ store, turns, maxWorkers = 5, claimTimeoutMs = 1
           }
           if (fromUser && ui !== undefined) throw new CmdError('INVALID_ARGUMENTS', '只有 main 可以在消息中附带 ui 交互块');
           if (fromUser && givenChain !== undefined) throw new CmdError('INVALID_ARGUMENTS', '只有 main 可以在 channel.post 中指定 chain_id');
-          const uiSpec = ui === undefined ? null : bindUi(validateUiSpec(ui), found);
+          const turnUser = !fromUser ? turns?.triggeredBy?.(caller) : undefined;
+          const boundUser = turnUser ? userCaller(turnUser) : undefined;
+          const uiSpec = ui === undefined ? null : bindUi(validateUiSpec(ui), found, boundUser);
           const refs = [...new Set(attachments)];
           const effectiveBody = fromUser ? body : sanitizeChannelBody(body);
           if (!effectiveBody && !refs.length && !uiSpec && !canvas) throw new CmdError('INVALID_ARGUMENTS', '须提供正文、附件、ui 交互块或画布引用');
           const replied = reply_to === undefined ? null : replyTarget(me, reply_to, found.project, found.id);
           const turnChains = fromUser ? undefined : turns?.chains(caller);
+          const normalizedMentions = mentions && mentions.length ? [...new Set(mentions)] : null;
           const { row, fresh } = store.transaction(() => {
             let postChainId: string | null = null;
             if (!fromUser) {
@@ -1612,10 +1768,24 @@ export function createMailbox({ store, turns, maxWorkers = 5, claimTimeoutMs = 1
                 kind: target.kind,
               };
             }
+            let wakeMain = false;
+            if (fromUser) {
+              if (found.trigger_mode === 'muted') {
+                wakeMain = false;
+              } else if (store.channelMemberCount(found.id) <= 1) {
+                wakeMain = true;
+              } else {
+                const repliedRow = replied !== null ? store.get(replied) : undefined;
+                const repliedToMain = repliedRow !== undefined && repliedRow.origin === 'main';
+                wakeMain = mentionsBot(effectiveBody, normalizedMentions) || repliedToMain;
+              }
+            }
             const message = store.insert({
-              project: found.project, channel, from: caller, to: fromUser ? agentAddress('main', channel) : CHANNEL, kind: 'message', body: effectiveBody,
-              status: fromUser ? 'queued' : 'done', request_id: request_id ?? null, chain_id: fromUser ? randomUUID() : postChainId, hops: 0, created_at: now().toISOString(),
+              project: found.project, channel, from: caller, to: fromUser && wakeMain ? agentAddress('main', channel) : CHANNEL, kind: 'message', body: effectiveBody,
+              status: fromUser && wakeMain ? 'queued' : 'done', request_id: request_id ?? null, chain_id: fromUser ? (wakeMain ? randomUUID() : null) : postChainId, hops: 0, created_at: now().toISOString(),
               origin: fromUser ? 'user' : 'main', reply_to: replied, attachments: refs.length ? refs : null, ui: uiSpec, canvas: canvasSnapshot,
+              triggered_by: fromUser ? (userAccountOf(caller) ?? null) : (turnUser ?? null),
+              mentions: normalizedMentions,
             });
             for (const ref of refs) store.bindArtifact(ref, message.id);
             return { row: message, fresh: true };
@@ -1637,9 +1807,8 @@ export function createMailbox({ store, turns, maxWorkers = 5, claimTimeoutMs = 1
         roles: ['user'], risk: 'internal',
         execute({ channel, channel_id, message_id, action_id, values }, { caller, request_id }) {
           const id = uiChannelOf({ channel, channel_id });
-          const me = callerOf(store, caller);
           const found = store.getChannel(id);
-          if (!found || !canSee(me, found)) throw new CmdError('INVALID_ARGUMENTS', `频道不存在：${id}`);
+          if (!found || !canSeeCaller(caller, found)) throw new CmdError('INVALID_ARGUMENTS', `频道不存在：${id}`);
           if (found.archived_at !== null) throw new CmdError('CONFLICT', '频道已归档，请先恢复后再操作');
           const afterCommit: (() => void)[] = [];
           const { reply, updatedTarget, execution } = store.transaction(() => {
@@ -1687,6 +1856,7 @@ export function createMailbox({ store, turns, maxWorkers = 5, claimTimeoutMs = 1
               attachments: null,
               ui_response: response,
               event_type: 'ui_answer',
+              triggered_by: userAccountOf(caller) ?? null,
             });
             const answer: UiAnswer = {
               reply_id: replyRow.id,

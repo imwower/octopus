@@ -381,9 +381,14 @@ export function createSchedules(
           const agent = cv ? undefined : locateAgent(store, caller);
           const id = cv ? cv.project : projectOf(project_id, agent);
           const channelId = cv ? cv.channel : agent?.channel;
+          if (!cv && !agent && !store.canUserSeeProject(caller, id)) throw new CmdError('INVALID_ARGUMENTS', '项目不存在');
           project(id);
           await refreshPeers(id, channelId, undefined, signal);
-          const rows = cv ? db.list(id).filter(schedule => schedule.channel_id === cv.channel) : db.list(id);
+          const rows = cv
+            ? db.list(id).filter(schedule => schedule.channel_id === cv.channel)
+            : (!agent && !store.isOwner(caller)
+              ? db.list(id).filter(schedule => store.canUserReadChannel(caller, schedule.channel_id))
+              : db.list(id));
           return { schedules: rows.map(schedule => ({ ...present(schedule), recent_runs: db.recent(schedule.id, 3) })), event_types: eventTypes(id, channelId) };
         } });
       add({ name: 'schedule.get', roles: ['user', 'main'], risk: 'read', description: '查看项目计划和运行记录。', schema: key,
@@ -396,9 +401,11 @@ export function createSchedules(
             return { schedule: present(schedule), runs: db.recent(id, 30) };
           }
           const agent = locateAgent(store, caller);
-          return { schedule: present(get(projectOf(project_id, agent), id, agent)), runs: db.recent(id, 30) };
+          const schedule = get(projectOf(project_id, agent), id, agent);
+          if (!agent && !store.canUserReadChannel(caller, schedule.channel_id)) throw new CmdError('NOT_FOUND', '计划不存在');
+          return { schedule: present(schedule), runs: db.recent(id, 30) };
         } });
-      add({ name: 'schedule.create', roles: ['user', 'main'], risk: 'external', description: '创建项目计划。Agent 默认使用当前项目和频道。', schema: create,
+      add({ name: 'schedule.create', roles: ['user', 'main'], ownerOnly: true, risk: 'external', description: '创建项目计划。Agent 默认使用当前项目和频道。', schema: create,
         async execute({ project_id, channel_id, ...input }, { caller, signal }) {
           const agent = locateAgent(store, caller);
           const project = projectOf(project_id, agent);
@@ -411,7 +418,7 @@ export function createSchedules(
           }
           return store.transaction(() => ({ schedule: present(save(project, { ...input, channel_id: channel.id })) }));
         } });
-      add({ name: 'schedule.update', transactional: true, roles: ['user', 'main'], risk: 'external', description: '修改项目计划。用 enabled 启用或暂停。', schema: update,
+      add({ name: 'schedule.update', transactional: true, roles: ['user', 'main'], ownerOnly: true, risk: 'external', description: '修改项目计划。用 enabled 启用或暂停。', schema: update,
         execute({ project_id, id, ...patch }, { caller, signal }) {
           const agent = locateAgent(store, caller);
           const project = projectOf(project_id, agent);
@@ -450,13 +457,13 @@ export function createSchedules(
           }
           return apply();
         } });
-      add({ name: 'schedule.delete', roles: ['user', 'main'], risk: 'external', description: '删除项目计划。', schema: key,
+      add({ name: 'schedule.delete', roles: ['user', 'main'], ownerOnly: true, risk: 'external', description: '删除项目计划。', schema: key,
         execute({ project_id, id }, { caller }) {
           const agent = locateAgent(store, caller);
           const project = projectOf(project_id, agent);
           return store.transaction(() => { get(project, id, agent); db.remove(id); return { id }; });
         } });
-      add({ name: 'schedule.run_now', roles: ['user', 'main'], risk: 'external', description: '立即运行项目计划。', schema: key,
+      add({ name: 'schedule.run_now', roles: ['user', 'main'], ownerOnly: true, risk: 'external', description: '立即运行项目计划。', schema: key,
         execute({ project_id, id }, { caller, request_id }) {
           return store.transaction(() => {
             const agent = locateAgent(store, caller);

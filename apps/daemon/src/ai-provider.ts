@@ -378,7 +378,7 @@ export function registerHostDiscoveryCmd(
     name: 'account.discover',
     description: '探测宿主机 AI CLI 的安装、登录和模型状态',
     schema: z.object({ id: z.enum(hostIds).optional() }).strict(),
-    roles: ['user'], risk: 'internal',
+    roles: ['user'], ownerOnly: true, risk: 'internal',
     execute: async args => {
       const found = await discoverHostProviders(providers, args, opts);
       opts?.onDiscovered?.();
@@ -884,7 +884,7 @@ export function registerAccountCmds(
     name: 'account.list',
     description: '列出 AI 提供商及状态，不含密钥',
     schema: z.object({}).strict(),
-    roles: ['user'], risk: 'internal',
+    roles: ['user'], ownerOnly: true, risk: 'internal',
     execute: () => listProviders(providers),
   });
   add({
@@ -900,7 +900,7 @@ export function registerAccountCmds(
       disabled_models: disabledModelsSchema.optional(),
       default_model: z.string().optional(),
     }).strict(),
-    roles: ['user'], risk: 'internal',
+    roles: ['user'], ownerOnly: true, risk: 'internal',
     execute: args => createProvider(providers, args),
   });
   add({
@@ -916,7 +916,7 @@ export function registerAccountCmds(
       default_model: z.string().optional(),
       enabled: z.boolean().optional(),
     }).strict(),
-    roles: ['user'], risk: 'internal',
+    roles: ['user'], ownerOnly: true, risk: 'internal',
     execute: args => {
       const updated = updateProvider(providers, args);
       opts?.onModelsChanged?.(args.id);
@@ -927,7 +927,7 @@ export function registerAccountCmds(
     name: 'account.delete',
     description: '删除第三方 API Key AI 提供商及其密钥；官方 CLI 或仍被引用的提供商不可删除',
     schema: z.object({ id: z.string() }).strict(),
-    roles: ['user'], risk: 'internal',
+    roles: ['user'], ownerOnly: true, risk: 'internal',
     execute: ({ id }) => deleteProvider(providers, id, opts?.references, opts?.onDelete),
   });
   add({
@@ -939,21 +939,21 @@ export function registerAccountCmds(
       api_key: z.string().optional(),
       api: z.enum(['anthropic', 'openai']).optional(),
     }).strict(),
-    roles: ['user'], risk: 'read',
+    roles: ['user'], ownerOnly: true, risk: 'read',
     execute: args => fetchProviderModels(providers, args, { fetch: opts?.fetch }),
   });
   add({
     name: 'account.clear_quota',
     description: '清除一个 AI 提供商的额度冷却，返回更新后的状态',
     schema: z.object({ id: z.string() }).strict(),
-    roles: ['user'], risk: 'internal',
+    roles: ['user'], ownerOnly: true, risk: 'internal',
     execute: ({ id }) => view(providers, clearQuotaCooldown(providers.repository, id)),
   });
   add({
     name: 'account.check',
     description: '对一个 AI 提供商做一次真实调用，按结果更新状态',
     schema: z.object({ id: z.string() }).strict(),
-    roles: ['user'], risk: 'internal',
+    roles: ['user'], ownerOnly: true, risk: 'internal',
     execute: args => checkProvider(providers, args.id, run),
   });
 }

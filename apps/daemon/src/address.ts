@@ -10,6 +10,8 @@ export interface Agent extends AgentAddress { project: string }
 
 // 第一版只有本机。
 export const LOCAL = 'local';
+// 多用户混批降权哨兵：永远不匹配任何 owner 或用户/频道授权规则（fail-closed）。
+export const RESTRICTED_TRIGGERER = '__restricted__';
 const ADDRESS = /^([a-z][a-z0-9_-]*)\.([a-z0-9][a-z0-9_-]*)\.([a-z][a-z0-9-]*)$/;
 
 export function parseAgent(address: string): AgentAddress | undefined {
@@ -26,6 +28,18 @@ export function agentAddress(name: string, channel: string, host = LOCAL) {
 
 export function userCaller(account: string) {
   return `user:${account}`;
+}
+
+export function userAccountOf(caller: string): string | undefined {
+  if (!caller.startsWith('user:')) return undefined;
+  const account = caller.slice(5);
+  return account.length > 0 ? account : undefined;
+}
+
+export function rowTriggerer(row: { triggered_by?: string | null; origin?: string | null; from: string }): string | null {
+  if (row.triggered_by) return row.triggered_by;
+  if (row.origin === 'user') return userAccountOf(row.from) ?? null;
+  return null;
 }
 
 export function roleOf(caller: string): Role | undefined {

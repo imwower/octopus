@@ -588,7 +588,7 @@ export function createPeer({ store, mailbox, artifacts, readSecret, cancelWork, 
       const message = store.insert({ project: store.getChannel(run.channel)?.project ?? null, channel: run.channel,
         from: agentAddress('main', run.project, run.host), to: run.from, kind: 'message', status: 'queued',
         body: JSON.stringify({ type: 'peer.result', ...publicState(next) }), origin: 'node', chain_id: run.chain_id,
-        hops: run.hops + 1, created_at: new Date().toISOString(), request_id: null });
+        hops: run.hops + 1, created_at: new Date().toISOString(), request_id: null, triggered_by: run.triggered_by ?? null });
       return { message, expired };
     });
     expired.after();
@@ -936,7 +936,7 @@ export function createPeer({ store, mailbox, artifacts, readSecret, cancelWork, 
           throw new CmdError(code, error.message, { uncertain: error.code === 'PEER_UNCERTAIN' });
         }
       };
-      add({ name: 'peer.delegate', description: '委派一个任务给对端项目的 main。须提供 request_id。', roles: ['main'], risk: 'internal', details,
+      add({ name: 'peer.delegate', description: '委派一个任务给对端项目的 main。须提供 request_id。', roles: ['main'], ownerOnly: true, risk: 'internal', details,
         schema: z.strictObject({ host: alias, body: text, chain_id: id.optional() }),
         execute({ host, body, chain_id }, { caller, request_id, signal }) {
           return handle(async () => {
@@ -954,8 +954,9 @@ export function createPeer({ store, mailbox, artifacts, readSecret, cancelWork, 
             const chain = mailbox.currentChain(caller, chain_id);
             if (chain && store.chain(chain).some(row => row.origin === 'node' && row.hops === 1 && row.to === caller)) throw denied();
             const delegation_id = randomUUID();
+            const triggered_by = mailbox.triggeredBy?.(caller) ?? store.openTurn(caller)?.triggered_by ?? null;
             const run: PeerRun = { delegation_id, run_id: delegation_id, project, body, from: caller, host, request_id, chain_id: chain ?? randomUUID(), hops: 1,
-              state: 'running', token_id: null, message_id: null, channel: agent.channel };
+              state: 'running', token_id: null, message_id: null, channel: agent.channel, triggered_by };
             runs.save(run);
             syncPolling();
             sending.add(delegation_id);

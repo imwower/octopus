@@ -4,8 +4,8 @@ import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 import { z } from 'zod';
 import { CmdError, type CatalogScope, type ExecuteResult, type Failure } from '@octopus/catalog';
-import { agentAddress, callerOf, canvasCaller, parseCanvas } from './address.ts';
-import type { Risk } from './approval.ts';
+import { agentAddress, callerOf, canvasCaller, parseCanvas, userAccountOf } from './address.ts';
+import { appOfCmd, type Risk } from './approval.ts';
 import type { UiSpec } from './gen-ui.ts';
 import type { Register } from './index.ts';
 import type { Mailbox } from './mailbox.ts';
@@ -35,6 +35,10 @@ const CANVAS_PERMANENT_DENY_EXACT = new Set<string>([
   'system.alerts',
   'artifact.save',
   'artifact.delete',
+  'schedule.create',
+  'schedule.update',
+  'schedule.delete',
+  'schedule.run_now',
   'canvas.create',
   'canvas.update',
   'canvas.rollback',
@@ -541,7 +545,9 @@ export function registerCanvasCmds(
       }
       const me = callerOf(store, caller);
       if (me === 'user' && !channel && project && pinned_only) {
-        if (!store.getProject(project)) throw new CmdError('INVALID_ARGUMENTS', `项目不存在：${project}`);
+        if (!store.getProject(project) || !store.canUserSeeProject(caller, project)) {
+          throw new CmdError('INVALID_ARGUMENTS', `项目不存在：${project}`);
+        }
         const canvases = store.listPinnedCanvases(project).filter(c => mailbox.canRead(caller, c.channel));
         return { project, channel: null, canvases };
       }
@@ -665,6 +671,7 @@ export function registerCanvasCmds(
 export interface CanvasDirectPolicy {
   exists: boolean;
   risk?: Risk;
+  ownerOnly?: boolean;
   hostOnly?: boolean;
   canvasReadable?: boolean;
   enabled: (caller: string, host?: string) => boolean;
@@ -943,6 +950,8 @@ export function createCanvasDirect({
           if (!canvas) throw new CmdError('NOT_FOUND', '画布版本不存在');
           const callerStr = canvasCaller(canvas.id, canvas.project, canvas.channel);
           const at = now().toISOString();
+          const callerIsOwner = store.isOwner(input.userId);
+          const memberUserId = callerIsOwner ? null : (userAccountOf(input.userId) ?? null);
 
           const prepared: PreparedCanvasItem[] = [];
           const claimedOnceIds = new Set<string>();
@@ -955,6 +964,9 @@ export function createCanvasDirect({
             if (!policy.exists || !policy.risk) {
               throw new CmdError('NOT_FOUND', `未知命令：${cmdName}`);
             }
+            if (!callerIsOwner && policy.ownerOnly === true) {
+              throw new CmdError('FORBIDDEN', `命令 ${cmdName} 仅限管理员执行`);
+            }
             const lockedArgs = lockCanvasArgs(store, cmdName, raw.args ?? {}, canvas);
             const host = typeof lockedArgs.host === 'string' ? lockedArgs.host : undefined;
             if (!policy.enabled(callerStr, host)) {
@@ -962,6 +974,20 @@ export function createCanvasDirect({
             }
             const target = targetOfCanvasArgs(lockedArgs);
             const argsHash = canonicalArgsHash(lockedArgs);
+            if (!callerIsOwner) {
+              const matchedMemberRule = store.matchRule(canvas.project, cmdName, target || null, {
+                granteeType: 'member',
+                userId: memberUserId,
+                channelId: canvas.channel,
+                app: appOfCmd(cmdName, target || null),
+                isReadOnly: policy.risk === 'read',
+                nowIso: at,
+              });
+              if (!matchedMemberRule) {
+                throw new CmdError('PERMISSION_DENIED', `需要管理员授权才能通过画布执行 ${cmdName}`, { can_request: true });
+              }
+              store.touchRule(matchedMemberRule.id, at);
+            }
             if (isCanvasReadWhitelisted(cmdName, policy)) {
               prepared.push({ id: raw.id, cmd: cmdName, lockedArgs, target, risk: policy.risk, argsHash, auth: 'read' });
               continue;
@@ -1052,8 +1078,20 @@ export function createCanvasDirect({
         });
       } catch (e) {
         if (e instanceof CmdError) {
-          const status = e.code === 'NOT_FOUND' ? 404 : e.code === 'FORBIDDEN' || e.code === 'CMD_DISABLED' ? 403 : e.code === 'CONFLICT' ? 409 : 400;
-          return { status, body: { ok: false, error: { code: e.code, message: e.message } } };
+          const status = e.code === 'NOT_FOUND' ? 404
+            : e.code === 'FORBIDDEN' || e.code === 'PERMISSION_DENIED' || e.code === 'CMD_DISABLED' ? 403
+            : e.code === 'CONFLICT' ? 409 : 400;
+          return {
+            status,
+            body: {
+              ok: false,
+              error: {
+                code: e.code,
+                message: e.message,
+                ...(e.can_request !== undefined ? { can_request: e.can_request } : {}),
+              },
+            },
+          };
         }
         throw e;
       }
@@ -1128,7 +1166,26 @@ export function createCanvasDirect({
               throw new CmdError('FORBIDDEN', '无权访问该画布');
             }
             const recheckAt = now().toISOString();
+            const recheckIsOwner = store.isOwner(input.userId);
+            const recheckMemberId = recheckIsOwner ? null : (userAccountOf(input.userId) ?? null);
             for (const item of phase1.items) {
+              if (!recheckIsOwner) {
+                const itemPolicy = policyOf(item.cmd);
+                if (itemPolicy.ownerOnly === true) {
+                  throw new CmdError('FORBIDDEN', `命令 ${item.cmd} 仅限管理员执行`);
+                }
+                const matchedGrant = store.matchRule(phase1.canvas.project, item.cmd, item.target || null, {
+                  granteeType: 'member',
+                  userId: recheckMemberId,
+                  channelId: phase1.canvas.channel,
+                  app: appOfCmd(item.cmd, item.target || null),
+                  isReadOnly: item.risk === 'read',
+                  nowIso: recheckAt,
+                });
+                if (!matchedGrant) {
+                  throw new CmdError('PERMISSION_DENIED', `需要管理员授权才能通过画布执行 ${item.cmd}`, { can_request: true });
+                }
+              }
               if (item.auth === 'canvas_version') {
                 const grant = item.grantId ? store.getCanvasGrant(item.grantId) : null;
                 if (!grant || grant.revoked_at !== null) {
@@ -1143,8 +1200,18 @@ export function createCanvasDirect({
           });
         } catch (e) {
           if (e instanceof CmdError) {
-            const status = e.code === 'FORBIDDEN' ? 403 : e.code === 'CONFLICT' ? 409 : 400;
-            return { status, body: { ok: false, error: { code: e.code, message: e.message } } };
+            const status = e.code === 'FORBIDDEN' || e.code === 'PERMISSION_DENIED' ? 403 : e.code === 'CONFLICT' ? 409 : 400;
+            return {
+              status,
+              body: {
+                ok: false,
+                error: {
+                  code: e.code,
+                  message: e.message,
+                  ...(e.can_request !== undefined ? { can_request: e.can_request } : {}),
+                },
+              },
+            };
           }
           throw e;
         }

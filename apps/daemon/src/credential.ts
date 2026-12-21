@@ -123,7 +123,13 @@ const ACCOUNT_SECRET_CMDS = new Set(['account.create', 'account.update', 'accoun
 export function redactCredentialArgs(secrets: Pick<CredentialSecrets, 'fingerprint'>) {
   return (name: string, args: unknown) => {
     if (/^(?:connector\.(?:read|install|update)|fetch\.(?:get|page))$/.test(name)) return { fingerprint: secrets.fingerprint(args) };
-    if (name === 'user.set_password') return { fingerprint: secrets.fingerprint(args) };
+    if (name === 'user.set_password' || name === 'user.reset_password') return { fingerprint: secrets.fingerprint(args) };
+    if (name === 'user.create') {
+      if (!isObject(args)) return { fingerprint: secrets.fingerprint(args) };
+      const out = { ...args };
+      if (Object.hasOwn(out, 'password')) out.password = secrets.fingerprint(out.password);
+      return out;
+    }
     if (ACCOUNT_SECRET_CMDS.has(name)) {
       if (!isObject(args)) return { fingerprint: secrets.fingerprint(args) };
       const out = { ...args };
@@ -337,7 +343,7 @@ export function registerCredentialCmds(add: Register, { store, secrets, mailbox,
     name: 'credential.list',
     description: '列出凭证：名称、类型、字段、版本、状态、自动刷新状态、最近使用时间及引用该凭证的服务列表。不含凭证密文内容。',
     schema: z.strictObject({}),
-    roles: ['user'], risk: 'read',
+    roles: ['user'], ownerOnly: true, risk: 'read',
     execute() {
       const apps = store.listApps();
       return { credentials: store.listCredentials().map(c => view(c, apps)) };
@@ -357,7 +363,7 @@ export function registerCredentialCmds(add: Register, { store, secrets, mailbox,
       headers: headersAddSchema.optional(),
       refresh_secrets: tokenRefreshSecretsSchema.optional(),
     }),
-    roles: ['user'], risk: 'internal',
+    roles: ['user'], ownerOnly: true, risk: 'internal',
     async execute({ name, type, fields: input, secret, headers, refresh_secrets }, { signal }) {
       const fields = parseFields(type, input);
       const refreshConfig = type === 'token' && isTokenRefreshConfig(fields.refresh) ? fields.refresh : undefined;
@@ -449,7 +455,7 @@ export function registerCredentialCmds(add: Register, { store, secrets, mailbox,
       headers: headersUpdateSchema.optional(),
       refresh_secrets: tokenRefreshSecretsUpdateSchema.optional(),
     }),
-    roles: ['user'], risk: 'internal',
+    roles: ['user'], ownerOnly: true, risk: 'internal',
     async execute({ id, name, fields: input, secret, headers, refresh_secrets }, { signal }) {
       const found = store.getCredential(id);
       if (!found) throw new CmdError('INVALID_ARGUMENTS', `凭证不存在：${id}`);
@@ -611,7 +617,7 @@ export function registerCredentialCmds(add: Register, { store, secrets, mailbox,
     name: 'credential.refresh',
     description: '手动刷新一条开启自动刷新的令牌凭证。不递增凭证版本，也不撤销引用该凭证的应用授权与确认规则。',
     schema: z.strictObject({ id: z.string().min(1) }),
-    roles: ['user'], risk: 'internal',
+    roles: ['user'], ownerOnly: true, risk: 'internal',
     async execute({ id }, { signal }) {
       await activeRefresher.manualRefresh(id, signal);
       const updated = store.getCredential(id);
@@ -624,7 +630,7 @@ export function registerCredentialCmds(add: Register, { store, secrets, mailbox,
     name: 'credential.delete',
     description: '删除一条未被任何应用引用的凭证及其全部密文版本。',
     schema: z.strictObject({ id: z.string().min(1) }),
-    roles: ['user'], risk: 'internal',
+    roles: ['user'], ownerOnly: true, risk: 'internal',
     execute({ id }) {
       const found = store.getCredential(id);
       if (!found) throw new CmdError('INVALID_ARGUMENTS', `凭证不存在：${id}`);

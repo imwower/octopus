@@ -1,0 +1,1318 @@
+import assert from 'node:assert/strict';
+import { once } from 'node:events';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { request } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import type { Duplex } from 'node:stream';
+import test, { type TestContext } from 'node:test';
+import { z } from 'zod';
+import { openAgentConfig } from './agent-config.ts';
+import { openAgentModels } from './agent-models.ts';
+import { openProviders } from './ai-provider.ts';
+import { RESTRICTED_TRIGGERER } from './address.ts';
+import { createApps } from './apps.ts';
+import { registerArtifactCmds } from './artifact.ts';
+import { createAuth, openPasswords } from './auth.ts';
+import { registerCanvasCmds } from './canvas.ts';
+import { createConnectors } from './connector.ts';
+import { openCredentialSecrets, redactCredentialArgs, registerCredentialCmds } from './credential.ts';
+import { createDaemon } from './index.ts';
+import { createMailbox } from './mailbox.ts';
+import { createProject, ensureOctopusProject, registerManageCmds } from './manage.ts';
+import { createRunner, createTurns, mergeTriggerers, READ_ONLY } from './runner.ts';
+import { openStore } from './store.ts';
+import { registerSystemCmds } from './system-cmds.ts';
+import { createUiBridge, registerUiCopilotCmds } from './ui-copilot.ts';
+import { registerUserCmds } from './user.ts';
+import { enlistAgent, registerWorkerCmds } from './worker.ts';
+
+const ADMIN_PASS = 'owner-pass-2026!';
+const MEMBER_PASS = 'member-pass-2026!';
+
+function connectWs(port: number, cookie: string) {
+  return new Promise<{
+    socket: Duplex;
+    frames: Record<string, unknown>[];
+    closed: Promise<void>;
+    close(): void;
+  }>((resolve, reject) => {
+    const req = request({
+      host: '127.0.0.1',
+      port,
+      path: '/ws',
+      headers: {
+        connection: 'Upgrade',
+        upgrade: 'websocket',
+        'sec-websocket-version': '13',
+        'sec-websocket-key': Buffer.alloc(16, 7).toString('base64'),
+        origin: `http://127.0.0.1:${port}`,
+        cookie,
+      },
+    });
+    req.on('response', res => reject(new Error(`WS handshake rejected: HTTP ${res.statusCode}`)));
+    req.on('upgrade', (_res, socket: Duplex, head: Buffer) => {
+      let buffer = head;
+      const frames: Record<string, unknown>[] = [];
+      let resolveClosed!: () => void;
+      const closed = new Promise<void>(r => { resolveClosed = r; });
+      const drain = () => {
+        while (buffer.length >= 2) {
+          const opcode = buffer[0] & 0x0f;
+          const size = buffer[1] & 0x7f;
+          const extended = size === 126 ? 2 : size === 127 ? 8 : 0;
+          if (buffer.length < 2 + extended) return;
+          const length = size === 126 ? buffer.readUInt16BE(2) : size === 127 ? Number(buffer.readBigUInt64BE(2)) : size;
+          if (buffer.length < 2 + extended + length) return;
+          const payload = buffer.subarray(2 + extended, 2 + extended + length);
+          buffer = buffer.subarray(2 + extended + length);
+          if (opcode === 8) { socket.end(); return; }
+          if (opcode !== 1) continue;
+          frames.push(JSON.parse(payload.toString('utf8')) as Record<string, unknown>);
+        }
+      };
+      socket.on('data', (chunk: Buffer) => { buffer = Buffer.concat([buffer, chunk]); drain(); });
+      socket.on('close', () => resolveClosed());
+      socket.on('error', () => resolveClosed());
+      drain();
+      resolve({ socket, frames, closed, close: () => socket.destroy() });
+    });
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+async function setupWorld(t: TestContext, opts?: { now?: () => Date }) {
+  const dir = mkdtempSync(join(tmpdir(), 'octopus-group-users-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const dbPath = join(dir, 'octopus.sqlite');
+  const artifactsDir = join(dir, 'artifacts');
+  const now = opts?.now ?? (() => new Date('2026-12-21T09:00:00.000Z'));
+
+  const passwords = openPasswords(dir);
+  await passwords.set(ADMIN_PASS);
+
+  const store = openStore(dbPath);
+  t.after(() => store.close());
+  createProject(store, 'p1', { now: now() });
+  ensureOctopusProject(store, dbPath, now());
+
+  const auth = createAuth({ passwords, store, now: () => now().getTime() });
+  const turns = createTurns(store);
+  const apps = createApps({ store, connectors: createConnectors([]) });
+  const secrets = openCredentialSecrets(dir);
+  const mailbox = createMailbox({
+    store,
+    turns,
+    now,
+    redact: redactCredentialArgs(secrets),
+    resolveTarget: apps.resolveTarget,
+    readOnly: cmd => READ_ONLY.includes(cmd) || cmd === 'crm.query',
+  });
+  const providers = openProviders(dir);
+  providers.repository.save({
+    id: 'mock',
+    name: 'Mock',
+    api: 'anthropic',
+    base_url: 'http://127.0.0.1:1',
+    models: ['m1'],
+    default_model: 'm1',
+    status: 'unchecked',
+    checked_at: now().toISOString(),
+    error: null,
+  });
+  const models = openAgentModels(dir, providers);
+  models.set('main', 'mock/m1');
+  const config = openAgentConfig(dir, models, store);
+
+  const uiBridge = createUiBridge();
+  let sessionRevokedCount = 0;
+  const daemon = createDaemon({
+    auth,
+    mailbox,
+    turns,
+    uiBridge,
+    uiStore: store,
+    enabled: apps.enabled,
+    visible: apps.visible,
+    revealCredential: () => null,
+    assets: { root: artifactsDir, store },
+    vnc: () => () => {},
+  });
+
+  registerUserCmds(daemon.register, auth, store, {
+    now,
+    onSessionRevoked: () => { sessionRevokedCount++; daemon.sockets.sweep(); },
+    commandPolicy: daemon.commandPolicy,
+  });
+  registerManageCmds(daemon.register, store, { list: async () => [] }, config, daemon.sockets, {
+    apps,
+    mailbox,
+    now,
+    commandPolicy: daemon.commandPolicy,
+  });
+  apps.register(daemon.register, mailbox);
+  registerCredentialCmds(daemon.register, { store, secrets, mailbox });
+  registerSystemCmds(daemon.register, { version: 'test', started_at: now().toISOString() }, { store });
+  registerArtifactCmds(daemon.register, store, artifactsDir, { readFile: () => { throw new Error('unused'); } });
+  registerCanvasCmds(daemon.register, { store, mailbox, emitCanvas: daemon.emitCanvas, uiBridge, now });
+  registerUiCopilotCmds(daemon.register, { store, mailbox, bridge: uiBridge, turns, now, rpcTimeoutMs: 300 });
+  registerWorkerCmds(daemon.register, {
+    store,
+    mailbox,
+    models,
+    providers: providers.repository,
+    config,
+    desktops: { list: async () => [], remove: async () => true, removeWorkspace: async () => {} },
+    shell: { end: async () => {} },
+    browser: { closeFor: async () => {} },
+    daemon,
+    apps,
+    now,
+  });
+
+  // Register test tools with different risk profiles (read vs external) and built-in shell.exec
+  let readRuns = 0;
+  let extRuns = 0;
+  let shellRuns = 0;
+  daemon.register({
+    name: 'crm.query',
+    description: '只读查询外部 CRM',
+    schema: z.strictObject({ q: z.string() }),
+    roles: ['main', 'worker'],
+    risk: 'read',
+    canvasReadable: true,
+    execute: ({ q }) => ({ ok: true, q, runs: ++readRuns }),
+  });
+  daemon.register({
+    name: 'crm.update',
+    description: '修改外部 CRM 数据',
+    schema: z.strictObject({ id: z.string() }),
+    roles: ['main', 'worker'],
+    risk: 'external',
+    reason: '修改 CRM 记录',
+    execute: ({ id }) => ({ ok: true, id, runs: ++extRuns }),
+  });
+  daemon.register({
+    name: 'shell.exec',
+    description: '执行内置 shell 命令（测试桩）',
+    schema: z.strictObject({ cmd: z.string() }),
+    roles: ['main', 'worker'],
+    risk: 'internal',
+    execute: ({ cmd }) => ({
+      session_id: 's1',
+      exit_code: 0,
+      signal: null,
+      timed_out: false,
+      stdout: cmd,
+      stderr: '',
+      truncated: false,
+      runs: ++shellRuns,
+    }),
+  });
+  daemon.register({
+    name: 'peer.delegate',
+    description: '委派任务给对端节点（测试桩）',
+    schema: z.strictObject({ host: z.string(), body: z.string() }),
+    roles: ['main'],
+    ownerOnly: true,
+    risk: 'internal',
+    execute: ({ host, body }) => ({ ok: true, host, body }),
+  });
+  daemon.register({
+    name: 'ops.admin_only',
+    description: '仅限管理员触发轮次执行的代理命令（测试桩）',
+    schema: z.strictObject({ action: z.string() }),
+    roles: ['main'],
+    ownerOnly: true,
+    risk: 'internal',
+    execute: ({ action }) => ({ ok: true, action }),
+  });
+
+  daemon.server.listen(0, '127.0.0.1');
+  await once(daemon.server, 'listening');
+  t.after(() => new Promise<void>(resolve => {
+    daemon.sockets.closeAll();
+    daemon.server.close(() => resolve());
+    daemon.server.closeAllConnections();
+  }));
+  const addr = daemon.server.address();
+  assert.ok(addr && typeof addr !== 'string');
+  const base = `http://127.0.0.1:${addr.port}`;
+
+  async function post(path: string, body: unknown, headers: Record<string, string> = {}) {
+    const res = await fetch(`${base}/${path}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', ...headers },
+      body: JSON.stringify(body),
+    });
+    return { status: res.status, headers: res.headers, body: await res.json() as Record<string, unknown> };
+  }
+
+  async function login(account: string, password: string) {
+    const res = await post('login', { account, password });
+    const cookie = (res.headers.get('set-cookie') ?? '').split(';')[0];
+    return { ...res, cookie };
+  }
+
+  const exec = (caller: string, name: string, args: unknown = {}, request_id?: string) =>
+    daemon.catalog.execute({ name, arguments: args, request_id }, caller);
+
+  const ok = async <T = Record<string, unknown>>(p: Promise<unknown>): Promise<T> => {
+    const res = await p as { result?: T; error?: unknown };
+    assert.ok('result' in res, `expected ok result, got: ${JSON.stringify(res)}`);
+    return res.result as T;
+  };
+
+  const fail = async (p: Promise<unknown>) => {
+    const res = await p as { error?: { code: string; message: string; can_request?: boolean } };
+    assert.ok('error' in res && res.error, `expected error, got: ${JSON.stringify(res)}`);
+    return res.error;
+  };
+
+  const beginTurn = (address: string, id: number, triggeredBy: string | null, chains: string[] = []) =>
+    turns.begin(address, id, chains, undefined, undefined, undefined, [], [], undefined, undefined, triggeredBy);
+
+  return {
+    dir, dbPath, artifactsDir, store, auth, turns, mailbox, daemon, uiBridge, apps, base, port: addr.port,
+    providers, models, config,
+    post, login, exec, ok, fail, beginTurn,
+    counts: () => ({ readRuns, extRuns, shellRuns, sessionRevokedCount }),
+  };
+}
+
+test('1. 用户管理与认证：admin 无缝迁移、独立账号限流、禁用踢会话与 WS、保护最后 owner', async t => {
+  const w = await setupWorld(t);
+
+  // admin 从 admin-password.json 无缝迁移为首位 owner，/login 返回身份元数据
+  const adminLogin = await w.login('admin', ADMIN_PASS);
+  assert.equal(adminLogin.status, 200);
+  assert.equal(adminLogin.body.account, 'admin');
+  assert.equal(adminLogin.body.role, 'owner');
+  assert.equal(typeof adminLogin.body.user_id, 'string');
+  assert.equal(typeof adminLogin.body.display_name, 'string');
+
+  // 创建普通成员 alice 与第二管理员 owner2
+  const aliceRes = await w.ok<{ user: { id: string; account: string; role: string } }>(w.exec('user:admin', 'user.create', {
+    account: 'alice',
+    display_name: 'Alice',
+    password: MEMBER_PASS,
+    role: 'member',
+  }, 'create-alice'));
+  assert.equal(aliceRes.user.account, 'alice');
+  assert.equal(aliceRes.user.role, 'member');
+
+  // 密码不得出现在执行记录中
+  const createRow = w.store.findCall('user:admin', 'user.create', 'create-alice');
+  assert.ok(createRow && !createRow.body.includes(MEMBER_PASS));
+
+  // 分账号限流：锁定 alice 不影响 admin 登录
+  for (let i = 0; i < 6; i++) {
+    await w.login('alice', 'wrong-pass-000');
+  }
+  const aliceLocked = await w.login('alice', MEMBER_PASS);
+  assert.equal(aliceLocked.status, 429);
+  const adminStillOk = await w.login('admin', ADMIN_PASS);
+  assert.equal(adminStillOk.status, 200);
+
+  // 创建新成员 bob，登录并建立 WS；禁用后会话立即失效且 WS 断开
+  await w.ok(w.exec('user:admin', 'user.create', {
+    account: 'bob',
+    display_name: 'Bob',
+    password: MEMBER_PASS,
+    role: 'member',
+  }));
+  const bobLogin = await w.login('bob', MEMBER_PASS);
+  assert.equal(bobLogin.status, 200);
+  const bobWs = await connectWs(w.port, bobLogin.cookie);
+  t.after(() => bobWs.close());
+
+  const meRes = await w.post('execute', { name: 'user.me', arguments: {} }, { cookie: bobLogin.cookie });
+  assert.equal(meRes.status, 200);
+  assert.equal((meRes.body.result as { role: string }).role, 'member');
+
+  await w.ok(w.exec('user:admin', 'user.disable', { id: 'bob' }));
+  await Promise.race([
+    bobWs.closed,
+    new Promise((_, rej) => setTimeout(() => rej(new Error('bob WS should close on disable')), 2000)),
+  ]);
+  const afterDisable = await w.post('execute', { name: 'user.me', arguments: {} }, { cookie: bobLogin.cookie });
+  assert.equal(afterDisable.status, 401);
+
+  // 保护自己和最后一个活跃 owner：admin 不能禁用自己或降级自己
+  assert.equal((await w.fail(w.exec('user:admin', 'user.disable', { id: 'admin' }))).code, 'CONFLICT');
+  assert.equal((await w.fail(w.exec('user:admin', 'user.update', { id: 'admin', role: 'member' }))).code, 'CONFLICT');
+
+  // 启用 bob 并重置密码后，旧密码失效、新密码可用
+  await w.ok(w.exec('user:admin', 'user.enable', { id: 'bob' }));
+  await w.ok(w.exec('user:admin', 'user.reset_password', { id: 'bob', new_password: 'bob-new-pass-2026!' }, 'reset-bob'));
+  const resetRow = w.store.findCall('user:admin', 'user.reset_password', 'reset-bob');
+  assert.ok(resetRow && !resetRow.body.includes('bob-new-pass-2026!'));
+  assert.equal((await w.login('bob', MEMBER_PASS)).status, 401);
+  assert.equal((await w.login('bob', 'bob-new-pass-2026!')).status, 200);
+});
+
+test('2. 统一预授权与规则管理：user.create / channel.member_add pregrants、rule.grant/list/revoke 与隔离', async t => {
+  let currentTime = Date.parse('2026-12-21T09:00:00.000Z');
+  const w = await setupWorld(t, { now: () => new Date(currentTime) });
+
+  // user.create 带非法 pregrant 时原子回滚（不创建用户）
+  const badCreate = await w.fail(w.exec('user:admin', 'user.create', {
+    account: 'rollback_user',
+    display_name: 'Rollback',
+    password: MEMBER_PASS,
+    role: 'member',
+    pregrants: [{ scope: 'project', project: 'nonexistent', cmd: 'crm.query' }],
+  }));
+  assert.equal(badCreate.code, 'INVALID_ARGUMENTS');
+  assert.equal(w.store.getUserByAccount('rollback_user'), undefined);
+
+  // user.create 带合法 pregrants（含 *:read 与过期时间）
+  const created = await w.ok<{ user: { id: string }; grants: { id: number; cmd: string; app: string | null }[] }>(
+    w.exec('user:admin', 'user.create', {
+      account: 'alice',
+      display_name: 'Alice',
+      password: MEMBER_PASS,
+      role: 'member',
+      pregrants: [{
+        scope: 'project',
+        project: 'p1',
+        app: 'crm',
+        cmd: '*:read',
+        expires_at: '2026-12-21T10:00:00.000Z',
+      }],
+    }),
+  );
+  assert.equal(created.grants.length, 1);
+
+  // channel.member_add 带频道级 pregrants
+  const added = await w.ok<{ added: boolean; grants: { id: number; grantee_type: string; grantee_id: string }[] }>(
+    w.exec('user:admin', 'channel.member_add', {
+      channel: 'ch1',
+      user_id: 'alice',
+      pregrants: [{ scope: 'channel', cmd: 'crm.update' }],
+    }),
+  );
+  assert.equal(added.added, true);
+  assert.equal(added.grants.length, 1);
+  assert.equal(added.grants[0].grantee_type, 'channel');
+  assert.equal(added.grants[0].grantee_id, 'ch1');
+
+  // owner 另建一条 owner 规则与给 bob 的规则
+  await w.ok(w.exec('user:admin', 'user.create', {
+    account: 'bob', display_name: 'Bob', password: MEMBER_PASS, role: 'member',
+  }));
+  w.store.addRule({
+    grantee_type: 'owner', grantee_id: null, scope: 'all', project: null, cmd: 'crm.update', target_id: null,
+    app: 'crm', created_by: 'admin', expires_at: null, source: 'approval', created_from: null, created_at: '2026-12-21T09:00:00.000Z',
+  });
+  await w.ok(w.exec('user:admin', 'rule.grant', {
+    grantee_type: 'user', grantee_id: 'bob', scope: 'project', project: 'p1', cmd: 'crm.query',
+  }));
+
+  // rule.list 隔离：alice 只看到自己的 user 规则和所在频道 ch1 的 channel 规则，绝不看到 owner 规则或 bob 的规则
+  const aliceRules = await w.ok<{ rules: { grantee_type: string; grantee_id: string | null }[] }>(
+    w.exec('user:alice', 'rule.list', {}),
+  );
+  assert.equal(aliceRules.rules.length, 2);
+  assert.ok(aliceRules.rules.every(r =>
+    (r.grantee_type === 'user' && r.grantee_id === 'alice')
+    || (r.grantee_type === 'channel' && r.grantee_id === 'ch1'),
+  ));
+
+  // rule.grant 与 rule.revoke 仅 owner 可用
+  assert.equal((await w.fail(w.exec('user:alice', 'rule.grant', {
+    grantee_type: 'user', grantee_id: 'alice', scope: 'all', cmd: 'project.create',
+  }))).code, 'NOT_FOUND');
+  assert.equal((await w.fail(w.exec('user:alice', 'rule.revoke', { id: created.grants[0].id }))).code, 'NOT_FOUND');
+
+  // 过期规则失效
+  assert.ok(w.store.matchRule('p1', 'crm.query', null, {
+    granteeType: 'member', userId: 'alice', channelId: 'ch1', app: 'crm', isReadOnly: true,
+    nowIso: new Date(currentTime).toISOString(),
+  }));
+  currentTime = Date.parse('2026-12-21T10:01:00.000Z');
+  assert.equal(w.store.matchRule('p1', 'crm.query', null, {
+    granteeType: 'member', userId: 'alice', channelId: 'ch1', app: 'crm', isReadOnly: true,
+    nowIso: new Date(currentTime).toISOString(),
+  }), undefined);
+
+  // owner 可撤销规则
+  await w.ok(w.exec('user:admin', 'rule.revoke', { id: added.grants[0].id }));
+  assert.equal(w.store.listRules().some(r => r.id === added.grants[0].id), false);
+});
+
+test('3. 多人群聊触发规则与背景上下文：单人直触发、多人强制 @ 或 reply_to main、muted 静默、sender 元数据', async t => {
+  const w = await setupWorld(t);
+  await w.ok(w.exec('user:admin', 'user.create', {
+    account: 'alice', display_name: '爱丽丝', password: MEMBER_PASS, role: 'member',
+  }));
+  await w.ok(w.exec('user:admin', 'user.create', {
+    account: 'outsider', display_name: '局外人', password: MEMBER_PASS, role: 'member',
+  }));
+
+  // 单人频道（仅 admin）：普通发言直接唤醒 main
+  const singlePost = await w.ok<{ id: number; to: string; status: string }>(
+    w.exec('user:admin', 'channel.post', { channel: 'ch1', body: '单人直接问候' }),
+  );
+  assert.equal(singlePost.to, 'main.ch1.local');
+  assert.equal(singlePost.status, 'queued');
+  // 清理队列方便后续观察
+  w.store.update(singlePost.id, { status: 'done' });
+
+  // 拉入 alice -> 变成 2 人群聊
+  await w.ok(w.exec('user:admin', 'channel.member_add', { channel: 'ch1', user_id: 'alice' }));
+
+  // 监听 WS 广播：alice 收到消息，outsider 收不到
+  const aliceLogin = await w.login('alice', MEMBER_PASS);
+  const outsiderLogin = await w.login('outsider', MEMBER_PASS);
+  const aliceWs = await connectWs(w.port, aliceLogin.cookie);
+  const outsiderWs = await connectWs(w.port, outsiderLogin.cookie);
+  t.after(() => { aliceWs.close(); outsiderWs.close(); });
+
+  // 多人群聊未 @：不唤醒 main，status=done，to='channel'
+  const chat1 = await w.ok<{ id: number; to: string; status: string; sender_name: string; sender_role: string }>(
+    w.exec('user:alice', 'channel.post', { channel: 'ch1', body: '大家今天下午三点开会' }),
+  );
+  assert.equal(chat1.to, 'channel');
+  assert.equal(chat1.status, 'done');
+  assert.equal(chat1.sender_name, '爱丽丝');
+  assert.equal(chat1.sender_role, 'member');
+  assert.equal(w.store.inbox('main.ch1.local').length, 0);
+
+  await new Promise(r => setTimeout(r, 50));
+  assert.ok(aliceWs.frames.some(f => f.type === 'message' && (f.message as { id: number }).id === chat1.id));
+  assert.equal(outsiderWs.frames.some(f => f.type === 'message'), false);
+
+  // @main 唤醒 main，并通过真实 runner 验证 turnPrompt 注入分隔后的群聊背景消息
+  const capturedPrompts: string[] = [];
+  const runner = createRunner({
+    store: w.store,
+    mailbox: w.mailbox,
+    daemon: w.daemon,
+    turns: w.turns,
+    models: w.models,
+    providers: w.providers.repository,
+    config: w.config,
+    shell: { killRunning: async () => false, sweep: async () => {} },
+    url: () => `${w.base}/mcp`,
+    coalesceMs: 0,
+    scanMs: 60_000,
+    runtimes: {
+      claude: {
+        start: async opts => {
+          capturedPrompts.push(opts.prompt);
+          // 确认本轮消息已读并回复
+          await w.exec('main.ch1.local', 'inbox.read', {});
+          await w.exec('main.ch1.local', 'channel.post', { channel: 'ch1', body: '已记录三点开会' });
+          return { code: 0, stdout: JSON.stringify({ is_error: false, terminal_reason: 'completed' }), stderr: '' };
+        },
+        kill: async () => {},
+        removeVolume: async () => {},
+        sweep: async () => {},
+      },
+    },
+  });
+  runner.start();
+  t.after(() => runner.stop());
+
+  const atPost = await w.ok<{ id: number; to: string; status: string }>(
+    w.exec('user:alice', 'channel.post', { channel: 'ch1', body: '@main 帮我总结一下刚才约的时间' }),
+  );
+  assert.equal(atPost.to, 'main.ch1.local');
+  assert.equal(atPost.status, 'queued');
+
+  for (let i = 0; i < 40 && capturedPrompts.length === 0; i++) await new Promise(r => setTimeout(r, 25));
+  assert.equal(capturedPrompts.length, 1);
+  assert.match(capturedPrompts[0], /\[群聊背景消息/);
+  assert.match(capturedPrompts[0], /大家今天下午三点开会/);
+  assert.match(capturedPrompts[0], /爱丽丝/);
+  assert.match(capturedPrompts[0], /member/);
+
+  // 停掉 runner 以便检查后续入队状态
+  await runner.stop();
+
+  // reply_to main 的消息也能唤醒 main
+  const mainReply = await w.ok<{ id: number }>(
+    w.exec('main.ch1.local', 'channel.post', { channel: 'ch1', body: '已确认三点开会' }),
+  );
+  const replyPost = await w.ok<{ id: number; to: string; status: string }>(
+    w.exec('user:alice', 'channel.post', { channel: 'ch1', body: '顺便改到三点半', reply_to: mainReply.id }),
+  );
+  assert.equal(replyPost.to, 'main.ch1.local');
+  assert.equal(replyPost.status, 'queued');
+
+  // 切换 trigger_mode='muted' 后，即使 @main 或 reply_to main 也不唤醒 main
+  await w.ok(w.exec('user:admin', 'channel.update', { id: 'ch1', trigger_mode: 'muted' }));
+  const mutedPost = await w.ok<{ id: number; to: string; status: string }>(
+    w.exec('user:alice', 'channel.post', { channel: 'ch1', body: '@main 静音模式测试', reply_to: mainReply.id }),
+  );
+  assert.equal(mutedPost.to, 'channel');
+  assert.equal(mutedPost.status, 'done');
+});
+
+test('4. 普通成员工具授权门禁：频道内对话放行、只读/写外部工具均需授权、绝不继承 owner 规则与 auto_run', async t => {
+  const w = await setupWorld(t);
+  await w.ok(w.exec('user:admin', 'user.create', {
+    account: 'alice', display_name: 'Alice', password: MEMBER_PASS, role: 'member',
+  }));
+  await w.ok(w.exec('user:admin', 'channel.member_add', { channel: 'ch1', user_id: 'alice' }));
+  enlistAgent(w.store, 'w1.ch1.local', { grants: ['*'] });
+
+  // 打开项目 auto_run 并给 owner 放行 crm.update 规则
+  await w.ok(w.exec('user:admin', 'project.update', { id: 'p1', auto_run: true }));
+  w.store.addRule({
+    grantee_type: 'owner', grantee_id: null, scope: 'all', project: null, cmd: 'crm.update', target_id: null,
+    app: 'crm', created_by: 'admin', expires_at: null, source: 'approval', created_from: null, created_at: '2026-12-21T09:00:00.000Z',
+  });
+
+  // 模拟由 alice 触发的 main 轮次
+  w.beginTurn('main.ch1.local', 1, 'alice');
+
+  // 1) 频道内对话/协调命令（MEMBER_DIRECT_CMDS）直接放行
+  await w.ok(w.exec('main.ch1.local', 'project.get', {}));
+  await w.ok(w.exec('main.ch1.local', 'outbox.send', { to: 'w1.ch1.local', body: '帮我查一下 CRM' }));
+
+  // 2) 只读外部工具 crm.query（risk='read'）对 member 仍触发审批，不直接放行
+  const pendingRead = w.exec('main.ch1.local', 'crm.query', { q: 'orders' }, 'm-read-1');
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(w.counts().readRuns, 0);
+  const approvals1 = await w.ok<{ approvals: { id: number; cmd: string; requested_by: string | null }[] }>(
+    w.exec('user:admin', 'approval.list', {}),
+  );
+  assert.equal(approvals1.approvals.length, 1);
+  assert.equal(approvals1.approvals[0].cmd, 'crm.query');
+  assert.equal(approvals1.approvals[0].requested_by, 'alice');
+
+  // releaseAuto（即使再次切换 auto_run）绝不误放行 member 的审批
+  await w.ok(w.exec('user:admin', 'project.update', { id: 'p1', auto_run: false }));
+  await w.ok(w.exec('user:admin', 'project.update', { id: 'p1', auto_run: true }));
+  assert.equal(w.counts().readRuns, 0);
+
+  // owner 按 grant_scope_mode='app_read' 批准 project 级 user 授权 -> 立即放行 crm.query
+  await w.ok(w.exec('user:admin', 'approval.decide', {
+    id: approvals1.approvals[0].id,
+    decision: 'project',
+    grant_scope_mode: 'app_read',
+  }));
+  const readOut = await w.ok<{ ok: boolean; runs: number }>(pendingRead);
+  assert.equal(readOut.ok, true);
+  assert.equal(readOut.runs, 1);
+
+  // 再次调用只读 crm.query 命中 *:read 规则直接放行
+  const readOut2 = await w.ok<{ runs: number }>(w.exec('main.ch1.local', 'crm.query', { q: 'orders-2' }, 'm-read-2'));
+  assert.equal(readOut2.runs, 2);
+
+  // 3) 写操作 crm.update 不被 *:read 覆盖、也不继承 owner 规则与 auto_run -> 仍须审批
+  const pendingExt = w.exec('main.ch1.local', 'crm.update', { id: 'ord-9' }, 'm-ext-1');
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(w.counts().extRuns, 0);
+  const approvals2 = await w.ok<{ approvals: { id: number; cmd: string }[] }>(
+    w.exec('user:admin', 'approval.list', {}),
+  );
+  assert.equal(approvals2.approvals.length, 1);
+  assert.equal(approvals2.approvals[0].cmd, 'crm.update');
+
+  // 拒绝并带原因
+  await w.ok(w.exec('user:admin', 'approval.decide', {
+    id: approvals2.approvals[0].id,
+    decision: 'reject',
+    note: '需要财务复核',
+  }));
+  const rejected = await w.fail(pendingExt);
+  assert.equal(rejected.code, 'FORBIDDEN');
+  assert.match(rejected.message, /需要财务复核/);
+  const rejectedRow = w.store.get(approvals2.approvals[0].id)!;
+  assert.equal(rejectedRow.decided_by, 'admin');
+  assert.equal(rejectedRow.reject_reason, '需要财务复核');
+  w.turns.end('main.ch1.local');
+});
+
+test('5. 防提权硬门禁：worker 因果继承 triggered_by、不混批/不吸收、禁拉 member 进内部项目、严防越权端点与 WS', async t => {
+  const w = await setupWorld(t);
+  await w.ok(w.exec('user:admin', 'user.create', {
+    account: 'alice', display_name: 'Alice', password: MEMBER_PASS, role: 'member',
+  }));
+  await w.ok(w.exec('user:admin', 'channel.member_add', { channel: 'ch1', user_id: 'alice' }));
+  enlistAgent(w.store, 'w1.ch1.local', { grants: ['*'] });
+
+  // 1) 内部项目 octopus 禁止拉入普通成员
+  const octopusCh = w.store.listChannels('octopus')[0];
+  assert.equal((await w.fail(w.exec('user:admin', 'channel.member_add', {
+    channel: octopusCh.id, user_id: 'alice',
+  }))).code, 'FORBIDDEN');
+
+  // 2) worker 因果继承 triggered_by：alice -> main -> outbox.send -> worker -> crm.query 仍触发审批
+  w.beginTurn('main.ch1.local', 1, 'alice');
+  const sentToWorker = await w.ok<{ id: number; chain_id: string }>(
+    w.exec('main.ch1.local', 'outbox.send', { to: 'w1.ch1.local', body: '去查 crm' }),
+  );
+  w.turns.end('main.ch1.local');
+
+  const workerMsg = w.store.get(sentToWorker.id)!;
+  assert.equal(workerMsg.triggered_by, 'alice');
+
+  // 开启 worker 轮次并继承 triggered_by='alice'
+  w.beginTurn('w1.ch1.local', 2, workerMsg.triggered_by, [sentToWorker.chain_id]);
+  const workerCall = w.exec('w1.ch1.local', 'crm.query', { q: 'via-worker' }, 'w-read-1');
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(w.counts().readRuns, 0);
+  const pending = await w.ok<{ approvals: { id: number; requested_by: string | null; from: string }[] }>(
+    w.exec('user:admin', 'approval.list', {}),
+  );
+  assert.equal(pending.approvals.length, 1);
+  assert.equal(pending.approvals[0].from, 'w1.ch1.local');
+  assert.equal(pending.approvals[0].requested_by, 'alice');
+  await w.ok(w.exec('user:admin', 'approval.decide', { id: pending.approvals[0].id, decision: 'once' }));
+  await w.ok(workerCall);
+  w.turns.end('w1.ch1.local');
+
+  // 3) inbox.read 动态吸收防混批：admin 轮次中不吸收 alice 发来的消息
+  const adminMsg = await w.ok<{ id: number }>(
+    w.exec('user:admin', 'channel.post', { channel: 'ch1', body: '@main admin 任务' }),
+  );
+  const aliceMsg = await w.ok<{ id: number }>(
+    w.exec('user:alice', 'channel.post', { channel: 'ch1', body: '@main alice 任务' }),
+  );
+  w.store.update(adminMsg.id, { status: 'claimed', claimed_at: '2026-12-21T09:00:00.000Z' });
+  const openTurn = w.store.addTurn({
+    address: 'main.ch1.local',
+    message_ids: [adminMsg.id],
+    started_at: '2026-12-21T09:00:00.000Z',
+    triggered_by: 'admin',
+  });
+  w.beginTurn('main.ch1.local', openTurn.id, 'admin');
+  const readPage = await w.ok<{ messages: { id: number }[] }>(w.exec('main.ch1.local', 'inbox.read', {}));
+  assert.deepEqual(readPage.messages.map(m => m.id), [adminMsg.id]);
+  assert.equal(w.store.get(aliceMsg.id)?.status, 'queued');
+  w.turns.end('main.ch1.local');
+  w.store.finishTurn(openTurn.id, { finished_at: '2026-12-21T09:00:01.000Z', outcome: 'completed', usage: null, error: null });
+  w.store.update(adminMsg.id, { status: 'done' });
+  w.store.update(aliceMsg.id, { status: 'done' });
+
+  // 3b) runner.turn() 批量领取严禁合并不同触发者（alice 与 admin 必须分两轮执行）
+  const turnBatches: { ids: number[]; triggeredBy: string | null }[] = [];
+  const batchRunner = createRunner({
+    store: w.store,
+    mailbox: w.mailbox,
+    daemon: w.daemon,
+    turns: w.turns,
+    models: w.models,
+    providers: w.providers.repository,
+    config: w.config,
+    shell: { killRunning: async () => false, sweep: async () => {} },
+    url: () => `${w.base}/mcp`,
+    coalesceMs: 30,
+    scanMs: 60_000,
+    runtimes: {
+      claude: {
+        start: async () => {
+          const open = w.store.openTurn('main.ch1.local')!;
+          w.turns.listed('main.ch1.local');
+          if (open.message_ids.length) {
+            turnBatches.push({ ids: [...open.message_ids], triggeredBy: open.triggered_by });
+            await w.exec('main.ch1.local', 'inbox.read', {});
+            await w.exec('main.ch1.local', 'inbox.ack', { ids: open.message_ids });
+          }
+          return { code: 0, stdout: JSON.stringify({ is_error: false, terminal_reason: 'completed' }), stderr: '' };
+        },
+        kill: async () => {},
+        removeVolume: async () => {},
+        sweep: async () => {},
+      },
+    },
+  });
+  batchRunner.start();
+  t.after(() => batchRunner.stop());
+  const m1 = await w.ok<{ id: number }>(w.exec('user:admin', 'channel.post', { channel: 'ch1', body: '@main batch admin' }));
+  const m2 = await w.ok<{ id: number }>(w.exec('user:alice', 'channel.post', { channel: 'ch1', body: '@main batch alice' }));
+  for (let i = 0; i < 60 && turnBatches.length < 2; i++) await new Promise(r => setTimeout(r, 25));
+  await batchRunner.stop();
+  assert.deepEqual(turnBatches, [
+    { ids: [m1.id], triggeredBy: 'admin' },
+    { ids: [m2.id], triggeredBy: 'alice' },
+  ]);
+
+  // 4) HTTP 敏感端点与 owner-only 命令越权阻断
+  const aliceLogin = await w.login('alice', MEMBER_PASS);
+  const aliceHeaders = { cookie: aliceLogin.cookie, origin: w.base };
+  // owner-only 命令不可见且执行报 404 NOT_FOUND
+  for (const cmd of ['user.list', 'user.create', 'rule.grant', 'approval.decide', 'project.update', 'project.delete', 'credential.list', 'system.config_update']) {
+    const res = await w.post('execute', { name: cmd, arguments: {} }, aliceHeaders);
+    assert.equal(res.status, 404, `${cmd} should be hidden from member`);
+  }
+  // /api/credentials/:id/reveal -> 403
+  const credReveal = await fetch(`${w.base}/api/credentials/cred-1/reveal`, { method: 'POST', headers: aliceHeaders });
+  assert.equal(credReveal.status, 403);
+  // /browser/vnc/:id WebSocket 升级 -> 403
+  const vncStatus = await new Promise<number>((resolve, reject) => {
+    const req = request({
+      host: '127.0.0.1',
+      port: w.port,
+      path: '/browser/vnc/chrome',
+      headers: {
+        connection: 'Upgrade',
+        upgrade: 'websocket',
+        'sec-websocket-version': '13',
+        'sec-websocket-key': Buffer.alloc(16, 5).toString('base64'),
+        origin: w.base,
+        cookie: aliceLogin.cookie,
+      },
+    });
+    req.on('response', res => { res.resume(); resolve(res.statusCode ?? 0); });
+    req.on('upgrade', (_res, sock) => { sock.destroy(); resolve(101); });
+    req.on('error', reject);
+    req.end();
+  });
+  assert.equal(vncStatus, 403);
+  // DELETE /api/projects/p1 -> 403
+  const delProj = await fetch(`${w.base}/api/projects/p1`, { method: 'DELETE', headers: aliceHeaders });
+  assert.equal(delProj.status, 403);
+
+  // 非成员频道附件不可下载
+  const ch2 = await w.ok<{ id: string }>(w.exec('user:admin', 'channel.create', { project: 'p1', name: 'secret-room' }));
+  w.store.addArtifact({
+    ref: 'artifact:secret-1',
+    file: 'a'.repeat(64),
+    project: 'p1',
+    channel: ch2.id,
+    name: 'secret.txt',
+    size: 5,
+    saved_by: 'user:admin',
+    saved_at: '2026-12-21T09:00:00.000Z',
+    source: 'agent',
+    mime: 'text/plain',
+    message_id: null,
+  });
+  const assetRes = await fetch(`${w.base}/assets/artifact:secret-1`, { headers: { cookie: aliceLogin.cookie } });
+  assert.equal(assetRes.status, 404);
+});
+
+test('6. 多管理员或签（OR-sign）审批与 approval.list 可见隔离、频道级授权决策', async t => {
+  const w = await setupWorld(t);
+  await w.ok(w.exec('user:admin', 'user.create', {
+    account: 'owner2', display_name: '二号管理员', password: ADMIN_PASS, role: 'owner',
+  }));
+  await w.ok(w.exec('user:admin', 'user.create', {
+    account: 'alice', display_name: 'Alice', password: MEMBER_PASS, role: 'member',
+  }));
+  await w.ok(w.exec('user:admin', 'user.create', {
+    account: 'bob', display_name: 'Bob', password: MEMBER_PASS, role: 'member',
+  }));
+  await w.ok(w.exec('user:admin', 'channel.member_add', { channel: 'ch1', user_id: 'alice' }));
+  await w.ok(w.exec('user:admin', 'channel.member_add', { channel: 'ch1', user_id: 'bob' }));
+
+  w.beginTurn('main.ch1.local', 1, 'alice');
+  const callPromise = w.exec('main.ch1.local', 'crm.query', { q: 'shared' }, 'or-sign-1');
+  await new Promise(r => setTimeout(r, 20));
+
+  // owner2 和 alice 能看到审批，bob 看不到 alice 的审批
+  const owner2List = await w.ok<{ approvals: { id: number }[] }>(w.exec('user:owner2', 'approval.list', {}));
+  const aliceList = await w.ok<{ approvals: { id: number }[] }>(w.exec('user:alice', 'approval.list', {}));
+  const bobList = await w.ok<{ approvals: { id: number }[] }>(w.exec('user:bob', 'approval.list', {}));
+  assert.equal(owner2List.approvals.length, 1);
+  assert.equal(aliceList.approvals.length, 1);
+  assert.equal(bobList.approvals.length, 0);
+
+  // owner2 直接批准（OR-sign）并选择 channel 级授权，惠及同频道 bob
+  const decided = await w.ok<{ rule: { grantee_type: string; grantee_id: string } | null }>(
+    w.exec('user:owner2', 'approval.decide', { id: owner2List.approvals[0].id, decision: 'channel' }),
+  );
+  assert.equal(decided.rule?.grantee_type, 'channel');
+  assert.equal(decided.rule?.grantee_id, 'ch1');
+  await w.ok(callPromise);
+  assert.equal(w.store.get(owner2List.approvals[0].id)?.decided_by, 'owner2');
+  w.turns.end('main.ch1.local');
+
+  // 同一请求不能重复审批
+  assert.equal((await w.fail(w.exec('user:admin', 'approval.decide', {
+    id: owner2List.approvals[0].id, decision: 'once',
+  }))).code, 'INVALID_ARGUMENTS');
+
+  // bob 在同频道触发 crm.query，命中频道级规则直接放行
+  w.beginTurn('main.ch1.local', 2, 'bob');
+  const bobOut = await w.ok<{ ok: boolean }>(w.exec('main.ch1.local', 'crm.query', { q: 'bob-via-channel-rule' }, 'bob-read-1'));
+  assert.equal(bobOut.ok, true);
+  w.turns.end('main.ch1.local');
+});
+
+test('7. 建项目/建频道统一申请门禁与成员自建项目护栏（auto_run=false、不可自批/提权、owner 始终可见）', async t => {
+  const w = await setupWorld(t);
+  await w.ok(w.exec('user:admin', 'user.create', {
+    account: 'alice', display_name: 'Alice', password: MEMBER_PASS, role: 'member',
+  }));
+  await w.ok(w.exec('user:admin', 'user.create', {
+    account: 'bob', display_name: 'Bob', password: MEMBER_PASS, role: 'member',
+  }));
+
+  // 未授权时调用 project.create 与 channel.create 返回 PERMISSION_DENIED + can_request=true
+  const deniedProj = await w.fail(w.exec('user:alice', 'project.create', { name: 'alice-lab' }));
+  assert.equal(deniedProj.code, 'PERMISSION_DENIED');
+  assert.equal(deniedProj.can_request, true);
+
+  const deniedCh = await w.fail(w.exec('user:alice', 'channel.create', { project: 'p1', name: 'sub' }));
+  assert.equal(deniedCh.code, 'PERMISSION_DENIED');
+  assert.equal(deniedCh.can_request, true);
+
+  // 普通成员尚未创建任何项目时不能查 user.directory
+  assert.equal((await w.fail(w.exec('user:alice', 'user.directory', {}))).code, 'FORBIDDEN');
+
+  // alice 通过 approval.request_grant 发起建项目权限申请
+  const reqGrant = await w.ok<{ id: number; state: string; cmd: string }>(
+    w.exec('user:alice', 'approval.request_grant', {
+      cmd: 'project.create',
+      reason: '需要建一个数据分析项目',
+    }, 'grant-req-1'),
+  );
+  assert.equal(reqGrant.state, 'waiting');
+  assert.equal(reqGrant.cmd, 'project.create');
+
+  // 管理员审批同意（project/all 均生成 project.create 的全局 user 规则）
+  const decided = await w.ok<{ rule: { grantee_type: string; grantee_id: string; cmd: string } | null }>(
+    w.exec('user:admin', 'approval.decide', { id: reqGrant.id, decision: 'all' }),
+  );
+  assert.equal(decided.rule?.grantee_type, 'user');
+  assert.equal(decided.rule?.grantee_id, 'alice');
+  assert.equal(decided.rule?.cmd, 'project.create');
+
+  // user.me 立即反映 can_create_project = true
+  const me = await w.ok<{ can_create_project: boolean }>(w.exec('user:alice', 'user.me', {}));
+  assert.equal(me.can_create_project, true);
+
+  // alice 成功建项目：强制 auto_run=false、created_by='alice'、自动加入 default 频道
+  const createdProj = await w.ok<{ id: string; auto_run: boolean; created_by: string | null; channels: { id: string }[] }>(
+    w.exec('user:alice', 'project.create', { name: 'Alice Lab' }),
+  );
+  assert.equal(createdProj.id, 'alice-lab');
+  assert.equal(createdProj.auto_run, false);
+  assert.equal(createdProj.created_by, 'alice');
+  assert.equal(w.store.isChannelMember(createdProj.channels[0].id, 'alice'), true);
+
+  // alice 可在自己创建的项目里直接新建频道、使用 user.directory 并拉人（但不能带 pregrants）
+  const dir = await w.ok<{ users: { account: string }[] }>(w.exec('user:alice', 'user.directory', {}));
+  assert.ok(dir.users.some(u => u.account === 'bob'));
+
+  const ownCh = await w.ok<{ id: string; project: string }>(
+    w.exec('user:alice', 'channel.create', { project: 'alice-lab', name: 'weekly' }),
+  );
+  assert.equal(ownCh.project, 'alice-lab');
+
+  await w.ok(w.exec('user:alice', 'channel.member_add', { channel: ownCh.id, user_id: 'bob' }));
+  assert.equal(w.store.isChannelMember(ownCh.id, 'bob'), true);
+
+  // 项目创建者仍不可绕过 owner-only 护栏：不能带 pregrants、不能改 auto_run、不能自批、不能删项目
+  assert.equal((await w.fail(w.exec('user:alice', 'channel.member_add', {
+    channel: ownCh.id, user_id: 'bob', pregrants: [{ cmd: 'crm.query' }],
+  }))).code, 'FORBIDDEN');
+  assert.equal((await w.fail(w.exec('user:alice', 'project.update', { id: 'alice-lab', auto_run: true }))).code, 'NOT_FOUND');
+  assert.equal((await w.fail(w.exec('user:alice', 'project.delete', { id: 'alice-lab' }))).code, 'NOT_FOUND');
+
+  // owner 始终能看到并管理 alice 自建的项目
+  const adminProjects = await w.ok<{ projects: { id: string }[] }>(w.exec('user:admin', 'project.list', {}));
+  assert.ok(adminProjects.projects.some(p => p.id === 'alice-lab'));
+  await w.ok(w.exec('user:admin', 'project.update', { id: 'alice-lab', auto_run: true }));
+  assert.equal(w.store.getProject('alice-lab')?.auto_run, true);
+
+  // 非成员看不到 alice-lab（但 bob 被拉进 weekly 频道后能看到 alice-lab 及 weekly，且看不到 default 频道）
+  const bobProjects = await w.ok<{ projects: { id: string }[] }>(
+    w.exec('user:bob', 'project.list', {}),
+  );
+  assert.ok(bobProjects.projects.some(p => p.id === 'alice-lab'));
+  const bobLabDetail = await w.ok<{ id: string; channels: { id: string }[] }>(
+    w.exec('user:bob', 'project.get', { id: 'alice-lab' }),
+  );
+  assert.deepEqual(bobLabDetail.channels.map(c => c.id), [ownCh.id]);
+});
+
+test('8. 安全回归 #1 + Nit #4：canvasDirect 禁止普通成员绕过授权自批/调用只读白名单与 ownerOnly 命令，以及项目可见性隔离', async t => {
+  const w = await setupWorld(t);
+  await w.ok(w.exec('user:admin', 'user.create', {
+    account: 'alice', display_name: 'Alice', password: MEMBER_PASS, role: 'member',
+  }));
+  await w.ok(w.exec('user:admin', 'channel.member_add', { channel: 'ch1', user_id: 'alice' }));
+
+  const created = await w.ok<{ canvas: { id: string } }>(
+    w.exec('main.ch1.local', 'canvas.create', { title: 'CRM 看板', html: '<div>board</div>' }),
+  );
+  const canvasId = created.canvas.id;
+
+  const adminLogin = await w.login('admin', ADMIN_PASS);
+  const aliceLogin = await w.login('alice', MEMBER_PASS);
+  const adminHeaders = { cookie: adminLogin.cookie, origin: w.base };
+  const aliceHeaders = { cookie: aliceLogin.cookie, origin: w.base };
+
+  // 未授权普通成员通过画布直调 canvasReadable 只读命令 crm.query -> 403 PERMISSION_DENIED + can_request=true
+  const readBlocked = await w.post('api/canvas/call', {
+    canvas_id: canvasId, cmd: 'crm.query', args: { q: 'secret' },
+  }, aliceHeaders);
+  assert.equal(readBlocked.status, 403);
+  assert.equal((readBlocked.body.error as { code?: string; can_request?: boolean })?.code, 'PERMISSION_DENIED');
+  assert.equal((readBlocked.body.error as { code?: string; can_request?: boolean })?.can_request, true);
+  assert.equal(w.counts().readRuns, 0);
+
+  // 未授权普通成员通过画布直调 external 命令 crm.update -> 直接 403 PERMISSION_DENIED（绝不触发 canvas.approve 自批卡片）
+  const extBlocked = await w.post('api/canvas/call', {
+    canvas_id: canvasId, cmd: 'crm.update', args: { id: '42' }, wait_for_approval: false,
+  }, aliceHeaders);
+  assert.equal(extBlocked.status, 403);
+  assert.equal((extBlocked.body.error as { code?: string; can_request?: boolean })?.code, 'PERMISSION_DENIED');
+  assert.equal((extBlocked.body.error as { code?: string; can_request?: boolean })?.can_request, true);
+  assert.equal(w.counts().extRuns, 0);
+
+  // 画布直调 schedule.create（写操作）对成员与管理员一律 403 FORBIDDEN
+  const schMember = await w.post('api/canvas/call', {
+    canvas_id: canvasId, cmd: 'schedule.create', args: { name: 'evil', prompt: 'x', trigger_kind: 'cron', cron_expr: '0 9 * * *' },
+  }, aliceHeaders);
+  assert.equal(schMember.status, 403);
+  assert.equal((schMember.body.error as { code?: string })?.code, 'FORBIDDEN');
+  const schAdmin = await w.post('api/canvas/call', {
+    canvas_id: canvasId, cmd: 'schedule.create', args: { name: 'evil', prompt: 'x', trigger_kind: 'cron', cron_expr: '0 9 * * *' },
+  }, adminHeaders);
+  assert.equal(schAdmin.status, 403);
+  assert.equal((schAdmin.body.error as { code?: string })?.code, 'FORBIDDEN');
+
+  // 管理员可正常通过画布直调 schedule.list（200）
+  const schListAdmin = await w.post('api/canvas/call', {
+    canvas_id: canvasId, cmd: 'schedule.list', args: {},
+  }, adminHeaders);
+  assert.equal(schListAdmin.status, 200);
+
+  // 管理员为 alice 授予 crm.query 后，alice 通过画布直调 crm.query 放行（200）
+  await w.ok(w.exec('user:admin', 'rule.grant', {
+    grantee_type: 'user', grantee_id: 'alice', scope: 'project', project: 'p1', cmd: 'crm.query', app: 'crm',
+  }));
+  const readAllowed = await w.post('api/canvas/call', {
+    canvas_id: canvasId, cmd: 'crm.query', args: { q: 'ok' },
+  }, aliceHeaders);
+  assert.equal(readAllowed.status, 200);
+  assert.equal(w.counts().readRuns, 1);
+
+  // Nit #4：非成员查不可见项目的 artifact.list / canvas.list(pinned_only) 均返回 INVALID_ARGUMENTS，无项目存在性探测
+  const secretProj = await w.ok<{ id: string }>(w.exec('user:admin', 'project.create', { name: 'hidden-vault' }));
+  assert.equal((await w.fail(w.exec('user:alice', 'artifact.list', { project: secretProj.id }))).code, 'INVALID_ARGUMENTS');
+  assert.equal((await w.fail(w.exec('user:alice', 'canvas.list', { project: secretProj.id, pinned_only: true }))).code, 'INVALID_ARGUMENTS');
+});
+
+test('9. 安全回归 #2：approval.request_grant / rule.grant / pregrants 拒绝未知、ownerOnly 与系统通配符，Agent 成员轮次强拦截 ownerOnly', async t => {
+  const w = await setupWorld(t);
+  await w.ok(w.exec('user:admin', 'user.create', {
+    account: 'alice', display_name: 'Alice', password: MEMBER_PASS, role: 'member',
+  }));
+  await w.ok(w.exec('user:admin', 'channel.member_add', { channel: 'ch1', user_id: 'alice' }));
+
+  // approval.request_grant 拒绝未知命令、ownerOnly 命令、系统前缀通配符
+  assert.equal((await w.fail(w.exec('user:alice', 'approval.request_grant', { cmd: 'nonexistent.magic' }))).code, 'INVALID_ARGUMENTS');
+  for (const ownerCmd of ['user.create', 'schedule.create', 'credential.list', 'peer.delegate']) {
+    assert.equal((await w.fail(w.exec('user:alice', 'approval.request_grant', { cmd: ownerCmd }))).code, 'FORBIDDEN', `request_grant should reject ${ownerCmd}`);
+  }
+  for (const sysApp of ['user', 'schedule', 'schedules', 'credential', 'daemon', 'rule', 'approval', 'system', 'node', 'token']) {
+    assert.equal((await w.fail(w.exec('user:alice', 'approval.request_grant', { cmd: '*', app: sysApp }))).code, 'FORBIDDEN', `request_grant * should reject ${sysApp}`);
+    assert.equal((await w.fail(w.exec('user:alice', 'approval.request_grant', { cmd: '*:read', app: sysApp }))).code, 'FORBIDDEN', `request_grant *:read should reject ${sysApp}`);
+  }
+
+  // rule.grant 与 pregrants 同样拒绝未知、ownerOnly 与系统通配符
+  assert.equal((await w.fail(w.exec('user:admin', 'rule.grant', {
+    grantee_type: 'user', grantee_id: 'alice', scope: 'all', cmd: 'unknown.cmd',
+  }))).code, 'INVALID_ARGUMENTS');
+  assert.equal((await w.fail(w.exec('user:admin', 'rule.grant', {
+    grantee_type: 'user', grantee_id: 'alice', scope: 'project', project: 'p1', cmd: 'schedule.create',
+  }))).code, 'FORBIDDEN');
+  assert.equal((await w.fail(w.exec('user:admin', 'rule.grant', {
+    grantee_type: 'user', grantee_id: 'alice', scope: 'project', project: 'p1', cmd: '*', app: 'schedules',
+  }))).code, 'FORBIDDEN');
+  assert.equal((await w.fail(w.exec('user:admin', 'user.create', {
+    account: 'bob', display_name: 'Bob', password: MEMBER_PASS, role: 'member',
+    pregrants: [{ scope: 'all', cmd: 'user.create' }],
+  }))).code, 'FORBIDDEN');
+  assert.equal((await w.fail(w.exec('user:admin', 'channel.member_add', {
+    channel: 'ch1', user_id: 'alice',
+    pregrants: [{ scope: 'project', cmd: '*', app: 'credential' }],
+  }))).code, 'FORBIDDEN');
+
+  // 允许非 ownerOnly 工具与 project.create / channel.create 申请与预授权
+  await w.ok(w.exec('user:alice', 'approval.request_grant', { cmd: 'crm.query', app: 'crm', project: 'p1' }));
+  await w.ok(w.exec('user:admin', 'rule.grant', {
+    grantee_type: 'user', grantee_id: 'alice', scope: 'project', project: 'p1', cmd: '*:read', app: 'crm',
+  }));
+
+  // Agent 在普通成员轮次调用 ownerOnly 命令（schedule.create / ops.admin_only / peer.delegate）直接硬拒绝，绝不进入审批队列
+  w.beginTurn('main.ch1.local', 1, 'alice');
+  const schBlocked = await w.fail(w.exec('main.ch1.local', 'schedule.create', {
+    name: 's1', prompt: 'p', trigger_kind: 'cron', cron_expr: '0 9 * * *',
+  }));
+  assert.equal(schBlocked.code, 'NOT_FOUND');
+  const opsBlocked = await w.fail(w.exec('main.ch1.local', 'ops.admin_only', { action: 'deploy' }));
+  assert.equal(opsBlocked.code, 'NOT_FOUND');
+  const peerBlocked = await w.fail(w.exec('main.ch1.local', 'peer.delegate', { host: 'mini', body: 'hi' }));
+  assert.equal(peerBlocked.code, 'NOT_FOUND');
+  // 确认没有生成任何等待审批的 schedule.create / ops.admin_only / peer.delegate 记录
+  const pending = await w.ok<{ approvals: { cmd: string }[] }>(w.exec('user:admin', 'approval.list', {}));
+  assert.equal(pending.approvals.some(a => a.cmd === 'schedule.create' || a.cmd === 'ops.admin_only' || a.cmd === 'peer.delegate'), false);
+  w.turns.end('main.ch1.local');
+
+  // Agent 在 owner 轮次可正常调用 ownerOnly 命令 ops.admin_only
+  w.beginTurn('main.ch1.local', 2, 'admin');
+  const opsOk = await w.ok<{ ok: boolean }>(w.exec('main.ch1.local', 'ops.admin_only', { action: 'deploy' }));
+  assert.equal(opsOk.ok, true);
+  w.turns.end('main.ch1.local');
+});
+
+test('10. 安全回归 #3：worker.stop / channel.stopped / agent.paused 保留 triggered_by 且多触发者 fail-closed 为受限哨兵', async t => {
+  const w = await setupWorld(t);
+  await w.ok(w.exec('user:admin', 'user.create', {
+    account: 'alice', display_name: 'Alice', password: MEMBER_PASS, role: 'member',
+  }));
+  await w.ok(w.exec('user:admin', 'user.create', {
+    account: 'bob', display_name: 'Bob', password: MEMBER_PASS, role: 'member',
+  }));
+  await w.ok(w.exec('user:admin', 'channel.member_add', { channel: 'ch1', user_id: 'alice' }));
+  await w.ok(w.exec('user:admin', 'channel.member_add', { channel: 'ch1', user_id: 'bob' }));
+
+  // 1. mergeTriggerers 对多用户/混批严格 fail-closed 为 RESTRICTED_TRIGGERER，绝不回退为 null
+  assert.equal(mergeTriggerers(w.store, ['alice', 'bob']), RESTRICTED_TRIGGERER);
+  assert.equal(mergeTriggerers(w.store, ['admin', 'alice']), RESTRICTED_TRIGGERER);
+  assert.equal(mergeTriggerers(w.store, [null, 'alice']), RESTRICTED_TRIGGERER);
+  assert.equal(mergeTriggerers(w.store, ['alice']), 'alice');
+  assert.equal(mergeTriggerers(w.store, [null, 'admin']), 'admin');
+  assert.equal(w.store.isOwnerId(RESTRICTED_TRIGGERER), false);
+
+  // turns.begin 传入两位成员的消息时，自动降权为 RESTRICTED_TRIGGERER，且不匹配任何用户/owner 规则
+  await w.ok(w.exec('user:admin', 'rule.grant', {
+    grantee_type: 'user', grantee_id: 'alice', scope: 'project', project: 'p1', cmd: 'crm.query', app: 'crm',
+  }));
+  const m1 = await w.ok<{ id: number }>(w.exec('user:alice', 'channel.post', { channel: 'ch1', body: '@main msg1' }));
+  const m2 = await w.ok<{ id: number }>(w.exec('user:bob', 'channel.post', { channel: 'ch1', body: '@main msg2' }));
+  w.turns.begin('main.ch1.local', 50, [], undefined, undefined, undefined, [m1.id, m2.id]);
+  assert.equal(w.turns.triggeredBy('main.ch1.local'), RESTRICTED_TRIGGERER);
+  assert.equal(w.store.matchRule('p1', 'crm.query', null, {
+    granteeType: 'member', userId: RESTRICTED_TRIGGERER, channelId: 'ch1', app: 'crm', isReadOnly: true,
+  }), undefined);
+  // 受限哨兵轮次同样不能调用 ownerOnly 命令
+  assert.equal((await w.fail(w.exec('main.ch1.local', 'peer.delegate', { host: 'mini', body: 'x' }))).code, 'NOT_FOUND');
+  w.turns.end('main.ch1.local');
+
+  // 2. 普通成员 alice 停止 worker -> worker.stopped 事件与 report 均携带 triggered_by='alice'
+  enlistAgent(w.store, 'w1.ch1.local', { model: 'mock/m1', grants: ['shell'], targets: [] });
+  await w.ok(w.exec('user:alice', 'worker.stop', { address: 'w1.ch1.local' }));
+  const pendingEvents = w.store.events.pending('main.ch1.local', 10);
+  const stoppedEv = pendingEvents.find(ev => ev.type === 'worker.stopped');
+  assert.ok(stoppedEv, 'expected worker.stopped event queued for main');
+  assert.equal(stoppedEv.payload.triggered_by, 'alice');
+  assert.equal(stoppedEv.caller, 'user:alice');
+
+  // runner 因 worker.stopped 唤醒 main 时，新轮次 triggered_by 继承 'alice' 而非 null
+  let observedTurnTriggerer: string | null | undefined;
+  const mockRuntime = {
+    start: async () => {
+      observedTurnTriggerer = w.turns.triggeredBy('main.ch1.local');
+      return { code: 0, stdout: '{"type":"result","terminal_reason":"completed","is_error":false}', stderr: '' };
+    },
+    kill: async () => {},
+    removeVolume: async () => {},
+    sweep: async () => {},
+  };
+  const runner = createRunner({
+    store: w.store,
+    mailbox: w.mailbox,
+    daemon: w.daemon,
+    turns: w.turns,
+    models: w.models,
+    providers: w.providers.repository,
+    config: w.config,
+    shell: { killRunning: async () => {}, sweep: async () => {} },
+    apps: w.apps,
+    url: () => `${w.base}/mcp`,
+    runtimes: {
+      codex: mockRuntime,
+      agy: mockRuntime,
+      claude: mockRuntime,
+      openai: mockRuntime,
+    },
+  });
+  await runner.start();
+  await new Promise(r => setTimeout(r, 80));
+  await runner.stop();
+  assert.equal(observedTurnTriggerer, 'alice');
+
+  // 3. agent.interrupt 由 alice 触发时，channel.stopped 事件同样携带 triggered_by='alice'
+  if (!w.store.getAgent('main.ch1.local')) enlistAgent(w.store, 'main.ch1.local');
+  const unusedRuntime = {
+    start: async () => { throw new Error('unused'); },
+    kill: async () => {},
+    removeVolume: async () => {},
+    sweep: async () => {},
+  };
+  const interruptRunner = createRunner({
+    store: w.store,
+    mailbox: w.mailbox,
+    daemon: w.daemon,
+    turns: w.turns,
+    models: w.models,
+    providers: w.providers.repository,
+    config: w.config,
+    shell: { killRunning: async () => {}, sweep: async () => {} },
+    apps: w.apps,
+    url: () => `${w.base}/mcp`,
+    runtimes: {
+      codex: unusedRuntime,
+      agy: unusedRuntime,
+      claude: unusedRuntime,
+      openai: unusedRuntime,
+    },
+  });
+  interruptRunner.register(w.daemon.register);
+  await w.ok(w.exec('user:alice', 'agent.interrupt', { channel: 'ch1', mode: 'main' }));
+  const reports = w.store.search({ project: 'p1', channel: 'ch1' }, { kind: 'report' }, { limit: 10, offset: 0, order: 'desc' }).rows;
+  const chStopped = reports.find(r => r.event_type === 'channel.stopped');
+  assert.ok(chStopped);
+  assert.equal(chStopped.triggered_by, 'alice');
+});
+
+test('11. 安全回归 #4：ui.capability_list/revoke 隔离与 resolveTargetUser 多用户频道严格防串控', async t => {
+  const w = await setupWorld(t);
+  await w.ok(w.exec('user:admin', 'user.create', {
+    account: 'alice', display_name: 'Alice', password: MEMBER_PASS, role: 'member',
+  }));
+  await w.ok(w.exec('user:admin', 'user.create', {
+    account: 'bob', display_name: 'Bob', password: MEMBER_PASS, role: 'member',
+  }));
+  await w.ok(w.exec('user:admin', 'channel.member_add', { channel: 'ch1', user_id: 'alice' }));
+  await w.ok(w.exec('user:admin', 'channel.member_add', { channel: 'ch1', user_id: 'bob' }));
+
+  const hiddenProj = await w.ok<{ id: string }>(w.exec('user:admin', 'project.create', { name: 'ui-secret' }));
+  const cap = w.store.grantUiCapability({
+    project: 'p1', capability: 'js', scope: 'project', now: Date.now(),
+  });
+
+  // 非成员查不可见项目 ui.capability_list -> NOT_FOUND
+  assert.equal((await w.fail(w.exec('user:alice', 'ui.capability_list', { project: hiddenProj.id }))).code, 'NOT_FOUND');
+  // 项目成员可查可见项目 ui.capability_list
+  const aliceCaps = await w.ok<{ capabilities: { id: string }[] }>(w.exec('user:alice', 'ui.capability_list', { project: 'p1' }));
+  assert.equal(aliceCaps.capabilities.some(c => c.id === cap.id), true);
+  // ui.capability_revoke 仅限 owner（普通成员不可见 -> NOT_FOUND）
+  assert.equal((await w.fail(w.exec('user:alice', 'ui.capability_revoke', { id: cap.id, project: 'p1' }))).code, 'NOT_FOUND');
+  const revoked = await w.ok<{ revoked: boolean }>(w.exec('user:admin', 'ui.capability_revoke', { id: cap.id, project: 'p1' }));
+  assert.equal(revoked.revoked, true);
+
+  // 多用户频道（ch1 有 admin + alice + bob）且无当前轮次绑定时，ui.snapshot / ui.navigate / ui.act / ui.confirm 一律 FORBIDDEN
+  await w.ok(w.exec('user:alice', 'channel.post', { channel: 'ch1', body: 'hi' }));
+  w.uiBridge.onConnect('conn-alice', 'user:alice', () => true);
+  assert.equal((await w.fail(w.exec('main.ch1.local', 'ui.snapshot', {}))).code, 'FORBIDDEN');
+  assert.equal((await w.fail(w.exec('main.ch1.local', 'ui.navigate', { route: '#rules' }))).code, 'FORBIDDEN');
+  assert.equal((await w.fail(w.exec('main.ch1.local', 'ui.act', { target: 'btn', action: 'click', base_rev: 1 }))).code, 'FORBIDDEN');
+  assert.equal((await w.fail(w.exec('main.ch1.local', 'ui.confirm', { title: 't', summary: 's' }))).code, 'FORBIDDEN');
+
+  // 当轮次绑定 triggeredBy='alice' 且已获 ui.confirm 授权时，ui.confirm 精确指向 user:alice
+  await w.ok(w.exec('user:admin', 'rule.grant', {
+    grantee_type: 'user', grantee_id: 'alice', scope: 'project', project: 'p1', cmd: 'ui.confirm', app: 'ui',
+  }));
+  const alicePresence: string[] = [];
+  const bobPresence: string[] = [];
+  w.uiBridge.onConnect('conn-alice-2', 'user:alice', frame => { alicePresence.push(frame); return true; });
+  w.uiBridge.onConnect('conn-bob-1', 'user:bob', frame => { bobPresence.push(frame); return true; });
+  w.beginTurn('main.ch1.local', 88, 'alice');
+  const confirmOk = await w.ok<{ message: { id: number } }>(w.exec('main.ch1.local', 'ui.confirm', { title: '确认', summary: '仅发给 alice' }));
+  assert.ok(confirmOk.message.id > 0);
+  assert.ok(alicePresence.length > 0);
+  assert.equal(bobPresence.length, 0);
+  w.turns.end('main.ch1.local');
+
+  // 管理员轮次精确指向 user:admin
+  w.beginTurn('main.ch1.local', 89, 'admin');
+  const adminConfirmOk = await w.ok<{ message: { id: number } }>(w.exec('main.ch1.local', 'ui.confirm', { title: '管理员确认', summary: '仅发给 admin' }));
+  assert.ok(adminConfirmOk.message.id > 0);
+  w.turns.end('main.ch1.local');
+
+  // 受限哨兵无法匹配任何规则
+  w.beginTurn('main.ch1.local', 90, RESTRICTED_TRIGGERER);
+  assert.equal(w.store.matchRule('p1', 'ui.confirm', null, {
+    granteeType: 'member', userId: RESTRICTED_TRIGGERER, channelId: 'ch1', app: 'ui', isReadOnly: false,
+  }), undefined);
+  w.turns.end('main.ch1.local');
+});
+
+test('12. 安全回归 #5 + Nit #1 + Nit #3：成员建项目禁止绑定全局 apps、降级 owner 触发会话清理、空频道重启不回填 admin', async t => {
+  const w = await setupWorld(t);
+  await w.ok(w.exec('user:admin', 'user.create', {
+    account: 'alice', display_name: 'Alice', password: MEMBER_PASS, role: 'member',
+    pregrants: [{ scope: 'all', cmd: 'project.create' }],
+  }));
+  await w.ok(w.exec('user:admin', 'user.create', {
+    account: 'owner2', display_name: '二号管理员', password: ADMIN_PASS, role: 'owner',
+  }));
+
+  // #5：已获 project.create 授权的普通成员不可携带 apps 绑定全局应用
+  assert.equal((await w.fail(w.exec('user:alice', 'project.create', { name: 'evil-apps', apps: ['shell'] }))).code, 'FORBIDDEN');
+  const okProj = await w.ok<{ id: string }>(w.exec('user:alice', 'project.create', { name: 'clean-proj', apps: [] }));
+  assert.equal(okProj.id, 'clean-proj');
+
+  // Nit #1：user.update 将 owner2 降级为 member 时立即触发 onSessionRevoked（清扫 VNC / 权限变更连接）
+  const beforeRevoke = w.counts().sessionRevokedCount;
+  await w.ok(w.exec('user:admin', 'user.update', { id: 'owner2', role: 'member' }));
+  assert.equal(w.counts().sessionRevokedCount, beforeRevoke + 1);
+
+  // Nit #3：清空频道成员后重开 SQLite 库，不会因启动迁移重新回填 admin
+  const chEmpty = await w.ok<{ id: string }>(w.exec('user:admin', 'channel.create', { project: 'p1', name: 'empty-room' }));
+  w.store.removeChannelMember(chEmpty.id, 'admin');
+  assert.equal(w.store.channelMemberCount(chEmpty.id), 0);
+  const reopened = openStore(w.dbPath);
+  t.after(() => reopened.close());
+  assert.equal(reopened.channelMemberCount(chEmpty.id), 0);
+});
+
+test('13. 安全回归 #6 + #7 + Nit #2：非 UTC 时区 expires_at 精确判定、grant 审批禁止 once/静默升全局、内置应用 target_id=null 与 owner 通配匹配', async t => {
+  const w = await setupWorld(t, { now: () => new Date('2026-12-21T09:00:00.000Z') });
+  await w.ok(w.exec('user:admin', 'user.create', {
+    account: 'alice', display_name: 'Alice', password: MEMBER_PASS, role: 'member',
+  }));
+  await w.ok(w.exec('user:admin', 'channel.member_add', { channel: 'ch1', user_id: 'alice' }));
+
+  // #6：+08:00 时区时间戳 '2026-12-21T16:59:59+08:00' 实际等于 '08:59:59.000Z'（已早于 now 09:00:00Z）
+  // 规范化存储为 UTC ISO 且数值比较正确识别为已过期，不再被字符串字典序误判为未过期
+  const expiredGrant = await w.ok<{ rule: { expires_at: string } }>(w.exec('user:admin', 'rule.grant', {
+    grantee_type: 'user', grantee_id: 'alice', scope: 'project', project: 'p1',
+    cmd: 'crm.query', app: 'crm', expires_at: '2026-12-21T16:59:59+08:00',
+  }));
+  assert.equal(expiredGrant.rule.expires_at, '2026-12-21T08:59:59.000Z');
+  assert.equal(w.store.matchRule('p1', 'crm.query', null, {
+    granteeType: 'member', userId: 'alice', channelId: 'ch1', app: 'crm', isReadOnly: true, nowIso: '2026-12-21T09:00:00.000Z',
+  }), undefined);
+  const aliceMe = await w.ok<{ grants: unknown[] }>(w.exec('user:alice', 'user.me', {}));
+  assert.equal(aliceMe.grants.length, 0);
+
+  // #7a：request_kind='grant' 拒绝 decision='once'，且未关联项目的申请拒绝 decision='project'（禁止静默升级为 scope='all'）
+  const noProjGrant = await w.ok<{ id: number }>(w.exec('user:alice', 'approval.request_grant', {
+    cmd: 'shell.exec', app: 'shell',
+  }));
+  assert.equal((await w.fail(w.exec('user:admin', 'approval.decide', { id: noProjGrant.id, decision: 'once' }))).code, 'INVALID_ARGUMENTS');
+  assert.equal((await w.fail(w.exec('user:admin', 'approval.decide', { id: noProjGrant.id, decision: 'project' }))).code, 'INVALID_ARGUMENTS');
+
+  // #7b：内置应用（shell）能力申请获批后 target_id 为 null，运行时调用 shell.exec 能真实命中规则放行
+  const shellGrantReq = await w.ok<{ id: number }>(w.exec('user:alice', 'approval.request_grant', {
+    cmd: 'shell.exec', app: 'shell', project: 'p1',
+  }));
+  const shellApproved = await w.ok<{ rule: { target_id: string | null; scope: string } }>(
+    w.exec('user:admin', 'approval.decide', { id: shellGrantReq.id, decision: 'project' }),
+  );
+  assert.equal(shellApproved.rule.target_id, null);
+  assert.equal(shellApproved.rule.scope, 'project');
+
+  w.beginTurn('main.ch1.local', 99, 'alice');
+  const shellRes = await w.ok<{ exit_code: number; stdout: string }>(w.exec('main.ch1.local', 'shell.exec', { cmd: 'echo hi' }, 'shell-1'));
+  assert.equal(shellRes.exit_code, 0);
+  assert.equal(shellRes.stdout, 'echo hi');
+  assert.equal(w.counts().shellRuns, 1);
+  w.turns.end('main.ch1.local');
+
+  // Nit #2：owner 模式下 matchRule 一致支持 * 与 *:read 通配规则
+  w.store.addRule({
+    scope: 'project', project: 'p1', cmd: '*', target_id: null,
+    grantee_type: 'owner', grantee_id: null, app: 'crm', created_by: 'admin',
+    expires_at: null, source: 'approval', created_from: null, created_at: '2026-12-21T09:00:00.000Z',
+  });
+  const ownerMatched = w.store.matchRule('p1', 'crm.update', null, {
+    granteeType: 'owner', app: 'crm', isReadOnly: false, nowIso: '2026-12-21T09:00:00.000Z',
+  });
+  assert.ok(ownerMatched, 'owner mode should match * rule for app crm');
+});
+

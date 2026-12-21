@@ -136,7 +136,7 @@ export function registerLogCmds(
     name: 'log.read',
     description: '读系统运行日志，按项目、最低级别、来源、时间和关键字过滤，新的在前。业务项目的 Agent 只能读本项目日志。',
     schema: logReadSchema,
-    roles: ['user', 'main', 'worker'], risk: 'read',
+    roles: ['user', 'main', 'worker'], ownerOnly: true, risk: 'read',
     execute(args, { caller }) {
       if (roleOf(caller) === 'user') return logs.read(args);
       const agent = locateAgent(store, caller);
@@ -155,7 +155,7 @@ export function registerLogCmds(
     name: 'system.alerts',
     description: '查看仍暂停的 Agent 和最近的系统异常。',
     schema: systemAlertsSchema,
-    roles: ['user'], risk: 'read',
+    roles: ['user'], ownerOnly: true, risk: 'read',
     execute({ since, window_ms = 60 * 60_000 }) {
       const at = now();
       const dismissed_at = persistedDismissedAt(store);
@@ -187,7 +187,7 @@ export function registerLogCmds(
     name: 'system.alerts_dismiss',
     description: '忽略单条已暂停 Agent 全局告警（传 key），按可见键集合与水位批量忽略（传 keys 和/或 at），或省略参数忽略当前全部异常与已暂停告警。',
     schema: systemAlertsDismissSchema,
-    roles: ['user'], risk: 'internal',
+    roles: ['user'], ownerOnly: true, risk: 'internal',
     execute({ at, key, keys }) {
       if (key !== undefined) {
         const dismissed_at = store.transaction(() => {

@@ -571,7 +571,7 @@ export function registerConnectors(add: Register, { connectors, apps, store, mai
     }
     throw new CmdError('EXECUTION_FAILED', `无法读取 OpenAPI 3 或 MCP 连接器${failure ? `：${failure.message}` : '，请检查地址和读取凭证'}`);
   }
-  add({ name: 'connector.list', description: '列出已安装的连接器，可包含内置连接器。', schema: z.strictObject({ include_builtin: z.boolean().optional() }), roles: ['user'], risk: 'read',
+  add({ name: 'connector.list', description: '列出已安装的连接器，可包含内置连接器。', schema: z.strictObject({ include_builtin: z.boolean().optional() }), roles: ['user'], ownerOnly: true, risk: 'read',
     execute: ({ include_builtin }) => ({ connectors: [
       ...store.listConnectors().filter(entry => !managed?.isManaged(entry.name)).map(view),
       ...(include_builtin && cmds().some(cmd => cmd.name === 'peer.delegate') ? [{
@@ -581,7 +581,7 @@ export function registerConnectors(add: Register, { connectors, apps, store, mai
       ...(include_builtin && managed ? managed.listViews() : []),
     ] }),
   });
-  add({ name: 'connector.read', description: '探测连接器并预览指令和配置。', roles: ['user'], risk: 'read',
+  add({ name: 'connector.read', description: '探测连接器并预览指令和配置。', roles: ['user'], ownerOnly: true, risk: 'read',
     schema: z.strictObject({ spec: specInput, credential: credentialInput, existing_name: connectorName.optional() }),
     async execute({ spec, credential, existing_name }) {
       const existing = existing_name === undefined ? undefined : installed(existing_name);
@@ -595,7 +595,7 @@ export function registerConnectors(add: Register, { connectors, apps, store, mai
       }), removed: [...saved.keys()].filter(name => !cmds.some(cmd => cmd.name === name)) };
     },
   });
-  add({ name: 'connector.install', description: '安装 OpenAPI 或 MCP 连接器。', roles: ['user'], risk: 'internal',
+  add({ name: 'connector.install', description: '安装 OpenAPI 或 MCP 连接器。', roles: ['user'], ownerOnly: true, risk: 'internal',
     schema: z.strictObject({ name: connectorName, spec: specInput, credential: credentialInput }),
     async execute({ name, spec, credential }) {
       checkName(name);
@@ -609,7 +609,7 @@ export function registerConnectors(add: Register, { connectors, apps, store, mai
       });
     },
   });
-  add({ name: 'connector.update', description: '重新读取并更新已安装的连接器。', roles: ['user'], risk: 'internal',
+  add({ name: 'connector.update', description: '重新读取并更新已安装的连接器。', roles: ['user'], ownerOnly: true, risk: 'internal',
     schema: z.strictObject({ name: connectorName, spec: specInput.optional(), credential: credentialInput }),
     async execute({ name, spec, credential }, { caller, request_id }) {
       if (managed?.isManaged(name)) throw new CmdError('FORBIDDEN', '官方托管连接器请使用启停管理');
@@ -628,7 +628,7 @@ export function registerConnectors(add: Register, { connectors, apps, store, mai
       return { ...view(installed(name)), rules_removed };
     },
   });
-  add({ name: 'connector.uninstall', description: '卸载未被应用引用的连接器。', roles: ['user'], risk: 'internal',
+  add({ name: 'connector.uninstall', description: '卸载未被应用引用的连接器。', roles: ['user'], ownerOnly: true, risk: 'internal',
     schema: z.strictObject({ name: connectorName }),
     execute({ name }) {
       if (managed?.isManaged(name)) throw new CmdError('FORBIDDEN', '官方托管连接器不可卸载');
@@ -642,11 +642,11 @@ export function registerConnectors(add: Register, { connectors, apps, store, mai
     },
   });
   if (managed) {
-    add({ name: 'connector.start', description: '启动官方托管连接器。', roles: ['user'], risk: 'internal',
+    add({ name: 'connector.start', description: '启动官方托管连接器。', roles: ['user'], ownerOnly: true, risk: 'internal',
       schema: z.strictObject({ name: connectorName }),
       execute: ({ name }, { caller, request_id }) => managed.start(name, { caller, request_id }),
     });
-    add({ name: 'connector.stop', description: '停止官方托管连接器。', roles: ['user'], risk: 'internal',
+    add({ name: 'connector.stop', description: '停止官方托管连接器。', roles: ['user'], ownerOnly: true, risk: 'internal',
       schema: z.strictObject({ name: connectorName }),
       execute: ({ name }) => managed.stop(name),
     });

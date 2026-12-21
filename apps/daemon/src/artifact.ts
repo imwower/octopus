@@ -212,7 +212,7 @@ export function registerAssetList(add: Register, store: Store, mailbox?: Pick<Ma
         targets = [found];
       } else {
         const proj = store.getProject(project!);
-        if (!proj) throw new CmdError('INVALID_ARGUMENTS', `项目不存在：${project}`);
+        if (!proj || !store.canUserSeeProject(caller, proj.id)) throw new CmdError('INVALID_ARGUMENTS', `项目不存在：${project}`);
         targets = store.listChannels(proj.id).filter(ch => !mailbox || mailbox.canRead(caller, ch.id));
       }
 
@@ -329,7 +329,11 @@ export function registerArtifactCmds(add: Register, store: Store, root: string, 
         }
       } else {
         const me = callerOf(store, caller);
-        if (me !== 'user' && artifact.channel !== me.channel) throw new CmdError('INVALID_ARGUMENTS', `artifact 不存在：${ref}`);
+        if (me === 'user') {
+          if (!store.canUserReadChannel(caller, artifact.channel)) throw new CmdError('INVALID_ARGUMENTS', `artifact 不存在：${ref}`);
+        } else if (artifact.channel !== me.channel) {
+          throw new CmdError('INVALID_ARGUMENTS', `artifact 不存在：${ref}`);
+        }
       }
       const limitMiB = MAX_INLINE_ARTIFACT_GET_BYTES / (1024 * 1024);
       const inlineTooLarge = (actualSize: number) => new CmdError(
@@ -371,6 +375,14 @@ export function registerArtifactCmds(add: Register, store: Store, root: string, 
       const proj = projectOf(caller, project);
       if (cv) {
         const all = store.channelArtifacts(proj, cv.channel)
+          .sort((a, b) => b.saved_at.localeCompare(a.saved_at) || a.ref.localeCompare(b.ref));
+        const total = all.length;
+        return { artifacts: all.slice(offset, offset + limit).map(view), total, next_offset: offset + limit < total ? offset + limit : null };
+      }
+      if (callerOf(store, caller) === 'user' && !store.isOwner(caller)) {
+        if (!store.canUserSeeProject(caller, proj)) throw new CmdError('INVALID_ARGUMENTS', `项目不存在：${proj}`);
+        const visibleChannels = store.listChannels(proj).filter(ch => store.canUserReadChannel(caller, ch.id));
+        const all = visibleChannels.flatMap(ch => store.channelArtifacts(proj, ch.id))
           .sort((a, b) => b.saved_at.localeCompare(a.saved_at) || a.ref.localeCompare(b.ref));
         const total = all.length;
         return { artifacts: all.slice(offset, offset + limit).map(view), total, next_offset: offset + limit < total ? offset + limit : null };

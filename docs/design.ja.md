@@ -862,6 +862,26 @@ capability や標準業務インターフェースは設けません。ブラウ
 - 元の秘密情報は `credentials/<id>/v<version>.json` に保存します。`credentials/<id>/v<version>.runtime.json` には `access_token`、`refreshed_at` と、取得できた場合は `expires_at`、ローテーション後の `refresh_token` をアトミックに書き込みます。ディレクトリは `0700`、両ファイルは `0600` とし、認証情報の削除時にディレクトリも消去します。SQLite には秘密情報を含まない更新の概要（`refresh_status`、`refresh_error`、`token_expires_at`、`refreshed_at`）のみを保存します。
 - 監査では正規化された引数から独立した `0600` のローカルキーで HMAC-SHA256 の指紋だけを計算し、同じ `request_id` の引数照合に使います。秘密データは監査に保存せず、機密情報を除く処理が未接続なら起動を拒否します。紐付け、変更、削除は第 6 節の規則に従います。認証情報は cmd の結果、メッセージ、ログ、artifact に入りません。コネクターに渡すのは許可された呼び出しの認証情報の参照だけで、環境変数は使いません。汎用の接続テストと使用中の接続を閉じる機能は目標です。モデルキーは daemon が別管理します（第 6.7 節）。
 
+### 7.2 グローバルユーザー・複数人グループチャット・統一オンデマンド／事前付与権限モデル
+
+- **2 ロールのユーザーモデル（`users`）**：グローバルなユーザー権限は `owner`（管理者）と `member`（一般メンバー）の 2 種類のみとし、複雑な RBAC 行列やマルチ Agent グループチャットは導入しません（各チャンネルは可視 `main` 1 体＋バックグラウンド `worker`＋ノード間 `peer` を維持）。起動時に既定アカウント `admin` と `admin-password.json` を最初の `owner` へ自動移行します。認証はアカウント別パスワードハッシュと独立した総当たり制限バケットを持ち、`/login` は `{ account, user_id, display_name, role, expires_at }` を返します。`user.disable` と `user.reset_password` は対象セッションを即座に失効させてアクティブな `/ws` 接続を切断し、最後の有効な `owner` の無効化・降格および自己無効化を拒否します。
+- **ユーザー・メンバー管理コマンド**：
+  - `owner` 専用：`user.list`、`user.create`（トランザクション内で原子的に `pregrants` を付与可能）、`user.update`、`user.reset_password`、`user.disable`、`user.enable`、`rule.grant`、`rule.revoke`、`approval.decide`、`project.update`、`project.delete`、`desktop.restart`、`desktop.recycle`、およびシステム／アカウント／認証情報／アプリ／コネクター管理コマンド。機密 HTTP/WS エンドポイント（`POST /api/credentials/:id/reveal`、`DELETE /api/projects/:id`、`/browser/vnc/:id`）も厳格に `owner` 専用とします。
+  - 有効なログインユーザー：`user.me`、`user.set_password`、`approval.request_grant`、`channel.members`。`user.directory` は `owner` とプロジェクト作成者に開放します。
+  - チャンネルメンバー（`channel_members`）：`channel.member_add`（`owner` は原子的に `pregrants` 指定可）と `channel.member_remove` は `owner` とプロジェクト作成者が利用できます。内部プロジェクト（`kind = 'internal'`、`octopus` など）への `member` 追加は禁止します。既存チャンネルは起動時に `admin` を補完し、単一ユーザー時の挙動を 100% 維持します。
+- **ネイティブ複数人グループチャットと起動モード**：
+  - `channels.trigger_mode` は `'normal'`（既定）と `'muted'` を持ちます。`'muted'` では人間の投稿は `to: 'channel'`・`status: 'done'` として保存・配信され、`main` を起床しません。
+  - `'normal'` では、単一メンバーチャンネル（人数 ≤ 1）は従来どおり直接 `main` を起床し、複数人チャンネル（人数 > 1）ではボットへの `@` メンション（`mentions` に `'main'` を含む、または本文の語境界に `@main`/`@主控`/`@机器人`/`@octopus`/`@bot`）か `main` メッセージへの `reply_to` のみ `main` を起床します。未起動メッセージは `status: 'done'` で保存され、次回 `@` 起床時に区切り付き背景コンテキストとして `turnPrompt` へ読み取り専用注入します。ビューとプロンプトにはサーバー検証済みの `sender_name`・`sender_role`・`mentions`・`triggered_by` を含めます。
+- **統一オンデマンド承認・事前付与モデル（同一 `rules` テーブル）**：
+  - `rules` に `grantee_type`（`'owner' | 'user' | 'channel'`）・`grantee_id`・`app`・`created_by`・`expires_at`・`source`（`'approval' | 'pregrant'`）を追加し、旧ルールは `grantee_type = 'owner'` へ移行して `member` へ漏洩させません。完全一致 `cmd`、アプリ全体 `*`、読み取り専用 `*:read` に一致し、期限切れは無効とします。
+  - `member` 起点のターンでは、チャンネル内対話・調整コマンド（`inbox.*`、`outbox.send`、`channel.post/read/dialogue/list`、`history.*`、`artifact.list/get/save`、`canvas.list/get`、`agent.sleep/progress/list/get`、`worker.spawn/update/stop`、`project.get`、`target.list`）のみ直接実行を許可し、それ以外のすべてのツール／アプリ／コネクター呼び出し（読み取り専用 `GET`/`read`、`shell.*`、`fs.*`、`browser.*`、`fetch.*`、`peer.delegate`、`schedule.*`、`desktop.*`、`canvas.create/update` を含む）は有効な `user`/`channel` ルールがなければ承認（`'ask'`）を要求し、`owner` ルールや `project.auto_run`（`releaseAuto` を含む）を継承しません。
+  - 複数 `owner` は OR 署名で `approval.decide`（`'once' | 'project' | 'all' | 'channel' | 'reject'`、`note`/`reason`、`grant_scope_mode: 'cmd' | 'app' | 'app_read'`、`expires_at`）を実行でき、`decided_by` と `reject_reason` を記録します。`approval.list` と `rule.list` は `member` に対し本人の申請および自身・参加チャンネルのルールのみ返します。
+- **プロジェクト／チャンネル作成ゲートとメンバー作成プロジェクトのガードレール**：
+  - 権限のない `member` が `project.create` や他者プロジェクトへの `channel.create` を呼ぶと `PERMISSION_DENIED`（`can_request: true`）を返し、`approval.request_grant` から申請できます。
+  - `member` 作成のプロジェクトは `auto_run = false`・`created_by = member.id` を強制し、既定チャンネルへ自動参加します。作成者は自プロジェクトでチャンネル作成やメンバー追加・削除（`pregrants` 不可）を行えますが、`auto_run` 有効化・自己承認（`approval.decide`）・自己付与（`rule.grant`）はできません。`owner` は常に完全な可視性と管理権を保持します。
+- **権限昇格防止のハードゲート**：
+  - `triggered_by` を `messages`・`agent_turns`・`agent_sleep` および `main -> outbox.send -> worker` 経路で因果伝播します。ランナーのバッチ取得および `inbox.read` の動的吸収では、`member` のメッセージを `owner`・無所属メッセージ・他 `member` と混在させません。すべての `/ws` 配信フレームを呼び出し元のロールとチャンネル参加状況で厳格にフィルタリングします。
+
 ## 8. Agent の実行
 
 - Agent はホスト CLI または daemon ネイティブのツールループで動き（第 6.7 節）、業務ツールはすべてループバックの `/mcp` を経由します。main は desktop を持たず、`shell.*`、`fs.*`、`browser.*`、`artifact.save` を実行しません。コンテナを管理するのは daemon のみです。Docker やイメージが使えない場合はエラーとし、ホスト実行に切り替えません。

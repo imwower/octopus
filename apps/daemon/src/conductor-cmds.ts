@@ -12,7 +12,7 @@ export function registerGrantTokenCmds(add: Register, auth: ConductorAuth) {
     name: GRANT_ISSUE,
     description: '为对端节点签发接入授权 token，绑定它的稳定节点 ID。token 原值只在这次结果里出现，请立即交给对方保存；丢失后撤销这枚再重新签发。',
     schema: z.strictObject({ node_id: nodeIdSchema, name: nameSchema }),
-    roles: ['user'], risk: 'internal',
+    roles: ['user'], ownerOnly: true, risk: 'internal',
     execute({ node_id, name }) {
       return auth.issue({ nodeId: node_id, name });
     },
@@ -21,7 +21,7 @@ export function registerGrantTokenCmds(add: Register, auth: ConductorAuth) {
     name: 'token.grant_list',
     description: '列出接入授权的节点、状态和最近使用时间，不返回 token 原值和校验哈希。',
     schema: z.strictObject({}),
-    roles: ['user'], risk: 'internal',
+    roles: ['user'], ownerOnly: true, risk: 'internal',
     execute() {
       return { grants: auth.list() };
     },
@@ -30,7 +30,7 @@ export function registerGrantTokenCmds(add: Register, auth: ConductorAuth) {
     name: 'token.grant_revoke',
     description: '撤销一枚接入授权，对方节点的 token 立即失效。',
     schema: id,
-    roles: ['user'], risk: 'internal',
+    roles: ['user'], ownerOnly: true, risk: 'internal',
     execute({ id }) {
       return { grant: auth.revoke(id) };
     },

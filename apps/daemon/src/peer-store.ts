@@ -6,6 +6,7 @@ export const peerRun = z.object({
   delegation_id: z.uuid(), run_id: z.uuid(), project: z.string(), chain_id: z.uuid(), hops: z.int(),
   state: peerState, body: z.string(), from: z.string(), host: z.string(), channel: z.string(),
   request_id: z.string(), token_id: z.string().nullable(), message_id: z.int().nullable(),
+  triggered_by: z.string().nullable().optional(),
   result: z.string().optional(), artifacts: z.array(z.string()).optional(),
 });
 export type PeerRun = z.infer<typeof peerRun>;

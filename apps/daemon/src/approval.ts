@@ -1,31 +1,131 @@
 // 授权确认与规则：按风险级别判定直接执行、按规则、自动执行还是等用户确认；approval.list/decide、rule.list/revoke。见 docs/design.md 第 7 节。
 import { z } from 'zod';
 import { CmdError, type Failure } from '@octopus/catalog';
-import { parseAgent } from './address.ts';
+import { parseAgent, RESTRICTED_TRIGGERER, userAccountOf } from './address.ts';
 import type { Register } from './index.ts';
-import { isBrowserTargetId, isAppTargetId } from './apps.ts';
+import { appTargetId, isBrowserTargetId, isAppTargetId, staticAppOf } from './apps.ts';
 import { scheduleSummary } from './schedules.ts';
 import type { SystemEventType } from './events.ts';
-import type { Row, Rule, Store } from './store.ts';
+import { isRuleExpired, normalizeExpiresAt, ruleGranteeTypes, type Row, type Rule, type Store } from './store.ts';
 
 // 决策表的行（第 7 节）：只读；daemon 内部（含产物）；可恢复；影响外部或不可逆；会中断 Agent（desktop.restart/recycle，自动执行下仍确认）。
 export const risks = ['read', 'internal', 'recoverable', 'external', 'interrupt'] as const;
 export type Risk = typeof risks[number];
 // reason 是 cmd 注册时声明的确认原因，没声明时用风险级别的通用原因。
-export type Policy = (name: string) => { risk: Risk; reason?: string };
+export type Policy = (name: string) => { risk: Risk; reason?: string; ownerOnly?: boolean };
 
-const REASONS: Record<'external' | 'interrupt', string> = {
+export type GrantCommandPolicy = (name: string) => { exists: boolean; ownerOnly: boolean };
+
+// 不允许使用通配符（* / *:read）对普通成员授权的内置系统/管理前缀。
+export const FORBIDDEN_GRANT_WILDCARD_APPS = new Set([
+  'daemon', 'schedule', 'schedules', 'credential', 'user', 'rule', 'approval',
+  'account', 'app', 'connector', 'browsers', 'role', 'event', 'log',
+  'system', 'desktop', 'node', 'token', 'peer', 'provider', 'target', 'grant_token',
+]);
+
+export function validateGrantableCommand(
+  cmd: string,
+  app: string | undefined,
+  commandPolicy?: GrantCommandPolicy,
+): void {
+  const trimmedCmd = cmd.trim();
+  const trimmedApp = app?.trim();
+  if (trimmedCmd === '*' || trimmedCmd === '*:read') {
+    if (!trimmedApp) {
+      throw new CmdError('INVALID_ARGUMENTS', '通配符授权（* 或 *:read）须指定 app');
+    }
+    const lower = trimmedApp.toLowerCase();
+    const prefix = lower.split('.')[0];
+    if (FORBIDDEN_GRANT_WILDCARD_APPS.has(lower) || FORBIDDEN_GRANT_WILDCARD_APPS.has(prefix)) {
+      throw new CmdError('FORBIDDEN', `不能对系统/管理应用使用通配符授权：${trimmedApp}`);
+    }
+    return;
+  }
+  if (trimmedCmd === 'project.create' || trimmedCmd === 'channel.create') return;
+  if (commandPolicy) {
+    const info = commandPolicy(trimmedCmd);
+    if (!info.exists) {
+      throw new CmdError('INVALID_ARGUMENTS', `未知命令，不能申请或授予授权：${trimmedCmd}`);
+    }
+    if (info.ownerOnly) {
+      throw new CmdError('FORBIDDEN', `管理员专属命令不能授予普通成员：${trimmedCmd}`);
+    }
+  }
+}
+
+// 频道内常规对话与协调命令：普通成员触发轮次时无需管理员审批即可执行；其余所有工具/应用/连接器调用一律走统一授权门禁。
+export const MEMBER_DIRECT_CMDS = new Set([
+  'inbox.read', 'inbox.claim', 'inbox.ack',
+  'outbox.send',
+  'channel.post', 'channel.read', 'channel.dialogue', 'channel.list',
+  'history.search', 'history.get', 'history.chain_stats',
+  'artifact.list', 'artifact.get', 'artifact.save',
+  'canvas.list', 'canvas.get',
+  'agent.sleep', 'agent.progress', 'agent.list', 'agent.get',
+  'worker.spawn', 'worker.update', 'worker.stop',
+  'project.get', 'target.list',
+]);
+
+export function appOfCmd(cmd: string, targetId?: string | null): string | null {
+  const appTarget = isAppTargetId(targetId);
+  if (appTarget) return appTarget;
+  if (isBrowserTargetId(targetId) || cmd.startsWith('browser.')) return 'browser';
+  if (cmd.startsWith('fetch.')) return 'fetch';
+  if (cmd.startsWith('peer.')) return 'peer';
+  const builtin = staticAppOf(cmd);
+  if (builtin && builtin !== 'daemon') return builtin;
+  const prefix = cmd.split('.')[0];
+  return prefix || null;
+}
+
+const REASONS: Record<Risk, string> = {
+  read: '普通成员调用工具，需管理员授权确认',
+  internal: '普通成员调用能力，需管理员授权确认',
+  recoverable: '普通成员调用工具，需管理员授权确认',
   external: '会影响外部，或者做了就不能撤销',
   interrupt: '会中断正在运行的 Agent',
 };
 
+export interface VerdictOptions {
+  allowAuto?: boolean;
+  triggeredBy?: string | null;
+  channel?: string | null;
+  app?: string | null;
+  isReadOnly?: boolean;
+  nowIso?: string;
+}
+
 export type Verdict = { authorization: 'direct' | 'auto' | 'rule'; rule?: Rule } | 'ask';
 
 // daemon 和界面共用这一个判定。只管 Agent 发起的调用：user 就是做确认的人，它的调用直接执行。
+// 当 triggeredBy 是普通成员（非活跃 owner）时：仅频道内对话命令放行，其余全部查 member 预授权/已批准规则，未命中一律 ask（严禁继承 owner 规则或 auto_run）。
 // interrupt 的规则只按 cmd 匹配；target 是目标 ID（app:<服务名>、browser:<浏览器名> 或 local）。
-export function verdict(store: Store, risk: Risk, project: string, cmd: string, target: string | null, options?: { allowAuto?: boolean }): Verdict {
+export function verdict(store: Store, risk: Risk, project: string, cmd: string, target: string | null, options?: VerdictOptions): Verdict {
+  const triggeredBy = options?.triggeredBy ?? null;
+  if (triggeredBy !== null && triggeredBy !== '') {
+    const actor = store.getUser(triggeredBy);
+    const isOwnerActor = actor !== undefined && actor.status === 'active' && actor.role === 'owner';
+    if (!isOwnerActor) {
+      if (MEMBER_DIRECT_CMDS.has(cmd)) return { authorization: 'direct' };
+      const rule = store.matchRule(project, cmd, risk === 'interrupt' ? null : target, {
+        granteeType: 'member',
+        userId: triggeredBy,
+        channelId: options?.channel ?? null,
+        app: options?.app ?? appOfCmd(cmd, target),
+        isReadOnly: options?.isReadOnly ?? (risk === 'read'),
+        nowIso: options?.nowIso,
+      });
+      if (rule) return { authorization: 'rule', rule };
+      return 'ask';
+    }
+  }
   if (risk !== 'external' && risk !== 'interrupt') return { authorization: 'direct' };
-  const rule = store.matchRule(project, cmd, risk === 'interrupt' ? null : target);
+  const rule = store.matchRule(project, cmd, risk === 'interrupt' ? null : target, {
+    granteeType: 'owner',
+    app: options?.app ?? appOfCmd(cmd, target),
+    isReadOnly: options?.isReadOnly ?? false,
+    nowIso: options?.nowIso,
+  });
   if (rule) return { authorization: 'rule', rule };
   if (risk === 'external' && options?.allowAuto !== false && store.getProject(project)?.auto_run) return { authorization: 'auto' };
   return 'ask';
@@ -35,12 +135,22 @@ export const ruleRef = z.object({ id: z.number(), scope: z.enum(['project', 'all
 export type RuleRef = z.output<typeof ruleRef>;
 export type Released = { authorization: 'once' | 'rule' | 'auto'; rule?: RuleRef };
 // 推给界面的只有这几项，界面据此重读 approval.list。approved 是 daemon 重启前发起的请求已同意、等发起者重试。
-export type ApprovalChange = { id: number; state: 'waiting' | 'executing' | 'approved' | 'rejected' | 'expired'; project: string | null; channel: string | null };
+export type ApprovalChange = { id: number; state: 'waiting' | 'executing' | 'approved' | 'rejected' | 'expired'; project: string | null; channel: string | null; requested_by?: string | null };
 type WaiterResult = Failure | Released | { detached: true };
 type Waiter = { resolve(result: WaiterResult): void; cleanup(): void };
 
 // 确认信息随请求写进执行记录的 body，daemon 重启后 approval.list 仍从记录列出。
-const meta = z.object({ risk: z.enum(['external', 'interrupt']), reason: z.string(), cause_id: z.number().nullable(), routed: z.boolean().optional(), source: z.object({ kind: z.string(), peer: z.string() }).optional() });
+const meta = z.object({
+  risk: z.enum(risks),
+  reason: z.string(),
+  cause_id: z.number().nullable(),
+  routed: z.boolean().optional(),
+  source: z.object({ kind: z.string(), peer: z.string() }).optional(),
+  requested_by: z.string().nullable().optional(),
+  app: z.string().nullable().optional(),
+  is_read_only: z.boolean().optional(),
+  request_kind: z.enum(['tool', 'grant']).optional(),
+});
 export type ApprovalMeta = z.output<typeof meta>;
 const waitingBody = z.looseObject({ arguments: z.unknown(), schedule_summary: scheduleSummary.optional(), approval: meta.optional(), rule: ruleRef.optional() });
 const parsed = (row: Row) => waitingBody.parse(JSON.parse(row.body));
@@ -115,7 +225,9 @@ export function approvalPreview(args: unknown, target: string | null = null): st
 }
 
 
-const decisions = ['once', 'project', 'all', 'reject'] as const;
+const decisions = ['once', 'project', 'all', 'channel', 'reject'] as const;
+const grantScopeModes = ['cmd', 'app', 'app_read'] as const;
+const text = z.string().trim().min(1);
 export function createApprovals({ store, now, report, publish, chains }: {
   store: Store;
   now: () => Date;
@@ -128,15 +240,30 @@ export function createApprovals({ store, now, report, publish, chains }: {
   // 发起它的那一轮还在等的请求：放行或失效时由这里交回结果。库里 waiting 而不在这里的，是 daemon 重启前发起的（原调用已不再等待）。
   const waiters = new Map<number, Waiter>();
   const listeners = new Set<(change: ApprovalChange) => void>();
+  const requestedByOf = (row: Row): string | null => {
+    if (row.triggered_by) return row.triggered_by;
+    try {
+      return parsed(row).approval?.requested_by ?? null;
+    } catch {
+      return null;
+    }
+  };
   const notify = (row: Row, state: ApprovalChange['state']) => {
-    for (const listener of listeners) listener({ id: row.id, state, project: row.project, channel: row.channel });
+    const requested_by = requestedByOf(row);
+    const change: ApprovalChange = {
+      id: row.id, state, project: row.project, channel: row.channel,
+      ...(requested_by ? { requested_by } : {}),
+    };
+    for (const listener of listeners) listener(change);
   };
   // 没有确认信息的是上一版本留下的，没有 request_id 的发起者没法重试认领，发起的 worker 已停止的没人能取用（之前的版本停止后、作废前崩溃留下的）：
   // 启动时仍记失效，不投事件（原调用都已不在）。
   const startup = now().toISOString();
   store.transaction(() => {
     for (const row of store.waitingCalls()) {
-      if (row.request_id !== null && parsed(row).approval && !store.getAgent(row.from)?.stopped_at) continue;
+      const approvalMeta = parsed(row).approval;
+      if (approvalMeta?.request_kind === 'grant') continue;
+      if (row.request_id !== null && approvalMeta && !store.getAgent(row.from)?.stopped_at) continue;
       store.finishCall(row.id, { state: 'result', outcome: 'expired', finished_at: startup });
     }
   });
@@ -147,8 +274,12 @@ export function createApprovals({ store, now, report, publish, chains }: {
     if (!found) throw new Error(`执行记录 ${row.id} 没有确认信息`);
     return found;
   };
-  // 规则的目标：凭证目标用记录 ID，改名、同名重建都不会串；其余（如 local）用目标名。
-  const keyOf = (row: Row) => metaOf(row).risk === 'interrupt' ? null : row.credential_id ?? row.target;
+  // 规则的目标：能力申请（grant）仅用 credential_id（内置应用为 null，已配置应用为 app:<name>）；凭证目标用记录 ID，其余（如 local）用目标名。
+  const keyOf = (row: Row) => {
+    const m = metaOf(row);
+    if (m.request_kind === 'grant') return row.credential_id;
+    return m.risk === 'interrupt' ? null : row.credential_id ?? row.target;
+  };
 
   // 只从可信的链路推导，不接受参数：这一轮只有一条链路时，取链路上用户在频道发的那条消息；推不出时为空。
   function causeOf(caller: string) {
@@ -243,50 +374,210 @@ export function createApprovals({ store, now, report, publish, chains }: {
   // 停用、移除一条 cmd 或改了它的操作时（第 6.1.1、6.2 节）：它上面等待确认的请求都失效，含还在等的和 daemon 重启前留下的。
   const retire = (cmd: string, reason: string) => expireWhere(row => row.cmd === cmd ? reason : undefined).after;
 
-  function decide(id: number, decision: typeof decisions[number], note: string | undefined, forwarded = false) {
-    const found = store.get(id);
-    const row = found?.kind === 'call' && found.state === 'waiting' && found.authorization === null ? found : undefined;
-    if (!row) throw new CmdError('INVALID_ARGUMENTS', `等待确认的请求不存在或已处理：${id}`);
-    const approval = metaOf(row);
-    if (Boolean(approval.routed) !== forwarded) throw new CmdError('FORBIDDEN', '此请求须由指定节点确认');
-    if (approval.source && (decision === 'project' || decision === 'all')) throw new CmdError('FORBIDDEN', '远端请求仅可单次确认');
-    if (note !== undefined && decision !== 'reject') throw new CmdError('INVALID_ARGUMENTS', '只有拒绝时可以带说明');
+  const isOwnerUserId = (userId: string | null) => {
+    if (!userId) return true;
+    if (userId === RESTRICTED_TRIGGERER) return false;
+    return store.isOwnerId(userId);
+  };
+
+  function ruleCoversRow(rule: Rule, r: Row, nowIso: string): boolean {
+    const rMeta = metaOf(r);
+    if (rMeta.source || rMeta.request_kind === 'grant') return false;
+    if (isRuleExpired(rule.expires_at, nowIso)) return false;
+    if (rule.scope !== 'all' && r.project !== rule.project) return false;
+    const rRequester = requestedByOf(r);
+    const rIsOwner = isOwnerUserId(rRequester);
+    const rTarget = keyOf(r);
+    const rApp = rMeta.app ?? appOfCmd(r.cmd ?? '', rTarget);
+    const rReadOnly = rMeta.is_read_only ?? (rMeta.risk === 'read');
+    if (rule.grantee_type === 'owner') {
+      if (!rIsOwner) return false;
+      const cmdMatch = rule.cmd === r.cmd
+        || (rule.cmd === '*' && rule.app !== null && rApp === rule.app)
+        || (rule.cmd === '*:read' && rule.app !== null && rApp === rule.app && rReadOnly);
+      if (!cmdMatch) return false;
+      if (rule.cmd === r.cmd && rule.app !== null && rApp !== null && rule.app !== rApp) return false;
+      if (rule.target_id !== null) return rTarget === rule.target_id;
+      if (rule.cmd === r.cmd && rTarget !== null) return false;
+      return true;
+    }
+    if (rRequester === RESTRICTED_TRIGGERER) return false;
+    if (rule.grantee_type === 'user') {
+      if (rIsOwner || rRequester !== rule.grantee_id) return false;
+    } else if (rule.grantee_type === 'channel') {
+      if (rIsOwner || r.channel !== rule.grantee_id) return false;
+    }
+    const cmdMatch = rule.cmd === r.cmd
+      || (rule.cmd === '*' && rule.app !== null && rApp === rule.app)
+      || (rule.cmd === '*:read' && rule.app !== null && rApp === rule.app && rReadOnly);
+    if (!cmdMatch) return false;
+    if (rule.cmd === r.cmd && rule.app !== null && rApp !== null && rule.app !== rApp) return false;
+    if (rule.target_id !== null) return rTarget === rule.target_id;
+    if (rule.cmd === r.cmd && rule.source !== 'pregrant' && rTarget !== null && rTarget.startsWith('app:')) return false;
+    return true;
+  }
+
+  let registeredCommandPolicy: GrantCommandPolicy | undefined;
+
+  function decide(
+    id: number,
+    decision: typeof decisions[number],
+    note: string | undefined,
+    forwarded = false,
+    opts?: { decidedBy?: string | null; grantScopeMode?: typeof grantScopeModes[number]; expiresAt?: string | null },
+  ) {
     const at = now().toISOString();
+    const deciderId = opts?.decidedBy ?? 'admin';
+    const normalizedExpiresAt = normalizeExpiresAt(opts?.expiresAt);
     const { results, reports, rule } = store.transaction(() => {
+      const found = store.get(id);
+      const row = found?.kind === 'call' && found.state === 'waiting' && found.authorization === null ? found : undefined;
+      if (!row) throw new CmdError('INVALID_ARGUMENTS', `等待确认的请求不存在或已处理：${id}`);
+      const approval = metaOf(row);
+      if (Boolean(approval.routed) !== forwarded) throw new CmdError('FORBIDDEN', '此请求须由指定节点确认');
+      if (approval.source && (decision === 'project' || decision === 'all' || decision === 'channel')) {
+        throw new CmdError('FORBIDDEN', '远端请求仅可单次确认');
+      }
+      if (note !== undefined && decision !== 'reject') throw new CmdError('INVALID_ARGUMENTS', '只有拒绝时可以带说明');
+
       const reports: Row[] = [];
       if (decision === 'reject') {
         const error = { code: 'FORBIDDEN' as const, message: note === undefined ? '用户拒绝了这次调用' : `用户拒绝了这次调用：${note}`, ...(note === undefined ? {} : { note }) };
-        store.finishCall(id, { state: 'result', outcome: 'rejected', finished_at: at, body: JSON.stringify({ ...callBase(row), error }) });
-        reports.push(...tell(row, `用户拒绝了 ${what(row)}${note === undefined ? '' : `，说明：${note}`}`, 'rejected'));
+        store.finishCall(id, {
+          state: 'result', outcome: 'rejected', finished_at: at,
+          decided_by: deciderId, reject_reason: note ?? null,
+          body: JSON.stringify({ ...callBase(row), error }),
+        });
+        if (approval.request_kind !== 'grant') {
+          reports.push(...tell(row, `用户拒绝了 ${what(row)}${note === undefined ? '' : `，说明：${note}`}`, 'rejected'));
+        }
         return { results: [{ row, state: 'rejected' as const, result: { error } }], reports, rule: undefined };
       }
+
+      const requestedBy = requestedByOf(row);
+      const isMemberRequest = !isOwnerUserId(requestedBy);
+      const targetKey = keyOf(row);
+      const callApp = approval.app ?? appOfCmd(row.cmd ?? '', targetKey);
+      const scopeMode = opts?.grantScopeMode ?? 'cmd';
+
+      let ruleCmd = row.cmd ?? '';
+      let ruleApp: string | null = callApp;
+      let ruleTargetId: string | null = targetKey;
+      if (scopeMode === 'app' || scopeMode === 'app_read') {
+        if (!callApp) throw new CmdError('INVALID_ARGUMENTS', '该请求没有关联应用，无法按应用粒度授权');
+        if (isMemberRequest || decision === 'channel') {
+          validateGrantableCommand(scopeMode === 'app' ? '*' : '*:read', callApp, registeredCommandPolicy);
+        }
+        ruleCmd = scopeMode === 'app' ? '*' : '*:read';
+        ruleApp = callApp;
+        ruleTargetId = isAppTargetId(targetKey) ? targetKey : null;
+      }
+
+      // 成员主动发起的能力申请（如 project.create / channel.create / 非 ownerOnly 工具或应用）
+      if (approval.request_kind === 'grant') {
+        if (decision === 'once') {
+          throw new CmdError('INVALID_ARGUMENTS', '能力授权申请不支持单次（once）审批，请选择 project、channel、all 或 reject');
+        }
+        if (!requestedBy) throw new CmdError('INVALID_ARGUMENTS', '能力申请缺少申请人');
+        validateGrantableCommand(ruleCmd, ruleApp ?? undefined, registeredCommandPolicy);
+        if (decision === 'channel' && ruleCmd === 'project.create') {
+          throw new CmdError('INVALID_ARGUMENTS', 'project.create 不支持频道级授权');
+        }
+        const grantee_type = decision === 'channel' ? 'channel' : 'user';
+        const grantee_id = decision === 'channel' ? row.channel : requestedBy;
+        if (!grantee_id) throw new CmdError('INVALID_ARGUMENTS', '频道级授权须关联频道');
+        const allowAllScope = decision === 'all' || ruleCmd === 'project.create';
+        if (!allowAllScope && row.project === null) {
+          throw new CmdError('INVALID_ARGUMENTS', '该能力申请未关联项目，不能按项目级授权，请选择全局（all）或拒绝');
+        }
+        const scope: 'project' | 'all' = allowAllScope ? 'all' : 'project';
+        const ruleProject = scope === 'all' ? null : row.project;
+        const createdRule = store.addRule({
+          scope,
+          project: ruleProject,
+          cmd: ruleCmd,
+          target_id: ruleTargetId,
+          grantee_type,
+          grantee_id,
+          app: ruleApp,
+          created_by: deciderId,
+          expires_at: normalizedExpiresAt,
+          source: 'approval',
+          created_from: id,
+          created_at: at,
+        });
+        store.finishCall(id, {
+          state: 'result', outcome: 'succeeded', authorization: 'rule', finished_at: at, decided_by: deciderId,
+          body: JSON.stringify({ ...callBase(row), rule: { id: createdRule.id, scope: createdRule.scope, project: createdRule.project, cmd: createdRule.cmd, target_id: createdRule.target_id }, result: { granted: true, rule_id: createdRule.id } }),
+        });
+        const covered = pendingRows().filter(r => r.id !== id && ruleCoversRow(createdRule, r, at));
+        const ref: RuleRef = { id: createdRule.id, scope: createdRule.scope, project: createdRule.project, cmd: createdRule.cmd, target_id: createdRule.target_id };
+        const releasedRows = covered.length
+          ? approve(covered, 'rule', ref, r => `按用户新保存的规则放行了 ${what(r)}`, reports, deciderId)
+          : [];
+        return {
+          results: [{ row, state: 'approved' as const, result: undefined }, ...releasedRows],
+          reports,
+          rule: createdRule,
+        };
+      }
+
       const project = row.project;
       if (project === null) throw new Error(`执行记录 ${id} 没有项目`);
-      const rule = decision === 'once' ? undefined : store.addRule({
-        scope: decision, project: decision === 'project' ? project : null, cmd: row.cmd ?? '', target_id: keyOf(row), created_from: id, created_at: at,
+      if (decision === 'channel' && row.channel === null) {
+        throw new CmdError('INVALID_ARGUMENTS', '该请求未关联频道，不能创建频道级授权');
+      }
+      const createdRule = decision === 'once' ? undefined : store.addRule({
+        scope: decision === 'all' ? 'all' : 'project',
+        project: decision === 'all' ? null : project,
+        cmd: ruleCmd,
+        target_id: ruleTargetId,
+        grantee_type: decision === 'channel' ? 'channel' : (isMemberRequest ? 'user' : 'owner'),
+        grantee_id: decision === 'channel' ? row.channel : (isMemberRequest ? requestedBy : null),
+        app: isMemberRequest || decision === 'channel' || scopeMode !== 'cmd' ? ruleApp : null,
+        created_by: deciderId,
+        expires_at: normalizedExpiresAt,
+        source: 'approval',
+        created_from: id,
+        created_at: at,
       });
       // 新规则一并放行它覆盖的、还在等待的请求（第 7 节）。
-      const covered = rule === undefined ? [row] : pendingRows().filter(r =>
-        !metaOf(r).source && r.cmd === rule.cmd && keyOf(r) === rule.target_id && (rule.scope === 'all' || r.project === rule.project));
-      if (rule) store.touchRule(rule.id, at);
-      const ref = rule && { id: rule.id, scope: rule.scope, project: rule.project, cmd: rule.cmd, target_id: rule.target_id };
-      const results = approve(covered, rule === undefined ? 'once' : 'rule', ref, r => (r.id === row.id ? `用户同意了 ${what(r)}` : `按用户新保存的规则放行了 ${what(r)}`), reports);
-      return { results, reports, rule };
+      const covered = createdRule === undefined
+        ? [row]
+        : pendingRows().filter(r => r.id === row.id || ruleCoversRow(createdRule, r, at));
+      if (createdRule) store.touchRule(createdRule.id, at);
+      const ref = createdRule && { id: createdRule.id, scope: createdRule.scope, project: createdRule.project, cmd: createdRule.cmd, target_id: createdRule.target_id };
+      const results = approve(
+        covered,
+        createdRule === undefined ? 'once' : 'rule',
+        ref,
+        r => (r.id === row.id ? `用户同意了 ${what(r)}` : `按用户新保存的规则放行了 ${what(r)}`),
+        reports,
+        deciderId,
+      );
+      return { results, reports, rule: createdRule };
     });
     settle(results, reports);
-    return { id, decision, released: results.filter(r => r.state !== 'rejected').map(r => r.row.id), rule: rule ?? null };
+    return {
+      id,
+      decision,
+      decided_by: deciderId,
+      ...(decision === 'reject' && note !== undefined ? { reject_reason: note } : {}),
+      released: results.filter(r => r.state !== 'rejected').map(r => r.row.id),
+      rule: rule ?? null,
+    };
   }
 
   // 放行等待中的请求（在调用方的事务里写）：还在等的转为执行中，提交后交回结果；原调用已不再等待的记下授权，等发起者用同一 request_id 重试时执行
   // （mailbox 的 journal），规则写进 body，执行时写明放行它的规则。
-  function approve(rows: Row[], authorization: Released['authorization'], ref: RuleRef | undefined, textOf: (row: Row) => string, reports: Row[]) {
+  function approve(rows: Row[], authorization: Released['authorization'], ref: RuleRef | undefined, textOf: (row: Row) => string, reports: Row[], decidedBy?: string | null) {
     return rows.map(r => {
       if (waiters.has(r.id)) {
-        store.update(r.id, { state: 'executing', authorization });
+        store.update(r.id, { state: 'executing', authorization, ...(decidedBy !== undefined ? { decided_by: decidedBy } : {}) });
         reports.push(...tell(r, textOf(r), 'approved'));
         return { row: r, state: 'executing' as const, result: { authorization, rule: ref } as Failure | Released | undefined };
       }
-      store.update(r.id, { authorization, ...(ref ? { body: JSON.stringify({ ...parsed(r), rule: ref }) } : {}) });
+      store.update(r.id, { authorization, ...(decidedBy !== undefined ? { decided_by: decidedBy } : {}), ...(ref ? { body: JSON.stringify({ ...parsed(r), rule: ref }) } : {}) });
       reports.push(...tell(r, `${textOf(r)}，${RETRY}`, 'approved'));
       return { row: r, state: 'approved' as const, result: undefined };
     });
@@ -300,11 +591,17 @@ export function createApprovals({ store, now, report, publish, chains }: {
     for (const report of reports) publish(report);
   }
 
-  // 打开项目的自动执行时（第 7 节，ui.md 第 2.3 节）：本项目等待中的普通请求（影响外部或不可逆）一并放行，记 auto；
-  // 会中断 Agent 的（desktop.restart/recycle）仍等确认。在调用方的事务里写，返回放行的请求 id 和提交后要做的交回结果、推送和通知。
+  // 打开项目的自动执行时（第 7 节，ui.md 第 2.3 节）：仅放行本项目由 owner/系统 触发且允许自动执行的待确认请求；
+  // 普通成员触发的请求与中断类（desktop.restart/recycle）绝不因 auto_run 放行。
   function releaseAuto(project: string) {
     const reports: Row[] = [];
-    const rows = pendingRows().filter(r => r.project === project && metaOf(r).risk === 'external' && !metaOf(r).source && !isBrowserTargetId(r.credential_id));
+    const rows = pendingRows().filter(r =>
+      r.project === project
+      && isOwnerUserId(requestedByOf(r))
+      && metaOf(r).request_kind !== 'grant'
+      && metaOf(r).risk === 'external'
+      && !metaOf(r).source
+      && !isBrowserTargetId(r.credential_id));
     const results = approve(rows, 'auto', undefined, r => `项目打开了自动执行，放行了 ${what(r)}`, reports);
     return { released: rows.map(r => r.id), after: () => settle(results, reports) };
   }
@@ -314,8 +611,21 @@ export function createApprovals({ store, now, report, publish, chains }: {
       listeners.add(listener);
     },
     // 等确认的请求写进记录时一并写下的确认信息。
-    meta(caller: string, risk: 'external' | 'interrupt', reason: string | undefined): ApprovalMeta {
-      return { risk, reason: reason ?? REASONS[risk], cause_id: causeOf(caller) };
+    meta(
+      caller: string,
+      risk: Risk,
+      reason: string | undefined,
+      extra?: { requested_by?: string | null; app?: string | null; is_read_only?: boolean; request_kind?: 'tool' | 'grant' },
+    ): ApprovalMeta {
+      return {
+        risk,
+        reason: reason ?? REASONS[risk],
+        cause_id: causeOf(caller),
+        ...(extra?.requested_by !== undefined ? { requested_by: extra.requested_by } : {}),
+        ...(extra?.app !== undefined ? { app: extra.app } : {}),
+        ...(extra?.is_read_only !== undefined ? { is_read_only: extra.is_read_only } : {}),
+        ...(extra?.request_kind !== undefined ? { request_kind: extra.request_kind } : {}),
+      };
     },
     // 这一跳已按 waiting 写进记录：等用户处理，或等调用资格作废（signal）时失效。
     wait(row: Row, signal: AbortSignal | undefined) {
@@ -352,27 +662,40 @@ export function createApprovals({ store, now, report, publish, chains }: {
     retire,
     releaseAuto,
 
-    register(add: Register) {
+    register(add: Register, registerOpts?: { commandPolicy?: GrantCommandPolicy }) {
+      if (registerOpts?.commandPolicy) registeredCommandPolicy = registerOpts.commandPolicy;
       add({
         name: 'approval.list',
-        description: '列出所有项目里等待确认的请求，每条带项目、频道、发起的 Agent、cmd、目标、参数、确认原因，以及引出它的用户消息 id（推不出时为空）；'
-          + '目标是浏览器服务的带 browser（服务名），计划请求带 schedule_summary。',
+        description: '列出等待确认的请求。owner 看到全部项目与成员申请；普通成员仅看到自己触发或提交的待确认请求。',
         schema: z.strictObject({}),
         roles: ['user'],
         risk: 'read',
-        execute() {
+        execute(_args, { caller }) {
+          const isOwner = store.isOwner(caller);
+          const callerId = userAccountOf(caller) ?? null;
+          const rows = isOwner
+            ? pendingRows()
+            : pendingRows().filter(row => callerId !== null && requestedByOf(row) === callerId);
           return {
-            approvals: pendingRows().map(row => {
-              const { risk, reason, cause_id, source } = metaOf(row);
+            approvals: rows.map(row => {
+              const { risk, reason, cause_id, source, app, is_read_only, request_kind } = metaOf(row);
               const browser = isBrowserTargetId(row.credential_id);
               const base = callBase(row);
               const sanitizedArgs = sanitizeApprovalValue(base.arguments);
               const preview = base.schedule_summary ? null : approvalPreview(sanitizedArgs, row.target);
+              const requestedBy = requestedByOf(row);
+              const requester = requestedBy ? store.getUser(requestedBy) : undefined;
               return {
                 id: row.id, project: row.project, channel: row.channel, from: row.from, cmd: row.cmd, target: row.target,
                 arguments: sanitizedArgs, ...(base.schedule_summary ? { schedule_summary: base.schedule_summary } : {}),
                 ...(preview ? { preview } : {}),
-                risk, reason, cause_id, ...(source ? { source, peer: source.peer } : {}), created_at: row.created_at, ...(browser === null ? {} : { browser }),
+                risk, reason, cause_id, ...(source ? { source, peer: source.peer } : {}),
+                ...(requestedBy ? { requested_by: requestedBy, requested_by_name: requester?.display_name ?? requestedBy } : {}),
+                requested_by_role: requester?.role ?? null,
+                ...(app ? { app } : {}),
+                ...(is_read_only !== undefined ? { is_read_only } : {}),
+                ...(request_kind ? { request_kind } : {}),
+                created_at: row.created_at, ...(browser === null ? {} : { browser }),
               };
             }),
           };
@@ -380,35 +703,223 @@ export function createApprovals({ store, now, report, publish, chains }: {
       });
 
       add({
-        name: 'approval.decide',
-        description: '处理一条等待确认的请求。decision：once 同意这次；project 同意项目内，保存本项目的规则；all 始终同意，保存所有项目的规则；reject 拒绝，可带一句 note 回给发起的 Agent。\n规则按 cmd × 目标匹配，不看参数，保存后同一目标上这条 cmd 不再询问，并一并放行它覆盖的等待中请求。',
-        schema: z.strictObject({ id: z.int().positive(), decision: z.enum(decisions), note: z.string().trim().min(1).max(500).optional() }),
+        name: 'approval.request_grant',
+        description: '普通成员按需申请能力授权（如 project.create、channel.create 或指定应用/命令），生成等待管理员审批的请求。',
+        schema: z.strictObject({
+          cmd: text,
+          project: text.optional(),
+          channel: text.optional(),
+          app: text.optional(),
+          reason: z.string().trim().min(1).max(300).optional(),
+        }),
         roles: ['user'],
         risk: 'internal',
-        execute: ({ id, decision, note }) => decide(id, decision, note),
+        execute({ cmd, project, channel, app, reason }, { caller, request_id }) {
+          const me = store.getUserByCaller(caller);
+          if (!me || me.status !== 'active') throw new CmdError('FORBIDDEN', '当前用户不可用');
+          validateGrantableCommand(cmd, app, registeredCommandPolicy);
+          let resolvedProject = project ?? null;
+          let resolvedChannel = channel ?? null;
+          if (resolvedChannel !== null) {
+            const ch = store.getChannel(resolvedChannel);
+            if (!ch || !store.canUserReadChannel(caller, ch.id)) {
+              throw new CmdError('INVALID_ARGUMENTS', `频道不存在：${resolvedChannel}`);
+            }
+            if (resolvedProject !== null && ch.project !== resolvedProject) {
+              throw new CmdError('INVALID_ARGUMENTS', '频道与项目不匹配');
+            }
+            resolvedProject = ch.project;
+          } else if (resolvedProject !== null) {
+            const proj = store.getProject(resolvedProject);
+            if (!proj || proj.kind === 'internal' || !store.canUserSeeProject(caller, proj.id)) {
+              throw new CmdError('INVALID_ARGUMENTS', `项目不存在：${resolvedProject}`);
+            }
+          }
+          const at = now().toISOString();
+          const targetId = app && store.getApp(app) ? appTargetId(app) : null;
+          const row = store.insert({
+            project: resolvedProject,
+            channel: resolvedChannel,
+            from: caller,
+            to: 'daemon',
+            kind: 'call',
+            body: JSON.stringify({
+              arguments: { cmd, ...(resolvedProject ? { project: resolvedProject } : {}), ...(resolvedChannel ? { channel: resolvedChannel } : {}), ...(app ? { app } : {}) },
+              approval: {
+                risk: 'internal',
+                reason: reason ?? '成员申请能力授权',
+                cause_id: null,
+                requested_by: me.id,
+                app: app ?? null,
+                is_read_only: cmd === '*:read',
+                request_kind: 'grant',
+              },
+            }),
+            status: 'done',
+            request_id: request_id ?? null,
+            chain_id: null,
+            hops: 0,
+            cmd,
+            target: app ?? null,
+            credential_id: targetId,
+            state: 'waiting',
+            authorization: null,
+            origin: 'user',
+            triggered_by: me.id,
+            created_at: at,
+          });
+          notify(row, 'waiting');
+          return { id: row.id, state: 'waiting', cmd, project: row.project, channel: row.channel, requested_by: me.id };
+        },
+      });
+
+      add({
+        name: 'approval.decide',
+        description: '处理一条等待确认的请求（仅限 owner，多管理员或签先到先得）。decision：once 同意这次；project 同意项目内；all 始终同意；channel 按当前频道授权；reject 拒绝，可带 note/reason。\n成员触发的请求保存为 user 或 channel 授权规则，绝不写入 owner 规则。',
+        schema: z.strictObject({
+          id: z.int().positive(),
+          decision: z.enum(decisions),
+          note: z.string().trim().min(1).max(500).optional(),
+          reason: z.string().trim().min(1).max(500).optional(),
+          grant_scope_mode: z.enum(grantScopeModes).optional(),
+          expires_at: z.iso.datetime({ offset: true }).optional(),
+        }),
+        roles: ['user'],
+        ownerOnly: true,
+        risk: 'internal',
+        execute: ({ id, decision, note, reason, grant_scope_mode, expires_at }, { caller }) =>
+          decide(id, decision, reason ?? note, false, {
+            decidedBy: userAccountOf(caller) ?? 'admin',
+            grantScopeMode: grant_scope_mode,
+            expiresAt: expires_at ?? null,
+          }),
+      });
+
+      add({
+        name: 'rule.grant',
+        description: '为指定普通成员或频道直接写入预授权规则（仅限 owner），写入后一并放行被覆盖的等待确认请求。',
+        schema: z.strictObject({
+          grantee_type: z.enum(['user', 'channel']),
+          grantee_id: text,
+          scope: z.enum(['project', 'all']),
+          project: text.optional(),
+          app: text.optional(),
+          cmd: text,
+          target_id: text.optional(),
+          expires_at: z.iso.datetime({ offset: true }).optional(),
+        }),
+        roles: ['user'],
+        ownerOnly: true,
+        risk: 'internal',
+        execute({ grantee_type, grantee_id, scope, project, app, cmd, target_id, expires_at }, { caller }) {
+          validateGrantableCommand(cmd, app, registeredCommandPolicy);
+          const normalizedExpiresAt = normalizeExpiresAt(expires_at);
+          const at = now().toISOString();
+          const deciderId = userAccountOf(caller) ?? 'admin';
+          const { rule, results, reports } = store.transaction(() => {
+            let resolvedProject: string | null = null;
+            if (grantee_type === 'user') {
+              const targetUser = store.getUser(grantee_id);
+              if (!targetUser) throw new CmdError('NOT_FOUND', `用户不存在：${grantee_id}`);
+            } else {
+              const ch = store.getChannel(grantee_id);
+              if (!ch) throw new CmdError('NOT_FOUND', `频道不存在：${grantee_id}`);
+              if (store.getProject(ch.project)?.kind === 'internal') {
+                throw new CmdError('FORBIDDEN', '不能对内部项目频道授予普通成员权限');
+              }
+              resolvedProject = ch.project;
+            }
+            if (scope === 'project') {
+              const p = project ?? resolvedProject;
+              if (!p) throw new CmdError('INVALID_ARGUMENTS', '项目级预授权须指定 project');
+              const proj = store.getProject(p);
+              if (!proj) throw new CmdError('INVALID_ARGUMENTS', `项目不存在：${p}`);
+              if (proj.kind === 'internal') throw new CmdError('FORBIDDEN', '不能对内部项目授予普通成员权限');
+              if (resolvedProject !== null && p !== resolvedProject) {
+                throw new CmdError('INVALID_ARGUMENTS', '频道不属于指定项目');
+              }
+              resolvedProject = p;
+            } else if (project !== undefined) {
+              throw new CmdError('INVALID_ARGUMENTS', '全局预授权不能指定 project');
+            } else {
+              resolvedProject = null;
+            }
+            const rule = store.addRule({
+              scope,
+              project: resolvedProject,
+              cmd,
+              target_id: target_id ?? null,
+              grantee_type,
+              grantee_id,
+              app: app ?? null,
+              created_by: deciderId,
+              expires_at: normalizedExpiresAt,
+              source: 'pregrant',
+              created_from: null,
+              created_at: at,
+            });
+            const reports: Row[] = [];
+            const covered = pendingRows().filter(r => ruleCoversRow(rule, r, at));
+            const ref: RuleRef = { id: rule.id, scope: rule.scope, project: rule.project, cmd: rule.cmd, target_id: rule.target_id };
+            const results = covered.length
+              ? approve(covered, 'rule', ref, r => `按管理员预授权规则放行了 ${what(r)}`, reports, deciderId)
+              : [];
+            if (covered.length) store.touchRule(rule.id, at);
+            return { rule, results, reports };
+          });
+          if (results.length) settle(results, reports);
+          return { rule, released: results.map(r => r.row.id) };
+        },
       });
 
       add({
         name: 'rule.list',
-        description: '列出保存的确认规则：范围（project 本项目 / all 所有项目）、项目、cmd、目标（target_id 为 app:<服务名>、browser:<浏览器服务名> 或 local，target 为目标名）、由哪条执行记录写入、建立和最近使用的时间。',
-        schema: z.strictObject({}),
+        description: '列出保存的确认与预授权规则。owner 查看全部规则；普通成员仅查看授予自身及所在频道的规则。',
+        schema: z.strictObject({
+          grantee_type: z.enum(ruleGranteeTypes).optional(),
+          grantee_id: text.optional(),
+        }),
         roles: ['user'],
         risk: 'read',
-        execute() {
+        execute({ grantee_type, grantee_id }, { caller }) {
+          const isOwner = store.isOwner(caller);
+          const callerId = userAccountOf(caller);
+          let rules: Rule[];
+          if (isOwner) {
+            rules = store.listRules().filter(r =>
+              (grantee_type === undefined || r.grantee_type === grantee_type)
+              && (grantee_id === undefined || r.grantee_id === grantee_id),
+            );
+          } else {
+            if (!callerId) return { rules: [] };
+            rules = store.listRulesForUser(callerId).filter(r =>
+              (grantee_type === undefined || r.grantee_type === grantee_type)
+              && (grantee_id === undefined || r.grantee_id === grantee_id),
+            );
+          }
           return {
-            rules: store.listRules().map(rule => ({
-              ...rule,
-              target: rule.target_id === null ? null : isAppTargetId(rule.target_id) ?? isBrowserTargetId(rule.target_id) ?? rule.target_id,
-            })),
+            rules: rules.map(rule => {
+              const grantee_name = rule.grantee_type === 'user' && rule.grantee_id
+                ? (store.getUser(rule.grantee_id)?.display_name ?? rule.grantee_id)
+                : rule.grantee_type === 'channel' && rule.grantee_id
+                  ? (store.getChannel(rule.grantee_id)?.name ?? rule.grantee_id)
+                  : null;
+              return {
+                ...rule,
+                grantee_name,
+                target: rule.target_id === null ? null : isAppTargetId(rule.target_id) ?? isBrowserTargetId(rule.target_id) ?? rule.target_id,
+              };
+            }),
           };
         },
       });
 
       add({
         name: 'rule.revoke',
-        description: '撤销一条确认规则，之后同样的调用恢复询问。',
+        description: '撤销一条确认或预授权规则（仅限 owner），之后同样的调用恢复询问。',
         schema: z.strictObject({ id: z.int().positive() }),
         roles: ['user'],
+        ownerOnly: true,
         risk: 'internal',
         execute({ id }) {
           if (!store.deleteRule(id)) throw new CmdError('INVALID_ARGUMENTS', `规则不存在：${id}`);

@@ -1738,3 +1738,306 @@ test('角色配置 UX 回归：禁用模型回退不锁死频道保存，项目�
   assert.deepEqual(writes, [{ cmd: 'role.update', args: { project: 'p1', channel: 'c1', role: 'main', effort: 'high' } }]);
   assert.equal(P.modal, null);
 });
+
+test('多人群聊模型、预授权选择器与审批角色门禁单测', async () => {
+  const { isOwner, myCallerOf, timelineKind, countsUnread, firstUnreadId, detectBotMentions, userAccountError, approvalTitle, nextStep } = await import('./model.js');
+  const { userPages, createPregrantState, applyPregrantAction, collectPregrants } = await import('./pages/users.js');
+
+  // 1. model.js 多人时间线、未读计数与 @机器人识别
+  assert.equal(isOwner({ me: null }), true);
+  assert.equal(isOwner({ me: { role: 'owner' } }), true);
+  assert.equal(isOwner({ me: { role: 'member' } }), false);
+  assert.equal(myCallerOf({ me: { account: 'alice' } }), 'user:alice');
+
+  const rows = [
+    { id: 1, kind: 'message', hops: 0, origin: 'user', from: 'user:alice', to: 'channel' },
+    { id: 2, kind: 'message', hops: 0, origin: 'user', from: 'user:bob', to: 'channel', sender_name: 'Bob' },
+    { id: 3, kind: 'message', hops: 0, origin: 'main', from: 'main.ch1.local', to: 'channel' },
+    { id: 4, kind: 'report', channel: 'ch1', from: 'daemon' },
+  ];
+  assert.deepEqual(rows.map(r => timelineKind(r, 'user:alice')), ['me', 'other', 'chat', 'notice']);
+  assert.deepEqual(rows.filter(r => countsUnread(r, 'user:alice')).map(r => r.id), [2, 3, 4]);
+  assert.equal(firstUnreadId(rows, 3, 'user:alice'), 2);
+
+  assert.deepEqual(detectBotMentions('请 @机器人 汇总一下'), ['main']);
+  assert.deepEqual(detectBotMentions('ping @main check'), ['main']);
+  assert.equal(detectBotMentions('alice@example.com hello'), null);
+  assert.equal(userAccountError('alice_1'), null);
+  assert.ok(userAccountError('1alice') !== null);
+  assert.ok(userAccountError('system') !== null);
+
+  assert.equal(approvalTitle({ request_kind: 'grant', cmd: 'project.create', requested_by_name: '爱丽丝' }), '爱丽丝 申请创建项目权限');
+  assert.equal(nextStep({ request_kind: 'grant' }, 'all'), '已授予对应权限');
+  assert.equal(nextStep({ request_kind: 'grant' }, 'deny'), '申请已拒绝');
+
+  // 2. 预授权选择器：特殊能力 + 应用只读 + 整个应用 + 自选命令
+  const pg = createPregrantState(true);
+  applyPregrantAction(pg, 'cap', { v: 'project.create' });
+  applyPregrantAction(pg, 'cap', { v: 'channel.create' });
+  applyPregrantAction(pg, 'mode', { app: 'fetch', v: 'read' });
+  applyPregrantAction(pg, 'mode', { app: 'shop', v: 'custom' });
+  applyPregrantAction(pg, 'cmd', { app: 'shop', cmd: 'shop.list' });
+  pg.project = 'acme';
+  assert.deepEqual(collectPregrants(pg, { mode: 'user' }), [
+    { scope: 'all', cmd: 'project.create' },
+    { scope: 'project', project: 'acme', cmd: 'channel.create' },
+    { scope: 'project', project: 'acme', app: 'fetch', cmd: '*:read' },
+    { scope: 'project', project: 'acme', app: 'shop', cmd: 'shop.list' },
+  ]);
+
+  // 3. userPages 列表保护：最后一个活跃 owner 与当前自身禁用按钮置灰
+  const uState = {};
+  const uP = {
+    me: { id: 'admin', account: 'admin', role: 'owner' },
+    projects: [{ id: 'acme', name: 'acme', kind: 'user' }],
+    rules: [],
+    modal: null,
+    confirm: null,
+    data: {
+      users: { value: [
+        { id: 'admin', account: 'admin', display_name: '管理员', role: 'owner', status: 'active', grant_count: 0 },
+        { id: 'alice', account: 'alice', display_name: '爱丽丝', role: 'member', status: 'active', grant_count: 2 },
+      ] },
+      apps: { value: [{ name: 'fetch', enabled: true, cmds: [{ name: 'fetch.get' }] }] },
+    },
+  };
+  const up = userPages({
+    P: uP, S: { focus: null },
+    state: (k, init) => (uState[k] ??= init()),
+    data: k => uP.data[k],
+    need: k => ({ values: [uP.data[k].value] }),
+    projectOf: id => uP.projects.find(p => p.id === id),
+    time: () => '12:00',
+    render() {}, refresh() {}, refreshRules() {}, openModal: m => { uP.modal = m; }, failModal() {}, readModal() {}, submit: async () => {}, write: async () => ({}), gone: () => false,
+  });
+  const usersHtml = up.views.users();
+  assert.match(usersHtml, /id="user-toggle-admin"[^>]*disabled/);
+  assert.match(usersHtml, /id="user-toggle-alice"[^>]*>禁用<\/button>/);
+  assert.match(usersHtml, /2 条授权/);
+
+  // 4. approvals.js：普通成员待审批卡只读无按钮；owner 审批成员工具卡与能力申请卡分流
+  const makeAppr = role => {
+    const apP = {
+      me: { id: role === 'owner' ? 'admin' : 'alice', account: role === 'owner' ? 'admin' : 'alice', role },
+      projects: [{ id: 'acme', name: 'acme', kind: 'user' }],
+      channels: [{ id: 'ch1', project: 'acme', name: 'default' }],
+      approvals: [], rules: [], decided: new Map(), recent: [], scope: {}, memberGrant: {}, deny: {}, busy: {}, apprErr: {}, confirm: null,
+      data: { users: { value: [{ id: 'admin', role: 'owner' }, { id: 'alice', role: 'member' }] } },
+    };
+    return {
+      P: apP,
+      ap: approvalPages({
+        P: apP, S: { focus: null },
+        render() {}, write: async () => ({ released: [], rule: null }), time: () => '12:00', failBlock: () => '', skeleton: () => '',
+        projectOf: id => apP.projects.find(p => p.id === id),
+        channelOf: id => apP.channels.find(c => c.id === id),
+        curProject: () => apP.projects[0],
+        pendingList: () => apP.approvals,
+        pendingOf: id => apP.approvals.find(a => a.id === id),
+        needCall: () => null, refreshRules() {}, refreshApprovals() {},
+      }),
+    };
+  };
+  const grantReq = { id: 10, project: null, channel: null, from: 'user:alice', cmd: 'project.create', requested_by: 'alice', requested_by_name: '爱丽丝', request_kind: 'grant', reason: '建新项目', created_at: new Date().toISOString() };
+  const toolReq = { id: 11, project: 'acme', channel: 'ch1', from: 'w1.ch1.local', cmd: 'fetch.get', app: 'fetch', target: 'fetch', requested_by: 'alice', requested_by_name: '爱丽丝', risk: 'read', created_at: new Date().toISOString() };
+
+  const memberAp = makeAppr('member');
+  const memberCard = memberAp.ap.approvalCard({ a: grantReq, outcome: 'pending' }, 'page');
+  assert.match(memberCard, /等待 Owner 审批…/);
+  assert.doesNotMatch(memberCard, /data-act="appr-(once|grant-user|grant-channel|deny)"/);
+
+  const ownerAp = makeAppr('owner');
+  const ownerGrantCard = ownerAp.ap.approvalCard({ a: grantReq, outcome: 'pending' }, 'page');
+  assert.match(ownerGrantCard, /data-act="appr-grant-user"[^>]*>同意并授权<\/button>/);
+  assert.doesNotMatch(ownerGrantCard, /data-act="appr-once"/);
+
+  const ownerToolCard = ownerAp.ap.approvalCard({ a: toolReq, outcome: 'pending' }, 'page');
+  assert.match(ownerToolCard, /data-act="appr-once"[^>]*>同意这次<\/button>/);
+  assert.match(ownerToolCard, /data-act="appr-grant-user"[^>]*>授权给此人<\/button>/);
+  assert.match(ownerToolCard, /data-act="appr-grant-channel"[^>]*>授权给本频道<\/button>/);
+  ownerAp.P.approvals = [toolReq];
+  ownerAp.ap.acts['appr-grant-user']({ dataset: { id: '11' } });
+  const scopeCard = ownerAp.ap.approvalCard({ a: toolReq, outcome: 'pending' }, 'page');
+  assert.match(scopeCard, /仅此命令[^]*应用只读[^]*整个应用/);
+});
+
+test('Batch B 评审回归：预授权过滤、member 新建项目零 app.list、多 owner 审批、live 建项目解锁与 i18n', async () => {
+  const { isOwner, canCreateProject } = await import('./model.js');
+  const { renderPregrantPicker, createPregrantState, applyPregrantAction, userPages } = await import('./pages/users.js');
+  const { projectPages } = await import('./pages/project.js');
+
+  // 1. isOwner fail-closed & canCreateProject 实时规则判定（含过期校验）
+  assert.equal(isOwner({ loaded: true, me: null }), false);
+  assert.equal(isOwner({ me: null }), true);
+  assert.equal(canCreateProject({ loaded: true, me: { id: 'alice', role: 'member', can_create_project: false }, rules: [] }), false);
+  assert.equal(canCreateProject({
+    loaded: true,
+    me: { id: 'alice', role: 'member', can_create_project: false },
+    rules: [{ cmd: 'project.create', scope: 'all', grantee_type: 'user', grantee_id: 'alice', expires_at: new Date(Date.now() + 60_000).toISOString() }],
+  }), true);
+  assert.equal(canCreateProject({
+    loaded: true,
+    me: { id: 'alice', role: 'member', can_create_project: false },
+    rules: [{ cmd: 'project.create', scope: 'all', grantee_type: 'user', grantee_id: 'alice', expires_at: new Date(Date.now() - 60_000).toISOString() }],
+  }), false);
+
+  // 2. Pre-grant picker 排除 daemon / schedules 等系统应用与 ownerOnly 命令
+  const pg = createPregrantState(true);
+  applyPregrantAction(pg, 'mode', { app: 'fs', v: 'custom' });
+  const pickerHtml = renderPregrantPicker(pg, {
+    prefix: 'ucpg',
+    title: '预授权应用与功能',
+    mode: 'user',
+    projects: [{ id: 'acme', name: 'acme', kind: 'user' }],
+    apps: [
+      { name: 'daemon', enabled: true, grantable: false, cmds: [{ name: 'user.list', owner_only: true }] },
+      { name: 'schedules', enabled: true, cmds: [{ name: 'schedule.delete', owner_only: true }] },
+      { name: 'credential', enabled: true, cmds: [{ name: 'credential.list', owner_only: true }] },
+      { name: 'fs', enabled: true, cmds: [{ name: 'fs.read' }, { name: 'fs.admin_purge', owner_only: true }] },
+      { name: 'fetch', enabled: true, cmds: [{ name: 'fetch.get' }] },
+    ],
+  });
+  assert.doesNotMatch(pickerHtml, /data-app="(daemon|schedules|credential)"/);
+  assert.match(pickerHtml, /data-app="fs"/);
+  assert.match(pickerHtml, /data-app="fetch"/);
+  assert.match(pickerHtml, /data-cmd="fs\.read"/);
+  assert.doesNotMatch(pickerHtml, /data-cmd="fs\.admin_purge"/);
+
+  // 3. addUserGrants 部分失败时移除已写入项并透出 error.detail
+  const writeCalls = [];
+  let refreshedRules = 0;
+  const uState = {};
+  const uP = {
+    me: { id: 'admin', role: 'owner' },
+    projects: [{ id: 'acme', name: 'acme', kind: 'user' }],
+    rules: [],
+    modal: {
+      kind: 'user-detail',
+      uid: 'alice',
+      pg: { open: true, project: '', caps: ['project.create'], apps: { fetch: { mode: 'read', cmds: [] } } },
+      grantBusy: false,
+      grantErr: '',
+    },
+    data: { users: { value: [{ id: 'alice', account: 'alice', display_name: '爱丽丝', role: 'member', status: 'active' }] }, apps: { value: [] } },
+  };
+  const up = userPages({
+    P: uP, S: { focus: null },
+    state: (k, init) => (uState[k] ??= init()),
+    data: k => uP.data[k],
+    need: k => ({ values: [uP.data[k].value] }),
+    projectOf: id => uP.projects.find(p => p.id === id),
+    time: () => '12:00',
+    render() {}, refresh: async () => {}, refreshRules: async () => { refreshedRules++; },
+    openModal() {}, failModal() {}, readModal() {}, submit: async () => {},
+    write: async (_k, _c, args) => {
+      writeCalls.push(args);
+      if (writeCalls.length === 2) throw Object.assign(new Error('denied'), { code: 'FORBIDDEN', detail: '禁止对系统应用授权' });
+      return { rule: { id: 1 } };
+    },
+    gone: () => false,
+  });
+  up.acts['user-grant-add-ok']();
+  await new Promise(r => setTimeout(r, 0));
+  assert.equal(writeCalls.length, 2);
+  assert.deepEqual(uP.modal.pg.caps, [], '已写入的 project.create 应从待提交列表移除避免重试重复');
+  assert.equal(uP.modal.pg.apps.fetch.mode, 'read', '失败项保留供修正或重试');
+  assert.equal(uP.modal.grantErr, '禁止对系统应用授权');
+  assert.equal(refreshedRules, 1);
+
+  // 4. 获批 member 打开「新建项目」零 app.list / providers 调用
+  const dataRequested = [];
+  const mP = {
+    loaded: true,
+    me: { id: 'alice', account: 'alice', role: 'member', can_create_project: true },
+    projects: [{ id: 'acme', name: 'acme', kind: 'user' }],
+    channels: [{ id: 'ch1', project: 'acme', name: 'default' }],
+    rules: [],
+    modal: null,
+    projPanel: false,
+  };
+  const mp = projectPages({
+    P: mP, S: { focus: null },
+    state: (_k, init) => init(),
+    data: k => { dataRequested.push(k); return { value: [] }; },
+    openModal: m => { mP.modal = { errs: {}, form: {}, ...m }; },
+    projectOf: id => mP.projects.find(p => p.id === id),
+    channelOf: id => mP.channels.find(c => c.id === id),
+  });
+  mp.acts.newproj({});
+  assert.equal(mP.modal?.kind, 'newproj');
+  const modalOut = mp.modals.newproj(mP.modal);
+  assert.equal(modalOut.title, '新建项目');
+  assert.deepEqual(dataRequested, [], 'member 打开新建项目弹窗不得触发 app.list 或 providers 读取');
+
+  // 5. 多 owner 审批：requested_by_role === 'owner' 不误判为普通成员；project.create 隐藏「授权给本频道」；普通成员空规则文案
+  const apP = {
+    loaded: true,
+    me: { id: 'admin', account: 'admin', role: 'owner' },
+    projects: [{ id: 'acme', name: 'acme', kind: 'user' }],
+    channels: [{ id: 'ch1', project: 'acme', name: 'default' }],
+    approvals: [], rules: [], decided: new Map(), recent: [], scope: {}, memberGrant: {}, deny: {}, busy: {}, apprErr: {}, confirm: null,
+    data: {},
+  };
+  const ap = approvalPages({
+    P: apP, S: { focus: null },
+    render() {}, write: async () => ({ released: [], rule: null }), time: () => '12:00', failBlock: () => '', skeleton: () => '',
+    projectOf: id => apP.projects.find(p => p.id === id),
+    channelOf: id => apP.channels.find(c => c.id === id),
+    curProject: () => apP.projects[0],
+    pendingList: () => apP.approvals,
+    pendingOf: id => apP.approvals.find(a => a.id === id),
+    needCall: () => null, refreshRules() {}, refreshApprovals() {},
+  });
+  const secondOwnerReq = { id: 20, project: 'acme', channel: 'ch1', from: 'w1.ch1.local', cmd: 'http.post', target: 'shop', requested_by: 'owner2', requested_by_name: '二号管理员', requested_by_role: 'owner', risk: 'external', created_at: new Date().toISOString() };
+  const secondOwnerHtml = ap.approvalCard({ a: secondOwnerReq, outcome: 'pending' }, 'page');
+  assert.match(secondOwnerHtml, /data-act="appr-long"[^>]*>长期同意<\/button>/, '第二位 owner 触发的审批应走 owner 长期同意而非成员授权');
+  assert.doesNotMatch(secondOwnerHtml, /data-act="appr-grant-(user|channel)"/);
+
+  const projCreateWithCh = { id: 21, project: 'acme', channel: 'ch1', from: 'user:alice', cmd: 'project.create', requested_by: 'alice', requested_by_name: '爱丽丝', requested_by_role: 'member', request_kind: 'grant', created_at: new Date().toISOString() };
+  const projCreateHtml = ap.approvalCard({ a: projCreateWithCh, outcome: 'pending' }, 'page');
+  assert.match(projCreateHtml, /data-act="appr-grant-user"[^>]*>同意并授权<\/button>/);
+  assert.doesNotMatch(projCreateHtml, /data-act="appr-grant-channel"/, 'project.create 审批卡不应展示「授权给本频道」');
+
+  apP.me = { id: 'alice', account: 'alice', role: 'member' };
+  apP.apprTab = 'rules';
+  apP.rules = [];
+  assert.match(ap.views.approvals(), /尚无已获批的授权规则/);
+
+  // 6. i18n：「有效期至」在 EN/JA 均翻译；单数「用户」保持 User，data-pl 复数上下文渲染 Users
+  const i18nCtx = vm.createContext({ window: {}, console, Intl });
+  vm.runInContext(readFileSync(new URL('./i18n.js', import.meta.url), 'utf8'), i18nCtx);
+  const { tr, apply } = i18nCtx.window.OCTO_I18N;
+  assert.equal(tr('有效期至', 'en'), 'Expires');
+  assert.equal(tr('有效期至', 'ja'), '有効期限');
+  assert.equal(tr('· 有效期至', 'en'), '· Expires');
+  assert.equal(tr('用户', 'en'), 'User');
+  assert.equal(tr('用户 · 今天 12:00', 'en'), 'User · Today 12:00');
+  const makeNode = (text, ctxSel = '') => ({
+    nodeValue: text,
+    parentElement: { closest: sel => (sel === ctxSel ? {} : null) },
+  });
+  const singularNode = makeNode('用户');
+  const pluralNode = makeNode('用户', '[data-pl]');
+  const userStatusNode = makeNode('已启用', '.user-detail-meta');
+  const appStatusNode = makeNode('已启用');
+  const fakeNodes = [singularNode, pluralNode, userStatusNode, appStatusNode];
+  i18nCtx.NodeFilter = { SHOW_TEXT: 4 };
+  i18nCtx.document = {
+    createTreeWalker() {
+      let i = -1;
+      return {
+        get currentNode() { return fakeNodes[i]; },
+        nextNode() { i++; return i < fakeNodes.length; },
+      };
+    },
+  };
+  apply({ querySelectorAll: () => [] }, 'en');
+  assert.equal(singularNode.nodeValue, 'User');
+  assert.equal(pluralNode.nodeValue, 'Users');
+  assert.equal(userStatusNode.nodeValue, 'Active');
+  assert.equal(appStatusNode.nodeValue, 'Enabled');
+  const userStatusJa = makeNode('已启用', '.user-detail-meta');
+  fakeNodes.splice(0, fakeNodes.length, userStatusJa);
+  apply({ querySelectorAll: () => [] }, 'ja');
+  assert.equal(userStatusJa.nodeValue, '有効');
+});

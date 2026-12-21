@@ -157,7 +157,7 @@ export function registerNodeTokenCmds(add: Register, store: Store) {
     name: TOKEN_ISSUE,
     description: '签发带对象范围的令牌，原值只在本次签发返回。',
     schema: z.union(grant.options.map(schema => schema.extend({ label: identifier.max(100) }))),
-    roles: ['user'], risk: 'internal',
+    roles: ['user'], ownerOnly: true, risk: 'internal',
     execute(input) {
       const { label, approval_policy } = input;
       const scope = inputScope(input);
@@ -171,14 +171,14 @@ export function registerNodeTokenCmds(add: Register, store: Store) {
     name: 'account.token_list',
     description: '列出令牌及授权范围。',
     schema: z.strictObject({}),
-    roles: ['user'], risk: 'read',
+    roles: ['user'], ownerOnly: true, risk: 'read',
     execute: () => ({ tokens: tokens.list() }),
   });
   add({
     name: 'account.token_update',
     description: '替换一枚有效令牌的授权范围。',
     schema: z.union(grant.options.map(schema => schema.extend({ id: identifier }))),
-    roles: ['user'], risk: 'internal',
+    roles: ['user'], ownerOnly: true, risk: 'internal',
     execute(input) {
       const { id, approval_policy } = input;
       const scope = inputScope(input);
@@ -196,21 +196,21 @@ export function registerNodeTokenCmds(add: Register, store: Store) {
     name: 'account.token_revoke',
     description: '撤销一枚令牌。',
     schema: z.strictObject({ id: identifier }),
-    roles: ['user'], risk: 'internal',
+    roles: ['user'], ownerOnly: true, risk: 'internal',
     execute: ({ id }) => ({ token: tokens.revoke(id) }),
   });
   add({
     name: NODE_ACCESS_GET,
     description: '读取节点入站开关。',
     schema: z.strictObject({}),
-    roles: ['user'], risk: 'read',
+    roles: ['user'], ownerOnly: true, risk: 'read',
     execute: () => ({ enabled: tokens.inboundEnabled() }),
   });
   add({
     name: 'account.node_access_update',
     description: '设置节点入站开关。',
     schema: z.strictObject({ enabled: z.boolean() }),
-    roles: ['user'], risk: 'internal',
+    roles: ['user'], ownerOnly: true, risk: 'internal',
     execute({ enabled }) {
       tokens.setInboundEnabled(enabled);
       return { enabled };

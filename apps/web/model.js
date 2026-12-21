@@ -35,16 +35,52 @@ export function loginError(status, code, retryAfter) {
   return '暂时无法登录，请重试';
 }
 
-// 消息表里时间线上能看到的三种：用户的消息、main（含历史 chat）的回复、daemon 的系统通知（ui.md 第 3.2 节）。
+// 身份辅助：未加载页面状态（如旧单测传 {}）按 owner 兼容；页面加载后缺 user.me 默认 fail-closed 为非 owner。
+export const isOwner = page => (page?.me ? page.me.role === 'owner' : !page?.loaded);
+export const myCallerOf = page => (page?.me?.account ? `user:${page.me.account}` : null);
+export function canCreateProject(page, nowMs = Date.now()) {
+  if (isOwner(page)) return true;
+  if (page?.me?.can_create_project) return true;
+  const myId = page?.me?.id;
+  if (!myId || !Array.isArray(page?.rules)) return false;
+  return page.rules.some(r =>
+    r
+    && r.cmd === 'project.create'
+    && r.scope === 'all'
+    && r.grantee_type === 'user'
+    && r.grantee_id === myId
+    && (!r.expires_at || Date.parse(r.expires_at) > nowMs),
+  );
+}
+
+const ASCII_BOT_MENTION_RE = /(?:^|[^a-zA-Z0-9_.-])@(?:main|octopus|bot)(?=$|[^a-zA-Z0-9_.-])/i;
+const CJK_BOT_MENTION_RE = /(?:^|[^a-zA-Z0-9_.-])@(?:主控|机器人)/;
+export function detectBotMentions(body) {
+  const text = String(body ?? '');
+  return (ASCII_BOT_MENTION_RE.test(text) || CJK_BOT_MENTION_RE.test(text)) ? ['main'] : null;
+}
+
+const RESERVED_ACCOUNTS = new Set(['daemon', 'system', 'main', 'chat', 'channel', 'all', 'owner', 'member', 'bot', 'octopus']);
+export function userAccountError(raw) {
+  const account = String(raw ?? '').trim().toLowerCase();
+  if (!account) return '请填写账号';
+  if (account.length > NAME_MAX) return '账号最长 64 个字符';
+  if (!/^[a-z][a-z0-9_.-]*$/.test(account) || RESERVED_ACCOUNTS.has(account)) return '账号须以小写字母开头，仅含小写字母、数字和 _.-，且不能使用保留名';
+  return null;
+}
+
+// 消息表里时间线上能看到的四种：当前用户消息（me）、其他成员消息（other）、main（含历史 chat）的回复（chat）、daemon 的系统通知（notice）。
 // 只进 inbox 的系统事件 channel 为空，channel.read 读不到；执行记录和 Agent 之间的消息不上时间线。
-export function timelineKind(row) {
+export function timelineKind(row, myCaller = null) {
   if (row.kind === 'report') return row.channel ? 'notice' : null;
   if (row.kind !== 'message' || row.hops !== 0) return null;
-  if (row.from.startsWith('user:')) return 'me';
+  if (row.origin === 'user' || row.from.startsWith('user:')) {
+    return !myCaller || row.from === myCaller ? 'me' : 'other';
+  }
   return row.to === 'channel' ? 'chat' : null;
 }
-// 未读只数别人发到时间线上的（design.md 第 5.3 节）。
-export const countsUnread = row => ['chat', 'notice'].includes(timelineKind(row));
+// 未读只数别人发到时间线上的（含其他人类成员、助手与系统通知）。
+export const countsUnread = (row, myCaller = null) => ['chat', 'notice', 'other'].includes(timelineKind(row, myCaller));
 
 // Agent 地址形如 w1.<频道 id>.local。
 export const agentName = address => address.split('.')[0];
@@ -67,14 +103,14 @@ export function fmtDur(ms) {
 export const waitMinutes = (createdAt, now) => Math.max(1, Math.floor((now - Date.parse(createdAt)) / 60000));
 
 // 时间线里第一条未读：从末尾往前数 unread 条会计入未读的消息。
-export function firstUnreadId(rows, unread) {
+export function firstUnreadId(rows, unread, myCaller = null) {
   if (!unread) return null;
   let left = unread;
   for (let i = rows.length - 1; i >= 0; i--) {
-    if (!countsUnread(rows[i])) continue;
+    if (!countsUnread(rows[i], myCaller)) continue;
     if (--left === 0) return rows[i].id;
   }
-  return rows.find(countsUnread)?.id ?? null;
+  return rows.find(r => countsUnread(r, myCaller))?.id ?? null;
 }
 
 // 不同项目的同名频道同时开着时，tab 上带项目名。
@@ -100,6 +136,12 @@ export const scheduleActions = {
 
 export function approvalTitle(a) {
   if (a.schedule_summary) return `${scheduleActions[a.cmd]} · ${a.schedule_summary.name}`;
+  if (a.request_kind === 'grant') {
+    const who = a.requested_by_name || a.requested_by || '成员';
+    if (a.cmd === 'project.create') return `${who} 申请创建项目权限`;
+    if (a.cmd === 'channel.create') return `${who} 申请创建频道权限`;
+    return a.app ? `${who} 申请 ${a.app} 的 ${a.cmd} 权限` : `${who} 申请 ${a.cmd} 权限`;
+  }
   const runner = approvalRunner(a) || '来访节点';
   return a.target ? `${runner} 要在 ${a.target} 上执行 ${a.cmd}` : `${runner} 要执行 ${a.cmd}`;
 }
@@ -191,11 +233,16 @@ export function approvalGroups(pending, projects, current) {
     .filter(g => g.items.length);
 }
 
-export const OUTCOME = { once: '已同意这次', project: '已同意项目内', all: '已始终同意', rule: '按规则允许', deny: '已拒绝', expired: '已失效' };
+export const OUTCOME = { once: '已同意这次', project: '已同意项目内', all: '已始终同意', channel: '已授权给本频道', rule: '按规则允许', deny: '已拒绝', expired: '已失效' };
 // approval.decide 的选项对应的结果。
-export const DECISION_OUTCOME = { once: 'once', project: 'project', all: 'all', reject: 'deny' };
+export const DECISION_OUTCOME = { once: 'once', project: 'project', all: 'all', channel: 'channel', reject: 'deny' };
 
 export function nextStep(a, outcome) {
+  if (a.request_kind === 'grant') {
+    if (outcome === 'deny') return '申请已拒绝';
+    if (outcome === 'expired') return '申请已失效';
+    return '已授予对应权限';
+  }
   const runner = approvalRunner(a) || '来访节点';
   if (outcome === 'deny') return `${runner} 收到拒绝结果，自己决定下一步`;
   if (outcome === 'expired') return `${runner} 收到请求失效的结果`;

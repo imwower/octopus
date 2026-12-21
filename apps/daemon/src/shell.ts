@@ -473,8 +473,8 @@ export function createShell({ store, desktops, onOutput, onChange, maxOutput = 2
         description: '列出指定频道当前活跃的 shell 运行连接，按最近活跃时间倒序。只供界面使用。',
         schema: z.strictObject({ channel_id: z.string().trim().min(1) }),
         roles: ['user'], risk: 'read',
-        execute({ channel_id }) {
-          if (!store.getChannel(channel_id)) throw new CmdError('INVALID_ARGUMENTS', `频道不存在：${channel_id}`);
+        execute({ channel_id }, { caller }) {
+          if (!store.getChannel(channel_id) || !store.canUserReadChannel(caller, channel_id)) throw new CmdError('INVALID_ARGUMENTS', `频道不存在：${channel_id}`);
           sweepIdle();
           const connections = [...sessions.values()]
             .filter(s => s.channel_id === channel_id)
@@ -498,10 +498,10 @@ export function createShell({ store, desktops, onOutput, onChange, maxOutput = 2
         description: '关闭一条活跃的 shell 运行连接，并结束该连接正在执行的命令。只供界面使用。',
         schema: z.strictObject({ id: z.string().trim().min(1), channel_id: z.string().trim().min(1).optional() }),
         roles: ['user'], risk: 'internal',
-        async execute({ id, channel_id }) {
+        async execute({ id, channel_id }, { caller }) {
           sweepIdle();
           const session = sessions.get(id);
-          if (!session || (channel_id !== undefined && session.channel_id !== channel_id)) {
+          if (!session || (channel_id !== undefined && session.channel_id !== channel_id) || !store.canUserReadChannel(caller, session.channel_id)) {
             throw new CmdError('INVALID_ARGUMENTS', `连接不存在或已关闭：${id}`);
           }
           if (session.running) {

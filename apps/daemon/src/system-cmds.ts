@@ -50,7 +50,7 @@ export function registerSystemCmds(
       schema: z.strictObject({
         max_upload_mb: z.number().int().min(MIN_UPLOAD_MB).max(MAX_UPLOAD_MB_CAP),
       }),
-      roles: ['user'], risk: 'internal',
+      roles: ['user'], ownerOnly: true, risk: 'internal',
       execute({ max_upload_mb }) {
         const max_upload_bytes = setMaxUploadMb(store, max_upload_mb);
         options.onConfigChanged?.({ max_upload_bytes });

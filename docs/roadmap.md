@@ -8,9 +8,12 @@
 - **应用与节点**：连接器、凭证和应用三层模型已统一；官方 Git / SSH 连接器支持 UDS 托管与启停。多节点委派收口到 `peer`，支持按项目授权、代理审批和结果回传。外部接入见 [连接器开发指南](connector-dev.md)。
 - **Web 与 Gen UI**：`apps/web/` 是唯一前端源码。聊天交互块、个人小窗、沙盒画布受控直调、全视口 Gen Shell 及原生回退已实现（Batch 5A / 5B）；审批卡片展示脱敏内容和原因。`account.fetch_models` 仅供用户只读探测，不改配置；界面追加并默认勾选新模型，保留旧项，不标记远端消失。
 - **WASM**：`runtime:wasm`、按授权合成 CSP 与撤销销毁、`requestAssetBuffer` 的 Transferable 二进制桥（上限随单文件上传上限收敛且封顶 100 MiB）已合入当前基线。daemon 两项和 Web VM 一项定向单测通过，未做真实浏览器或 GPU 验收，未重跑全量测试或 M1 门禁。
+- **全局用户、多人群聊与统一授权（Batch A — daemon 后端核心）**：已在 daemon 实现 `owner` / `member` 双身份用户体系（`admin` 无缝迁移、分账号限流、禁用即时踢会话与断 `/ws`）、原生多人群聊（`channel_members`、多人强制 `@` 或 `reply_to main` 唤醒、`muted` 模式、群聊背景上下文注入、核验 `sender` 元数据）、统一 `rules` 按需审批与预授权（`user`/`channel`/`owner` 作用域、`*` 与 `*:read`、`expires_at`、多管理员或签、`approval.request_grant`、建项目/建频道统一门禁与成员自建项目护栏）及防提权硬门禁（`triggered_by` 因果透传、不混批/不吸收、内部项目隔离、敏感端点与 `/ws` 逐帧过滤）。
 - **开源**：已以干净单提交重开公开历史，并采用 [0BSD](../LICENSE)。随附第三方代码的许可见 [第三方声明](../THIRD_PARTY_NOTICES.md)。
 
 ## 下一步
+
+**Batch B（多人群聊与全局用户 Web 界面）**：在 `apps/web/` 接入用户管理页、成员权限与预授权弹窗、频道成员与触发模式设置、`@` 提及补全与多人群聊发送者展示、权限申请与多管理员审批卡片。
 
 **Batch 5C** 包含离线可信 3D/WebGL 运行时与全站 Gen Shell 受控写入。
 

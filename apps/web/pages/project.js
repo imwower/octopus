@@ -1,9 +1,10 @@
 // 新建项目（应用、角色）、项目管理（自动执行、频道、应用、资源、角色覆盖、动态）和频道设置（应用开关、角色覆盖），docs/ui.md 第 2.2、2.3、3.8 节。
 // 用到的 cmd：project.create/update、channel.update/archive/unarchive、asset.list、app.list、role.get/update（带 project、channel）、account.list（模型候选）、history.search/get（记录）。
-import { normName, projectNameError, channelNameError, RECORD_RESULT, recordResult, recordSource, peerSource } from '../model.js';
+import { isOwner, canCreateProject, normName, projectNameError, channelNameError, RECORD_RESULT, recordResult, recordSource, peerSource } from '../model.js';
 import { esc, I, opt, ask, field, RESOURCE_KINDS, renderResourceRow, modelDisabled, modelName, modelOptions, modelLabel, modelChecks, toggleModel, dutyHtml, appFieldLabel, recordResultPill, recordResultError } from '../ui.js';
 import { ROLES, BAD_MODEL, roleModelSelect, inheritModelOption, roleEffortOverrideSelect, modelWarnTag, roleDutyDraft, roleDraftActions, rolePromptChange } from './role-editor.js';
 import { recordWithPeerResult, recordCallLabel, recordRuleTag, runRecordRow } from './run-record.js';
+import { createPregrantState, renderPregrantPicker, collectPregrants, applyPregrantAction, isGrantableApp } from './users.js';
 const KIND = { all: '全部', call: '指令执行', report: '系统事件' };
 const SRC = { channel: '频道覆盖', project: '项目覆盖', system: '系统默认', builtin: '内置职责' };
 const internal = p => (p.kind === 'internal' ? ' <span class="tag">内部</span>' : '');
@@ -41,17 +42,20 @@ export function projectPages(ctx) {
 
   // ---------- 新建项目 ----------
   function newprojModal(m) {
-    const providers = ctx.data('providers').value ?? [];
-    const total = userApps(ctx.data('apps').value ?? []).length;
-    const tab = m.tab === 'role' ? 'role' : 'app';
-    const cats = [['app', '应用', `${m.svcs.length}/${total}`], ['role', '角色', roleCount(m)]];
-    const catsHtml = `<div class="tok-cats" role="group" aria-label="分类">${cats.map(([k, l, nb]) => `<button class="tok-cat" id="newproj-tab-${k}" data-act="newproj-tab" data-v="${k}"${k === tab ? ' aria-current="true"' : ''}><span>${l}</span><span class="tok-cat-n" id="newproj-n-${k}" translate="no">${nb}</span></button>`).join('')}</div>`;
-    // worker 的模型后端在项目设置里覆盖（ui.md 第 2.2 节），这里只有职责。
-    const roles = `<ul class="role-list newproj-roles">${ROLES.map(r => `<li class="role-cfg"><div class="role-line"><h3>${r}</h3><span class="tag" id="newproj-tag-${r}">${roleTag(m, r)}</span></div>
+    const owner = isOwner(ctx.P);
+    let body = field('projname', '项目名称', { req: true }, m);
+    if (owner) {
+      const providers = ctx.data('providers').value ?? [];
+      const total = userApps(ctx.data('apps').value ?? []).length;
+      const tab = m.tab === 'role' ? 'role' : 'app';
+      const cats = [['app', '应用', `${m.svcs.length}/${total}`], ['role', '角色', roleCount(m)]];
+      const catsHtml = `<div class="tok-cats" role="group" aria-label="分类">${cats.map(([k, l, nb]) => `<button class="tok-cat" id="newproj-tab-${k}" data-act="newproj-tab" data-v="${k}"${k === tab ? ' aria-current="true"' : ''}><span>${l}</span><span class="tok-cat-n" id="newproj-n-${k}" translate="no">${nb}</span></button>`).join('')}</div>`;
+      // worker 的模型后端在项目设置里覆盖（ui.md 第 2.2 节），这里只有职责。
+      const roles = `<ul class="role-list newproj-roles">${ROLES.map(r => `<li class="role-cfg"><div class="role-line"><h3>${r}</h3><span class="tag" id="newproj-tag-${r}">${roleTag(m, r)}</span></div>
       <div class="role-duty">${r === 'worker' ? '' : `<label class="field" for="f-${r}Model"><span>模型</span>${roleModelSelect(r, `f-${r}Model`, `data-field="${r}Model"`, '<option value="">沿用系统设置</option>', providers, m.form[`${r}Model`])}${m.errs[`${r}Model`] ? `<span class="field-err">${esc(m.errs[`${r}Model`])}</span>` : ''}</label>`}${field(`${r}Prompt`, '职责提示词', { multi: true, hint: '沿用系统设置' }, m)}</div></li>`).join('')}</ul>`;
-    const body = field('projname', '项目名称', { req: true }, m)
-      + `<div class="field svc-scope svc-scope-2"><div class="tok-split">${catsHtml}<div class="tok-pane"><div class="svc-pane-list">${tab === 'app' ? svcList(m.svcs, 'newproj-svc') : roles}</div></div></div></div>`;
-    return { title: '新建项目', wide: true, body, actions: `<button class="btn primary" data-act="newproj-ok" ${m.busy ? 'disabled' : ''}>创建</button>` };
+      body += `<div class="field svc-scope svc-scope-2"><div class="tok-split">${catsHtml}<div class="tok-pane"><div class="svc-pane-list">${tab === 'app' ? svcList(m.svcs, 'newproj-svc') : roles}</div></div></div></div>`;
+    }
+    return { title: '新建项目', wide: owner, modalClass: owner ? undefined : 'modal-sm', body, actions: `<button class="btn primary" data-act="newproj-ok" ${m.busy ? 'disabled' : ''}>创建</button>` };
   }
   async function createProject() {
     if (ctx.P.modal.busy) return;
@@ -62,17 +66,22 @@ export function projectPages(ctx) {
     const ne = projectNameError(name, ctx.P.projects);
     if (ne) errs.projname = ne;
     if (Object.keys(errs).length) { ctx.failModal(errs, '#f-projname'); ctx.render(); return; }
-    const roles = ROLES.flatMap(r => {
+    const owner = isOwner(ctx.P);
+    const roles = owner ? ROLES.flatMap(r => {
       const model = m.form[`${r}Model`] || undefined, prompt = (m.form[`${r}Prompt`] ?? '').trim() || undefined;
       return model || prompt ? [{ role: r, ...(model ? { model } : {}), ...(prompt ? { prompt } : {}) }] : [];
-    });
-    await ctx.submit(m, 'create:newproj', 'project.create', { name, apps: m.svcs, ...(roles.length ? { roles } : {}) }, {
+    }) : [];
+    await ctx.submit(m, 'create:newproj', 'project.create', { name, apps: owner ? m.svcs : [], ...(roles.length ? { roles } : {}) }, {
       done(project, current) {
         ctx.addProject(project);
         if (current) ctx.openTab(project.channels[0].id);
         ctx.refreshAgents({ project: project.id });
       },
       fail(error) {
+        if (error?.code === 'PERMISSION_DENIED' || error?.canRequest) {
+          ctx.openRequestGrantModal?.({ cmd: 'project.create' });
+          return;
+        }
         const d = error.code === 'INVALID_ARGUMENTS' ? error.detail : '';
         const e = /已存在|保留/.test(d) ? { projname: '已有同名项目' } : /模型/.test(d) ? { _: '这个模型已不可用，请重新选择' } : { _: '无法创建，请重试。' };
         ctx.failModal(e, e._ ? '.modal .btn.primary' : '#f-projname');
@@ -82,6 +91,7 @@ export function projectPages(ctx) {
 
   // ---------- 项目管理 ----------
   function settingsView() {
+    if (!isOwner(ctx.P)) return '<div class="scroll"><div class="pad"><div class="card-empty"><span>仅 Owner 可管理项目</span></div></div></div>';
     const p = ctx.projectOf(pid());
     if (!p) return `<div class="scroll"><div class="pad">${ctx.skeleton()}</div></div>`;
     const S = st();
@@ -466,20 +476,30 @@ export function projectPages(ctx) {
     }
     return '';
   }
+  const triggerModeChanged = m => Boolean(m && m.triggerModeDraft !== m.origTriggerMode);
   function canSaveChannelSettings(m) {
-    const providers = ctx.data('providers').value ?? [];
-    if (m.busy) return false;
-    if (!Object.keys(m.draft).length && !appsChanged(m)) return false;
-    for (const [role, change] of Object.entries(m.draft)) {
-      if ('model' in change && change.model !== null && !editableModel(providers, change.model)) return false;
-      if ('models' in change && change.models !== null) {
-        const invalid = m.edits[role]?.models?.invalid ?? [];
-        if (!change.models.length || change.models.some(ref => !editableModel(providers, ref, invalid))) return false;
+    const owner = isOwner(ctx.P);
+    const c = ctx.channelOf(m.cid), p = c && ctx.projectOf(c.project);
+    const canManageMembers = owner || p?.created_by === ctx.P.me?.id;
+    if (m.busy || m.memberBusy) return false;
+    const hasRoleDraft = owner && Object.keys(m.draft).length > 0;
+    const hasAppDraft = owner && appsChanged(m);
+    const hasTriggerDraft = canManageMembers && triggerModeChanged(m);
+    if (!hasRoleDraft && !hasAppDraft && !hasTriggerDraft) return false;
+    if (owner) {
+      const providers = ctx.data('providers').value ?? [];
+      for (const [role, change] of Object.entries(m.draft)) {
+        if ('model' in change && change.model !== null && !editableModel(providers, change.model)) return false;
+        if ('models' in change && change.models !== null) {
+          const invalid = m.edits[role]?.models?.invalid ?? [];
+          if (!change.models.length || change.models.some(ref => !editableModel(providers, ref, invalid))) return false;
+        }
       }
+      return Object.values(m.edits).every(edits =>
+        (!edits.models || !runModelHint(edits.models, providers))
+        && (!edits.prompt || edits.prompt.inherit || edits.prompt.value.trim().length > 0));
     }
-    return Object.values(m.edits).every(edits =>
-      (!edits.models || !runModelHint(edits.models, providers))
-      && (!edits.prompt || edits.prompt.inherit || edits.prompt.value.trim().length > 0));
+    return true;
   }
   function updateRunDraft(m, role, field, value) {
     const original = m.original[role][field];
@@ -489,55 +509,195 @@ export function projectPages(ctx) {
     if (same) delete change[field]; else change[field] = value;
     if (!Object.keys(change).length) delete m.draft[role];
   }
+  function channelEnabledApps(c, p) {
+    const allApps = ctx.data('apps').value ?? [];
+    const projApps = new Set(p?.apps ?? []);
+    const projOff = new Set(p?.disabled_apps ?? []);
+    const chApps = c?.apps ?? {};
+    return allApps.filter(a => {
+      if (!isGrantableApp(a)) return false;
+      if (!a.builtin && !projApps.has(a.name)) return false;
+      if (Object.hasOwn(chApps, a.name)) return chApps[a.name] !== false;
+      return !projOff.has(a.name);
+    });
+  }
+  function channelMembersPane(c, p, m) {
+    const owner = isOwner(ctx.P);
+    const canManage = owner || p?.created_by === ctx.P.me?.id;
+    const isInternal = p?.kind === 'internal';
+    const memData = ctx.data(`channelMembers:${c.id}`);
+    const dirData = canManage ? ctx.data('userDirectory') : null;
+    if (memData.value === undefined) return memData.failed ? ctx.failBlock('data-retry') : ctx.skeleton();
+    const members = memData.value.members ?? [];
+    const curMode = m.triggerModeDraft ?? memData.value.trigger_mode ?? c.trigger_mode ?? 'normal';
+    const modeHtml = canManage
+      ? `<label class="field cs-trigger-field"><span>触发模式</span><select class="sel" id="cs-trigger-mode" data-cs-trigger-mode="1"${m.busy ? ' disabled' : ''}>
+          ${opt('normal', '正常（单人直接回复 / 多人需 @机器人）', curMode)}
+          ${opt('muted', '静音（人工接管，暂停回复）', curMode)}
+        </select></label>`
+      : `<div class="cs-trigger-readonly"><span class="muted small">触发模式</span><span class="pill ${curMode === 'muted' ? 's-idle' : 's-ok'}">${curMode === 'muted' ? '静音（人工接管，暂停回复）' : '正常（单人直接回复 / 多人需 @机器人）'}</span></div>`;
+    const internalBanner = isInternal ? '<div class="banner">内部项目频道仅限 Owner 访问，不能添加普通成员。</div>' : '';
+    const memberRows = members.length
+      ? `<ul class="list cs-member-list">${members.map(u => {
+          const isSelf = ctx.P.me?.id === u.user_id;
+          const canRemove = canManage && !(isSelf && members.length <= 1);
+          return `<li class="cs-member-row"><div class="item-row">
+            <span class="item-main"><span class="user-title"><span class="item-name" translate="no">${esc(u.display_name)}</span> <code class="muted small" translate="no">@${esc(u.account)}</code> <span class="tag">${u.role === 'owner' ? 'Owner' : '成员'}</span></span></span>
+            ${canRemove ? `<button type="button" class="btn sm danger" data-act="cs-member-remove" data-uid="${esc(u.user_id)}"${m.memberBusy || m.busy ? ' disabled' : ''}>移除</button>` : ''}
+          </div></li>`;
+        }).join('')}</ul>`
+      : '<div class="card-empty"><span>暂无频道成员</span></div>';
+    let addHtml = '';
+    if (canManage) {
+      const existingIds = new Set(members.map(u => u.user_id));
+      const candidates = (dirData?.value ?? []).filter(u => !existingIds.has(u.id) && (!isInternal || u.role === 'owner'));
+      const selectedId = candidates.some(u => u.id === m.memberPick) ? m.memberPick : (candidates[0]?.id ?? '');
+      m.memberPick = selectedId;
+      const selectedUser = candidates.find(u => u.id === selectedId) ?? null;
+      const showPregrant = owner && !isInternal && selectedUser?.role === 'member';
+      const pregrantHtml = showPregrant
+        ? renderPregrantPicker(m.memberPg, { prefix: 'cmspg', title: '预授权此成员的项目应用与功能', apps: channelEnabledApps(c, p), mode: 'channel', disabled: m.memberBusy || m.busy })
+        : '';
+      addHtml = `<section class="cs-member-add">
+        <h3 class="sub-h">拉人进频道</h3>
+        ${candidates.length
+          ? `<div class="cs-member-add-row"><select class="sel" id="cs-member-pick" data-cs-member-pick="1"${m.memberBusy || m.busy ? ' disabled' : ''}>${candidates.map(u => opt(u.id, `${esc(u.display_name)} (@${esc(u.account)})`, selectedId, true)).join('')}</select><button type="button" class="btn primary sm" data-act="cs-member-add"${m.memberBusy || m.busy || !selectedId ? ' disabled' : ''}>添加成员</button></div>${pregrantHtml}`
+          : '<p class="muted small">没有可添加的活跃成员</p>'}
+      </section>`;
+    }
+    return `<div class="cs-members-pane">
+      ${internalBanner}
+      ${modeHtml}
+      ${m.memberErr ? `<p class="field-err" role="alert">${esc(m.memberErr)}</p>` : ''}
+      <section class="cs-member-sec"><h3 class="sub-h">频道成员</h3><div class="card">${memberRows}</div></section>
+      ${addHtml}
+    </div>`;
+  }
+  async function addChannelMember() {
+    const m = csModal(), page = ctx.P;
+    if (!m || m.memberBusy || m.busy || !m.memberPick) return;
+    const c = ctx.channelOf(m.cid), p = c && ctx.projectOf(c.project);
+    const owner = isOwner(ctx.P);
+    const dir = ctx.data('userDirectory').value ?? [];
+    const target = dir.find(u => u.id === m.memberPick);
+    const pregrants = owner && p?.kind !== 'internal' && target?.role === 'member'
+      ? collectPregrants(m.memberPg, { mode: 'channel' })
+      : [];
+    m.memberBusy = true;
+    m.memberErr = '';
+    ctx.render();
+    try {
+      const res = await ctx.write(`ch-member-add:${m.cid}:${m.memberPick}`, 'channel.member_add', {
+        channel: m.cid,
+        user_id: m.memberPick,
+        ...(pregrants.length ? { pregrants } : {}),
+      });
+      if (page !== ctx.P) return;
+      if (c && typeof res?.member_count === 'number') c.member_count = res.member_count;
+      m.memberPick = '';
+      m.memberPg = createPregrantState(false);
+      m.memberBusy = false;
+      await ctx.refresh(`channelMembers:${m.cid}`);
+      if (pregrants.length) ctx.refreshRules();
+    } catch (error) {
+      if (ctx.gone(error, page)) return;
+      console.error(error);
+      m.memberErr = error?.code === 'FORBIDDEN' ? '没有权限添加该成员' : '无法添加成员，请重试。';
+    } finally {
+      m.memberBusy = false;
+      if (page === ctx.P) ctx.render();
+    }
+  }
+  async function removeChannelMember(userId) {
+    const m = csModal(), page = ctx.P;
+    if (!m || m.memberBusy || m.busy || !userId) return;
+    const c = ctx.channelOf(m.cid);
+    m.memberBusy = true;
+    m.memberErr = '';
+    ctx.render();
+    try {
+      const res = await ctx.write(`ch-member-rm:${m.cid}:${userId}`, 'channel.member_remove', { channel: m.cid, user_id: userId });
+      if (page !== ctx.P) return;
+      if (c && typeof res?.member_count === 'number') c.member_count = res.member_count;
+      m.memberBusy = false;
+      await ctx.refresh(`channelMembers:${m.cid}`);
+    } catch (error) {
+      if (ctx.gone(error, page)) return;
+      console.error(error);
+      m.memberErr = '无法移除成员，请重试。';
+    } finally {
+      m.memberBusy = false;
+      if (page === ctx.P) ctx.render();
+    }
+  }
   function channelSettingsModal(m) {
     const c = ctx.channelOf(m.cid), p = ctx.projectOf(c.project);
-    const tabs = `<div class="seg-tabs pg-tabs ps-tabs cs-modal-tabs" role="tablist">${[['role', '角色'], ['app', '应用']].map(([v, l]) => `<button type="button" role="tab" aria-selected="${m.tab === v}" data-act="cs-tab" data-v="${v}">${l}</button>`).join('')}</div>`;
-    const content = m.tab === 'app' ? channelAppsPane(p, m) : roleRows(p, m.cid, m);
+    const owner = isOwner(ctx.P);
+    const canManage = owner || p?.created_by === ctx.P.me?.id;
+    const tabList = owner ? [['role', '角色'], ['members', '成员'], ['app', '应用']] : [['members', '成员']];
+    const activeTab = tabList.some(([v]) => v === m.tab) ? m.tab : tabList[0][0];
+    m.tab = activeTab;
+    const tabs = `<div class="seg-tabs pg-tabs ps-tabs cs-modal-tabs" role="tablist">${tabList.map(([v, l]) => `<button type="button" role="tab" aria-selected="${activeTab === v}" data-act="cs-tab" data-v="${v}">${l}</button>`).join('')}</div>`;
+    const content = activeTab === 'app' ? channelAppsPane(p, m) : activeTab === 'members' ? channelMembersPane(c, p, m) : roleRows(p, m.cid, m);
+    const actions = canManage
+      ? `${owner && ctx.hasProviderPause(m.cid) ? `<button class="btn" data-act="run-provider-settings"${m.busy ? ' disabled' : ''}>AI 提供商设置</button>` : ''}<button class="btn primary" data-ai-id="channel.settings.save" data-ai-human-only="true" data-act="cs-save" ${!canSaveChannelSettings(m) ? 'disabled' : ''}>保存</button>`
+      : '<button class="btn" data-act="modal-close">关闭</button>';
     return {
       title: '频道设置',
       modalClass: 'modal-md',
       fixed: true,
+      cancel: canManage,
+      close: !canManage,
       body: `<div data-ai-id="channel.settings.modal">${tabs}${content}</div>`,
-      actions: `${ctx.hasProviderPause(m.cid) ? `<button class="btn" data-act="run-provider-settings"${m.busy ? ' disabled' : ''}>AI 提供商设置</button>` : ''}<button class="btn primary" data-ai-id="channel.settings.save" data-ai-human-only="true" data-act="cs-save" ${!canSaveChannelSettings(m) ? 'disabled' : ''}>保存</button>`,
+      actions,
     };
   }
   async function saveChannelSettings() {
     const m = csModal(), page = ctx.P, project = pid(), channel = m.cid, key = roleKey();
     if (!canSaveChannelSettings(m)) return;
+    const owner = isOwner(ctx.P);
     m.busy = true;
     m.errs = {};
     ctx.render();
     let rolesSaved = false;
     try {
-      for (const [role, change] of Object.entries(m.draft)) {
-        const updated = await ctx.write(`role:${project}:${channel}:${role}`, 'role.update', { project, channel, role, ...change });
-        if (page !== ctx.P) return;
-        rolesSaved = true;
-        const cached = ctx.data(key);
-        if (updated?.roles) {
-          cached.value = updated;
-          cached.failed = false;
-        } else if (cached.value?.roles?.[role]) {
-          cached.value = {
-            ...cached.value,
-            roles: {
-              ...cached.value.roles,
-              [role]: effectiveRole(cached.value, ctx.data(parentKey()).value, role, change),
-            },
-          };
+      if (owner) {
+        for (const [role, change] of Object.entries(m.draft)) {
+          const updated = await ctx.write(`role:${project}:${channel}:${role}`, 'role.update', { project, channel, role, ...change });
+          if (page !== ctx.P) return;
+          rolesSaved = true;
+          const cached = ctx.data(key);
+          if (updated?.roles) {
+            cached.value = updated;
+            cached.failed = false;
+          } else if (cached.value?.roles?.[role]) {
+            cached.value = {
+              ...cached.value,
+              roles: {
+                ...cached.value.roles,
+                [role]: effectiveRole(cached.value, ctx.data(parentKey()).value, role, change),
+              },
+            };
+          }
+          Object.assign(m.original[role], change);
+          delete m.draft[role];
+          delete m.edits[role];
+          if (csModal() !== m) break;
         }
-        Object.assign(m.original[role], change);
-        delete m.draft[role];
-        delete m.edits[role];
-        if (csModal() !== m) break;
       }
-      if (csModal() === m && appsChanged(m)) {
-        const { expired_requests, ...view } = await ctx.write(`channel:${channel}`, 'channel.update', { id: channel, apps: { ...m.appsDraft } });
+      const patch = {};
+      if (owner && csModal() === m && appsChanged(m)) patch.apps = { ...m.appsDraft };
+      if (csModal() === m && triggerModeChanged(m)) patch.trigger_mode = m.triggerModeDraft;
+      if (Object.keys(patch).length) {
+        const { expired_requests, ...view } = await ctx.write(`channel:${channel}`, 'channel.update', { id: channel, ...patch });
         if (page !== ctx.P) return;
         Object.assign(ctx.channelOf(channel), view);
         m.origApps = { ...(ctx.channelOf(channel).apps ?? {}) };
         m.appsDraft = { ...m.origApps };
-        ctx.refreshApprovals();
+        m.origTriggerMode = ctx.channelOf(channel).trigger_mode ?? 'normal';
+        m.triggerModeDraft = m.origTriggerMode;
+        if (patch.apps) ctx.refreshApprovals();
+        if (patch.trigger_mode) ctx.refresh(`channelMembers:${channel}`);
       }
       if (csModal() === m) ctx.closeModal();
     } catch (error) {
@@ -665,7 +825,7 @@ export function projectPages(ctx) {
 
   return {
     views: { 'project-settings': settingsView },
-    keys: { 'project-settings': () => ['apps', 'providers', 'roles', `roles:${pid()}`, `records:${pid()}`, `uiCaps:${pid()}`] },
+    keys: { 'project-settings': () => (isOwner(ctx.P) ? ['apps', 'providers', 'roles', `roles:${pid()}`, `records:${pid()}`, `uiCaps:${pid()}`] : []) },
     modals: { newproj: newprojModal, auto: autoModal, psvc: psvcModal, 'project-options': projectOptionsModal, 'channel-settings': channelSettingsModal, 'scope-delete': deleteModal },
     enter: { 'f-projname': 'newproj-ok', 'pm-rename-input': 'ch-rename-save' },
     acts: {
@@ -673,10 +833,34 @@ export function projectPages(ctx) {
         const channelId = el?.dataset?.cid ?? ctx.P.active;
         const c = channelId && ctx.channelOf(channelId);
         if (!c) return;
+        const p = ctx.projectOf(c.project);
+        const owner = isOwner(ctx.P);
+        const canManage = owner || p?.created_by === ctx.P.me?.id;
         const origApps = { ...(c.apps ?? {}) };
-        const tab = el?.dataset?.tab === 'app' ? 'app' : 'role';
-        ctx.openModal({ kind: 'channel-settings', cid: channelId, tab, draft: {}, edits: {}, open: { prompt: new Set(), models: false }, origApps, appsDraft: { ...origApps } }, el);
-        ctx.refresh(`roles:${c.project}:${channelId}`, `roles:${c.project}`);
+        const origTriggerMode = c.trigger_mode ?? 'normal';
+        const tab = owner ? (['app', 'members'].includes(el?.dataset?.tab) ? el.dataset.tab : 'role') : 'members';
+        ctx.openModal({
+          kind: 'channel-settings',
+          cid: channelId,
+          tab,
+          draft: {},
+          edits: {},
+          open: { prompt: new Set(), models: false },
+          origApps,
+          appsDraft: { ...origApps },
+          origTriggerMode,
+          triggerModeDraft: origTriggerMode,
+          memberPick: '',
+          memberPg: createPregrantState(false),
+          memberBusy: false,
+          memberErr: '',
+        }, el);
+        if (owner) {
+          ctx.data('apps');
+          ctx.refresh(`roles:${c.project}:${channelId}`, `roles:${c.project}`);
+        }
+        ctx.data(`channelMembers:${channelId}`);
+        if (canManage) ctx.data('userDirectory');
       },
       'scope-delete': openDelete,
       'scope-delete-ok': () => { void confirmDelete(); return false; },
@@ -684,11 +868,18 @@ export function projectPages(ctx) {
       'cs-save': () => { saveChannelSettings(); return false; },
       // 从项目切换面板打开时面板先收起，关闭弹窗后焦点回到项目切换按钮。
       newproj: el => {
-        ctx.data('apps');
-        ctx.data('providers');
         const fromPanel = ctx.P.projPanel;
         ctx.P.projPanel = false;
-        ctx.openModal({ kind: 'newproj', tab: 'app', svcs: [] }, fromPanel ? { id: 'proj-btn' } : el);
+        const trigger = fromPanel ? { id: 'proj-btn' } : el;
+        if (!canCreateProject(ctx.P)) {
+          ctx.openRequestGrantModal?.({ cmd: 'project.create' }, trigger);
+          return;
+        }
+        if (isOwner(ctx.P)) {
+          ctx.data('apps');
+          ctx.data('providers');
+        }
+        ctx.openModal({ kind: 'newproj', tab: 'app', svcs: [] }, trigger);
         ctx.S.focus = '#f-projname';
       },
       'newproj-ok': () => { createProject(); return false; },
@@ -877,10 +1068,20 @@ export function projectPages(ctx) {
       'cs-tab': el => {
         const m = csModal();
         if (!m || m.busy) return false;
-        m.tab = el.dataset.v === 'app' ? 'app' : 'role';
-        if (m.tab === 'role') ctx.refresh(roleKey(), parentKey());
+        m.tab = ['app', 'members'].includes(el.dataset.v) ? el.dataset.v : 'role';
+        if (m.tab === 'role' && isOwner(ctx.P)) ctx.refresh(roleKey(), parentKey());
+        if (m.tab === 'members') {
+          ctx.refresh(`channelMembers:${m.cid}`);
+          if (isOwner(ctx.P) || ctx.projectOf(ctx.channelOf(m.cid)?.project)?.created_by === ctx.P.me?.id) ctx.refresh('userDirectory');
+        }
         ctx.S.focus = `.modal [data-act="cs-tab"][data-v="${m.tab}"]`;
       },
+      'cs-member-add': () => { void addChannelMember(); return false; },
+      'cs-member-remove': el => { void removeChannelMember(el.dataset.uid); return false; },
+      'cmspg-toggle': () => { const m = csModal(); if (!m) return false; applyPregrantAction(m.memberPg, 'toggle', {}); ctx.S.focus = '#cmspg-toggle'; },
+      'cmspg-cap': el => { const m = csModal(); if (!m) return false; applyPregrantAction(m.memberPg, 'cap', { v: el.dataset.v }); },
+      'cmspg-mode': el => { const m = csModal(); if (!m) return false; applyPregrantAction(m.memberPg, 'mode', { app: el.dataset.app, v: el.dataset.v }); },
+      'cmspg-cmd': el => { const m = csModal(); if (!m) return false; applyPregrantAction(m.memberPg, 'cmd', { app: el.dataset.app, cmd: el.dataset.cmd }); },
       'cs-project-settings': el => {
         if (ctx.P.modal?.busy) return false;
         ctx.closeModal();
@@ -1055,6 +1256,16 @@ export function projectPages(ctx) {
         return true;
       }
       const modal = csModal();
+      if (modal && (ds.csTriggerMode || e.target.id === 'cs-trigger-mode')) {
+        modal.triggerModeDraft = e.target.value;
+        ctx.S.focus = '#cs-trigger-mode';
+        return true;
+      }
+      if (modal && (ds.csMemberPick || e.target.id === 'cs-member-pick')) {
+        modal.memberPick = e.target.value;
+        ctx.S.focus = '#cs-member-pick';
+        return true;
+      }
       if (modal && ds.psPrompt) {
         if (modal.busy) return false;
         const r = ds.psPrompt, edit = modal.edits[r]?.prompt;
@@ -1150,6 +1361,12 @@ export function projectPages(ctx) {
         const n = document.getElementById('newproj-n-role');
         if (n) n.textContent = roleCount(ctx.P.modal);
       }
+      return false;
+    },
+    onChange(e) {
+      const ds = e.target.dataset ?? {};
+      const modal = csModal();
+      if (modal && (ds.csTriggerMode || e.target.id === 'cs-trigger-mode' || ds.csMemberPick || e.target.id === 'cs-member-pick')) return this.onInput(e);
       return false;
     },
     escape() {

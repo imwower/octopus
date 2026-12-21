@@ -6,7 +6,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
 import { CmdError, type DisabledReason, type Dynamic, type Entry } from '@octopus/catalog';
 import { locateAgent, parseAgent, parseCanvas } from './address.ts';
-import type { Risk } from './approval.ts';
+import { FORBIDDEN_GRANT_WILDCARD_APPS, type Risk } from './approval.ts';
 import { BUILTIN_VERSION, type Register } from './index.ts';
 import type { Mailbox } from './mailbox.ts';
 import { appSchemaOf, PEER_CONNECTOR, peerCommands, connectorRisk, isAppConfigValid, matchCredentialAuth, NAME, parseAppBaseUrl, resolveAppEndpoint, targetSchema, validateAppConfig, type Connectors } from './connector.ts';
@@ -85,7 +85,7 @@ const serviceName = z.string().trim().regex(/^[a-z][a-z0-9_-]*$/, '服务名只�
 // cmds 是 daemon 目录里注册的全部 cmd，app.list 列内置服务时用；daemon 在服务之后建，所以按需取。
 // browserEngineStatus 给出容器引擎此刻的状态。
 export function createApps({ store, connectors, managedConnectors, cmds = () => [], now = () => new Date(), browserEngineStatus, turnChains, peerSummary, peerDiscover, projectOptions }: {
-  store: Store; connectors: Connectors; managedConnectors?: Pick<ManagedConnectors, 'isManaged' | 'isRunning'>; cmds?: () => { name: string; summary: string; risk: Risk }[]; now?: () => Date;
+  store: Store; connectors: Connectors; managedConnectors?: Pick<ManagedConnectors, 'isManaged' | 'isRunning'>; cmds?: () => { name: string; summary: string; risk: Risk; ownerOnly?: boolean }[]; now?: () => Date;
   projectOptions?: Partial<Record<string, (app: App, project: string, signal?: AbortSignal) => Promise<Record<string, { value: string; label: string; recommended?: boolean }[]>>>>;
   peerDiscover?: (name: string, signal?: AbortSignal) => Promise<unknown>;
   peerSummary?: (name: string) => unknown;
@@ -256,8 +256,8 @@ export function createApps({ store, connectors, managedConnectors, cmds = () => 
 
   // 程序在服务里能勾的命令：基础程序声明的、要目标的固定命令，扩展程序读到的命令。
   function programCmds(program: string) {
-    if (program === PEER_CONNECTOR) return cmds().filter(c => isPeerOutboundCmd(c.name)).map(c => ({ name: c.name, summary: c.summary, op: null, supported: true }));
-    if (program === BROWSER || program === FETCH) return cmds().filter(c => programOf(c.name) === program).map(c => ({ name: c.name, summary: c.summary, op: null, supported: true }));
+    if (program === PEER_CONNECTOR) return cmds().filter(c => isPeerOutboundCmd(c.name)).map(c => ({ name: c.name, summary: c.summary, op: null, supported: true, ...(c.ownerOnly ? { owner_only: true } : {}) }));
+    if (program === BROWSER || program === FETCH) return cmds().filter(c => programOf(c.name) === program).map(c => ({ name: c.name, summary: c.summary, op: null, supported: true, ...(c.ownerOnly ? { owner_only: true } : {}) }));
     const s = snap();
     if (s.connectors.has(program)) return (s.connectorCmdsByConnector.get(program) ?? []).map(c => ({ name: c.name, summary: c.description.split('\n')[0], op: c.op, supported: c.supported }));
     return [];
@@ -712,6 +712,7 @@ export function createApps({ store, connectors, managedConnectors, cmds = () => 
         return {
           name: service.name, builtin: service.kind === 'builtin', kind: service.kind, connector: service.connector, config: service.config, options_schema: schema, needs_config: !valid,
           enabled: service.enabled, toggleable: true,
+          grantable: !FORBIDDEN_GRANT_WILDCARD_APPS.has(service.name.toLowerCase()) && !FORBIDDEN_GRANT_WILDCARD_APPS.has(appConnector(service).toLowerCase()),
           credential: record ? { id: record.id, name: record.name, type: record.type, status: record.status } : null,
           status,
           ...(extension?.protocol === 'http' && schema?.events?.length ? { event_ingest_key_set: store.events.hasIngestKey(service.name) } : {}),
@@ -726,7 +727,7 @@ export function createApps({ store, connectors, managedConnectors, cmds = () => 
         const saved = store.getApp(BROWSER);
         const switches = browserSwitches();
         return {
-          name: BROWSER, kind: 'builtin', connector: null, builtin: true, enabled: globalAppEnabled(BROWSER), toggleable: true,
+          name: BROWSER, kind: 'builtin', connector: null, builtin: true, enabled: globalAppEnabled(BROWSER), toggleable: true, grantable: true,
           credential: null, config: saved?.config ?? {}, needs_config: false, options_schema: schemaOf(BROWSER), projects: store.appProjects(BROWSER),
           engines: readyBrowsers().map(({ engine, label }) => ({ engine, label })),
           cmds: programCmds(BROWSER).map(c => ({ ...c, enabled: switches.get(c.name) ?? true })),
@@ -766,7 +767,7 @@ export function createApps({ store, connectors, managedConnectors, cmds = () => 
         const saved = store.getApp(FETCH);
         const switches = new Map(store.listAppCmds(FETCH).map(cmd => [cmd.cmd, cmd.enabled]));
         return {
-          name: FETCH, kind: 'builtin', builtin: true, enabled: globalAppEnabled(FETCH), toggleable: true, connector: null, credential: null,
+          name: FETCH, kind: 'builtin', builtin: true, enabled: globalAppEnabled(FETCH), toggleable: true, grantable: true, connector: null, credential: null,
           config: saved?.config ?? {}, options_schema: fetchOptions, needs_config: false,
           projects: store.appProjects(FETCH), cmds: programCmds(FETCH).map(cmd => ({ ...cmd, enabled: switches.get(cmd.name) ?? true })),
         };
@@ -809,17 +810,23 @@ export function createApps({ store, connectors, managedConnectors, cmds = () => 
 
       const builtinView = (name: string) => ({
         name, builtin: true, kind: 'builtin', enabled: globalAppEnabled(name), toggleable: TOGGLEABLE_BUILTIN.has(name),
+        grantable: !FORBIDDEN_GRANT_WILDCARD_APPS.has(name.toLowerCase()),
         connector: null, credential: null, config: {}, options_schema: null, needs_config: false,
-        projects: store.appProjects(name), cmds: cmds().filter(c => !managed(c.name) && staticAppOf(c.name) === name).map(({ name: cmd, summary }) => ({ name: cmd, summary })),
+        projects: store.appProjects(name),
+        cmds: cmds().filter(c => !managed(c.name) && staticAppOf(c.name) === name).map(({ name: cmd, summary, ownerOnly }) => ({
+          name: cmd,
+          summary,
+          ...(ownerOnly ? { owner_only: true } : {}),
+        })),
       });
       add({
         name: 'app.list', description: '列出服务、程序、配置和指令开关。',
-        schema: z.strictObject({}), roles: ['user'], risk: 'read',
+        schema: z.strictObject({}), roles: ['user'], ownerOnly: true, risk: 'read',
         execute: () => ({ apps: [...BUILTIN.map(builtinView), browserView(), fetchView(), ...store.listApps().filter(app => app.kind !== 'builtin').map(view)] }),
       });
       add({
         name: 'app.get', description: '查看指定应用的配置和指令开关。',
-        schema: z.strictObject({ name: serviceName }), roles: ['user'], risk: 'read',
+        schema: z.strictObject({ name: serviceName }), roles: ['user'], ownerOnly: true, risk: 'read',
         execute: async ({ name }, { signal }) => {
           if (name === BROWSER) return browserView();
           if (name === FETCH) return fetchView();
@@ -837,7 +844,7 @@ export function createApps({ store, connectors, managedConnectors, cmds = () => 
 
       add({
         name: 'app.project_options', description: '查看应用在指定项目里的选项和值。',
-        schema: z.strictObject({ name: serviceName, project: text }), roles: ['user'], risk: 'read',
+        schema: z.strictObject({ name: serviceName, project: text }), roles: ['user'], ownerOnly: true, risk: 'read',
         async execute({ name, project }, { signal }) {
           const app = userApp(name);
           if (!store.getProject(project)) throw new CmdError('NOT_FOUND', '项目不存在');
@@ -851,7 +858,7 @@ export function createApps({ store, connectors, managedConnectors, cmds = () => 
       add({
         name: 'app.add', description: '选择程序，填写配置（含服务地址 base_url），按需绑定纯凭证并保存指令开关。',
         schema: z.strictObject({ name: serviceName, kind: z.literal('connector').default('connector'), connector: text, credential: text.optional(), config: configInput.default({}), cmds: z.array(text).default([]) }),
-        roles: ['user'], risk: 'internal',
+        roles: ['user'], ownerOnly: true, risk: 'internal',
         execute({ name, kind, connector, credential: id, config, cmds: chosen }) {
           if (DEFAULT_PROJECT_APPS.includes(name)) throw new CmdError('INVALID_ARGUMENTS', '该名称由内置应用使用');
           if (managedConnectors?.isManaged(connector) && !managedConnectors.isRunning(connector)) {
@@ -877,7 +884,7 @@ export function createApps({ store, connectors, managedConnectors, cmds = () => 
       add({
         name: 'app.update', description: '更新应用的启用状态、凭证、配置或整组指令开关。核心调度模块不可禁用。',
         schema: z.strictObject({ name: serviceName, enabled: z.boolean().optional(), credential: text.nullable().optional(), config: configInput.optional(), cmds: z.array(text).optional() }),
-        roles: ['user'], risk: 'internal',
+        roles: ['user'], ownerOnly: true, risk: 'internal',
         async execute({ name, enabled: nextEnabled, credential: id, config, cmds: chosen }, { signal }) {
           if (CORE_NON_DISABLEABLE.has(name)) {
             throw new CmdError('FORBIDDEN', `核心调度模块 ${name} 不可禁用`);
@@ -976,7 +983,7 @@ export function createApps({ store, connectors, managedConnectors, cmds = () => 
 
       add({
         name: 'app.remove', description: '删除普通服务及其开关，清理对应目标的规则、worker 授权和等待中的审批。',
-        schema: z.strictObject({ name: serviceName }), roles: ['user'], risk: 'internal',
+        schema: z.strictObject({ name: serviceName }), roles: ['user'], ownerOnly: true, risk: 'internal',
         execute({ name }) {
           if (DEFAULT_PROJECT_APPS.includes(name)) throw new CmdError('INVALID_ARGUMENTS', '不能删除内置应用');
           const changed = store.transaction(() => {

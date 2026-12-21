@@ -1,6 +1,8 @@
 // 设置 · 常规与项目列表（docs/ui.md 第 7.1、7.1.2 节）。
 // 用到的 cmd：system.health、system.config_update、agent.list；项目和频道用外壳读到的 project.list、channel.list。
+import { isOwner } from '../model.js';
 import { esc, I } from '../ui.js';
+import { renderGrantSummaryRow } from './users.js';
 
 const REPO = 'https://github.com/imwower/octopus';
 const DAY = 24 * 3600_000;
@@ -92,7 +94,20 @@ export function systemPages(ctx, accounts) {
     return `<section class="card"><div class="card-head"><h2>关于</h2></div>${body}</section>${d.failed ? ctx.failBlock('data-retry') : ''}`;
   }
 
+  function myGrantsCard() {
+    const list = Array.isArray(ctx.P.rules) ? ctx.P.rules : (ctx.P.me?.grants ?? []);
+    const projectName = id => ctx.projectOf(id)?.name ?? id ?? '';
+    const body = list.length
+      ? `<ul class="list grant-list">${list.map(r => renderGrantSummaryRow(r, { projectName, time: ctx.time, canRevoke: false })).join('')}</ul>`
+      : '<div class="card-empty"><span>暂无生效授权</span></div>';
+    return `<section class="card" id="my-grants-card"><div class="card-head"><h2>我的授权</h2></div>${body}</section>`;
+  }
+
   function generalView() {
+    const owner = isOwner(ctx.P);
+    if (!owner) {
+      return page('常规', `${ctx.prefsCard()}${accounts.accountCard()}${myGrantsCard()}`);
+    }
     return page('常规', `${ctx.slotWidgets?.('system.top', { projectId: ctx.P.projectId }) ?? ''}${ctx.prefsCard()}${accounts.accountCard()}${uploadLimitCard()}${systemAboutCard()}${accounts.uiVersionsCard()}`);
   }
 
@@ -106,7 +121,7 @@ export function systemPages(ctx, accounts) {
 
   return {
     views: { general: generalView, projects: projectsView },
-    keys: { general: ['health'], projects: ['agents'] },
+    keys: { general: () => (isOwner(ctx.P) ? ['health'] : []), projects: ['agents'] },
     acts: {
       'sys-upload-save': () => { saveUploadLimit(); return false; },
     },
