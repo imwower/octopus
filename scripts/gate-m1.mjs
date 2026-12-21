@@ -1,4 +1,4 @@
-// M1 端到端门禁（design.md 第 8.3 节）：频道 → chat → main → worker 用 browser.screenshot 截图 → 结果经 main、chat 回到频道。
+// M1 端到端门禁（design.md 第 8.3 节）：频道 → main → worker 用 browser.screenshot 截图 → 结果经 main 回到频道。
 // 会真实调用模型、产生费用，不进 pnpm test；不带 --real-model 直接退出。
 // 用法：node scripts/gate-m1.mjs --real-model --from claude-o|claude-d
 // 需要宿主机 Claude CLI、Docker 和镜像 octopus-desktop:1、octopus-browser-chrome:2；worker 在内置浏览器 chrome 上截图。
@@ -210,7 +210,7 @@ function client(port, signal) {
 
 const delay = (ms, signal) => until(new Promise(resolve => setTimeout(resolve, ms)), signal);
 
-// 第 4 条：经 /ws 等 chat 在频道里发出带 artifact 引用的结论。频道里出现暂停通知就判失败，收到结论后到核对完也一样。
+// 第 4 条：经 /ws 等 main 在频道里发出带 artifact 引用的结论。频道里出现暂停通知就判失败，收到结论后到核对完也一样。
 // 先连上再发请求，opened 之后的推送都收得到。
 function watch(api, port, signal) {
   const socket = new WebSocket(`ws://127.0.0.1:${port}/ws`, { headers: { cookie: api.cookie } });
@@ -231,7 +231,7 @@ function watch(api, port, signal) {
       if (message.from === 'daemon' && ['agent.paused', 'channel.stopped'].includes(message.event_type)) {
         paused ??= message.body;
         reject(new Error(`Agent 暂停了：${message.body}`));
-      } else if (!found && message.from.startsWith('chat.') && message.to === 'channel' && REF.test(message.body)) {
+      } else if (!found && message.from.startsWith('main.') && message.to === 'channel' && REF.test(message.body)) {
         found = true;
         result.resolve(message);
       }
@@ -332,12 +332,12 @@ async function verify({ api, channel, project, db, dir, tag, signal }) {
     after = page.next_after;
   }
   const asked = messages.find(m => m.from.startsWith('user:') && m.kind === 'message' && m.body === REQUEST);
-  const posts = messages.filter(m => m.from.startsWith('chat.') && m.to === 'channel' && m.kind === 'message' && m.id > (asked?.id ?? Infinity));
+  const posts = messages.filter(m => m.from.startsWith('main.') && m.to === 'channel' && m.kind === 'message' && m.id > (asked?.id ?? Infinity));
   const result = posts.find(m => REF.test(m.body));
   const confirm = posts[0];
   check(asked, '频道里没有这次发出的请求');
-  check(confirm && result && confirm.id < result.id, 'chat 没有先确认、再回复带 artifact 引用的结果');
-  for (const m of posts) console.log(`  chat #${m.id}：${m.body.replace(/\s+/g, ' ').slice(0, 200)}`);
+  check(confirm && result && confirm.id < result.id, 'main 没有先确认、再回复带 artifact 引用的结果');
+  for (const m of posts) console.log(`  main #${m.id}：${m.body.replace(/\s+/g, ' ').slice(0, 200)}`);
 
   const ref = result && REF.exec(result.body)[0];
   if (ref) {
@@ -358,7 +358,7 @@ async function verify({ api, channel, project, db, dir, tag, signal }) {
     const sent = store.prepare(`SELECT id, "from", chain_id FROM messages WHERE kind = 'message' AND "to" != 'channel' AND "from" NOT LIKE 'user:%' AND "from" != 'daemon' ORDER BY id`).all();
     const role = from => from.split('.')[0];
     check(sent.every(m => m.chain_id === chain), `Agent 之间的消息不全在同一条链路上：${sent.filter(m => m.chain_id !== chain).map(m => `#${m.id}`).join('、')}`);
-    for (const who of ['chat', 'main', 'worker']) {
+    for (const who of ['main', 'worker']) {
       check(sent.some(m => m.chain_id === chain && (who === 'worker' ? /^w\d+$/.test(role(m.from)) : role(m.from) === who)), `链路上没有 ${who} 发出的消息`);
     }
 
@@ -516,7 +516,7 @@ async function gate({ from }, abort) {
     await cli(env, 'admin-cli.ts', ['set-password'], signal, password);
     const provider = JSON.parse(await cli(env, 'ai-provider-cli.ts', ['import', '--from', from], signal));
     const model = `${provider.id}/${provider.default_model}`;
-    for (const role of ['chat', 'main', 'worker']) await cli(env, 'ai-provider-cli.ts', ['agent-model', role, model], signal);
+    for (const role of ['main', 'worker']) await cli(env, 'ai-provider-cli.ts', ['agent-model', role, model], signal);
     await cli(env, 'admin-cli.ts', ['project-create', 'gate'], signal);
     // 本次临时库只授权截图任务所需的 Chrome 开页操作。
     const store = openStore(db);
@@ -553,7 +553,7 @@ async function gate({ from }, abort) {
 
     // 第 4、5 条
     const result = await watcher.result();
-    console.log(`${Math.round((Date.now() - started) / 1000)} 秒后 chat 回复了结果 #${result.id}`);
+    console.log(`${Math.round((Date.now() - started) / 1000)} 秒后 main 回复了结果 #${result.id}`);
     await settle(api, found.id, db, watcher, signal);
     failed = await verify({ api, channel: found.id, project: found.project, db, dir, tag, signal });
     if (watcher.paused) failed.push(`Agent 暂停了：${watcher.paused}`);

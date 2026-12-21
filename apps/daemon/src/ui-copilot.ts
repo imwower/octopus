@@ -1345,7 +1345,7 @@ export interface UiSessionInfo {
 
 export interface UiPresenceEvent {
   agent?: string;
-  role?: 'user' | 'chat' | 'main' | 'worker';
+  role?: 'user' | 'main' | 'worker';
   channel_id: string | null;
   state: 'navigating' | 'acting' | 'confirming' | 'generating' | 'idle';
   phase?: 'generating' | 'idle';
@@ -1365,7 +1365,7 @@ export interface UiPresenceClearOptions {
   user_id?: string;
   channel_id?: string | null;
   agent?: string;
-  role?: 'user' | 'chat' | 'main' | 'worker';
+  role?: 'user' | 'main' | 'worker';
   reason?: 'done' | 'interrupted' | 'taken_over';
   visible?: (userId: string) => boolean;
 }
@@ -2141,7 +2141,7 @@ export function registerUiCopilotCmds(
   // - user 角色恒为自身 caller（user:<account>）
   // - Agent 角色优先使用当前轮次可信上下文绑定的触发用户；若当前轮次含多位用户则直接拒绝
   // - 无轮次绑定时退回频道用户解析；在 strictMultiUser 模式下，多用户频道拒绝猜测归属。
-  function resolveTargetUser(caller: string, options?: { strictMultiUser?: boolean }): { userId: string; channelId: string | null; role: 'user' | 'chat' | 'main' | 'worker' } {
+  function resolveTargetUser(caller: string, options?: { strictMultiUser?: boolean }): { userId: string; channelId: string | null; role: 'user' | 'main' | 'worker' } {
     const role = roleOf(caller);
     if (!role) throw new CmdError('FORBIDDEN', '无法识别调用者身份');
     if (role === 'user') return { userId: caller, channelId: null, role };
@@ -2166,7 +2166,7 @@ export function registerUiCopilotCmds(
     throw new CmdError('FORBIDDEN', '无法确定当前页面协助所属用户，请先由用户在频道发起指令');
   }
 
-  function assertAgentUiControl(userId: string, role: 'user' | 'chat' | 'main' | 'worker') {
+  function assertAgentUiControl(userId: string, role: 'user' | 'main' | 'worker') {
     if (role !== 'user' && bridge.isUserTakenOver(userId)) {
       throw new CmdError('CONFLICT', USER_TAKEN_OVER_MESSAGE);
     }
@@ -2176,7 +2176,7 @@ export function registerUiCopilotCmds(
     name: 'ui.manifest',
     description: '读取 Octopus 前端开发与页面协助契约（宿主 CSS 主题变量清单、安全壳保护选择器、站内路由、插槽、只读数据源结构、分阶段预览提示与 SystemUiSpec 示例）。复杂 Gen UI 可按 theme -> layout/views -> shell 分 2–3 阶段调用 ui.draft_save（附 merge: true、stage、target）实现光标跟随实时预览。',
     schema: z.strictObject({}),
-    roles: ['user', 'chat', 'main', 'worker'],
+    roles: ['user', 'main', 'worker'],
     risk: 'read',
     execute(_args, { caller }) {
       if (roleOf(caller) !== 'user') {
@@ -2207,7 +2207,7 @@ export function registerUiCopilotCmds(
     name: 'ui.version_list',
     description: '读取目标用户的界面定制状态、版本历史与最近已丢弃草稿元数据（active、draft、versions、recent_discarded，严格按 user_id 隔离；Agent 角色仅返回元数据不含 spec）。',
     schema: z.strictObject({}),
-    roles: ['user', 'chat', 'main', 'worker'],
+    roles: ['user', 'main', 'worker'],
     risk: 'read',
     execute(_args, { caller }) {
       const { userId, role } = resolveTargetUser(caller, { strictMultiUser: true });
@@ -2297,7 +2297,7 @@ export function registerUiCopilotCmds(
       capabilities: z.array(z.string()).max(SYSTEM_UI_MAX_CAPABILITIES).optional(),
       project: text.max(80).optional(),
     }),
-    roles: ['user', 'chat', 'main', 'worker'],
+    roles: ['user', 'main', 'worker'],
     risk: 'internal',
     execute({ title, summary, spec, merge = false, draft_id, expected_rev, stage, target, fx, capabilities, project }, { caller }) {
       const { userId, channelId, role } = resolveTargetUser(caller, merge ? { strictMultiUser: true } : undefined);
@@ -2862,7 +2862,7 @@ export function registerUiCopilotCmds(
     schema: z.strictObject({
       include_elements: z.boolean().optional(),
     }),
-    roles: ['user', 'chat', 'main', 'worker'],
+    roles: ['user', 'main', 'worker'],
     risk: 'read',
     async execute({ include_elements = true }, { caller }) {
       const { userId } = resolveTargetUser(caller);
@@ -2879,7 +2879,7 @@ export function registerUiCopilotCmds(
       label: text.max(120).optional(),
       fx: uiPresenceFxSchema.optional(),
     }),
-    roles: ['user', 'chat', 'main', 'worker'],
+    roles: ['user', 'main', 'worker'],
     risk: 'internal',
     async execute({ route, modal, label, fx }, { caller }) {
       if (!isAllowedNavigateRoute(route)) throw new CmdError('INVALID_ARGUMENTS', `不允许导航到非白名单路由：${route}`);
@@ -2933,7 +2933,7 @@ export function registerUiCopilotCmds(
       human_only: z.boolean().optional(),
       fx: uiPresenceFxSchema.optional(),
     }),
-    roles: ['user', 'chat', 'main', 'worker'],
+    roles: ['user', 'main', 'worker'],
     risk: 'internal',
     async execute({ target, action, value, base_rev, label, human_only, fx }, { caller }) {
       if (human_only === true || ((action === 'click' || action === 'toggle') && HUMAN_ONLY_TARGET_RE.test(target))) {
@@ -2989,7 +2989,7 @@ export function registerUiCopilotCmds(
       danger: z.boolean().optional(),
       fx: uiPresenceFxSchema.optional(),
     }),
-    roles: ['chat', 'main', 'worker'],
+    roles: ['main', 'worker'],
     risk: 'internal',
     execute({ channel, title, summary, target, confirm_action, draft_id, expected_draft_rev, version_id, actions, cancel_action, confirm_label, cancel_label, danger = false, fx }, { caller }) {
       const me = callerOf(store, caller);

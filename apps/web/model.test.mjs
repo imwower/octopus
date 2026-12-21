@@ -38,21 +38,23 @@ test('登录提示：按状态码和 Retry-After 给出用户能看懂的话', (
 
 const msg = (id, from, to, extra = {}) => ({ id, kind: 'message', from, to, hops: 0, channel: 'ch1', body: '', created_at: '2026-11-21T10:00:00Z', ...extra });
 
-test('时间线：只有用户的消息、chat 的回复和频道里的系统通知；未读不含自己发的', () => {
+test('时间线：只有用户的消息、main（含历史 chat）的回复和频道里的系统通知；未读不含自己发的', () => {
   const rows = [
-    msg(1, 'user:admin', 'chat.ch1.local'),
-    msg(2, 'chat.ch1.local', 'channel'),
-    msg(3, 'chat.ch1.local', 'main.ch1.local', { hops: 1 }),
-    msg(4, 'main.ch1.local', 'chat.ch1.local', { hops: 2 }),
-    { ...msg(5, 'daemon', 'main.ch1.local'), kind: 'report' },
-    { ...msg(6, 'daemon', 'main.ch1.local'), kind: 'report', channel: null },
-    { ...msg(7, 'w1.ch1.local', 'main.ch1.local'), kind: 'call' },
+    msg(1, 'user:admin', 'main.ch1.local', { origin: 'user' }),
+    msg(2, 'main.ch1.local', 'channel', { origin: 'main' }),
+    msg(3, 'chat.ch1.local', 'channel', { origin: 'chat' }),
+    msg(4, 'main.ch1.local', 'w1.ch1.local', { hops: 1 }),
+    msg(5, 'w1.ch1.local', 'main.ch1.local', { hops: 2 }),
+    { ...msg(6, 'daemon', 'main.ch1.local'), kind: 'report' },
+    { ...msg(7, 'daemon', 'main.ch1.local'), kind: 'report', channel: null },
+    { ...msg(8, 'w1.ch1.local', 'main.ch1.local'), kind: 'call' },
   ];
-  assert.deepEqual(rows.map(timelineKind), ['me', 'chat', null, null, 'notice', null, null]);
-  assert.deepEqual(rows.filter(countsUnread).map(r => r.id), [2, 5]);
+  assert.deepEqual(rows.map(timelineKind), ['me', 'chat', 'chat', null, null, 'notice', null, null]);
+  assert.deepEqual(rows.filter(countsUnread).map(r => r.id), [2, 3, 6]);
   assert.equal(firstUnreadId(rows, 0), null);
-  assert.equal(firstUnreadId(rows, 1), 5);
-  assert.equal(firstUnreadId(rows, 2), 2);
+  assert.equal(firstUnreadId(rows, 1), 6);
+  assert.equal(firstUnreadId(rows, 2), 3);
+  assert.equal(firstUnreadId(rows, 3), 2);
   // 未读数比时间线上能找到的多（只读了一部分）时，从第一条算起
   assert.equal(firstUnreadId(rows, 9), 2);
 });
@@ -118,7 +120,7 @@ test('确认：已处理的请求从 approval.decide 的执行记录推出结果
   assert.equal(callOutcome(call(21, { authorization: 'once', outcome: 'succeeded' }), new Map()), 'once');
   assert.equal(callOutcome(call(22, { authorization: 'rule', rule: { id: 9 } }), new Map()), null);
   assert.equal(callOutcome(call(23, { authorization: 'direct', outcome: 'succeeded' }), new Map()), null);
-  assert.equal(callOutcome({ ...msg(1, 'user:admin', 'chat.ch1.local') }, decisions), null);
+  assert.equal(callOutcome({ ...msg(1, 'user:admin', 'main.ch1.local') }, decisions), null);
 });
 
 test('request_id：第 4 版 UUID 格式，不依赖 crypto.randomUUID（http 经局域网地址访问时没有）', () => {

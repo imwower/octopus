@@ -1611,7 +1611,7 @@ window.OCTO_COPILOT = (() => {
   }
 
   function executeUiAct(params, { doc = document, win = typeof window !== 'undefined' ? window : null, currentRev = 0, activeComposingEl = null, onMutate = null, cursorLayer = null } = {}) {
-    const { target, action, value, base_rev, agent = 'chat', role = 'chat', label } = params || {};
+    const { target, action, value, base_rev, agent = 'main', role = 'main', label } = params || {};
     if (typeof base_rev !== 'number' || !Number.isInteger(base_rev) || base_rev !== currentRev) {
       return { ok: false, error: { code: 'CONFLICT', message: `页面状态已更新（期望 rev=${base_rev ?? '缺失'}，当前 rev=${currentRev}），请重新获取快照` } };
     }
@@ -1664,7 +1664,7 @@ window.OCTO_COPILOT = (() => {
 
   // ---------- Figma 风格多 Agent 光标层（#copilot-layer） ----------
   const CURSOR_SVG_PATH = 'M3.9 2.3 L18.4 8.2 C19.7 8.7 19.6 10.6 18.2 11.0 L12.9 12.4 Q12.1 12.6 11.9 13.4 L10.5 18.7 C10.1 20.1 8.2 20.2 7.7 18.9 L1.8 4.4 C1.3 3.1 2.6 1.8 3.9 2.3 Z';
-  const CURSOR_TONES = ['chat', 'main', 'worker', 'w1', 'w2'];
+  const CURSOR_TONES = ['main', 'worker', 'w1', 'w2'];
   const CURSOR_IDLE_MS = 5500;
   const CURSOR_LEAVE_MS = 220;
   const CURSOR_CLICK_MS = 150;
@@ -1672,14 +1672,14 @@ window.OCTO_COPILOT = (() => {
 
   function roleToneOf(agent, role) {
     const short = String(agent || '').split('.')[0].toLowerCase();
-    if (short === 'w1' || short === 'w2' || short === 'chat' || short === 'main' || short === 'worker') return short;
-    if (role === 'main' || role === 'worker' || role === 'chat') return role;
-    return 'chat';
+    if (short === 'w1' || short === 'w2' || short === 'main' || short === 'worker') return short;
+    if (role === 'main' || role === 'worker') return role;
+    return 'main';
   }
 
   function shortAgentLabel(agent, role) {
     const short = String(agent || '').split('.')[0];
-    return short || role || 'chat';
+    return short || role || 'main';
   }
 
   const SAFE_ATTR_TARGET_RE = /^\[data-(slot|view)="([a-zA-Z0-9_.:-]+)"\]$/;
@@ -2091,7 +2091,7 @@ window.OCTO_COPILOT = (() => {
       const isTyping = ev.state === 'editing' || TYPING_ACTIONS.has(ev.action);
       presences.set(key, {
         agent: key,
-        role: ev.role || 'chat',
+        role: ev.role || 'main',
         channel_id: ev.channel_id || ev.channel || null,
         state: ev.state || (isGenerating ? 'generating' : 'acting'),
         phase: ev.phase || (isGenerating ? 'generating' : null),
@@ -2776,7 +2776,7 @@ window.OCTO_COPILOT = (() => {
       const fx = sanitizePresenceFx(ev.fx);
       presences.set(key, {
         agent: key,
-        role: ev.role || 'chat',
+        role: ev.role || 'main',
         channel_id: ev.channel_id || ev.channel || null,
         channelName: meta.channelName || '',
         state: ev.state || (isGenerating ? 'generating' : 'acting'),

@@ -243,7 +243,7 @@ test('account.list 和 account.check 经 HTTP 调用，不返回密钥；只给 
   for (const [name, args] of [['account.list', { extra: 1 }], ['account.check', { id: 'fake', extra: 1 }], ['account.update', { id: 'fake', extra: 1 }], ['account.update', { id: 'fake', builtin_tools: false }], ['account.update', { id: 'fake', allow_cli_tools: false }]] as const) {
     assert.equal(z.object({ error: z.object({ code: z.string() }) }).parse(JSON.parse(await call(name, args))).error.code, 'INVALID_ARGUMENTS');
   }
-  for (const address of ['main.ch1.local', 'w1.ch1.local', 'chat.ch1.local']) {
+  for (const address of ['main.ch1.local', 'w1.ch1.local']) {
     const bearer = { authorization: `Bearer ${daemon.agents.issue(address)}` };
     assert.deepEqual(JSON.parse(await post('discover', { query: 'account' }, bearer)), { cmds: [], total: 0, next_offset: null });
     for (const [path, body] of [['describe', { name: 'account.list' }], ['execute', { name: 'account.list', arguments: {} }]] as const) {
@@ -575,15 +575,15 @@ test('account.delete：删除第三方提供商与密钥；拒绝官方 CLI 及�
   // 被系统/项目角色引用时不能删除，错误带 used_by
   const agentModels = openAgentModels(dir, providers);
   const agentConfig = openAgentConfig(dir, agentModels, { listChannels: () => [] });
-  agentModels.set('chat', 'zhipu/glm-5');
+  agentModels.set('main', 'zhipu/glm-5');
   assert.throws(
     () => deleteProvider(providers, 'zhipu', id => agentConfig.providerReferences(id)),
-    err => err instanceof CmdError && /系统默认 · chat/.test(err.message) && err.used_by?.includes('系统默认 · chat') === true,
+    err => err instanceof CmdError && /系统默认 · main/.test(err.message) && err.used_by?.includes('系统默认 · main') === true,
   );
   assert.ok(providers.repository.get('zhipu'));
 
   // 解除引用后可删除，配置与密钥文件同时移除
-  agentModels.set('chat', null);
+  agentModels.set('main', null);
   assert.deepEqual(deleteProvider(providers, 'zhipu', id => agentConfig.providerReferences(id)), { id: 'zhipu', deleted: true });
   assert.equal(providers.repository.get('zhipu'), undefined);
   assert.equal(providers.keys.has('zhipu'), false);

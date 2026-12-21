@@ -90,7 +90,7 @@ test('影响外部的 cmd：没有规则、没开自动执行时等确认，appr
   const [resolved] = w.reports();
   assert.deepEqual([resolved.to, resolved.status, resolved.channel, resolved.event_type, resolved.event_object], [MAIN, 'done', 'ch1', 'approval.resolved', `approval:${list[0].id}`]);
   assert.ok(z.object({ messages: z.array(z.object({ id: z.number() })) }).parse(ok(await w.user('channel.read', { channel: 'ch1' }))).messages.some(m => m.id === resolved.id));
-  assert.deepEqual(w.store.inbox(MAIN), []);
+  assert.deepEqual(w.store.inbox(MAIN).filter(m => m.id !== post.id), []);
   const [event] = w.store.events.pending(MAIN, 10);
   assert.equal(event.payload.decision, 'approved');
   assert.match(String(event.payload.body), /用户同意了 w1\.ch1\.local 的 test\.exec @ orders\.local/);

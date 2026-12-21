@@ -94,7 +94,7 @@ export function openSchedules(db: DatabaseSync) {
     (SELECT id FROM schedule_runs WHERE schedule_id = schedules.id ORDER BY started_at DESC, rowid DESC LIMIT 1)`);
   const chainEvent = db.prepare(`SELECT e.chain_id FROM schedule_runs r JOIN messages m ON m.id = r.dispatched JOIN events e ON e.id = r.event_id WHERE m.chain_id = ? LIMIT 1`);
   const lastRun = db.prepare('UPDATE schedules SET last_run_at = ?, last_status = ? WHERE id = ?');
-  const dispatch = db.prepare(`UPDATE schedule_runs SET dispatched = ? WHERE event_id = ? AND status = 'running'
+  const dispatch = db.prepare(`UPDATE schedule_runs SET dispatched = ? WHERE event_id = ? AND status = 'running' AND dispatched IS NULL
     AND schedule_id = (SELECT id FROM schedules WHERE subscription_id = ?)`);
   const schedule = (row: unknown) => row ? scheduleRow.parse(row) : undefined;
   const run = (row: unknown) => row ? runRow.parse(row) : undefined;

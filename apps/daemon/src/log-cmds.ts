@@ -66,7 +66,7 @@ type PausedAgentAlert = {
   project: string;
   channel: string;
   address: string;
-  role: 'chat' | 'main' | 'worker';
+  role: 'main' | 'worker';
   reason: string | null;
   stopped_at?: string;
   sweep_failed_at?: string;

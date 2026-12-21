@@ -69,9 +69,9 @@ test('worker 保存，归属按它的可信身份记下；main 读取、列出�
 
   assert.equal(got.parse(ok(await w.main('artifact.get', { ref: a.ref }))).content, '# 结果\n');
   assert.match(failed(await w.main('artifact.get', { ref: b.ref })).message, /artifact 不存在/);
-  const chat = w.as('chat.ch2.local');
-  assert.match(failed(await chat('artifact.get', { ref: b.ref })).message, /不是 UTF-8 文本/);
-  assert.equal(got.parse(ok(await chat('artifact.get', { ref: b.ref, encoding: 'base64' }))).content, png.toString('base64'));
+  const mainCh2 = w.as('main.ch2.local');
+  assert.match(failed(await mainCh2('artifact.get', { ref: b.ref })).message, /不是 UTF-8 文本/);
+  assert.equal(got.parse(ok(await mainCh2('artifact.get', { ref: b.ref, encoding: 'base64' }))).content, png.toString('base64'));
 
   const all = listed.parse(ok(await w.main('artifact.list', {})));
   assert.deepEqual([all.artifacts.map(x => x.ref), all.total, all.next_offset], [[b.ref, a.ref], 2, null]);
@@ -133,14 +133,12 @@ test('save：参数里不能指定归属；名称不合格报 400；同名各存
   assert.equal(existsSync(join(w.dir, 'gone')), false);
 });
 
-test('执行记录：get、list 只记摘要，本频道 worker 读不到内容，chat 读不到执行记录；完整结果只回放给原调用者', async t => {
+test('执行记录：get、list 只记摘要，本频道 worker 读不到内容；完整结果只回放给原调用者', async t => {
   const w = world(t);
   const content = 'artifact-content-marker';
   const a = await w.save('w1.ch1.local', 'notes.txt', content);
   const first = ok(await w.main('artifact.get', { ref: a.ref }, 'g1'));
   const list = ok(await w.main('artifact.list', {}, 'l1'));
-  const chatRead = z.object({ messages: z.array(z.object({ kind: z.string() })) }).parse(ok(await w.as('chat.ch1.local')('channel.read', { channel: 'ch1', limit: 100 })));
-  assert.ok(chatRead.messages.every(m => m.kind !== 'call'));
   const worker = w.as('w1.ch1.local');
   const calls = z.object({ messages: z.array(z.object({ id: z.number(), cmd: z.string().nullable() })) }).parse(ok(await worker('history.search', { kind: 'call', limit: 100 }))).messages;
   const record = async (cmd: string) => {
@@ -163,14 +161,13 @@ test('执行记录：get、list 只记摘要，本频道 worker 读不到内容�
   assert.equal(failed(await w.as('main.cx.local')('artifact.get', { ref: a.ref }, 'g1')).code, 'INVALID_ARGUMENTS');
 });
 
-test('角色：只有 worker 能保存；main 读、列、删；user 只读；worker 无读取权限，chat 可按引用读取', async t => {
+test('角色：只有 worker 能保存；main 读、列、删；user 只读；worker 无读取权限', async t => {
   const w = world(t);
   const worker = w.as('w1.ch1.local');
   for (const name of ['artifact.get', 'artifact.list', 'artifact.delete']) {
     assert.equal(failed(await worker(name, {})).code, 'NOT_FOUND', name);
-    if (name !== 'artifact.get') assert.equal(failed(await w.as('chat.ch1.local')(name, {})).code, 'NOT_FOUND', name);
   }
-  for (const caller of ['main.ch1.local', 'chat.ch1.local', 'user:admin']) assert.equal(failed(await w.as(caller)('artifact.save', {})).code, 'NOT_FOUND', caller);
+  for (const caller of ['main.ch1.local', 'user:admin']) assert.equal(failed(await w.as(caller)('artifact.save', {})).code, 'NOT_FOUND', caller);
 });
 
 
@@ -189,14 +186,13 @@ test('附件消息及资源列表：绑定、去重、频道隔离、链接筛�
   for (const ref of [other.ref, 'missing']) assert.equal(failed(await post({ channel: 'ch1', body: 'x', attachments: [ref] })).code, 'INVALID_ARGUMENTS');
   assert.equal(failed(await post({ channel: 'ch1', body: '  ' })).code, 'INVALID_ARGUMENTS');
   assert.equal(failed(await post({ channel: 'ch1', attachments: Array(11).fill(upload.ref) })).code, 'INVALID_ARGUMENTS');
-  assert.equal(failed(await w.as('chat.ch2.local')('artifact.get', { ref: upload.ref })).code, 'INVALID_ARGUMENTS');
-  assert.equal(got.parse(ok(await w.as('chat.ch1.local')('artifact.get', { ref: upload.ref }))).content, 'GIF89a');
+  assert.equal(failed(await w.as('main.ch2.local')('artifact.get', { ref: upload.ref })).code, 'INVALID_ARGUMENTS');
+  assert.equal(got.parse(ok(await w.as('main.ch1.local')('artifact.get', { ref: upload.ref }))).content, 'GIF89a');
   ok(await post({ channel: 'ch1', body: '旧 https://example.org/a。' }));
   const latest = message.extend({ chain_id: z.string() }).parse(ok(await post({ channel: 'ch1', body: '新 https://example.org/a），另有 http://example.net/path!?', attachments: [upload.ref, saved.ref] })));
   assert.equal(w.store.getArtifact(upload.ref)?.message_id, sent.id);
   assert.equal(w.store.getArtifact(saved.ref)?.message_id, latest.id);
-  const forwarded = z.object({ id: z.number() }).parse(ok(await w.as('chat.ch1.local')('outbox.send', { to: 'main.ch1.local', body: '转发', chain_id: latest.chain_id, reply_to: latest.id })));
-  assert.deepEqual(w.store.get(forwarded.id)?.attachments, [upload.ref, saved.ref]);
+  assert.deepEqual(w.store.get(latest.id)?.attachments, [upload.ref, saved.ref]);
   const timeline = z.object({ messages: z.array(z.unknown()) }).parse(ok(await w.user('channel.read', { channel: 'ch1' })));
   assert.deepEqual(timeline.messages.flatMap(row => { const parsed = message.safeParse(row); return parsed.success && parsed.data.id === latest.id ? [parsed.data] : []; }), [message.parse(latest)]);
   const page = z.object({ items: z.array(z.object({ id: z.string(), kind: z.string(), source: z.string(), name: z.string(), message_id: z.number().nullable(), created_at: z.iso.datetime() })), total: z.number(), next_offset: z.number().nullable() });

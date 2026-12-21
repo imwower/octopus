@@ -1,8 +1,8 @@
-// 地址与角色。Agent 地址为 <名称>.<频道>.<host>：名称 chat、main 为频道固定的两个 Agent，其余都是 worker。
+// 地址与角色。Agent 地址为 <名称>.<频道>.<host>：名称 main 为频道固定的主 Agent，其余（不含历史保留名 chat）都是 worker。
 // 界面的调用者不是地址，而是 user:<账号>，所以不会与 Agent 地址或 <名称>.<host> 形式的目标重名。见 docs/design.md 第 3、7 节。
 import type { Store } from './store.ts';
 
-export type AgentRole = 'chat' | 'main' | 'worker';
+export type AgentRole = 'main' | 'worker';
 export type Role = AgentRole | 'user';
 
 export interface AgentAddress { address: string; name: string; channel: string; host: string; role: AgentRole }
@@ -16,7 +16,8 @@ export function parseAgent(address: string): AgentAddress | undefined {
   const match = ADDRESS.exec(address);
   if (!match) return undefined;
   const [, name, channel, host] = match;
-  return { address, name, channel, host, role: name === 'chat' || name === 'main' ? name : 'worker' };
+  if (name === 'chat') return undefined;
+  return { address, name, channel, host, role: name === 'main' ? 'main' : 'worker' };
 }
 
 export function agentAddress(name: string, channel: string, host = LOCAL) {
@@ -66,4 +67,21 @@ export function agentOf(store: Store, caller: string): Agent {
 // user 不属于某个项目，能看到全部频道。
 export function callerOf(store: Store, caller: string): Agent | 'user' {
   return roleOf(caller) === 'user' ? 'user' : agentOf(store, caller);
+}
+
+// 频道面向用户交付脱敏：剥离内部 Agent 地址、desktop 容器 ID 与内部 page_id。
+export function sanitizeChannelBody(raw: string): string {
+  return raw
+    .replace(/\b(?:w\d+|main|chat)\.[^.\s,;:)"'\]>}]+\.local\b/g, '')
+    .replace(/\boctopus-desktop-[a-z0-9_.-]+\b/gi, '')
+    .replace(/\b(?:desktop_id|container_id)\s*[:=]\s*[a-zA-Z0-9_.:-]+\b/gi, '')
+    .replace(/\b(?:desktop\s*(?:[:=]\s*)?)?w\d+\.ch\d+\b/gi, '')
+    .replace(/\bpage_id\s*[:=]\s*[a-zA-Z0-9_.:-]+\b/gi, '')
+    .replace(/\bpage[-_][a-zA-Z0-9_-]{4,}\b/g, '')
+    .replace(/[（(]\s*[)）]/g, '')
+    .replace(/[ \t]{2,}/g, ' ')
+    .split('\n')
+    .map(line => line.trimEnd())
+    .join('\n')
+    .trim();
 }

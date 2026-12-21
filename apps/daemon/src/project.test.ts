@@ -291,19 +291,18 @@ test('project.create 带 roles：与 role.update 同样校验和写入，和建�
   assert.ok(!existsSync(file));
   assert.deepEqual(pushes, [{ type: 'project', project: plain }]);
 
-  const roles = [{ role: 'main', model: 'prov/m2', prompt: '只做后端' }, { role: 'worker', prompt: '先写测试' }, { role: 'chat', model: null }];
+  const roles = [{ role: 'main', model: 'prov/m2', prompt: '只做后端' }, { role: 'worker', prompt: '先写测试' }];
   const result = ok(await user('project.create', { name: 'Shop', roles }, 'r1'));
   const created = projectView.parse(result);
   assert.deepEqual([created.id, created.channels.map(c => c.name)], ['shop', ['default']]);
   const view = config.view('shop');
   assert.deepEqual([view.roles.main.model.configured, view.roles.main.prompt.configured, view.roles.worker.prompt.configured, view.roles.worker.models.configured],
     ['prov/m2', '只做后端', '先写测试', null]);
-  assert.deepEqual([view.roles.chat.model.configured, view.roles.chat.prompt.configured], [null, null]);
   assert.deepEqual(pushes.at(-1), { type: 'project', project: result });
   // 执行记录只有名称和各角色填了哪些字段；同一 request_id 拿回同一结果，参数不同报冲突
   const row = store.findCall('user:admin', 'project.create', 'r1');
   assert.ok(row && !row.body.includes('只做后端') && !row.body.includes('先写测试'));
-  assert.deepEqual(JSON.parse(row.body).arguments, { name: 'Shop', roles: [{ role: 'main', fields: ['model', 'prompt'] }, { role: 'worker', fields: ['prompt'] }, { role: 'chat', fields: ['model'] }] });
+  assert.deepEqual(JSON.parse(row.body).arguments, { name: 'Shop', roles: [{ role: 'main', fields: ['model', 'prompt'] }, { role: 'worker', fields: ['prompt'] }] });
   assert.deepEqual(JSON.parse(row.body).result, result);
   assert.equal(row.project, null);
   assert.deepEqual(ok(await user('project.create', { name: 'Shop', roles }, 'r1')), result);
@@ -313,11 +312,12 @@ test('project.create 带 roles：与 role.update 同样校验和写入，和建�
   // 有一项不合法就整个不创建：项目、频道、角色配置都不写
   const before = readFileSync(file, 'utf8');
   for (const [roles, message] of [
-    [[{ role: 'chat', prompt: '好' }, { role: 'main', model: 'nope/x' }], /模型引用不存在/],
-    [[{ role: 'chat', prompt: 'a' }, { role: 'chat', model: 'prov/m1' }], /同一角色只能出现一次/],
-    [[{ role: 'chat' }], /须提供 model/],
-    [[{ role: 'chat', prompt: '   ' }], /非空白/],
-    [[{ role: 'chat', prompt: 'x', project: 'p1' }], /./],
+    [[{ role: 'worker', prompt: '好' }, { role: 'main', model: 'nope/x' }], /模型引用不存在/],
+    [[{ role: 'main', prompt: 'a' }, { role: 'main', model: 'prov/m1' }], /同一角色只能出现一次/],
+    [[{ role: 'main' }], /须提供 model/],
+    [[{ role: 'main', prompt: '   ' }], /非空白/],
+    [[{ role: 'main', prompt: 'x', project: 'p1' }], /./],
+    [[{ role: 'chat', prompt: 'x' }], /./],
     [[{ role: 'boss', prompt: 'x' }], /./],
   ] as const) {
     const error = failed(await user('project.create', { name: 'bad', roles }));
@@ -332,7 +332,7 @@ test('project.create 带 roles：与 role.update 同样校验和写入，和建�
   // 角色配置写不进去：项目不建
   rmSync(file);
   mkdirSync(file);
-  assert.equal(failed(await user('project.create', { name: 'bad', roles: [{ role: 'chat', prompt: 'x' }] }, 'broken')).code, 'EXECUTION_FAILED');
+  assert.equal(failed(await user('project.create', { name: 'bad', roles: [{ role: 'main', prompt: 'x' }] }, 'broken')).code, 'EXECUTION_FAILED');
   // 这类报错可能带出角色配置文件的内容，执行记录里只写固定说法
   assert.equal(z.object({ error: z.object({ message: z.string() }) }).parse(JSON.parse(store.findCall('user:admin', 'project.create', 'broken')?.body ?? '')).error.message, '建项目失败');
   assert.match(failed(await user('project.create', { name: 'a'.repeat(65) })).message, /最长 64 个字符/);
@@ -342,7 +342,7 @@ test('project.create 带 roles：与 role.update 同样校验和写入，和建�
   // 角色配置写好后库没能提交：恢复原文件
   const real = store.transaction;
   const commit = t.mock.method(store, 'transaction', <T>(fn: () => T) => real(() => { fn(); throw new Error('提交失败'); }));
-  assert.match(failed(await user('project.create', { name: 'bad', roles: [{ role: 'chat', prompt: 'x' }] })).message, /提交失败/);
+  assert.match(failed(await user('project.create', { name: 'bad', roles: [{ role: 'main', prompt: 'x' }] })).message, /提交失败/);
   commit.mock.restore();
   assert.equal(readFileSync(file, 'utf8'), before);
   assert.equal(store.getProject('bad'), undefined);
@@ -363,7 +363,7 @@ test('project.create 拒绝禁用模型且不创建项目', async t => {
   const provider = providers.repository.get('prov');
   assert.ok(provider);
   providers.repository.save({ ...provider, disabled_models: ['m2'] });
-  const result = await as('user:admin')('project.create', { name: 'Blocked', roles: [{ role: 'chat', model: 'prov/m2' }] });
+  const result = await as('user:admin')('project.create', { name: 'Blocked', roles: [{ role: 'main', model: 'prov/m2' }] });
   assert.match(failed(result).message, /已禁用/);
   assert.ok(!store.listProjects().some(project => project.id === 'blocked'));
 });
@@ -449,8 +449,8 @@ test('channel.update 改名与固定、channel.archive 归档与 channel.unarchi
     grants: [], targets: [], failures: 0, retries: 0, paused_report: null,
     created_at: '2026-11-02T10:00:00.000Z', stopped_at: null, sweep_failed_at: null,
   });
-  const sub1 = store.events.subscribeProject('schedules', { project_id: 'p1', channel_id: created.id, event_type: 'schedule.fired', target_role: 'chat', enabled: true });
-  const sub2 = store.events.subscribeProject('schedules', { project_id: 'p1', channel_id: 'ch1', event_type: 'schedule.fired', target_role: 'chat', enabled: true });
+  const sub1 = store.events.subscribeProject('schedules', { project_id: 'p1', channel_id: created.id, event_type: 'schedule.fired', target_role: 'main', enabled: true });
+  const sub2 = store.events.subscribeProject('schedules', { project_id: 'p1', channel_id: 'ch1', event_type: 'schedule.fired', target_role: 'main', enabled: true });
   const nowMs = Date.now();
   store.schedules.save({
     channel_id: created.id, name: 'ops-cron', enabled: true, trigger_kind: 'cron', cron_expr: '0 9 * * *',
@@ -515,7 +515,7 @@ test('P1 #1/#2/#3：归档先落库阻断并发、清理失败报错可重试、
   const user = callAs(daemon.catalog, 'user:admin');
 
   const ch = channelItem.parse(ok(await user('channel.create', { project: 'p1', name: 'ops-retry' })));
-  for (const [role, addr] of [['chat', `chat.${ch.id}.local`], ['main', `main.${ch.id}.local`], ['worker', `w1.${ch.id}.local`]] as const) {
+  for (const [role, addr] of [['main', `main.${ch.id}.local`], ['worker', `w1.${ch.id}.local`]] as const) {
     store.addAgent({
       address: addr, channel: ch.id, role, session_id: `s-${role}`, model: 'prov/m1',
       grants: [], targets: [], failures: 0, retries: 0, paused_report: null,
@@ -545,9 +545,8 @@ test('P1 #1/#2/#3：归档先落库阻断并发、清理失败报错可重试、
   failRemove = false;
   ok(await user('channel.archive', { id: ch.id }));
 
-  // P1 #1：归档只停止 worker，不永久给 chat/main 写死 stopped_at
+  // P1 #1：归档只停止 worker，不永久给 main 写死 stopped_at
   assert.notEqual(store.getAgent(`w1.${ch.id}.local`)?.stopped_at, null, 'worker 应已停止');
-  assert.equal(store.getAgent(`chat.${ch.id}.local`)?.stopped_at, null, 'chat 不应被永久停用');
   assert.equal(store.getAgent(`main.${ch.id}.local`)?.stopped_at, null, 'main 不应被永久停用');
 
   // P1 #3：归档频道无法新建、启用或立即运行计划
@@ -558,13 +557,12 @@ test('P1 #1/#2/#3：归档先落库阻断并发、清理失败报错可重试、
   assert.equal(failed(await user('schedule.update', { project_id: 'p1', id: sch.id, enabled: true })).code, 'CONFLICT');
   assert.equal(failed(await user('schedule.run_now', { project_id: 'p1', id: sch.id })).code, 'CONFLICT');
 
-  // 恢复频道：chat/main 可收新消息，原 worker 保持停止
+  // 恢复频道：main 可收新消息，原 worker 保持停止
   ok(await user('channel.unarchive', { id: ch.id }));
   assert.notEqual(store.getAgent(`w1.${ch.id}.local`)?.stopped_at, null, '恢复频道不得复活已停止 worker');
-  assert.equal(store.getAgent(`chat.${ch.id}.local`)?.stopped_at, null);
   assert.equal(store.getAgent(`main.${ch.id}.local`)?.stopped_at, null);
   ok(await user('channel.post', { channel: ch.id, body: '恢复后的新消息' }));
-  assert.equal(store.inbox(`chat.${ch.id}.local`).length, 1, '恢复后新消息应进入 chat 收件箱供运行器处理');
+  assert.equal(store.inbox(`main.${ch.id}.local`).length, 1, '恢复后新消息应进入 main 收件箱供运行器处理');
 });
 
 test('P1 #1：删除频道/项目异步清理期间并发上传同 SHA-256 产物时，removeArtifactFiles 复查引用计数不误删在用文件', async t => {

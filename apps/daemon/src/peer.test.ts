@@ -52,7 +52,6 @@ async function node(t: TestContext, name: string) {
   const mailbox = createMailbox({
     store,
     approvalRoute: (...args) => peer.approvalRoute(...args),
-    outboxRoute: (...args) => peer.outboxRoute(...args),
     peerSummary: host => peer.summary(host),
     peerDiscover: (host, signal) => peer.discover(host, signal),
     peerSeedEventCursor: (host, project, signal) => peer.seedEventCursor(host, project, signal),
@@ -157,9 +156,9 @@ function collab(n: Node) {
   assert.ok(channel);
   return channel;
 }
-async function reply(n: Node, channel: ReturnType<typeof collab>, body: string, chain_id: string, attachments?: string[]) {
-  return ok(await callAs(n.daemon.catalog, agentAddress('main', channel.id))('outbox.send', {
-    to: agentAddress('chat', channel.id), body, chain_id, ...(attachments ? { attachments, passthrough: true } : {}),
+async function reply(n: Node, channel: ReturnType<typeof collab>, body: string, _chain_id: string, attachments?: string[]) {
+  return ok(await callAs(n.daemon.catalog, agentAddress('main', channel.id))('peer.complete', {
+    result: body, ...(attachments ? { attachments } : {}),
   }));
 }
 
@@ -210,7 +209,6 @@ test('一条出站 WS 双向委派，重复 ACK、协作频道、结果、取消
   assert.equal(b.store.inbox(agentAddress('main', b.project.channel.id)).length, 0);
   await reply(b, channel, '完成了', received[0].chain_id ?? '');
   assert.equal((await status(a, 'remote-b', first.delegation_id)).result, '完成了');
-  assert.equal(b.store.inbox(agentAddress('chat', channel.id)).length, 0);
   assert.equal(a.store.inbox(agentAddress('main', a.project.channel.id)).length, 1);
   const reverse = await delegate(b, 'remote-a', 'reverse');
   assert.equal(reverse.accepted, true);
@@ -310,7 +308,7 @@ for (const tunnel of [false, true]) test(`制品${tunnel ? '反向 WS' : ' HTTP'
   assert.equal(failed(await a.main('peer.delegate', { host: 'remote-b', body: 'blocked' }, 'disabled')).code, 'CMD_DISABLED');
   assert.equal(isCanvasPermanentlyDenied('peer.delegate'), true);
   assert.equal(isCanvasPermanentlyDenied('peer.cancel'), true);
-  const canvas = z.object({ canvas: z.object({ id: z.string() }) }).parse(ok(await callAs(a.daemon.catalog, agentAddress('chat', a.project.channel.id))('canvas.create', { title: '测试', html: '<div>测试</div>' })));
+  const canvas = z.object({ canvas: z.object({ id: z.string() }) }).parse(ok(await callAs(a.daemon.catalog, agentAddress('main', a.project.channel.id))('canvas.create', { title: '测试', html: '<div>测试</div>' })));
   const denied = await fetch(`${a.origin}/api/canvas/call`, { method: 'POST', headers: { cookie, 'content-type': 'application/json' }, body: JSON.stringify({ canvas_id: canvas.canvas.id, cmd: 'peer.cancel', args: { host: 'remote-b', delegation_id: run.delegation_id } }) });
   assert.equal(denied.status, 403);
   ok(await a.user('app.remove', { name: 'remote-b' }));
@@ -321,12 +319,12 @@ test('项目事件走 WS、断线以 HTTP 游标补拉，导入事件不二次�
   const { a, b, reverseGrant } = await pair(t, 'local', true);
   a.peer.start();
   const subscription = a.store.events.subscribeProject(admin, { project_id: 'alpha', channel_id: a.project.channel.id,
-    target_role: 'chat', enabled: true, event_type: 'custom.*' });
+    target_role: 'main', enabled: true, event_type: 'custom.*' });
   const received = () => a.store.events.query('alpha', undefined, 0, 100).filter(event => event.node === 'remote-b');
   ok(await b.user('event.emit', { project: 'beta', event_type: 'custom.created', payload: { n: 1 } }));
   await until(received, rows => rows.some(row => row.type === 'custom.created'));
   assert.ok(b.requests.includes('events'));
-  assert.ok(a.store.events.pending(agentAddress('chat', a.project.channel.id), 10).some(event => event.subscription_id === subscription.id && event.type === 'custom.created'));
+  assert.ok(a.store.events.pending(agentAddress('main', a.project.channel.id), 10).some(event => event.subscription_id === subscription.id && event.type === 'custom.created'));
   await until(() => b.transport.upgraded, count => count > 0);
   const requests = b.requests.filter(item => item === 'events').length;
   b.store.transaction(() => b.mailbox.systemEvent(b.project.channel.id, '停止测试 worker', { type: 'worker.stopped', object: 'worker:fixture' }));
@@ -361,7 +359,7 @@ test('未订阅项目事件时，启用的事件计划仍从 Peer 补拉并入�
   assert.equal(event?.node, 'remote-b');
   assert.equal(event?.type, 'worker.stopped');
   assert.ok(b.requests.includes('events'));
-  assert.ok(a.store.events.pending(agentAddress('chat', a.project.channel.id), 10).some(item => item.id === event.id));
+  assert.ok(a.store.events.pending(agentAddress('main', a.project.channel.id), 10).some(item => item.id === event.id));
 });
 
 test('WS 撤销令牌立即以 4401 断开且未授权项目的 RPC 返回 403', async t => {
@@ -1063,62 +1061,46 @@ test('跨节点协作频道展示名：旧版省略回退、清洗截断、同�
   assert.equal(channelUpdatedEvents.length, 0);
 });
 
-test('Peer 因果归因：协作频道本地消息、视图操作与旧/已取消委派的迟到回复均不劫持活动委派', async t => {
+test('peer.complete 契约：非协作频道与无活跃委派报错；协作频道本地发言不误完成活跃委派', async t => {
   const { a, b } = await pair(t, 'local');
+  // 非协作频道调用 peer.complete 返回 INVALID_ARGUMENTS
+  assert.equal(failed(await b.main('peer.complete', { result: '非协作频道' })).code, 'INVALID_ARGUMENTS');
+
   const first = await delegate(a, 'remote-b', '第一轮委派任务');
   const channel = collab(b);
   const mainAddr = agentAddress('main', channel.id);
-  const chatAddr = agentAddress('chat', channel.id);
+  const mainCollab = callAs(b.daemon.catalog, mainAddr);
   const firstInbound = b.store.inbox(mainAddr).find(m => m.peer_run_id === first.delegation_id);
   assert.ok(firstInbound?.chain_id);
   assert.equal(firstInbound.peer_run_id, first.delegation_id);
 
-  // 1) 活动委派进行中，协作频道收到本地用户 [视图操作] 消息，chat -> main -> chat 回复不带 peer_run_id，不得完成活动委派
+  // 1) 活动委派进行中，协作频道收到本地用户 [视图操作] 消息及 main 本地频道发言，均不得完成活动委派
   const posted = z.object({ id: z.number(), chain_id: z.string() }).parse(ok(await b.user('channel.post', { channel: channel.id, body: '[视图操作] 刷新面板' })));
   assert.equal(b.store.get(posted.id)?.peer_run_id, null);
-  const forwarded = z.object({ id: z.number(), chain_id: z.string() }).parse(ok(await callAs(b.daemon.catalog, chatAddr)('outbox.send', {
-    to: mainAddr, body: '[视图操作] 刷新面板', chain_id: posted.chain_id,
-  })));
-  assert.equal(b.store.get(forwarded.id)?.peer_run_id, null);
-  const localReply = z.object({ id: z.number() }).parse(ok(await callAs(b.daemon.catalog, mainAddr)('outbox.send', {
-    to: chatAddr, body: '本地视图已刷新', chain_id: forwarded.chain_id,
-  })));
+  const localReply = z.object({ id: z.number() }).parse(ok(await mainCollab('channel.post', { channel: channel.id, body: '本地视图已刷新' })));
   assert.equal(b.store.get(localReply.id)?.peer_run_id, null);
   assert.equal(b.store.peerRuns.get(first.delegation_id)?.state, 'running');
-  assert.ok(b.store.inbox(chatAddr).some(m => m.id === localReply.id), '本地回复应照常入队给本频道 chat');
 
-  // 无 chain_id 的本地 outbox.send 同样不得误匹配活动委派
-  const unchainedLocal = z.object({ id: z.number() }).parse(ok(await callAs(b.daemon.catalog, mainAddr)('outbox.send', {
-    to: chatAddr, body: '无链路本地消息',
-  })));
-  assert.equal(b.store.get(unchainedLocal.id)?.peer_run_id, null);
-  assert.equal(b.store.peerRuns.get(first.delegation_id)?.state, 'running');
-
-  // 真正属于第一轮委派的回复正常完成第一轮
-  await reply(b, channel, '第一轮真实结果', firstInbound.chain_id);
+  // 2) 调用 peer.complete 显式完成第一轮委派
+  const completed = z.object({ delegation_id: z.string(), state: z.literal('completed') }).parse(
+    ok(await mainCollab('peer.complete', { result: '第一轮真实结果' })),
+  );
+  assert.equal(completed.delegation_id, first.delegation_id);
   const firstDone = await status(a, 'remote-b', first.delegation_id);
   assert.equal(firstDone.state, 'completed');
   assert.equal(firstDone.result, '第一轮真实结果');
 
-  // 2) 同一协作频道复用开启第二轮委派：第一轮的迟到/重复回复不得劫持第二轮
-  const second = await delegate(a, 'remote-b', '第二轮委派任务');
-  const secondInbound = b.store.inbox(mainAddr).find(m => m.peer_run_id === second.delegation_id);
-  assert.ok(secondInbound?.chain_id);
-  const staleFromFirst = z.object({ id: z.number() }).parse(await reply(b, channel, '第一轮迟到重复回复', firstInbound.chain_id));
-  assert.equal(b.store.get(staleFromFirst.id)?.peer_run_id, first.delegation_id);
-  assert.equal(b.store.peerRuns.get(second.delegation_id)?.state, 'running', '已完成旧委派的迟到回复不得完成新委派');
+  // 无活动委派时再次调用 peer.complete 返回 NOT_FOUND
+  assert.equal(failed(await mainCollab('peer.complete', { result: '重复完成' })).code, 'NOT_FOUND');
 
-  // 3) 取消第二轮后开启第三轮：已取消第二轮的迟到回复同样不得劫持第三轮
+  // 3) 取消第二轮后无活跃委派，peer.complete 返回 NOT_FOUND；开启第三轮后再完成
+  const second = await delegate(a, 'remote-b', '第二轮委派任务');
   ok(await a.main('peer.cancel', { host: 'remote-b', delegation_id: second.delegation_id }));
   assert.equal(b.store.peerRuns.get(second.delegation_id)?.state, 'cancelled');
-  const third = await delegate(a, 'remote-b', '第三轮委派任务');
-  const thirdInbound = b.store.inbox(mainAddr).find(m => m.peer_run_id === third.delegation_id);
-  assert.ok(thirdInbound?.chain_id);
-  const staleFromCancelled = z.object({ id: z.number() }).parse(await reply(b, channel, '已取消第二轮迟到回复', secondInbound.chain_id));
-  assert.equal(b.store.get(staleFromCancelled.id)?.peer_run_id, second.delegation_id);
-  assert.equal(b.store.peerRuns.get(third.delegation_id)?.state, 'running', '已取消旧委派的迟到回复不得完成新委派');
+  assert.equal(failed(await mainCollab('peer.complete', { result: '已取消委派' })).code, 'NOT_FOUND');
 
-  await reply(b, channel, '第三轮真实结果', thirdInbound.chain_id);
+  const third = await delegate(a, 'remote-b', '第三轮委派任务');
+  await reply(b, channel, '第三轮真实结果', '');
   const thirdDone = await status(a, 'remote-b', third.delegation_id);
   assert.equal(thirdDone.state, 'completed');
   assert.equal(thirdDone.result, '第三轮真实结果');

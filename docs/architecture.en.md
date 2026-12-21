@@ -8,7 +8,7 @@ This document explains the trust boundaries between processes and containers, th
 
 `daemon` is the sole trusted control plane. It serves the Web UI and API on the same port, manages identity, permissions, approvals, execution records, mailboxes, and the event bus, and creates and reclaims agent sessions and containers.
 
-Projects and channels organize collaboration. `chat` handles conversation, `main` plans and delegates, and `worker` executes. Mailboxes carry messages, and the event bus connects system and external events. Connectors declare capabilities, apps configure targets, and credentials store only authentication information. `peer` uses the same app model. See [Concepts and Rules](design.en.md#1-concepts).
+Projects and channels organize collaboration. `main` handles direct user conversation, planning, and orchestration, and `worker` handles isolated execution. Mailboxes carry messages, and the event bus connects system and external events. Connectors declare capabilities, apps configure targets, and credentials store only authentication information. `peer` uses the same app model. See [Concepts and Rules](design.en.md#1-concepts).
 
 ```mermaid
 flowchart LR
@@ -16,7 +16,7 @@ flowchart LR
   boot["bootloader"]
   daemon["daemon<br/>Command routing, authentication, approvals, mailboxes, and events<br/>Holds business credentials and third-party AI keys"]
   ai["AI provider"]
-  agent["Official CLIs on the host<br/>Separate sessions for chat / main / worker"]
+  agent["Official CLIs on the host<br/>Separate sessions for main / worker"]
   desktop["desktop container<br/>One isolated workspace per worker"]
   browser["browser container<br/>Each enabled browser engine runs independently"]
   connector["External connector service<br/>OpenAPI / MCP Streamable HTTP"]
@@ -63,30 +63,30 @@ Identity and resource ownership stay unchanged when data crosses a boundary.
 ### Session, Workspace, and Browser Lifecycles
 
 - **Host sessions.** Agy ACP and Codex app-server reuse a stdio parent process per agent and reclaim it after 10 minutes of inactivity. Each turn opens or resumes its own protocol session. See [Agent Runtime](design.en.md#8-agent-runtime) for protocol details.
-- **Container isolation.** `desktop` and `browser` use separate network namespaces and read-only root filesystems. `chat` and `main` do not create a `desktop`. The worker's writable workspace is at `/home/desktop/workspace`, and the project shared volume at `/home/desktop/shared` is read-only.
+- **Container isolation.** `desktop` and `browser` use separate network namespaces and read-only root filesystems. `main` does not create a `desktop`. The worker's writable workspace is at `/home/desktop/workspace`, and the project shared volume at `/home/desktop/shared` is read-only.
 - **Retaining outputs.** The workspace is cleaned up when its `worker` or `desktop` is reclaimed. Use `artifact.save` or authorized Git operations for outputs that need to be delivered or retained without depending on the container's lifetime.
 - **Browser transport.** Chrome uses a CDP pipe, and Firefox's Marionette listens only on loopback inside the container. The daemon bridges RPC and VNC over stdio. Users interact with the browser through the channel canvas or floating window, without connecting directly to the container.
 
 ## Projects, Channels, and Mailboxes
 
-A project contains multiple channels. Each channel has one fixed `chat` and one fixed `main`. `main` reuses or spawns `worker` agents as needed.
+A project contains multiple channels. Each channel has one fixed `main`. `main` reuses or spawns `worker` agents as needed.
 
-- The user interacts with `chat`, `chat` and `main` communicate in both directions, and a `worker` exchanges messages only with the `main` that assigned the work. Execution records and system notices stay with their channel.
-- `outbox` and `inbox` are the sending and receiving views of the same logical message. The runner batches incoming mail before starting a turn. Short messages can be inlined directly. Fetch the rest with `inbox.read` and acknowledge processing with `inbox.ack`. Events are routed through subscriptions to generate mail and do not start the model directly.
-- A regular pause stops only `chat` / `main`. An emergency stop interrupts every agent and in-flight command in the channel. Resume preserves sessions and containers. See [Agent Runtime](design.en.md#8-agent-runtime) for the protocol.
+- Users interact directly with `main`. Regular text replies stream live and are auto-sanitized and persisted to the channel (use `channel.post` when attaching files, sending declarative `ui` blocks, setting `reply_to`, or posting multiple distinct messages in one turn). `outbox.send` is strictly for `main <-> worker` messaging within a channel; a `worker` exchanges messages only with its `main` and cannot speak directly to users. Execution records and system notices stay with their channel.
+- `outbox` and `inbox` are the sending and receiving views of the same logical message. The runner batches incoming mail before starting a turn. Short messages can be inlined directly. Fetch the rest with `inbox.read` and acknowledge processing with `inbox.ack`. Schedules and events route directly into `main`'s inbox in one hop without an intermediate relay, and do not start the model directly.
+- Two-tier pause: `mode: 'main'` (accepting legacy alias `'chat'`) pauses only `main` while keeping `worker`s running; an emergency stop (`mode: 'emergency'`) interrupts every agent and in-flight command in the channel. Resume preserves sessions and containers. See [Agent Runtime](design.en.md#8-agent-runtime) for the protocol.
 
 ## Key Flows
 
 1. **Connect an app (as needed).** Install an external connector or choose the built-in `peer` connector, add an app, configure its target, options, functions, and optional authentication-only credentials, then enable it for the project. See the [connector developer specification](connector-dev.en.md) for external integrations.
 
-2. **Receive and delegate work.** `chat` receives the channel message and passes it to `main`. `main` breaks down the work and assigns it to a `worker` or delegates it to the remote `main` through `peer`.
+2. **Receive and delegate work.** `main` directly receives channel user messages, schedules, and event wake-ups, replies directly with streaming when appropriate, or breaks down the work and assigns it to a `worker` or delegates it to the remote `main` through `peer.delegate`.
 
 3. **Validate and approve.** The daemon checks identity, permissions, and whether the capability is enabled. If approval is required, the channel card and global Approvals page show the same request. Only approved requests are executed, and denials and expirations are recorded. See [Permissions and Credentials](design.en.md#7-permissions-and-credentials).
 
 4. **Execute and record.** The target determines the execution path.
 
    - The relevant built-in module or container executes local commands. For external apps, the daemon injects authentication and calls the connector.
-   - The remote node handles delegation according to its inbound switch and the access token's project scope and `local` / `delegate` / `auto` policy. Results, delegated approvals, and events return over the initiator's outbound WebSocket. After a disconnect, HTTP catches up from the cursor.
+   - The remote node handles delegation according to its inbound switch and the access token's project scope and `local` / `delegate` / `auto` policy. The `/node/v1/*` and `/node/v1/ws` wire protocol remains unchanged (`main <-> main`). Results, delegated approvals, and events return over the initiator's outbound WebSocket. After a disconnect, HTTP catches up from the cursor.
    - Remote artifacts stay on the originating node and are streamed through a proxy on demand. If the remote outcome is unknown, query `peer.status` first and do not replay automatically. See [Node Peering](design.en.md#68-octopus-node-peering-peer-only-path).
 
-5. **Deliver the result.** The daemon records execution results and artifact references, `main` summarizes the results, and `chat` replies to the user in the channel. `chain_id` links the execution chain without a separate task entity.
+5. **Deliver the result.** The daemon records execution results and artifact references, and `main` summarizes and replies directly to the user in the channel. In cross-node collaboration channels (`source.kind === 'peer'`), streaming is disabled and the remote `main` explicitly returns results and attachments via `peer.complete` (with a safe terminal-reply fallback guard when no worker/peer dispatch or `agent.sleep` occurred). `chain_id` links the execution chain without a separate task entity.

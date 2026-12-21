@@ -355,10 +355,10 @@ test('ui_versions 存储完整生命周期与 A/B 两用户严格千人千面隔
   assert.deepEqual(store.getUiState(alice), { active: null, draft: null, versions: [], recent_discarded: [], active_capabilities: [], active_preset_id: null });
 
   // Alice 保存草稿并覆盖，始终只有 1 条 draft
-  const d1 = store.saveUiDraft(alice, { title: '初版草稿', summary: '调暗主题', spec: { version: 1, theme: { mode: 'dark' } }, createdBy: 'chat.ch1.local' });
+  const d1 = store.saveUiDraft(alice, { title: '初版草稿', summary: '调暗主题', spec: { version: 1, theme: { mode: 'dark' } }, createdBy: 'main.ch1.local' });
   assert.equal(d1.status, 'draft');
   assert.equal(d1.version, 0);
-  const d1Updated = store.saveUiDraft(alice, { title: '更新草稿', summary: '加宽侧栏', spec: { version: 1, theme: { sidebar_width: 280 } }, createdBy: 'chat.ch1.local' });
+  const d1Updated = store.saveUiDraft(alice, { title: '更新草稿', summary: '加宽侧栏', spec: { version: 1, theme: { sidebar_width: 280 } }, createdBy: 'main.ch1.local' });
   assert.notEqual(d1Updated.id, d1.id);
   assert.equal(store.publishUiDraft(alice, d1.id), null);
   assert.equal(d1Updated.title, '更新草稿');
@@ -418,7 +418,7 @@ test('ui_versions 存储完整生命周期与 A/B 两用户严格千人千面隔
 
 test('鉴权边界：Agent 不可调用版本发布/撤回/回滚/重置，不可绕过 human-only，不可跨用户猜测', async t => {
   const { daemon, bridge } = await setupEnv(t);
-  const chat = 'chat.ch1.local';
+  const chat = 'main.ch1.local';
   const main = 'main.ch1.local';
 
   // 1. Agent 调用仅限 user 的版本变更命令全部被拒绝（NOT_FOUND）
@@ -465,7 +465,7 @@ test('鉴权边界：Agent 不可调用版本发布/撤回/回滚/重置，不�
   const multiRes = await daemon.catalog.execute({
     name: 'ui.draft_save',
     arguments: { title: '越权测试', summary: 'x', spec: { version: 1 } },
-  }, 'chat.ch2.local');
+  }, 'main.ch2.local');
   assert.ok('error' in multiRes);
   assert.equal(multiRes.error.code, 'FORBIDDEN');
 });
@@ -496,7 +496,7 @@ test('UiBridge 单元测试：多标签页选路、超时清理、断连快速�
   bobFrames.length = 0;
 
   // 1. 推送 presence 只到 Alice，Bob 绝不收到
-  bridge.emitPresence('user:alice', { agent: 'chat.ch1.local', role: 'chat', channel_id: 'ch1', state: 'acting', target: 'nav.system' });
+  bridge.emitPresence('user:alice', { agent: 'main.ch1.local', role: 'main', channel_id: 'ch1', state: 'acting', target: 'nav.system' });
   assert.equal(aliceTab1Frames.length, 1);
   assert.equal(aliceTab2Frames.length, 1);
   assert.equal(bobFrames.length, 0);
@@ -528,7 +528,7 @@ test('UiBridge 单元测试：多标签页选路、超时清理、断连快速�
 test('端到端链路：真实 /ws 双向共驾（snapshot → navigate → act → draft_save → confirm → 真人 ui_respond 原子发布）', { timeout: 10000 }, async t => {
   const { daemon, port, cookie } = await setupEnv(t);
   const user = 'user:admin';
-  const chat = 'chat.ch1.local';
+  const chat = 'main.ch1.local';
 
   // 用户先在 ch1 发言以绑定频道归属用户
   const postRes = await daemon.catalog.execute({
@@ -638,7 +638,7 @@ test('端到端链路：真实 /ws 双向共驾（snapshot → navigate → act 
 
 test('审批卡撤回、暂不发布、过期草稿、白名单和重复请求', { timeout: 10000 }, async t => {
   const { daemon, store, port, cookie } = await setupEnv(t);
-  const user = 'user:admin', chat = 'chat.ch1.local';
+  const user = 'user:admin', chat = 'main.ch1.local';
   const call = (caller: string, name: string, args: unknown, request_id?: string) => daemon.catalog.execute({ name, arguments: args, request_id }, caller);
   const ok = async (result: ReturnType<typeof call>) => {
     const res = await result;
@@ -715,7 +715,7 @@ test('审批卡撤回、暂不发布、过期草稿、白名单和重复请求',
 
 test('普通 Gen UI 表单绑定：先校验字段和当前频道，再启停计划并通知 Agent', async t => {
   const { daemon, store } = await setupEnv(t);
-  const user = 'user:admin', chat = 'chat.ch1.local';
+  const user = 'user:admin', chat = 'main.ch1.local';
   async function run(caller: string, name: string, args: unknown) {
     return daemon.catalog.execute({ name, arguments: args }, caller);
   }
@@ -753,8 +753,8 @@ test('普通 Gen UI 表单绑定：先校验字段和当前频道，再启停计
 test('P1 回归：CSS 注释与转义绕过、schedule toggle 拦截、单在线用户不猜测、跨频道越权、CAS 409、审计脱敏与 /ui 端点', async t => {
   const { store, daemon, bridge, port, cookie } = await setupEnv(t);
   const user = 'user:admin';
-  const chatCh1 = 'chat.ch1.local';
-  const chatCh2 = 'chat.ch2.local';
+  const chatCh1 = 'main.ch1.local';
+  const chatCh2 = 'main.ch2.local';
 
   // P1-2: CSS 注释拆分、十六进制转义绕过与兄弟/前导组合符穿透 #root 均被拦截，合法 CSS 强制加上 #root 作用域
   assert.throws(() => validateSystemUiSpec({ version: 1, theme: { custom_css: '#cop/**/ilot-dock { display: none; }' } }), /禁止/);
@@ -800,17 +800,18 @@ test('P1 回归：CSS 注释与转义绕过、schedule toggle 拦截、单在线
   // 先由 user:admin 在 ch1 发言建立归属
   await daemon.catalog.execute({ name: 'channel.post', arguments: { channel: 'ch1', body: '开始共驾' } }, user);
 
-  // P1-4: chat.ch1.local 不可跨频道调用 ui.navigate 或 ui.confirm 指向 ch2
+  // P1-4: main.ch1.local 不可跨项目调用 ui.navigate，不可跨频道调用 ui.confirm 指向 ch2
+  store.addChannel({ id: 'ch_other_proj', project: 'p2', name: 'other-proj', created_at: '2026-12-06T00:00:00.000Z' });
   const crossNav = await daemon.catalog.execute({
     name: 'ui.navigate',
-    arguments: { route: '#channel/ch2' },
+    arguments: { route: '#channel/ch_other_proj' },
   }, chatCh1);
   assert.ok('error' in crossNav);
   assert.equal(crossNav.error.code, 'FORBIDDEN');
 
   const crossConfirm = await daemon.catalog.execute({
     name: 'ui.confirm',
-    arguments: { title: '跨频道', summary: '禁止', channel: 'ch2' },
+    arguments: { title: '跨项目', summary: '禁止', channel: 'ch_other_proj' },
   }, chatCh1);
   assert.ok('error' in crossConfirm);
   assert.equal(crossConfirm.error.code, 'FORBIDDEN');
@@ -923,11 +924,11 @@ test('四条草稿丢弃路径均软丢弃留状态并清空 spec_json，且 rec
 
   // 1. draft_save 覆盖旧草稿
   const d1 = store.saveUiDraft(alice, {
-    title: '草稿1', summary: '被覆盖', spec: bigSpec, createdBy: 'chat.ch1.local',
+    title: '草稿1', summary: '被覆盖', spec: bigSpec, createdBy: 'main.ch1.local',
     sourceProject: 'p1', sourceChannel: 'ch1', now: '2026-12-06T01:00:00.000Z',
   });
   const d2 = store.saveUiDraft(alice, {
-    title: '草稿2', summary: '将被主动撤回', spec: bigSpec, createdBy: 'chat.ch1.local',
+    title: '草稿2', summary: '将被主动撤回', spec: bigSpec, createdBy: 'main.ch1.local',
     sourceProject: 'p1', sourceChannel: 'ch1', now: '2026-12-06T01:01:00.000Z',
   });
 
@@ -936,7 +937,7 @@ test('四条草稿丢弃路径均软丢弃留状态并清空 spec_json，且 rec
 
   // 先固化一个 v1，便于测试 rollback 与 reset
   const dPub = store.saveUiDraft(alice, {
-    title: '正式版1', summary: 'v1', spec: bigSpec, createdBy: 'chat.ch1.local',
+    title: '正式版1', summary: 'v1', spec: bigSpec, createdBy: 'main.ch1.local',
     sourceProject: 'p1', sourceChannel: 'ch1', now: '2026-12-06T01:03:00.000Z',
   });
   const v1 = store.publishUiDraft(alice, dPub.id, '2026-12-06T01:04:00.000Z');
@@ -944,7 +945,7 @@ test('四条草稿丢弃路径均软丢弃留状态并清空 spec_json，且 rec
 
   // 3. rollbackUiVersion 丢弃当前草稿
   const d3 = store.saveUiDraft(alice, {
-    title: '草稿3', summary: '回滚时丢弃', spec: bigSpec, createdBy: 'chat.ch1.local',
+    title: '草稿3', summary: '回滚时丢弃', spec: bigSpec, createdBy: 'main.ch1.local',
     sourceProject: 'p1', sourceChannel: 'ch1', now: '2026-12-06T01:05:00.000Z',
   });
   const rolled = store.rollbackUiVersion(alice, v1.id, '2026-12-06T01:06:00.000Z');
@@ -952,7 +953,7 @@ test('四条草稿丢弃路径均软丢弃留状态并清空 spec_json，且 rec
 
   // 4. resetUiDefault 丢弃当前草稿
   const d4 = store.saveUiDraft(alice, {
-    title: '草稿4', summary: '恢复默认时丢弃', spec: bigSpec, createdBy: 'chat.ch1.local',
+    title: '草稿4', summary: '恢复默认时丢弃', spec: bigSpec, createdBy: 'main.ch1.local',
     sourceProject: 'p1', sourceChannel: 'ch1', now: '2026-12-06T01:07:00.000Z',
   });
   const reset = store.resetUiDefault(alice, '2026-12-06T01:08:00.000Z');
@@ -1017,7 +1018,7 @@ test('旧库升级兼容：无 discarded_at / source_project / source_channel �
     INSERT INTO ui_versions (id, user_id, version, status, title, summary, spec_json, active, created_by, created_at, published_at)
     VALUES
       ('uiv_old_pub', 'user:alice', 1, 'published', '旧版正式', '历史数据', '{"version":1,"theme":{"mode":"dark"}}', 1, 'user:alice', '2026-12-05T00:00:00.000Z', '2026-12-05T00:01:00.000Z'),
-      ('uiv_old_draft', 'user:alice', 0, 'draft', '旧版草稿', '未发布', '{"version":1,"theme":{"accent":"#22c55e"}}', 0, 'chat.ch1.local', '2026-12-05T01:00:00.000Z', NULL);
+      ('uiv_old_draft', 'user:alice', 0, 'draft', '旧版草稿', '未发布', '{"version":1,"theme":{"accent":"#22c55e"}}', 0, 'main.ch1.local', '2026-12-05T01:00:00.000Z', NULL);
   `);
   legacy.close();
 
@@ -1045,7 +1046,7 @@ test('旧库升级兼容：无 discarded_at / source_project / source_channel �
 test('直接调用 ui.version_discard / publish / rollback / reset 写系统事件并唤醒来源频道 main', async t => {
   const { daemon, store } = await setupEnv(t);
   const user = 'user:admin';
-  const chat = 'chat.ch1.local';
+  const chat = 'main.ch1.local';
   const main = 'main.ch1.local';
 
   // 用户在 ch1 发言，建立用户归属
@@ -1124,7 +1125,7 @@ test('直接调用 ui.version_discard / publish / rollback / reset 写系统事�
 test('审批卡 channel.ui_respond 触发 ui.version_discard / publish 只写 events 审计，不重复唤醒 Agent 也不写重复频道 report', async t => {
   const { daemon, store } = await setupEnv(t);
   const user = 'user:admin';
-  const chat = 'chat.ch1.local';
+  const chat = 'main.ch1.local';
   const main = 'main.ch1.local';
 
   const postRes = await daemon.catalog.execute({ name: 'channel.post', arguments: { channel: 'ch1', body: '发审批卡' } }, user);
@@ -1199,7 +1200,7 @@ test('无 source_channel 或来源频道已删时仅写 events（project/channel
   // 2. 草稿绑定到已不存在的频道，撤回不报错且只落全局 events
   const orphan = store.saveUiDraft(user, {
     title: '已删频道草稿', summary: '频道已删除', spec: { version: 1, theme: { mode: 'dark' } },
-    createdBy: 'chat.ch_deleted.local', sourceProject: 'p1', sourceChannel: 'ch_deleted',
+    createdBy: 'main.ch_deleted.local', sourceProject: 'p1', sourceChannel: 'ch_deleted',
   });
   const discardOrphan = await daemon.catalog.execute({ name: 'ui.version_discard', arguments: { draft_id: orphan.id } }, user);
   assert.ok('result' in discardOrphan);
@@ -1218,10 +1219,10 @@ test('Agent（chat/main/worker）只读调用 ui.version_list 返回 recent_disc
   const { daemon, store } = await setupEnv(t);
   const alice = 'user:alice';
   const bob = 'user:bob';
-  const chatCh1 = 'chat.ch1.local';
+  const chatCh1 = 'main.ch1.local';
   const mainCh1 = 'main.ch1.local';
   const workerCh1 = 'w1.ch1.local';
-  const chatCh2 = 'chat.ch2.local';
+  const chatCh2 = 'main.ch2.local';
   store.addAgent({
     address: workerCh1,
     channel: 'ch1',
@@ -1293,7 +1294,7 @@ test('P1-1：Agent 调用 ui.version_list 剥离 spec 且多用户频道严格�
   const { daemon, store, turns } = await setupEnv(t);
   const alice = 'user:alice';
   const bob = 'user:bob';
-  const chatCh1 = 'chat.ch1.local';
+  const chatCh1 = 'main.ch1.local';
   const mainCh1 = 'main.ch1.local';
 
   // Alice 先在 ch1 发言，保存发布版本与草稿（含非空 spec）
@@ -1379,7 +1380,7 @@ test('P1-2：ui.version.* 事件按用户隔离，且频道被他人接管后只
   const { daemon, store } = await setupEnv(t);
   const alice = 'user:alice';
   const bob = 'user:bob';
-  const chatCh1 = 'chat.ch1.local';
+  const chatCh1 = 'main.ch1.local';
   const mainCh1 = 'main.ch1.local';
 
   // Alice 在 ch1 建立归属
@@ -1461,7 +1462,7 @@ test('P1-2：ui.version.* 事件按用户隔离，且频道被他人接管后只
 test('P1-3：对已生效版本且无草稿重复执行 ui.version_rollback 幂等返回，不新增事件、不唤醒也不推送 ui.version.updated', async t => {
   const { daemon, store, bridge } = await setupEnv(t);
   const user = 'user:admin';
-  const chat = 'chat.ch1.local';
+  const chat = 'main.ch1.local';
   const main = 'main.ch1.local';
 
   assert.ok('result' in await daemon.catalog.execute({ name: 'channel.post', arguments: { channel: 'ch1', body: '发布一版' } }, user));
@@ -1497,7 +1498,7 @@ test('ui.version_delete：按不可变 id 删除非生效版本、拒绝生效/�
   const { daemon, store, bridge } = await setupEnv(t);
   const alice = 'user:alice';
   const bob = 'user:bob';
-  const chat = 'chat.ch1.local';
+  const chat = 'main.ch1.local';
 
   assert.ok('result' in await daemon.catalog.execute({ name: 'channel.post', arguments: { channel: 'ch1', body: '定制' } }, alice));
   assert.ok('result' in await daemon.catalog.execute({ name: 'channel.post', arguments: { channel: 'ch2', body: '频道二' } }, alice));
@@ -1522,7 +1523,7 @@ test('ui.version_delete：按不可变 id 删除非生效版本、拒绝生效/�
   // 在 ch2 放一条并发草稿，验证删除无来源频道的 v1 不会借用 ch2 草稿或 ch1 生效版本唤醒无关频道
   store.saveUiDraft(alice, {
     title: '并发草稿', summary: 'ch2 draft', spec: { version: 1, theme: { accent: '#10b981' } },
-    createdBy: 'chat.ch2.local', sourceProject: 'p1', sourceChannel: 'ch2',
+    createdBy: 'main.ch2.local', sourceProject: 'p1', sourceChannel: 'ch2',
   });
 
   // Agent 角色不可见 ui.version_delete
@@ -1610,7 +1611,7 @@ test('ui.version_rollback 与 ui.version_reset 支持 expected_draft_id 并发�
 test('分阶段 Gen UI 预览：ui.manifest 与 ui.draft_save 广播 phase=generating 光标，merge=true 原地更新草稿并保持安全校验', async t => {
   const { daemon, store, bridge } = await setupEnv(t);
   const alice = 'user:alice';
-  const chat = 'chat.ch1.local';
+  const chat = 'main.ch1.local';
   const frames: Record<string, unknown>[] = [];
   bridge.onConnect('conn-staged', alice, text => {
     frames.push(JSON.parse(text) as Record<string, unknown>);
@@ -1744,7 +1745,7 @@ test('P1 #1/#2/#3 回归：旧 rev 1 审批卡拒发 rev 2、merge 撤回后报 
   const { daemon, store, bridge } = await setupEnv(t);
   const alice = 'user:alice';
   const bob = 'user:bob';
-  const chat = 'chat.ch1.local';
+  const chat = 'main.ch1.local';
 
   // 先让 alice 在 ch1 发言建立单用户频道归属
   assert.ok('result' in await daemon.catalog.execute({ name: 'channel.post', arguments: { channel: 'ch1', body: '定制界面' } }, alice));
@@ -1945,7 +1946,7 @@ test('界面能力统一模型：capabilities[] 校验、单张合并审批卡�
   // 3. 端到端：ui.draft_save 合并单卡 -> /ui/sandbox 动态 CSP -> channel.ui_respond 审批 -> ui.capability_list / revoke 即时降级
   const { daemon, store, bridge, port, cookie } = await setupEnv(t);
   const alice = 'user:alice';
-  const chat = 'chat.ch1.local';
+  const chat = 'main.ch1.local';
   const httpGet = (path: string, headers: Record<string, string> = {}) => new Promise<{ status: number; headers: Record<string, string | string[] | undefined>; body: string }>((resolve, reject) => {
     const req = request({ host: '127.0.0.1', port, path, method: 'GET', headers }, res => {
       let body = '';
@@ -2111,7 +2112,7 @@ test('界面能力统一模型：待审批卡片持久化到 SQLite，daemon 重
   await passwords.set('secret-pass-123');
   const user = 'user:admin';
   const otherUser = 'user:guest';
-  const chat = 'chat.ch1.local';
+  const chat = 'main.ch1.local';
 
   // 实例 1：建项目频道并保存带待审批能力的草稿
   const store1 = openStore(dbPath);
@@ -2201,7 +2202,7 @@ test('runtime:wasm 能力解析、审批流、动态 CSP（仅 wasm-unsafe-eval 
   // 3. ui.manifest 暴露 runtime:wasm、requestAssetBuffer 与混合渲染指导
   const { daemon, port, cookie } = await setupEnv(t);
   const user = 'user:admin';
-  const chat = 'chat.ch1.local';
+  const chat = 'main.ch1.local';
   const manifestRes = await daemon.catalog.execute({ name: 'ui.manifest', arguments: {} }, chat);
   assert.ok('result' in manifestRes);
   const manifest = manifestRes.result as {
@@ -2284,8 +2285,8 @@ test('P1 #1：撤销非当前活跃项目的能力时，ui.version.updated 携�
   store.addProject({ id: 'p2', name: '项目 B', kind: 'user', auto_run: false, created_at: nowStr });
   store.addChannel({ id: 'chb', project: 'p2', name: 'B 频道', created_at: nowStr });
 
-  const chatA = 'chat.ch1.local';
-  const chatB = 'chat.chb.local';
+  const chatA = 'main.ch1.local';
+  const chatB = 'main.chb.local';
 
   const httpGet = (path: string, headers: Record<string, string> = {}) => new Promise<{ status: number; headers: Record<string, string | string[] | undefined>; body: string }>((resolve, reject) => {
     const req = request({ host: '127.0.0.1', port, path, method: 'GET', headers }, res => {
@@ -2366,7 +2367,7 @@ test('界面能力系统事件：granted/denied 按频道作用域、revoked 按
   const { daemon, store } = await setupEnv(t);
   store.setProjectApps('p1', ['schedules']);
   const user = 'user:admin';
-  const chat = 'chat.ch1.local';
+  const chat = 'main.ch1.local';
 
   const postRes = await daemon.catalog.execute({ name: 'channel.post', arguments: { channel: 'ch1', body: '准备能力事件计划测试' } }, user);
   assert.ok('result' in postRes);
@@ -2592,7 +2593,7 @@ test('Stage 2：ui.manifest 一致性（含 source_kind、scope、presets、移�
   store.addChannel({ id: 'ch-peer', project: 'p1', name: 'ops(mini)', created_at: '2026-12-11T00:00:00.000Z', source: { kind: 'peer', peer: 'mini', channel: 'ch-remote' } });
 
   const user = 'user:admin';
-  const chat = 'chat.ch1.local';
+  const chat = 'main.ch1.local';
   const aliceFrames1: Record<string, unknown>[] = [];
   const aliceFrames2: Record<string, unknown>[] = [];
   const bobFrames: Record<string, unknown>[] = [];
@@ -2721,7 +2722,7 @@ test('Stage 2：ui.manifest 一致性（含 source_kind、scope、presets、移�
 test('Live Control：ui.control 接管/交还广播、重连同步、断连自动释放、USER_TAKEN_OVER 拦截与全量遥测字段', async t => {
   const { store, bridge, daemon } = await setupEnv(t);
   const user = 'user:admin';
-  const chat = 'chat.ch1.local';
+  const chat = 'main.ch1.local';
   const tab1Frames: Record<string, unknown>[] = [];
   const tab2Frames: Record<string, unknown>[] = [];
   const bobFrames: Record<string, unknown>[] = [];
@@ -2901,14 +2902,14 @@ test('Live Control：ui.control 接管/交还广播、重连同步、断连自�
   tab2Frames.length = 0;
 
   // 7. clearPresence 下发带 reason 与 agent/role 的 idle 帧
-  bridge.clearPresence({ user_id: user, channel_id: 'ch1', agent: chat, role: 'chat', reason: 'done' });
+  bridge.clearPresence({ user_id: user, channel_id: 'ch1', agent: chat, role: 'main', reason: 'done' });
   const cleared = tab2Frames.find(f => f.type === 'ui.presence');
   assert.ok(cleared);
   assert.equal(cleared.state, 'idle');
   assert.equal(cleared.phase, 'idle');
   assert.equal(cleared.channel_id, 'ch1');
   assert.equal(cleared.agent, chat);
-  assert.equal(cleared.role, 'chat');
+  assert.equal(cleared.role, 'main');
   assert.equal(cleared.reason, 'done');
   assert.equal(typeof cleared.at, 'string');
 });
@@ -3045,7 +3046,7 @@ test('Declarative Effects 端到端：ui.draft_save merge/null 重置、ui.prese
   const { store, bridge, daemon } = await setupEnv(t);
   const { catalog } = daemon;
   const user = 'user:admin';
-  const chat = 'chat.ch1.local';
+  const chat = 'main.ch1.local';
   assert.ok('result' in await catalog.execute({ name: 'channel.post', arguments: { channel: 'ch1', body: '调整视觉特效' } }, user));
 
   const frames: Record<string, unknown>[] = [];

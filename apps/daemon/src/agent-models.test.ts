@@ -26,18 +26,17 @@ function world(t: TestContext) {
 
 test('pnpm provider agent-model 按角色写入，文件 600，模型名里可以再有 /', async t => {
   const w = world(t);
-  assert.deepEqual(await w.provider('agent-model', 'chat', 'fake/fake-flash'), { code: 0, stdout: 'chat 的模型已设为 fake/fake-flash\n', stderr: '' });
+  assert.deepEqual(await w.provider('agent-model', 'main', 'fake/fake-flash'), { code: 0, stdout: 'main 的模型已设为 fake/fake-flash\n', stderr: '' });
   assert.equal(statSync(w.file).mode & 0o777, 0o600);
   assert.equal((await w.provider('agent-model', 'main', 'fake/org/fake-pro')).code, 0);
   assert.equal((await w.provider('agent-model', 'worker', 'other/o1')).code, 0);
-  assert.equal((await w.provider('agent-model', 'chat', 'other/o1')).code, 0);
-  assert.deepEqual(w.read(), { chat: 'other/o1', main: 'fake/org/fake-pro', worker: ['other/o1'] });
+  assert.deepEqual(w.read(), { main: 'fake/org/fake-pro', worker: ['other/o1'] });
 });
 
 test('提供商不存在或模型不在它的 models 里时报错并列出可选引用，不写文件', async t => {
   const w = world(t);
   for (const ref of ['missing/fake-flash', 'fake/no-such', 'fake-flash', '/fake-flash', 'fake/']) {
-    const result = await w.provider('agent-model', 'chat', ref);
+    const result = await w.provider('agent-model', 'main', ref);
     assert.equal(result.code, 1);
     assert.equal(result.stderr, `模型引用不存在：${ref}；可选：fake/fake-flash、fake/org/fake-pro、other/o1\n`);
   }
@@ -49,37 +48,38 @@ test('旧 CLI 拒绝明确不兼容模型，未知能力保留原行为', async 
   const provider = w.providers.repository.get('fake');
   assert.ok(provider);
   w.providers.repository.save({ ...provider, model_capabilities: { 'fake-flash': { agent: false } } });
-  const denied = await w.provider('agent-model', 'chat', 'fake/fake-flash');
+  const denied = await w.provider('agent-model', 'main', 'fake/fake-flash');
   assert.equal(denied.code, 1);
   assert.ok(!existsSync(w.file));
-  assert.equal((await w.provider('agent-model', 'chat', 'fake/org/fake-pro')).code, 0);
-  assert.equal(w.read().chat, 'fake/org/fake-pro');
+  assert.equal((await w.provider('agent-model', 'main', 'fake/org/fake-pro')).code, 0);
+  assert.equal(w.read().main, 'fake/org/fake-pro');
 });
 
-test('角色只能是 chat、main、worker，缺参数时提示用法', async t => {
+test('角色只能是 main、worker，拒绝 chat 与非法参数并提示用法', async t => {
   const w = world(t);
-  for (const args of [['agent-model', 'user', 'fake/fake-flash'], ['agent-model', '__proto__', 'fake/fake-flash'], ['agent-model', 'chat'], ['agent-model']]) {
+  for (const args of [['agent-model', 'chat', 'fake/fake-flash'], ['agent-model', 'user', 'fake/fake-flash'], ['agent-model', '__proto__', 'fake/fake-flash'], ['agent-model', 'main'], ['agent-model']]) {
     const result = await w.provider(...args);
     assert.equal(result.code, 1);
-    assert.match(result.stderr, /provider agent-model <chat\|main\|worker> <提供商 id>\/<模型>/);
+    assert.match(result.stderr, /provider agent-model <main\|worker> <提供商 id>\/<模型>/);
   }
   assert.ok(!existsSync(w.file));
 });
 
-test('worker 的可用模型：旧文件里的单值按一项的列表读，写入时存成列表；至少一个、不重复、引用要存在', t => {
+test('worker 的可用模型：旧文件里的单值与遗留 chat 键兼容读取，写入时剥离 chat 并存成列表；至少一个、不重复、引用要存在', t => {
   const w = world(t);
   mkdirSync(w.state, { recursive: true });
-  writeFileSync(w.file, JSON.stringify({ chat: 'other/o1', worker: 'fake/fake-flash' }));
+  writeFileSync(w.file, JSON.stringify({ chat: 'other/o1', main: 'other/o1', worker: 'fake/fake-flash' }));
   const models = openAgentModels(w.state, w.providers);
+  assert.equal(models.get('main'), 'other/o1');
   assert.deepEqual(models.workers(), ['fake/fake-flash']);
   models.setWorkers(['fake/fake-flash', 'other/o1']);
-  assert.deepEqual(w.read(), { chat: 'other/o1', worker: ['fake/fake-flash', 'other/o1'] });
+  assert.deepEqual(w.read(), { main: 'other/o1', worker: ['fake/fake-flash', 'other/o1'] });
   assert.throws(() => models.setWorkers([]), /至少一个/);
   assert.throws(() => models.setWorkers(['other/o1', 'other/o1']), /不能重复/);
   assert.throws(() => models.setWorkers(['fake/no-such']), /模型引用不存在/);
   assert.deepEqual(models.workers(), ['fake/fake-flash', 'other/o1']);
   models.setWorkers(null);
-  assert.deepEqual(w.read(), { chat: 'other/o1' });
+  assert.deepEqual(w.read(), { main: 'other/o1' });
 });
 
 
@@ -104,7 +104,7 @@ test('提供商禁用后从候选排除，已有引用报 MODEL_DISABLED（优�
   w.providers.repository.save({ ...fake, disabled_models: ['org/fake-pro'] });
   const models = openAgentModels(w.state, w.providers);
   assert.deepEqual(models.refs().sort(), ['fake/fake-flash', 'other/o1']);
-  models.set('chat', 'fake/fake-flash');
+  models.set('main', 'fake/fake-flash');
 
   // 禁用整个提供商
   w.providers.repository.save({ ...w.providers.repository.get('fake')!, enabled: false });

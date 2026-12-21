@@ -20,7 +20,6 @@ import { callAs, ok } from './testing.ts';
 import { enlistAgent, registerWorkerCmds } from './worker.ts';
 
 const key = 'fixture-api-key-never-log';
-const chat = 'chat.ch1.local';
 const main = 'main.ch1.local';
 const req = z.object({
   model: z.string(), stream: z.literal(true), stream_options: z.object({ include_usage: z.literal(true) }).optional(),
@@ -87,8 +86,7 @@ async function world(t: TestContext, url: string, { start = false, now = () => n
   const db = join(dir, 'octopus.sqlite');
   const store = openStore(db);
   store.addChannel({ id: 'ch1', project: 'p1', name: '测试', created_at: new Date().toISOString() });
-  const { session_id } = enlistAgent(store, chat);
-  enlistAgent(store, main);
+  const { session_id } = enlistAgent(store, main);
   const turns = createTurns(store);
   const mailbox = createMailbox({ store, turns });
   const audits: string[] = [];
@@ -101,7 +99,6 @@ async function world(t: TestContext, url: string, { start = false, now = () => n
   assert.ok(!JSON.stringify(saved).includes(key));
   assert.equal(providers.repository.get('openai-fixture')?.runtime, 'openai');
   const models = openAgentModels(dir, providers);
-  models.set('chat', 'openai-fixture/model');
   models.set('main', 'openai-fixture/model');
   models.setWorkers(['openai-fixture/model']);
   const config = openAgentConfig(dir, models, { listChannels: project => store.listChannels(project) });
@@ -123,7 +120,7 @@ async function world(t: TestContext, url: string, { start = false, now = () => n
     rmSync(dir, { recursive: true, force: true });
   });
   if (start) await runner.start();
-  const request = (address = chat) => ({ agent: { name: address.split('.')[0], channel: 'ch1' }, provider_id: 'openai-fixture', session_id: store.getAgent(address)?.session_id ?? session_id,
+  const request = (address = main) => ({ agent: { name: address.split('.')[0], channel: 'ch1' }, provider_id: 'openai-fixture', session_id: store.getAgent(address)?.session_id ?? session_id,
     model: 'model', system: '系统提示', prompt: '用户消息', url: '', token: daemon.agents.issue(address) });
   return { db, store, daemon, user, runner, runtime, request, audits, logs, pushes, turns };
 }
@@ -163,12 +160,12 @@ test('SSE 跨 UTF-8、CRLF 和多行 data 分片，文本立即送到回调，�
   assert.deepEqual(deltas, ['你好', '世界']);
   assert.deepEqual(JSON.parse(result.stdout).usage, { input_tokens: 7, output_tokens: 2 });
   const reader = openStore(w.db);
-  try { assert.match(reader.nativeOpenAiHistory.get(chat, 'openai-fixture', w.request().session_id) ?? '', /你好世界/); }
+  try { assert.match(reader.nativeOpenAiHistory.get(main, 'openai-fixture', w.request().session_id) ?? '', /你好世界/); }
   finally { reader.close(); }
   assert.equal((await w.runtime.start(w.request())).code, 0);
 });
 
-test('真实 Runner 无 Claude 仍执行并行 discover/describe、多步 execute、审计和 chat 流式落库', async t => {
+test('真实 Runner 无 Claude 仍执行并行 discover/describe、多步 execute、审计和 main 流式落库', async t => {
   const svc = await mock(t, async (res, request, index) => {
     if (index === 0) {
       await wait(25); // 原生轮不受 fixture 里 1ms 的 CLI 时间片影响。
@@ -185,11 +182,11 @@ test('真实 Runner 无 Claude 仍执行并行 discover/describe、多步 execut
   });
   const w = await world(t, svc.url, { start: true });
   ok(await w.user('channel.post', { channel: 'ch1', body: '问候' }));
-  await until(() => w.store.lastTurn(chat)?.outcome === 'completed');
-  assert.deepEqual(JSON.parse(w.store.lastTurn(chat)?.usage ?? '{}'), { num_turns: 3, usage: { input_tokens: 21, output_tokens: 6 } });
+  await until(() => w.store.lastTurn(main)?.outcome === 'completed');
+  assert.deepEqual(JSON.parse(w.store.lastTurn(main)?.usage ?? '{}'), { num_turns: 3, usage: { input_tokens: 21, output_tokens: 6 } });
   assert.equal(svc.requests.length, 3);
   assert.match(w.pushes.join('\n'), /stream.delta.*你好，收到问候/);
-  assert.ok(w.store.search({ project: 'p1' }, {}, { limit: 50, offset: 0, order: 'asc' }).rows.some(row => row.from === chat && row.body === '你好，收到问候。'));
+  assert.ok(w.store.search({ project: 'p1' }, {}, { limit: 50, offset: 0, order: 'asc' }).rows.some(row => row.from === main && row.body === '你好，收到问候。'));
   assert.deepEqual(w.audits.map(entry => JSON.parse(entry).tool).sort(), ['describe', 'discover', 'execute']);
 });
 
@@ -217,7 +214,7 @@ test('真实审批待确认时结束模型循环，批准事件唤醒后用同�
   const w = await world(t, svc.url, { start: true });
   let count = 0;
   w.daemon.register({ name: 'fixture.confirm', description: '本地测试审批', roles: ['main'], risk: 'interrupt', schema: z.object({ label: z.string() }), execute: () => ({ count: ++count }) });
-  ok(await callAs(w.daemon.catalog, chat)('outbox.send', { to: main, body: '需要确认' }));
+  ok(await w.user('channel.post', { channel: 'ch1', body: '需要确认' }));
   await until(() => w.store.lastTurn(main)?.outcome === 'unhandled');
   const [pending] = w.store.waitingCalls();
   assert.equal(pending.request_id, 'approve-once');
@@ -243,7 +240,7 @@ for (const [name, args] of [
     const w = await world(t, svc.url, { start: true });
     w.daemon.register({ name: 'fixture.read', description: '本地延迟工具', roles: ['main'], risk: 'internal', schema: z.object({}),
       execute: async () => { await wait(25); return { read: true }; } });
-    ok(await callAs(w.daemon.catalog, chat)('outbox.send', { to: main, body: '处理后休眠' }));
+    ok(await w.user('channel.post', { channel: 'ch1', body: '处理后休眠' }));
     await until(() => w.store.lastTurn(main)?.outcome === 'completed');
     assert.ok(w.store.sleepOf(main));
     assert.deepEqual(JSON.parse(w.store.lastTurn(main)?.usage ?? '{}'), { num_turns: 1, usage: { input_tokens: 7, output_tokens: 2 } });
@@ -268,7 +265,7 @@ test('到期休眠唤醒遇到审批时消费唤醒记录，不会再次请求�
   const w = await world(t, svc.url, { start: true, now: () => new Date(now) });
   w.daemon.register({ name: 'fixture.confirm', description: '本地测试审批', roles: ['main'], risk: 'interrupt', schema: z.object({}),
     execute: () => assert.fail('不应在批准前执行') });
-  ok(await callAs(w.daemon.catalog, chat)('outbox.send', { to: main, body: '按时唤醒' }));
+  ok(await w.user('channel.post', { channel: 'ch1', body: '按时唤醒' }));
   await until(() => w.store.lastTurn(main)?.outcome === 'completed' && w.store.sleepOf(main) !== undefined);
   now += 5 * 60_000;
   await until(() => w.store.lastTurn(main)?.outcome === 'unhandled');
@@ -288,7 +285,7 @@ test('审批挂起结单同轮已确认的信件，未处理的信件仍保留',
   const w = await world(t, svc.url);
   w.daemon.register({ name: 'fixture.confirm', description: '本地测试审批', roles: ['main'], risk: 'interrupt', schema: z.object({}),
     execute: () => assert.fail('不应在批准前执行') });
-  const send = async (body: string) => z.object({ id: z.number() }).parse(ok(await callAs(w.daemon.catalog, chat)('outbox.send', { to: main, body }))).id;
+  const send = async (body: string) => z.object({ id: z.number() }).parse(ok(await w.user('channel.post', { channel: 'ch1', body }))).id;
   settled = await send('已经处理');
   const pending = await send('等待审批再处理');
   await w.runner.start();
@@ -312,7 +309,7 @@ test('人工 AbortSignal 中止尚未完成的 SSE，既不请求下一轮也不
   const result = await w.runtime.start({ ...turn, signal: abort.signal, onTextDelta: () => abort.abort() });
   assert.match(result.stdout, /interrupted/);
   await until(() => closed);
-  assert.equal(w.store.nativeOpenAiHistory.get(chat, turn.provider_id, turn.session_id), undefined);
+  assert.equal(w.store.nativeOpenAiHistory.get(main, turn.provider_id, turn.session_id), undefined);
   assert.equal(svc.requests.length, 1);
 });
 
@@ -352,9 +349,9 @@ test('人工暂停真实 Runner 不等待无法即时撤销的工具，晚到结
     async execute() { started.resolve(); await release.promise; ended.resolve(); return { late: true }; },
   });
   try {
-    ok(await callAs(w.daemon.catalog, chat)('outbox.send', { to: main, body: '执行长任务' }));
+    ok(await w.user('channel.post', { channel: 'ch1', body: '执行长任务' }));
     await started.promise;
-    ok(await w.user('agent.interrupt', { channel: 'ch1', mode: 'chat' }));
+    ok(await w.user('agent.interrupt', { channel: 'ch1', mode: 'main' }));
     await until(() => w.store.lastTurn(main)?.outcome === 'stopped');
     assert.equal(w.store.getAgent(main)?.pause_code, 'manual');
     assert.equal(w.store.findCall(main, 'fixture.slow_write', 'manual-stop')?.outcome, 'uncertain');

@@ -2,7 +2,7 @@
 
 [English](README.md) · [简体中文](README.zh-CN.md) · [日本語](README.ja.md)
 
-Octopus is a self-hosted system for AI agents to collaborate in project channels. The `chat` agent talks with the user, `main` plans and delegates, and `worker` agents carry out the work. Agents pass commands and results through mailboxes.
+Octopus is a self-hosted system for AI agents to collaborate in project channels. The `main` agent talks with the user, plans, and orchestrates work, while `worker` agents carry out isolated execution. Agents pass commands and results through mailboxes.
 
 ## What you can do
 

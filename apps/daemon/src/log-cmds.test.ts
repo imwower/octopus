@@ -74,7 +74,7 @@ test('log.read 按认证角色和项目隔离，旧行、bootloader 及全局状
     }
     assert.deepEqual(messages(ok(await call('log.read', { source: 'bootloader', project: 'octopus' }))), []);
   }
-  for (const caller of [agentAddress('chat', internal.id), agentAddress('chat', business.id), 'main.missing.local']) {
+  for (const caller of ['main.missing.local']) {
     assert.equal(failed(await daemon.catalog.execute({ name: 'log.read', arguments: {} }, caller)).code, 'FORBIDDEN');
   }
   for (const args of [{ extra: 1 }, { level: 'verbose' }, { since: '不是时间戳' }, { limit: 101 }]) {

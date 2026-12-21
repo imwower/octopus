@@ -1,6 +1,6 @@
 import { esc, groupedModelOptions } from '../ui.js';
 
-export const ROLES = ['chat', 'main', 'worker'];
+export const ROLES = ['main', 'worker'];
 export const BAD_MODEL = ['MODEL_REFERENCE_INVALID', 'MODEL_CAPABILITY_INCOMPATIBLE', 'MODEL_DISABLED'];
 
 export function roleModelSelect(role, id, attrs, empty, providers, value, error) {

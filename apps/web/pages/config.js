@@ -16,7 +16,7 @@ export function configPages(ctx) {
   const st = () => ctx.state('config', () => ({ open: new Set(), edit: null, draft: '', restore: false, err: {}, saving: {}, expandedModels: new Set(), checking: new Set(), toggling: new Set(), clearingQuota: new Set(), quotaError: false, providerError: false, toggleError: false, workerDraft: null }));
 
   // ---------- 角色（系统默认，ui.md 第 7.2 节） ----------
-  // chat、main 是一个模型下拉，worker 是“可用模型”多选（design.md 第 8.2 节），改了立即保存。
+  // main 是一个模型下拉，worker 是“可用模型”多选（design.md 第 8.2 节），改了立即保存。
   function rolesView() {
     const got = ctx.need('roles', 'providers');
     if (got.block) return page('角色', got.block);

@@ -15,15 +15,14 @@
 | 概念 | 説明 |
 | --- | --- |
 | プロジェクト / チャンネル | 一つのプロジェクトに複数のチャンネルを持てます。プロジェクトには内部、ユーザー、外部の 3 種類があります（第 1.1 節）。ユーザープロジェクトとチャンネルを作成できるのはユーザーだけです。すべてのプロジェクトに `default` チャンネルがあります |
-| chat agent | チャンネルごとに一つあり、会話のみを担当します。ユーザーと同じチャンネルの main から受信し、依頼と元のメッセージへの参照を main に渡します。main の進捗、質問、結果をその都度ユーザーに伝えます。作業の分解や実行、main に代わる結果の確約はせず、worker と main の内部の作業指示は読めません |
-| main agent | チャンネルごとに一つあり、検討、作業の分解と割り当て、判断のみを担当します。chat、システム、worker から受信し、必要に応じて chat に繰り返し報告します。必要に応じて当該プロジェクトの履歴を参照・検索し、処理がなければ sleep します。ユーザーへの直接応答や具体的な作業は行わず、desktop は持たず、チャンネルを作成できません |
-| worker agent | main が起動します。具体的な作業を行い、終了後に回収されます |
-| Agent | chat、main、worker の総称です。モデルはホスト CLI が呼び出し、業務ツールは daemon の cmd を経由します。外部サービスの業務用認証情報は持ちません（第 6.6、8 節） |
-| desktop（作業台） | Agent とは独立したコマンド実行環境です。一般的なパッケージを備え、`shell.*` を実行します。AI キー、認証情報、Agent トークンを持たず、ホストディレクトリをマウントしません。ネットワーク、ホスト、daemon にアクセスでき（第 8 節）、長期間存続します。worker のみが一つずつ持ち、chat と main にはありません。desktop 間でファイルを共有しません。作業領域は回収されるため、残すものは Git でコミットしてプッシュするか、`artifact.save` で保存します（第 8 節）。英語での複数形は desktops です |
+| main agent | チャンネルごとに一つあり、ユーザーとの直接対話、計画、タスク分解、worker の統括を担当します。ユーザーメッセージ、スケジュール・イベントの起動（1 ホップ直達）、worker からの報告を受け取ります。通常の返信は直接ストリーミング出力して自動マスキング保存し、添付ファイル、`ui` ブロック、`reply_to`、1 ターン内の複数メッセージ送信には `channel.post` を使います。必要に応じて当該プロジェクトの履歴を参照・検索し、処理がなければ `agent.sleep` します。具体的なコマンド実行は行わず、desktop を持たず、チャンネルを作成できません。ノード間協働は `peer.delegate` / `peer.complete` で行います |
+| worker agent | main が起動し、独立した desktop で具体的な作業（`shell.*`、`fs.*`、`browser.*`、`artifact.save`、コネクターアプリ、ひも付けられた認証情報）を実行します。結果は `outbox.send` で main に返し、停止後に回収されます |
+| Agent | main、worker の総称です。モデルはホスト CLI または daemon ネイティブのツールループが呼び出し、業務ツールは daemon の cmd を経由します。外部サービスの業務用認証情報は持ちません（第 6.6、8 節） |
+| desktop（作業台） | Agent とは独立したコマンド実行環境です。一般的なパッケージを備え、`shell.*` を実行します。AI キー、認証情報、Agent トークンを持たず、ホストディレクトリをマウントしません。ネットワーク、ホスト、daemon にアクセスでき（第 8 節）、長期間存続します。worker のみが一つずつ持ち、main にはありません。desktop 間でファイルを共有しません。作業領域は回収されるため、残すものは Git でコミットしてプッシュするか、`artifact.save` で保存します（第 8 節）。英語での複数形は desktops です |
 | cmd | 機能を提供する唯一の形式です。REST インターフェースを再構成したものと考えられます（第 4 節） |
 | メールボックス | 各 Agent が inbox と outbox を一つずつ持ちます。同一の論理メッセージを送信側と受信側から見たもので、Agent 間の cmd を運びます（第 5 節） |
 | イベント | 認証情報、アプリ、コネクターと並ぶ中核モジュールです。モジュールのコードが「何が起きたか」を発行し、購読者はそれぞれの進捗に応じて処理します。イベント、業務メッセージ、実行記録は、互いに参照することはあっても別のモデルです（第 5.5 節） |
-| ノード | Octopus の一インスタンスです。ノードは送信・受信機能で対等に接続し、製品としてクライアントとサーバーに分けません。接続してくるノードはトークンで認証され、認証主体はトークンです。ユーザーでも第 4 の Agent ロールでもありません（第 3.1、6.8 節）。画面上の名称は Octopus に統一し、コードに残る conductor は今後改名します |
+| ノード | Octopus の一インスタンスです。ノードは送信・受信機能で対等に接続し、製品としてクライアントとサーバーに分けません。接続してくるノードはトークンで認証され、認証主体はトークンです。ユーザーでも第 3 の Agent ロールでもありません（第 3.1、6.8 節）。画面上の名称は Octopus に統一し、コードに残る conductor は今後改名します |
 | 認証情報（credential） | ノード内で認証情報を共有するキーチェーンです（認証素材は `token`、`password`、`key`、`headers` の 4 種類）。業務 API のアドレスや適用範囲を含まず、worker のみがアプリ経由で利用し、daemon の認証情報モジュールが一元管理します（第 6 節） |
 | アプリ（app） | Agent が呼び出せる機能のインスタンスです。「追加済み」（インストール済みコネクターまたは組み込み `peer` に基づき、認証情報、業務オプション、機能の有効・無効を設定）と「組み込み」（`browser`、`fetch`、`artifact`、`daemon`、`ui`。削除不可）があります。各アプリは独立した権限付与・呼び出し対象 `app:<name>` です（組み込みブラウザーは `browser:<engine>`。第 6.2.4 節） |
 | AI provider（AI プロバイダー） | OpenAI、Anthropic、Zhipu などの AI プロバイダーとその接続方法です。Agent や API 呼び出し機能から参照されますが、Agent の対象ではありません（第 6.7 節） |
@@ -39,8 +38,8 @@
 
 | `kind` | 説明 | 規則 |
 | --- | --- | --- |
-| `internal`（内部） | システムプロジェクト。octopus のみ（後述） | システムが作成します。削除も分類変更もできません。`default` チャンネルと chat、main を持ち、必要に応じて worker を起動します。権限規則は他のプロジェクトと同じです |
-| `user`（ユーザー） | ユーザーが作成する通常のプロジェクト。既定の分類 | ユーザーのみ作成できます。同じ host 内で一意の名前を入力し、同じダイアログでサービスの選択と 3 ロールのカスタマイズができます（[UI 仕様](./ui.ja.md) 第 2.2 節、`project.create` の `services` は第 6.2.4 節）。`default` チャンネルは自動作成され、チャンネル名はプロジェクト内で一意です（第 3 節）。改名には対応せず、保護条件付きの削除に対応します（第 6.7.1 節） |
+| `internal`（内部） | システムプロジェクト。octopus のみ（後述） | システムが作成します。削除も分類変更もできません。`default` チャンネルと `main` を持ち、必要に応じて `worker` を起動します。権限規則は他のプロジェクトと同じです |
+| `user`（ユーザー） | ユーザーが作成する通常のプロジェクト。既定の分類 | ユーザーのみ作成できます。同じ host 内で一意の名前を入力し、同じダイアログでサービスの選択と 2 ロールのカスタマイズができます（[UI 仕様](./ui.ja.md) 第 2.2 節、`project.create` の `services` は第 6.2.4 節）。`default` チャンネルは自動作成され、チャンネル名はプロジェクト内で一意です（第 3 節）。改名には対応せず、保護条件付きの削除に対応します（第 6.7.1 節） |
 | `external`（外部） | 他ノード上のプロジェクト（第 3.1 節） | M1 の後に対応します。ノード間で相手のプロジェクトを閲覧せず、同名のリモートプロジェクトをローカルプロジェクトに対応付けません（第 3.1 節）。この分類が必要かどうかは未定です |
 
 内部プロジェクトは画面から隠しません。プロジェクト切り替えパネルで区切り線の下に「内部」ラベル付きで表示します（[ui.ja.md](./ui.ja.md) 第 2 節）。分類は権限ではなく、cmd 呼び出しには影響しません。
@@ -48,18 +47,18 @@
 内部プロジェクトは octopus のみです（実装済み）。
 
 - **octopus**：Octopus の初期化時に作成し、自身の保守と自己改善に使います（第 8.1 節）。ホスト権限を持てるのはこのプロジェクトだけです（第 7 節）。自動実行は既定で有効で、`project.update` で無効にできます。第 2、4.5、7、8.1 節のホスト権限、`docker.*` の可視範囲、自動実行の既定値はこのプロジェクトに限ります。
-- ノード接続用の内部プロジェクトや専用の chat、main、worker は作りません。別名の受け入れ専用プロジェクトも作りません（第 6.8 節、目標）。
+- ノード接続用の内部プロジェクトや専用の main・worker は作りません。別名の受け入れ専用プロジェクトも作りません（第 6.8 節）。
 - アップグレードや再起動の際は既存プロジェクトを再利用します。
 - 最小実装：プロジェクトテーブルは `projects(id, name, kind, auto_run, created_at)` で、`kind` は `user` と `internal` のみです。内部プロジェクトは固定名で識別します。`octopus` と `conductor` は予約名で、ユーザーはこの名前でプロジェクトを作成できません（`conductor` はコードに残る予約名で、プロジェクトは作成しません）。ホスト権限には、名前が `octopus` で `kind` が `internal` であることが必要です。現段階では名前がプロジェクト ID（channels テーブルの `project` 列）であり、改名はできません。
 - 旧 DB にプロジェクトテーブルがない場合、DB を開く際にチャンネルテーブルに登場するプロジェクトを `user` として補い、自動実行は無効、作成時刻は最古のチャンネルに合わせます。既存レコードは変更しません。
 - daemon の起動時に octopus を冪等に作成します。なければ `internal`、自動実行有効、`default` チャンネル付きで作成し（チャンネル ID は第 3 節の規則に従う）、既存の内部プロジェクトは変更しません。旧 DB に `octopus` という名前の `user` プロジェクトがある場合、分類を書き換えず、起動を拒否して対処を表示します。DB ファイルをバックアップし、`OCTOPUS_DB` で新しい DB を指定して起動してください。`pnpm admin project-create` は内部プロジェクトを作りません。
 - プロジェクトの設定では自動実行とサービスの有効・無効を切り替えられます（第 6.2.4 節）。
 
-### 1.2 ロールと複数ターンのやり取り（目標）
+### 1.2 ロールと複数ターンのやり取り
 
-- 3 ロールで役割を分けます。chat は会話のみ、main は検討と割り当てのみ、worker は作業のみを担当します。第 4 の Agent ロールは追加しません。
-- main のユーザー向け情報（進捗、質問、結果）は chat がその都度チャンネルに伝えます。main はチャンネルでは直接発言しません。chat と main は別々に動作するため、ユーザーは worker の作業中も発言できます。モデルの 1 ターンや 1 回の応答が終わっても、作業が完了したとは限りません。
-- main は必要に応じて当該プロジェクトのチャンネル履歴と記録を検索・参照します。chat が毎回すべてを転送する必要はありません。chat は現在の依頼と元のメッセージへの参照を渡します。既存のプロジェクト範囲の権限は変わらず（第 5.1 節）、ノード間接続に本プロジェクトの履歴は公開しません。
+- 2 ロールで役割を分けます。`main` はユーザーとの直接対話、計画、タスク分解、worker の統括を担当し、`worker` は隔離実行を担当します。第 3 の Agent ロールは追加しません。
+- `main` の通常のテキスト返信はチャンネルに直接ストリーミング表示され、自動でマスキングして保存されます（添付ファイル、`ui` ブロック、`reply_to`、1 ターン内の複数メッセージ送信には `channel.post` を使用）。`main` と `worker` は非同期に動作するため、ユーザーは worker の作業中も発言できます。モデルの 1 ターンや 1 回の応答が終わっても、バックグラウンド作業が完了したとは限りません。
+- `main` は必要に応じて当該プロジェクトのチャンネル履歴と記録を検索・参照します。既存のプロジェクト範囲の権限は変わらず（第 5.1 節）、ノード間接続に本プロジェクトの履歴は公開しません。
 - 協調は複数の通常メッセージで進みます。受諾、質問、拒否、報告、完了はすべて通常メッセージであり、返信先への参照で関連付けます。独立したタスクやワークフローモジュール、協調用の状態機械、新たな協調エンティティは設けません。配信確認、関連する返信、業務上の完了は別です（第 5.2 節）。
 
 ## 2. 3 層構成
@@ -101,7 +100,7 @@
 - チャンネルの識別子は ID と名前です。ID は daemon が生成し、ローカルで一意（例 `ch7`）で、作成後は不変です。Agent アドレスと cmd 引数は ID を使います。名前はユーザーが付け、同一プロジェクト内で一意です。異なるプロジェクト間での重複は可能です（各プロジェクトに `default` があります）。画面にはチャンネル名を表示し、Agent アドレスはシステムページの Agents 一覧とチャンネルのアクティビティパネルに表示します。名前は channels テーブルの `name` 列に保存し、`(project, name)` が一意です。
 - プロジェクト作成の経路は一つです。`project.create` と信頼済み入口 `pnpm admin project-create <名称>` は、[ui.ja.md](./ui.ja.md) 第 2.2 節の命名規則に従って一つの user プロジェクトと `default` チャンネルを作ります。ID は `ch<本库已有的最大编号 + 1>` です。プロジェクト名がプロジェクト ID で、プロジェクトテーブルに保存され（第 1.1 節）、チャンネルテーブルの `project` 列が参照します。
 - 他のチャンネルは user が `channel.create({project, name})` で作成します。ID の規則は同じです。名前は [ui.ja.md](./ui.ja.md) 第 2 節の新規チャンネルの規則に従い、前後の空白を除去、小文字化、空白を `-` に置換します。最大 64 文字で、制御文字以外に文字種の制限はありません。空、長すぎる、プロジェクトが存在しない、同じプロジェクト内で同名の場合は `INVALID_ARGUMENTS` です。プロジェクト名も最大 64 文字です。内部プロジェクトでも同様にチャンネルを作成できます（第 1.1 節「権限規則は他のプロジェクトと同じ」）。実行記録はそのプロジェクトに属し、チャンネルは空です。
-- Agent のアドレスは `<名称>.<频道 id>.<host>` です。例は `chat.ch1.local`、`main.ch1.local`、`w1.ch1.local` です。`chat` と `main` はチャンネルに固定の 2 Agent で、それ以外の名前は worker です。ロールはアドレスの解析だけで決まります。対象のアドレスは `<名称>.<host>` です（例 `web1.local`）。
+- Agent のアドレスは `<名称>.<频道 id>.<host>` です。例は `main.ch1.local`、`w1.ch1.local` です。`main` はチャンネルに固定の主控 Agent で、それ以外の名前（旧予約名 `chat` を除く）は worker です。ロールはアドレスの解析だけで決まります。対象のアドレスは `<名称>.<host>` です（例 `web1.local`）。
 - UI の呼び出し元はアドレスではなく `user:<账号>` と記録します。現在は `user:admin` のみで、ロールは user です。Agent アドレスや対象名とは重複しません。
 - 初版のホストは `local` のみです。ノード間通信では host をホスト名に置き換えるのではなく、ノードのサービスディスカバリーで得たノード限定の不透明な参照を使います。名前で照合せず、相手の Agent アドレスを直接記述しません（第 3.1 節、目標）。
 - 呼び出し元の身元は daemon が Agent から確定し、引数から読み取りません。HTTP ではユーザーはログインセッション、Agent は daemon が発行したトークンを使います（第 4.2.1 節）。
@@ -151,7 +150,7 @@ cmd は name、description、schema、execute の 4 部分だけからなり、�
 - 入口は `POST /discover`、`POST /describe`、`POST /execute`、`POST /execute_batch`、`POST /login`、`POST /logout` です。`/logout` 以外のリクエストは `Content-Type: application/json` の JSON オブジェクトで、応答は JSON です。cmd 入口の入力は第 4.2 節と同じです。成功時は追加のラッパーを付けず、カタログの結果を直接返します。Agent の CLI は別途 `POST /mcp` を使いますが、内容はこの 4 入口です（第 8.2 節）。
 - **UI ページ**：`pnpm start` は UI ディレクトリ `apps/web` を配信します（唯一のフロントエンドソースで、ビルド不要。スクリプトは同一オリジンの ES モジュール）。その他のパスに対する `GET` と `HEAD` は、ディレクトリ内の `.html`、`.css`、`.js`、`.png` を提供します（`/` は `index.html`）。ページにデータはなく、データ取得はすべて cmd を経由するため、ページの取得にログインは不要です。パスをデコードしてセグメントごとに検査し、`..`、ドットで始まるセグメント、バックスラッシュ、ヌルバイトを含む場合と、デコードに失敗した場合はすべて 404 です。実パスがディレクトリ内かも確認し、外部を指すシンボリックリンクも 404 とします。応答には `Content-Security-Policy`（スクリプト、画像、接続は同一オリジンのみ。スタイルとフォントには Google Fonts も許可。埋め込み不可）、`X-Content-Type-Options: nosniff`、`Cache-Control: no-cache` を付けます。
 - **ヘルスチェック**：`GET /healthz` はログイン不要で、200 `{"status":"ok"}` のみを返し、バージョンや内部情報を含みません。HTTP の待受準備完了後に利用でき、bootloader が使います（第 2.1 節）。その他のメソッドは未知のパスとして扱います。
-- **プッシュ**：`GET /ws` を WebSocket にアップグレードします。ログイン済みの user に限定し、セッション cookie のみを認めます。`Authorization` ヘッダーを伴う、または有効なセッションがない場合は 401、パスが違えば 404 です。`Origin` があれば `Host` と一致する必要があり、不一致は 403 です（WebSocket は CORS の対象外）。プロトコルバージョンが 13 以外なら 426 です。チャンネルタイムラインの新着（user のメッセージ、chat の返信、daemon のシステム通知。第 5 節）は `{type: "message", message}` で送ります。`message` は `channel.read` の 1 件と同形で、そのチャンネルを `channel.read` できる呼び出し元にのみ送信します。新規プロジェクトは `{type: "project", project}` で送り、`project` は `project.create` の返り値と同形です（`default` チャンネルを含み、チャンネルは `channel.create` の返り値と同形で、`unread` は 0）。新規チャンネルは `{type: "channel", channel}` で送り、`channel` は `channel.create` の返り値と user の `channel.list` の 1 件と同形です。いずれもコミット後にすべての接続へ送ります（`/ws` は user のみを受け付け、user には全プロジェクトが見えます）。同一の `request_id` で再試行して以前の結果を返す際には再送しません。`pnpm admin project-create` は daemon を経由せず、送信しません。承認リクエストの状態変化は `{type: "approval", approval: {id, state, project, channel}}` です。`state` は `waiting`、`executing`、`approved`（daemon 再起動前のリクエストが承認され、発行元の再試行待ち。第 7 節）、`rejected`、`expired` です。送信項目はこれだけで、UI は `approval.list` を読み直します（第 7 節）。読み取り専用でない実行の結果（成功、失敗、不明）が出たら `{type: "record", project, channel}` を送ります。プロジェクト単位の記録の `channel` は `null` で、UI は対象プロジェクトやチャンネルの記録を更新します。読み取り専用では UI が読み直すたびに記録が増えるため送信しません。ユーザーのアップロードや Agent の成果物・スクリーンショット保存時は `{type: "asset", channel}` を送ります。chat の通常テキスト返信のストリーミング中は `message` と同じ `channel.read` 権限検査を行い、一時フレームを送ります。`{type: "stream.delta", project, channel, stream_id, seq, delta}` はテキスト差分で、chat 専用です。`main` と `worker` は配信せず、`thinking` / `agent_thought_chunk` / `reasoning` は決して転送しません。`{type: "stream.reset", project, channel, stream_id}` はツール呼び出し境界または当該ターンで `channel.post` が成功したときに一時プレビューを消します。`{type: "stream.end", project, channel, stream_id, message_id}` はターンの正常な自動保存時に正式な `message_id` を付け、フロントエンドがアトミックに置換できるようにします。それ以外では `message_id` は `null` で、一時プレビューを消します。`/ws` の接続・再接続の認証後、閲覧権限のある送信中のストリームに `{type: "stream.snapshot", project, channel, stream_id, seq, text, from}` を一度補送します。program のバージョン変更は今回プッシュしません。クライアントからは第 5.7.1 節で許可された UI Bridge フレームのみを受け付け、業務呼び出しは引き続き cmd を経由します。30 秒ごとに ping とセッション確認を行います。期限切れやログアウト（`/logout` では直ちに確認）は 4401 で閉じ、直前の ping に応答しない場合や読み取りが遅く送信待ちが 8 MiB を超える場合も切断します。daemon の終了時はすべての接続を 1001 で閉じ、1 秒以内に閉鎖フレームを送れない接続は直接切断し、終了を妨げません。切断後は UI が `channel.read` の位置から補完し、ポーリングはしません。
+- **プッシュ**：`GET /ws` を WebSocket にアップグレードします。ログイン済みの user に限定し、セッション cookie のみを認めます。`Authorization` ヘッダーを伴う、または有効なセッションがない場合は 401、パスが違えば 404 です。`Origin` があれば `Host` と一致する必要があり、不一致は 403 です（WebSocket は CORS の対象外）。プロトコルバージョンが 13 以外なら 426 です。チャンネルタイムラインの新着（user のメッセージ、main の返信、daemon のシステム通知。第 5 節）は `{type: "message", message}` で送ります。`message` は `channel.read` の 1 件と同形で、そのチャンネルを `channel.read` できる呼び出し元にのみ送信します。新規プロジェクトは `{type: "project", project}` で送り、`project` は `project.create` の返り値と同形です（`default` チャンネルを含み、チャンネルは `channel.create` の返り値と同形で、`unread` は 0）。新規チャンネルは `{type: "channel", channel}` で送り、`channel` は `channel.create` の返り値と user の `channel.list` の 1 件と同形です。いずれもコミット後にすべての接続へ送ります（`/ws` は user のみを受け付け、user には全プロジェクトが見えます）。同一の `request_id` で再試行して以前の結果を返す際には再送しません。`pnpm admin project-create` は daemon を経由せず、送信しません。承認リクエストの状態変化は `{type: "approval", approval: {id, state, project, channel}}` です。`state` は `waiting`、`executing`、`approved`（daemon 再起動前のリクエストが承認され、発行元の再試行待ち。第 7 節）、`rejected`、`expired` です。送信項目はこれだけで、UI は `approval.list` を読み直します（第 7 節）。読み取り専用でない実行の結果（成功、失敗、不明）が出たら `{type: "record", project, channel}` を送ります。プロジェクト単位の記録の `channel` は `null` で、UI は対象プロジェクトやチャンネルの記録を更新します。読み取り専用では UI が読み直すたびに記録が増えるため送信しません。ユーザーのアップロードや Agent の成果物・スクリーンショット保存時は `{type: "asset", channel}` を送ります。通常チャンネル（`source.kind !== 'peer'`）における `main` の通常テキスト返信のストリーミング中は `message` と同じ `channel.read` 権限検査を行い、一時フレームを送ります。`{type: "stream.delta", project, channel, stream_id, seq, delta}` はテキスト差分で、通常チャンネルの `main` 専用です。`worker` やノード間協働チャンネル（`source.kind === 'peer'`）では配信せず、`thinking` / `agent_thought_chunk` / `reasoning` は決して転送しません。`{type: "stream.reset", project, channel, stream_id}` はツール呼び出し境界または当該ターンで `channel.post` が成功したときに一時プレビューを消します。`{type: "stream.end", project, channel, stream_id, message_id}` はターンの正常な自動保存時に正式な `message_id` を付け、フロントエンドがアトミックに置換できるようにします。それ以外では `message_id` は `null` で、一時プレビューを消します。`/ws` の接続・再接続の認証後、閲覧権限のある送信中のストリームに `{type: "stream.snapshot", project, channel, stream_id, seq, text, from}` を一度補送します。program のバージョン変更は今回プッシュしません。クライアントからは第 5.7.1 節で許可された UI Bridge フレームのみを受け付け、業務呼び出しは引き続き cmd を経由します。30 秒ごとに ping とセッション確認を行います。期限切れやログアウト（`/logout` では直ちに確認）は 4401 で閉じ、直前の ping に応答しない場合や読み取りが遅く送信待ちが 8 MiB を超える場合も切断します。daemon の終了時はすべての接続を 1001 で閉じ、1 秒以内に閉鎖フレームを送れない接続は直接切断し、終了を妨げません。切断後は UI が `channel.read` の位置から補完し、ポーリングはしません。
 - discover の各フィールドは省略可能で、既定は `query=""`、`limit=20`、`offset=0` です。limit は正の安全な整数、offset は非負の安全な整数です。describe と execute の name、および指定する場合の describe の host は空でない文字列です。execute では arguments が必須で、`request_id` を指定する場合は空でない文字列です。各 cmd の引数は引き続き catalog の schema が検証します。
 - **認証主体**：3 つの cmd 入口はまず認証を行い、未認証なら 401 `UNAUTHENTICATED` を返します。`Authorization` ヘッダーがあれば Agent トークン（`Bearer <令牌>`）だけを認め、cookie は見ません。なければセッション cookie を確認します。リクエスト本体の身元フィールドやその他のヘッダーは身元の根拠にしません。ハンドラーは第 2 引数 `{ caller }` を読み、Agent ならアドレス、ユーザーなら `user:admin` です。一つの daemon がすべての呼び出し元を処理し、冪等キーは呼び出し元 × cmd × `request_id` です。実行中の呼び出しも呼び出し元ごとに区別します。Peer ノードトークンは独立した `/node/v1/*` インターフェースのみで使い（第 6.8 節）、共通 cmd 入口や `/ws` では使いません。
 - **管理者ログイン**（ユーザー、user ロール）：
@@ -159,12 +158,12 @@ cmd は name、description、schema、execute の 4 部分だけからなり、�
   - `POST /login` の入力は `{account, password}` です。成功時は 200 `{account, expires_at}` および `Set-Cookie: octopus_session=<会话>; Path=/; HttpOnly; SameSite=Strict; Max-Age=43200` を返します。`X-Forwarded-Proto: https`（HTTPS リバースプロキシ経由）があれば `Secure` を付け、ローカル HTTP では付けません。セッションは 32 バイトの乱数で、メモリへはハッシュのみを保存します。有効期間は 12 時間であり、daemon 再起動後は再ログインが必要です。
   - パスワードが既定値のまま（`admin` に戻した場合も含む）なら、正誤を問わず `/login` は 403 `FORBIDDEN` を返して `pnpm admin set-password` の実行を促し、セッションの発行も失敗回数の加算もしません。desktop はローカルポートに届くため、ループバックだけで待ち受けても既定パスワードによる user としてのログインを防げないからです。
   - アカウントまたはパスワードが誤っていれば 401 `LOGIN_FAILED` を返します。アカウントが誤っていても一度ハッシュを計算します。連続 5 回失敗すると 60 秒間ロックし、その間は正しいパスワードでも 429 `TOO_MANY_ATTEMPTS` と `Retry-After` を返します。ログイン処理は直列に行い、並行する推測も 1 回ずつ数えます。成功でゼロに戻します。アカウントは一つなのでカウンターはグローバルです。
-  - ログイン後は `user.set_password` で変更します。引数は `{current_password, new_password}`、返り値は `{account: "admin", changed: true}` です。検出・実行は user のみで、chat、main、worker には見えません。新パスワードは空または `admin` にはできず、違反は `INVALID_ARGUMENTS`、現在のパスワードが誤っていれば `CURRENT_PASSWORD_INCORRECT` を返します。ログインと連続失敗カウンター、直列キュー、ロック（`TOO_MANY_ATTEMPTS`）を共用します。ログイン検証と CLI の scrypt 書き込み経路を再利用し、既存セッションは有効なままです。
+  - ログイン後は `user.set_password` で変更します。引数は `{current_password, new_password}`、返り値は `{account: "admin", changed: true}` です。検出・実行は user のみで、main、worker には見えません。新パスワードは空または `admin` にはできず、違反は `INVALID_ARGUMENTS`、現在のパスワードが誤っていれば `CURRENT_PASSWORD_INCORRECT` を返します。ログインと連続失敗カウンター、直列キュー、ロック（`TOO_MANY_ATTEMPTS`）を共用します。ログイン検証と CLI の scrypt 書き込み経路を再利用し、既存セッションは有効なままです。
   - パスワード変更の引数全体は、同じ `request_id` の引数を照合するため、ローカル鍵で生成した HMAC 指紋としてのみ実行記録に残します。平文や scrypt ハッシュを引数、結果、再生データ、ログ、エラー、WebSocket に含めません。成功も失敗も第 5 節に従って元の結果を返し、同じ ID で引数を変えれば `IDEMPOTENCY_CONFLICT` です。別の HTTP 入口は追加しません。第 7 節の権限を適用し、Agent には付与しません。
   - `POST /logout` は現在のセッションと cookie を消去し、常に 200 `{logged_out: true}` を返します。
   - 最低限の安全条件として、待受がループバック（`127.0.0.0/8`、`::1`、`localhost`）以外でパスワードが `admin` のまま（`admin` に戻した場合も含む）なら起動を拒否します。`pnpm admin set-password` の実行または `127.0.0.1` のみでの待受を促し、終了コード 1 で終了します。
   - クロスサイトリクエストを防ぐため、cookie は `SameSite=Strict` とし、入口は `application/json` のみを受け付け、daemon は CORS ヘッダーを返しません。
-- **Agent トークン**（chat、main、worker）：
+- **Agent トークン**（main、worker）：
   - daemon が Agent アドレスごとに一つ発行します。daemon プロセス内の信頼済みコードが `daemon.agents.issue(address)` を呼び出せるだけです。ターン開始時に発行して当該ターンのホスト CLI に渡し、終了時に無効化します（第 8.2 節）。HTTP の発行入口はなく、Agent アドレスでないものには発行できません。
   - トークンは 32 バイトの乱数で、メモリにはハッシュのみ保存します。再発行で旧トークンは失効し、`daemon.agents.revoke(address)` でも無効化します。daemon 再起動後はすべて無効です。
   - トークンは対応するホスト CLI のターンにだけ渡します。desktop に渡すのは実行マーカーだけで、Agent トークンや管理者パスワードは渡しません。
@@ -190,8 +189,8 @@ UI も user ロールの cmd 呼び出し元です。各 cmd を誰が呼び出�
 | 接頭辞 | cmd | program |
 | --- | --- | --- |
 | `project` | `list`（`kind` で絞り込み可能）/ `get` / `create`（同じ host で重複しない名前。各ロールの上書き `roles` も指定可能、第 8.2 節。分類は `user` で `default` チャンネルも作成し、ID は別に生成、第 3 節）/ `update`（プロジェクト単位の自動実行切り替えを含む、第 7 節） | daemon |
-| `channel` | `list` / `read` / `create`（`{project, name}`、同プロジェクト内で同名不可。daemon が ID を生成し、chat と main は最初に起こしたときに登録、第 3 節）/ `archive`。`post` は user が画面から投稿し、chat がユーザーに返信するためのもので、自分のチャンネルのみ。`mark_read` は user の既読位置を保存（第 5.3 節） | daemon |
-| `agent` | `list`（ロール別に絞り込み可能）/ `get` はロール名、状態、モデル、一時停止フィールドを返します。`interrupt({channel, mode?: 'chat' \| 'emergency'})` は一時停止、`resume({report?, channel?})` は再開で、両方とも user 専用（第 8.2.1 節） | daemon |
+| `channel` | `list` / `read` / `create`（`{project, name}`、同プロジェクト内で同名不可。daemon が ID を生成し、`main` は最初に起こしたときに登録、第 3 節）/ `archive`。`post` は user が画面から投稿し、`main` がユーザーに返信するためのもので、自分のチャンネルのみ。`mark_read` は user の既読位置を保存（第 5.3 節） | daemon |
+| `agent` | `list`（ロール別に絞り込み可能）/ `get` はロール名、状態、モデル、一時停止フィールドを返します。`interrupt({channel, mode?: 'main' \| 'emergency'})` は一時停止（互換エイリアス `'chat'` を受理）、`resume({report?, channel?})` は再開です（`main` による自チャンネル worker の限定再開は第 7、8.2.1 節） | daemon |
 | `worker` | `spawn`（cmd 接頭辞を付与し、モデルも指定可能、第 6.6、8.2 節）/ `stop`（ホスト上の作業ディレクトリと desktop を回収し、当該 worker が各ブラウザーサービスで開いたページを閉じる、第 8.2 節） | daemon |
 | `role` | `get({project?})` / `update({project?, role, model?, prompt?})`。システム既定値またはプロジェクトごとのフィールド単位の上書きで、いずれも user 専用。schema、設定元、反映時点は第 8.2 節 | daemon |
 | `desktop` | `list` / `get` / `restart` / `recycle` | daemon。コンテナは信頼済み制御面だけが管理します |
@@ -245,14 +244,13 @@ UI も user ロールの cmd 呼び出し元です。各 cmd を誰が呼び出�
 
 - 全 inbox/outbox を 1 枚のメッセージテーブルに収めます。列は `id, from, to, kind, body, status, request_id, chain_id, hops, created_at, claimed_at` と、プロジェクト・チャンネルで照会するための `project, channel` です。`kind` は `message`（Agent 間のメッセージ）、`call`（実行記録）、`report`（daemon のシステム通知）です。実行記録にはさらに `cmd, target, state, authorization, credential_id, credential_version, outcome, finished_at` があり、引数と結果またはエラーは `body` に入れます。バージョンは記録しません（第 4.3 節）。
 - 配信は `outbox.send` で行い、daemon がテーブルに書き込みます。新着時には daemon が対応する Agent を起こして 1 ターン実行します（第 8.2 節）。
-- チャンネル会話も同じテーブルに保存し、`channel.post`、自動返信、または `outbox.send` の `receipt`/`passthrough` が `kind` を `message`、`hops` を 0 として書き込みます。user メッセージの `from` は `user:admin`、`to` は同チャンネルの chat、状態は queued です。chat の inbox に入り、daemon が `chain_id` を生成して新しいチェーンを開始します。chat は main への転送時にこれを付けます。chat のチャンネル向け返信の `to` は `channel`、状態は done で、単一チェーン・明示指定・返信先参照の規則に従って `chain_id` を書き込み（混在チェーンやチェーンなしでは空）、どの inbox にも入りません。画面のタイムラインには、この 2 種類と daemon のシステム通知のみを表示します。
+- チャンネル会話も同じテーブルに保存し、`channel.post` または `main` の自動保存返信が `kind` を `message`、`hops` を 0 として書き込みます。user メッセージの `from` は `user:admin`、`to` は同チャンネルの `main`、状態は queued です。`main` の inbox に入り、daemon が `chain_id` を生成して新しいチェーンを開始します。`main` のチャンネル向け返信の `to` は `channel`、状態は done、`origin` は `main`（旧 DB の `origin = 'chat'` メッセージは起動時の DB オープン時に自動で `origin = 'main'` へ移行します）で、単一チェーン・明示指定・返信先参照の規則に従って `chain_id` を書き込み（混在チェーンやチェーンなしでは空）、どの inbox にも入りません。画面のタイムラインには会話メッセージと daemon のシステム通知のみを表示します。
 - メールボックスは少なくとも 1 回配信し、状態は queued → claimed → done です。既定では内部メッセージのみのバッチを 20ms、ユーザーメッセージを含むバッチを 30ms でまとめます（起動時に上書き可能）。内部用の待機中に最初のユーザーメッセージを受けると、その時点からユーザー用の待機時間に切り替え、以降の着信では締め切りを延ばしません。各ターンは取得済みのメッセージを優先し、次に待機中を ID 順に最大 20 件取得します。残りは次ターンに引き継ぎます。バッチ全体が UTF-8 で 16 KiB 以下なら、ターンのプロンプトに本文・添付をすべてインライン化し、`turns.markRead` を自動実行します。Agent は先に `inbox.read` を呼ぶ必要がありません。16 KiB 超またはターン中に受信したメッセージはインライン化せず（プロンプトに `truncated: true`）、`inbox.read({ ids?: number[] })` で一括取得します。`inbox.read` は冪等です。`inbox.ack({ ids: number[] })` はターン内外から明示的に完了できます。`inbox.claim({})` はターン外での手動取得用です。
-- **メッセージの経路**：ユーザー ↔ chat ↔ main ↔ worker。chat はユーザーと main、main は chat と worker、worker は main から受信します。
-  - chat の inbox はユーザーと同チャンネルの main のメッセージを受信します。`outbox.send` の宛先は同チャンネルの main のみで、ユーザーには `channel.post` で返信します。chat のターンのプロンプトには同チャンネルの読み取り専用状態概要（稼働中の worker 数と状態、最近の成果物）を含め、ユーザーから進捗・状態・成果物を聞かれた場合は転送せずに回答できます。chat はあいさつ、確認、モデル名、実行を伴わない組み込み機能と使い方の説明、および状態概要で賄える進捗・稼働中タスク・最近の成果物に関する質問へ直接返信します。実際の実行、概要で賄えないリアルタイム調査、ファイル・コード・UI の変更、または複数ステップの作業は `outbox.send` で直ちに main へそのまま転送し、極力 `receipt` を併記して同一トランザクションでチャンネル受領通知と main への転送を完了します（ホップ数は増えません。チャンネル受領通知に本チェーンの `chain_id` を書き込み、main 宛てメッセージに `receipt_id` を記録し、main へ `receipt_sent: true` を公開して重複した空確認を防ぎます）。転送時は元メッセージへの参照（`reply_to`、第 5.2 節）を添え、main が原文や追加文脈を必要とする場合は `channel.read`、`history.search` を使います。chat の自動保存返信は、当該ターンで取得したメッセージが単一の非空 `chain_id` を共有する場合にその `chain_id` を引き継ぎます（混在チェーンやチェーンなしでは推測せず `null`）。明示的な `channel.post` では chat が任意の `chain_id` を渡せ、省略時は `reply_to` メッセージの `chain_id`、当該ターンの単一非空 `chain_id`、`null` の順にフォールバックします。
-  - main の inbox は chat が転送した依頼と同チャンネルの worker のメッセージを受信し、システムコールバックはターンで直接受け取ります（第 5.5 節）。`receipt_sent: true` 付きのメッセージを受け取った場合、main は chat へ空の受領確認を送らず、実質的な新情報（範囲や次の一手を明示した長時間タスクの割り当て、重要な中間発見、確認・ブロック要因、長時間タスクのマイルストーン）があるときだけ中間報告します。main は作業そのものは行わず、`worker.spawn/update/stop` と `outbox.send` で worker に指示し、結論をまとめて `outbox.send` で chat に送ります。`channel.post` は使えません。最終回答が完全かつ明確で単独で読め、対話カード（`ui`）や聞き返し、chat 側の会話的な言い換えを要しない限り、main は（worker 0 件・1 件・複数件を問わず）既定で `passthrough: true`（任意の `attachments`）を指定して chat へ送信します。daemon が本文の内部アドレス、コンテナ ID、ページ ID をサニタイズし、同チャンネルの chat 名義で直接投稿して（本チェーンの `chain_id` と `reply_to` を記録し、`channel.dialogue` に表示）、同時に `main -> chat` の監査記録を `done` として chat は起こしません。
+- **メッセージの経路**：ユーザー ↔ `main` ↔ `worker`。`outbox.send` は同チャンネル内の `main` と `worker` 間の双方向通信専用です（旧 `receipt` / `passthrough` / `schedule_result` は廃止）。
+  - `main` の inbox はユーザーメッセージ、スケジュール・イベントの起動、同チャンネルの `worker` からのメッセージを直接受信し、システムコールバックもターンで直接受け取ります（第 5.5 節）。通常チャンネルでは、`main` の通常のテキスト返信は直接ストリーミング表示され、ターン終了時に内部識別子（内部 Agent アドレス、desktop ID、page_id）をサニタイズしてチャンネルへ自動保存されます（取得メッセージが単一の非空 `chain_id` を共有すれば引き継ぎ、混在や未設定では `null`）。添付ファイル、宣言型 `ui` ブロック、`reply_to` の指定、1 ターン内の複数メッセージ送信には `channel.post` を使います（任意の `chain_id` を指定可能、省略時は `reply_to` メッセージの `chain_id`、当該ターンの単一非空 `chain_id`、`null` の順にフォールバック）。`main` は `worker.spawn/update/stop` と `outbox.send` で `worker` を指揮し、処理がなければ `agent.sleep` で待機します。
   - `project.get({ summary: true })` は DB 内の状態からプロジェクト、worker、可視な対象を直接返し、`desktops.list`（`docker ps`）の外部プロセス呼び出しを省きます。コンテナ状態は引き続き `desktop.list` で照会します。
   - `agent.sleep` はフォールバックの `scanMs` 巡回を残しつつ、`sleep_until` に正確な `setTimeout` の起床タイマー（最大 `2_147_483_647`ms）を登録します。早期起床、`kill`、`stop` 時に解除し、再起動時には復元します。
-  - worker の inbox は main のメッセージのみを受け取り、結果を main に返します。`channel.post` は使用できません。
+  - `worker` の inbox は `main` のメッセージのみを受け取り、結果を `outbox.send` で `main` に返します。`channel.post` は使用できません。
   - 送受信の検証は第 7 節を参照してください。
 - **システム通知**：タイムラインへの投影は `kind: report`、`from: daemon`、`origin: system`、`status: done` で、イベントの種類と対象を付けます。メールボックスには入りません。main 自身の `worker.stop` は停止通知を生成しません。
 - **流量制限なし**：ホップ数やチェーンのターン数に上限を設けず、チェーンの停止状態もありません。worker 数の上限だけを保持します（第 8.2 節）。`outbox.send` は引き続き `hops` を増やしますが、会話（0）の識別と表示順にのみ使い、拒否には使いません。この設計では main と worker の直接の往復に自動上限はなく、ユーザーがチャンネルを一時停止または終了します（第 8.2.1 節）。
@@ -263,9 +261,8 @@ UI も user ロールの cmd 呼び出し元です。各 cmd を誰が呼び出�
 ### 5.1 記録の照会
 
 - `history.search` は会話と実行記録を cmd、対象、時刻、チャンネル、Agent で絞り込み、概要を返します。大きい結果は artifact 参照で返します。`history.get` は ID で 1 件を読みます。
-- 範囲：worker は当該チャンネルの会話（`hops` が 0 のメッセージ）と実行記録、自身の inbox/outbox を照会できます。main は当該プロジェクト内の全チャンネルの会話・実行記録と、同プロジェクトの chat、main、worker の inbox/outbox（自身も含む）を照会できます。読み取り専用で、プロジェクトをまたがず、認証情報の内容は返しません。chat は当該チャンネルのタイムライン（ユーザーのメッセージ、chat の返信、システム通知）と自身の inbox/outbox に限定されます。main の outbox、実行記録、worker のメッセージは読めず、進捗は main に確認します。
-  - `channel.read` は現在チャンネルの全行を返すため、chat が呼ぶ場合もこの範囲で絞り込みます。
-  - `outbox.send` の実行記録の `arguments` と `preview` には本文があり、user と main にのみ返します。chat と worker には両項目を返しません。同一 `request_id` で引数が変わったとき 409 を返すためにこの情報は必要なので、保存時ではなく読み取り時に除去します。
+- 範囲：worker は当該チャンネルの会話（`hops` が 0 のメッセージ）と実行記録、自身の inbox/outbox を照会できます。`main` は当該プロジェクト内の全チャンネルの会話・実行記録と、同プロジェクトの全 Agent の inbox/outbox（履歴を含む）を照会できます。読み取り専用で、プロジェクトをまたがず、認証情報の内容は返しません。
+  - `outbox.send` の実行記録の `arguments` と `preview` には本文があり、user と `main` にのみ返します。worker には両項目を返しません。同一 `request_id` で引数が変わったとき 409 を返すためにこの情報は必要なので、保存時ではなく読み取り時に除去します。
 - 照会は `inbox.claim` と異なり、メッセージ状態を変えません。他の cmd と同様、冪等キーは呼び出し元 × cmd × `request_id` です。同じ `request_id` で再試行すれば初回の結果を返し、引数を変えると 409 です。
 - 結果には時刻が付き、直接再利用できるかは Agent が判断します。記録は副作用を持つ操作の重複実行防止にも使います。`request_id` の冪等性規則は変更しません。取得した外部コンテンツには出所マーカーが付きます（第 7 節）。
 - `channel.read` と `history.search` は一部重複します。前者はチャンネル順にメッセージを読み、後者は複数の観点で照会するもので、両方を残します。
@@ -297,7 +294,7 @@ inbox と outbox は同一の論理メッセージの 2 つのビューです。
 UI のタブとチャンネル一覧の未読数（[ui.ja.md](./ui.ja.md) 第 3.1 節）を扱い、Agent の inbox とは無関係です。
 
 - 読者（`user:<账号>`）とチャンネルごとに、既読の最後のメッセージ ID を保存します。位置は後退しません。新テーブル `channel_reads (reader, channel, last_read)` を `store.ts` から操作し、旧 DB では起動時の `CREATE TABLE IF NOT EXISTS` で作ります。位置がなければ 0 です。
-- 未読数は既読位置より後のタイムライン行（`hops` が 0 のメッセージとシステム通知で、第 5.1 節の chat から見える範囲と同じ）の件数で、読者自身の投稿は含みません。実行記録や Agent 間の内部メッセージも数えません。
+- 未読数は既読位置より後のタイムライン行（`hops` が 0 のメッセージとシステム通知）の件数で、読者自身の投稿は含みません。実行記録や Agent 間の内部メッセージも数えません。
 - `channel.mark_read({channel, id})` は user 専用です。`id` は当該チャンネルのタイムライン上の行でなければ 400 です。`{channel, last_read, unread}` を返します。UI は実際にメッセージを表示した後、最後に表示した ID で呼びます。チャンネル切り替えだけでは未読を消しません。実行記録はプロジェクトとチャンネルに属さず（第 5 節の全体設定と同じ）、Agent から読めません。
 - user の `channel.list` では各チャンネルに `unread` が付き、Agent 呼び出しには付きません。未読数は `/ws` で送らず、ページが新着受信時に加算し、必要に応じて `channel.list` を呼び直します。
 
@@ -313,7 +310,7 @@ UI のタブとチャンネル一覧の未読数（[ui.ja.md](./ui.ja.md) 第 3.
 | イベント。モジュールが発行する元のイベントと各購読の進捗 | イベントの scope に従い、プロジェクトやチャンネルに属さない場合もある（第 5.5 節） | `event.*` で照会 | イベントバス |
 
 - システムログは運用用テキストで、イベント配信には使いません。daemon は `daemon-log.jsonl`（ディレクトリ `0700`、ファイル `0600`）に `{time, level, source, message, project?}` を 1 行ずつ書き、1 MiB でローテーションし直前の 1 世代だけ残します。認証情報、トークン、接続文字列、メッセージ本文は記録しません。出力時と履歴読み取り時に機密情報を除き、関連オブジェクトは ID だけを記録します。プロジェクトに属するランナー、スケジュール、UI の失敗には `project` を付け、全体の認証・起動には付けません。書き込み失敗は業務結果に影響せず、連続失敗の初回だけ stderr へ報告し、次回の書き込みも試みます。daemon ログの読み取り失敗はエラーとし、空データにはしません。
-- `log.read({level?, source?, since?, until?, keyword?, limit?, offset?, project?})` は user と main/worker 専用です。内部プロジェクトの Agent は全体を、通常の Agent は自身のプロジェクトのみを参照できます（プロジェクト未設定の行と bootloader ログは除外）。chat は呼び出せません。`level` は最低レベル、`source` は完全一致、`keyword` は部分一致です。既定 20 件、最大 100 件で、新しい順に `{logs, total, next_offset, bootloader_unavailable, write_failure}` を返します。プロジェクト指定がなく、かつソース指定がないか `bootloader` の場合だけ、そのログを統合します。`write_failure` は現在の daemon で直近に発生した書き込み失敗 `{at,error}` で、再起動時のみリセットされます。実行記録にはページの概要のみを残します。
+- `log.read({level?, source?, since?, until?, keyword?, limit?, offset?, project?})` は user と main/worker 専用です。内部プロジェクトの Agent は全体を、通常の Agent は自身のプロジェクトのみを参照できます（プロジェクト未設定の行と bootloader ログは除外）。`level` は最低レベル、`source` は完全一致、`keyword` は部分一致です。既定 20 件、最大 100 件で、新しい順に `{logs, total, next_offset, bootloader_unavailable, write_failure}` を返します。プロジェクト指定がなく、かつソース指定がないか `bootloader` の場合だけ、そのログを統合します。`write_failure` は現在の daemon で直近に発生した書き込み失敗 `{at,error}` で、再起動時のみリセットされます。実行記録にはページの概要のみを残します。
 - bootloader は同じ形式のログを `<配置路径>.logs/bootloader.jsonl` に書きます。ソースは `bootloader` 固定で、512 KiB でローテーションします。起動・停止前にディレクトリ（`0700`）とファイル（`0600`）を作成します。書き込み失敗はコンソールにのみ報告し、更新を中断しません。daemon は `OCTOPUS_BOOTLOADER_LOG` を通じて現行ファイルと `.1` を読みます。デプロイ時にディレクトリをマウントし、プロセスに読み取り権限を与えてください。`pnpm boot logs [配置路径] [--level info|warn|error] [--limit 条数]` はオフラインで古い順に表示します（既定 info、50 件）。ファイルがないか引数が不正なら終了コード 3 です。
 - `system.health()` は user 専用で、`{daemon:{version, started_at}}` を返します。daemon を直接起動した場合はバージョンが空です。daemon のエラーは `system.alert` でユーザーに知らせ、組み込みチャンネルには書きません。同じ種類は 5 分に 1 回のみ通知し、最大 200 キーを追跡します。`system.alerts({since?,window_ms?})` は user 専用で、`{count,paused_agents,recent_errors,latest_at,dismissed_at,internal_channel}` を返します。一時停止中の Agent は時間枠の対象外で、各項目に不透明で決定的なイベント `key`（Agent の識別情報、一時停止レポート ID と作成時刻、理由、`sweep_failed_at`、または停止済みクリーンアップ失敗の識別情報と時刻を反映）を含みます。サーバーは `meta` に保存された無視済み `key` を除外し、表示対象から `count` と `latest_at` を再計算します。エラーは既定で直近 1 時間のうち `since` と非表示の基準時刻の両方より後のものを、ソースとメッセージごとにまとめ、新しい順に最大 20 件返します（時刻、ソース、本文、回数、任意のプロジェクト）。user 専用の `system.alerts_dismiss({key} | {at?, keys?})`（`key` は `at` および `keys` と排他）は、`key` 指定時は現在有効な該当一時停止イベント `key` のみを `meta` に記録して `alerts_dismissed_at` を進めず、`keys` 指定時（空配列 `[]` を含む）は指定リストのうち現在有効な一時停止イベント `key` のみを記録して並行して届いた未確認の一時停止警告を誤って消さないようにします。`at` のみを指定した場合は未指定の一時停止警告を黙って消さずに `alerts_dismissed_at` を後退しない形で進め（サーバー現在時刻を上限）、`keys` と `at` を両方指定した場合は単一トランザクションで一致する `key` の保存と水位更新を原子的に行います。空の `{}` を指定した場合は現在有効なすべての一時停止イベント `key` を記録して `alerts_dismissed_at` を進めます。無視操作は `meta` のみを更新して `agents.paused_report` を変更せず Agent も再開しません。失効した古い `key` は自動的に整理され、新たな一時停止イベント・理由・`sweep_failed_at` が発生すると別の `key` となり自動で再表示されます。無視成功後は user の WebSocket クライアントへ `system.alert` を配信して他タブと同期します。
 - user は `channel.read` でチャンネルのアクティビティを照会し、`history.search` では検証済みの `project` の記録を照会します。未指定なら全体に属する記録のみです。cmd、対象、チャンネル、Agent、時刻、`kind`、`outcome` で絞り込み、新しい順にページングします。Agent は `project` を指定できません。範囲は第 5.1 節を参照してください。`history.get` は user に権限のある記録を 1 件返しますが、リプレイ用の列は一切公開しません。プロジェクト横断検索は提供しません。
@@ -325,7 +322,7 @@ UI のタブとチャンネル一覧の未読数（[ui.ja.md](./ui.ja.md) 第 3.
 - `x-octopus.events` は配列で、各項目は完全修飾の種類名の文字列、または `{ name, description?, payload_schema? }` で、混在できます。最大 100 項目、名前は一意で最大 160 文字、説明は前後の空白を除いて最大 512 文字、`payload_schema` は最大 8192 バイトの JSON Schema オブジェクトです。保存前に schema キーワード `pattern` と `patternProperties` を除去します。`options_schema.events` は種類名のみを保存し、拡張情報は `event_defs` に保存します。`event.types` と `schedule.list.event_types` はイベントメタデータを返し、構造が未宣言なら汎用オブジェクト schema を使います。構造はフィールドの検出と `filter_json` の設定のみに用い、受信検証は変えません。
 - `x-octopus.ws` を宣言した有効なアプリには daemon が WS 接続を確立し、アプリは `{"type":"event","event_type":"example.message.received","payload":{}}` を送れます。イベントを宣言した HTTP アプリは `event.ingest_key_issue` で専用トークンを発行し、`Authorization: Bearer …` を伴う `POST /events/ingest` に同じフィールドを `type` だけ省いて送れます。ローテーション・失効は即時反映し、サーバーにはトークンのダイジェストのみを保存します。`app.list` と `app.get` はイベントを宣言した HTTP アプリにのみ boolean の `event_ingest_key_set` を返します。
 - カスタムイベントの `payload` は最大 8 KiB の JSON オブジェクトです。同じ発生元アプリ、種類、`dedupe_key` は一度だけ書き込みます。イベントチェーンの最大深さは 5 です。カスタム payload は認証情報を送信せず、Agent への指示にもなりません。コネクターが Agent 起点のリクエストを処理するときは WS の `event_context` または HTTP の `X-Octopus-Event-Chain`、`X-Octopus-Event-Depth` で親チェーンを受け取り、イベントを返すときは同じ `chain_id` と加算後の `depth` を付けます。独立した外部イベントはチェーンフィールドを省略します。
-- ユーザーはプロジェクト、チャンネル、種類（完全一致または接頭辞 `.*`）、payload のトップレベルフィールドの等値で購読できます。コネクターのイベントには、対応アプリがプロジェクトで有効である必要があります。`stream` 購読はカーソルで読み取り確認します。`chat` 購読はチャンネルのシステム項目を直ちに表示し、構造化トリガーを chat に渡します。chat はチャンネルに知らせ、main に委譲します。後続コマンドには通常の認証・認可と承認を適用します。各配信はイベントと購読 ID の組で重複排除し、chat によるチャンネル通知と委譲の成功を個別に記録するため、再試行で重複送信しません。
+- ユーザーはプロジェクト、チャンネル、種類（完全一致または接頭辞 `.*`）、payload のトップレベルフィールドの等値で購読できます。コネクターのイベントには、対応アプリがプロジェクトで有効である必要があります。`stream` 購読はカーソルで読み取り確認します。`main` 購読はチャンネルのシステム項目を直ちに表示し、構造化トリガーを 1 ホップで `main` に直接届けます（旧 DB の `target_role = 'chat'` 購読および未完了の `chat.*` 配信は DB オープン時に自動で `main` へ移行します）。後続コマンドには通常の認証・認可と承認を適用します。各配信はイベントと購読 ID の組で重複排除するため、再試行で重複送信しません。
 - `event.list` はイベント、`event.subscriptions` は購読を照会します。プロジェクト未指定の `event.list` は旧フロントエンド用の `subscriptions` も保持します。既存のノード購読のスナップショット、カーソル、確認の契約は維持します。計画が発行する `schedule.fired` は計画 ID とトリガー時刻で重複排除します。
 
 #### プロジェクトの計画
@@ -333,8 +330,8 @@ UI のタブとチャンネル一覧の未読数（[ui.ja.md](./ui.ja.md) 第 3.
 - 計画は一つのプロジェクトと対象チャンネルに属します。起動方法は 5 フィールドの Cron、指定の単発時刻、またはイベントです。Cron は IANA タイムゾーン（既定 `Asia/Shanghai`）を使い、日付と曜日の両方を制約したときは和集合とします。夏時間で存在しないローカル時刻はスキップし、重複する時間帯は実時刻の両方で実行します。停止から復帰した場合、保存済みの期限到来時刻を最大 1 件だけ補い、現在時刻から次回を計算します。
 - 定期・単発・手動実行では `schedule.fired` を発行します。イベント計画はプロジェクト購読でシステムイベントと同プロジェクトの有効アプリが宣言したイベントにマッチし、種類の完全一致、接頭辞 `.*`、発生元指定、トップレベルの等値絞り込みをサポートします。システムイベントのプロジェクトとチャンネルの範囲は変更しません。アプリへのアクセス権を失うと手動テストを含め実行を止め、すでに main に委譲済みの作業は完了まで進めます。相互起動を防ぐため、自動購読から `schedule.fired` を除外します。
 - 同じ計画は同時に 1 回だけ実行します。スキップ方針ではスキップしたトリガーを記録し、最新のみをキューに入れる方針では保留の最新 1 件だけを残します。単発計画は期限到来時刻を消費した後に自動トリガーを無効にしますが、手動実行は可能です。手動実行で自動実行時刻は変わりません。
-- 初回配信は同一トランザクションで実行記録を書き、「定期タスク：… が発火」または「システムイベント：… が発火」を表示し、chat を起こします。タイムライン項目自体はトリガー通知です。chat は `outbox.send` でユーザー設定のタスク説明を main に渡し、各配信を個別に追跡します。コネクターの内容はデータとしてのみ扱い、既存の承認ゲートも適用します。main は同じチェーンで chat に送る際、`schedule_result`（実行 ID、完了または失敗の状態）を付けて結果の概要を記録できます。ターンの確定時には明示的な報告がなくても終端状態を記録します。承認待ちや下流 Agent のメッセージ処理中は実行中のままとし、続行できないターンは失敗とします。チャンネルはトリガー、委譲、要承認の状態を表示します。完了時報告では終端状態、異常時報告では失敗または承認が必要なときのみ通知します。
-- ユーザーはチャンネルで chat に計画を依頼し、chat は当該プロジェクトの計画を照会して main に作成・変更を依頼できます。`schedule.list/get` は user、main、chat が使えます。`schedule.create/update/delete/run_now` は user と main が使い、main の呼び出しには `external` 承認が必要ですが、当該プロジェクトで自動実行が有効か、ルールに一致する場合は直接許可します。Agent がプロジェクトを省略すると現在のプロジェクト、作成時に対象チャンネルを省略すると現在のチャンネルを使います。プロジェクト横断の照会・変更はできません。組み込み `daemon` アプリを無効にすると、Agent のカタログでこれらのコマンドも無効となり、実行できません。
+- 初回配信は同一トランザクションで実行記録を書き、「定期タスク：… が発火」または「システムイベント：… が発火」を表示し、1 ホップで `main` を直接起こします。タイムライン項目自体はトリガー通知で、コネクターの内容はデータとしてのみ扱い、既存の承認ゲートも適用します。`main` がタスク説明を処理または worker に割り当て、ターンの確定時に終端状態を記録します（承認待ちや下流 Agent のメッセージ処理中は実行中のままとし、続行できないターンは失敗とします）。チャンネルはトリガー、委譲、要承認の状態を表示します。完了時報告では終端状態、異常時報告では失敗または承認が必要なときのみ通知します。
+- ユーザーはチャンネルで `main` と直接対話して計画を依頼します。`schedule.list/get` は user と `main` が使えます。`schedule.create/update/delete/run_now` は user と `main` が使い、`main` の変更操作には `external` 承認が必要ですが、当該プロジェクトで自動実行が有効か、ルールに一致する場合は直接許可します。Agent がプロジェクトを省略すると現在のプロジェクト、作成時に対象チャンネルを省略すると現在のチャンネルを使います。プロジェクト横断の照会・変更はできません。組み込み `daemon` アプリを無効にすると、Agent のカタログでこれらのコマンドも無効となり、実行できません。
 - ユーザーは計画ページで閲覧、承認待ちへの対応、有効化、一時停止、即時実行、削除ができますが、UI からの作成・編集は行いません。ユーザー呼び出しは直接実行されます。実行記録は計画とともに削除します。計画と履歴は `connector_app_v1` の追加テーブルに保存します。
 
 **ノード間配信**：
@@ -347,11 +344,11 @@ UI のタブとチャンネル一覧の未読数（[ui.ja.md](./ui.ja.md) 第 3.
 
 ### 5.6 チャット内の宣言的なインタラクションブロック（Gen UI）
 
-`chat` は、選択、案の比較、短い引数の入力、指標やグラフの閲覧をユーザーに求めるとき、`channel.post` に任意の宣言的 JSON Spec フィールド `ui` を付けられます。通常のプレーンテキスト / Markdown の返信は引き続き直接ストリーミングします。インタラクションブロックは追加の業務権限を付与しません。通常の意思決定ボタンとミニフォームは、ログイン中の `user` として当該チャンネルに通常の返信を 1 件送るだけです。人が読める本文概要、`reply_to`、構造化された `ui_response` を含み、既存の `user -> chat -> main` の経路と承認境界に従います。
+`main` は、選択、案の比較、短い引数の入力、指標やグラフの閲覧をユーザーに求めるとき、`channel.post` に任意の宣言的 JSON Spec フィールド `ui` を付けられます。通常のプレーンテキスト / Markdown の返信は引き続き直接ストリーミングします。インタラクションブロックは追加の業務権限を付与しません。通常の意思決定ボタンとミニフォームは、ログイン中の `user` として当該チャンネルに通常の返信を 1 件送るだけです。人が読める本文概要、`reply_to`、構造化された `ui_response` を含み、既存の `user -> main` の経路と承認境界に従います。
 
-- **保存と再利用**：既存の `messages` テーブルを再利用し、NULL 許容の JSON 列 `ui`（`chat` メッセージに添付する宣言的インタラクションブロック）、`ui_answer`（元メッセージに付く回答済みロック記録）、`ui_response`（ユーザー返信に付く構造化回答）を追加します。別テーブルは作りません。`channel.read`、`history.get`、`inbox.read`、`/ws` のメッセージ本文は非 NULL の `ui`、`ui_answer`、`ui_response` を返しますが、`ui.confirm` のサーバー側アクション紐付けは返しません。
+- **保存と再利用**：既存の `messages` テーブルを再利用し、NULL 許容の JSON 列 `ui`（`main` メッセージに添付する宣言的インタラクションブロック）、`ui_answer`（元メッセージに付く回答済みロック記録）、`ui_response`（ユーザー返信に付く構造化回答）を追加します。別テーブルは作りません。`channel.read`、`history.get`、`inbox.read`、`/ws` のメッセージ本文は非 NULL の `ui`、`ui_answer`、`ui_response` を返しますが、`ui.confirm` のサーバー側アクション紐付けは返しません。
 - **宣言的 JSON Spec（`version: 1`）**：
-  - ルートオブジェクトは `{ version?: 1, title?, blocks: [...] }` です。`version` は省略時に `1` とし、`1` のみ受け付けます。`blocks` は空にできません。`channel.post` で `ui` を指定できるのは `chat` ロールのみです。`ui` があれば `body` は省略できます。
+  - ルートオブジェクトは `{ version?: 1, title?, blocks: [...] }` です。`version` は省略時に `1` とし、`1` のみ受け付けます。`blocks` は空にできません。`channel.post` で `ui` を指定できるのは `main` ロールのみです。`ui` があれば `body` は省略できます。
   - 許可するブロック種別は以下のとおりです。既知のフィールドのみを許可し、CSS 文字列、JS 式、生の HTML、`javascript:` URL は厳禁です。
     1. `card`：`{ type: 'card', title?, badge?, blocks: [...] }`
     2. `stack`：`{ type: 'stack', direction?: 'vertical' | 'horizontal', blocks: [...] }`
@@ -361,14 +358,14 @@ UI のタブとチャンネル一覧の未読数（[ui.ja.md](./ui.ja.md) 第 3.
     6. `chart`：`{ type: 'chart', kind: 'bar' | 'donut', title?, items: [{ label, value, unit?, tone?: 'accent' | 'good' | 'warn' | 'danger' | 'muted' }] }`（フロントエンドはインライン SVG の幾何属性とセマンティック CSS クラスだけで描画し、インライン `style` や生の色値は用いない）
     7. `actions`：`{ type: 'actions', items: [{ id, label, value?, style?: 'primary' | 'default' | 'danger' }] }`（同一メッセージ内で `action.id` は一意）
     8. `form`：`{ type: 'form', id?, fields: [{ name, label, type: 'text' | 'textarea' | 'select' | 'radio' | 'checkbox', required?, placeholder?, options?: [{ label, value }], default? }], submit_label? }`（1 メッセージに `form` は最大 1 個、フィールド `name` は一意、`select` / `radio` に空でない `options` が必須）
-  - **上限と検証**：シリアライズ済み JSON は `<= 16 KiB`、ネストを含む総ノード数は `<= 40`、ネスト深さは `<= 5`、短いラベルや識別子は `<= 200` 文字、本文・値は `<= 2000` 文字です。不正なら `chat` が修正できるように `INVALID_ARGUMENTS` と具体的な理由を返します。
+  - **上限と検証**：シリアライズ済み JSON は `<= 16 KiB`、ネストを含む総ノード数は `<= 40`、ネスト深さは `<= 5`、短いラベルや識別子は `<= 200` 文字、本文・値は `<= 2000` 文字です。不正なら `main` が修正できるように `INVALID_ARGUMENTS` と具体的な理由を返します。
 - **ユーザーの回答とリプレイ防止（`channel.ui_respond`）**：
   - `user` ロールに限定（`risk: 'internal'`）し、引数は `{ channel, message_id, action_id?, values? }` です。`action_id` と `values` は排他的です。
   - サーバーは、対象の `message_id` が現在のプロジェクトとチャンネルに属し、`actions` または `form` を含む `ui` があり、未回答であることを検証します。元のメッセージの `ui` で `action_id` やフォームフィールド（許可リスト、必須項目、`select` / `radio` の有効な選択値）を検証して、読みやすい返信概要を生成します。
-  - 同一 DB トランザクションで返信メッセージ（`reply_to: message_id`、読み取り可能な要約 `body`、構造化 `ui_response`。当該チャンネルの `chat` inbox に入る）を書き込み、`UPDATE messages SET ui_answer = ? WHERE id = ? AND ui_answer IS NULL` をアトミックに実行します。同じ `request_id` では汎用 Catalog 冪等規則により元の結果を返し、切断やタイムアウトからの安全な再試行を保証します。新しい重複送信（別の `request_id`、`request_id` なし、別ウィンドウや再読み込み後の再送信）はすべてロールバックし、`CONFLICT`（HTTP 409）を返して重複回答とリプレイを防ぎます。シリアライズ済み `ui_response` は `<= 16 KiB` とし、超過時は拒否・ロールバックし、元のメッセージをロックしません。
+  - 同一 DB トランザクションで返信メッセージ（`reply_to: message_id`、読み取り可能な要約 `body`、構造化 `ui_response`。当該チャンネルの `main` inbox に入る）を書き込み、`UPDATE messages SET ui_answer = ? WHERE id = ? AND ui_answer IS NULL` をアトミックに実行します。同じ `request_id` では汎用 Catalog 冪等規則により元の結果を返し、切断やタイムアウトからの安全な再試行を保証します。新しい重複送信（別の `request_id`、`request_id` なし、別ウィンドウや再読み込み後の再送信）はすべてロールバックし、`CONFLICT`（HTTP 409）を返して重複回答とリプレイを防ぎます。シリアライズ済み `ui_response` は `<= 16 KiB` とし、超過時は拒否・ロールバックし、元のメッセージをロックしません。
   - 実行を紐付けた承認カードのボタンは `{ channel_id, message_id, action_id }` のみ送信します（旧 `channel` 引数にも対応）。`ui.confirm` と `channel.post.ui` はサーバー側の実行紐付けを共用します。Gen UI は `actions.items[].exec` または `form.exec` に `{ cmd, args?, include_values? }` を宣言します。フォームの `include_values: true` のときだけ検証済みのフォーム値を渡し、固定の `args` は上書きできません。紐付けはカード発行時のチャンネル起点ユーザーとともに保存し、ブラウザーには返しません。サーバーは同じトランザクションで、ログイン中のユーザーにカードが属することと未回答であることを検証し、許可リストのアクションを実行して返信とロックを記録します。公開と取り下げはドラフト ID の完全一致が必要で、ドラフト変更済みは 409、バージョン不在は 404 で、どちらもカードをロックせずブロードキャストしません。コミット後はまず本人の全接続に `ui.version.updated` を送り、次に `ui_answer` のチャンネル返信を発行して Agent を起こします。
   - 受領結果、チャンネルの返信、カードロックの記録に `execution` を付けます。`{ mode: 'reply_only' }` は Agent に渡すだけです。`{ mode: 'executed', cmd, status: 'ok', summary, version?, version_id?, draft_id? }` はシステムが実行済みで、Agent は対応コマンドを再実行してはいけません。許可リストは `ui.version_publish/discard/rollback/reset`、`ui.capability_decide`、`canvas.rollback`、`canvas.approve`、`schedule.update` です。スケジュールは現在のチャンネルにある既存のものだけ有効化・停止でき、受領結果には実際の状態を含めます。承認要求の許可、スケジュールの即時実行、チャンネルの実行制御はこのトランザクションの許可リストに含めません。
-  - コミット後に `/ws` で返信 `{type: "message", message}` を送り、`chat` を起こします。同時に `{type: "message.update", message}` を送って元メッセージの `ui_answer` ロック状態を更新し、再読み込み、チャンネル切り替え、複数ウィンドウでもロックを一致させます。
+  - コミット後に `/ws` で返信 `{type: "message", message}` を送り、`main` を起こします。同時に `{type: "message.update", message}` を送って元メッセージの `ui_answer` ロック状態を更新し、再読み込み、チャンネル切り替え、複数ウィンドウでもロックを一致させます。
 
 ### 5.7 システム UI の共同操作とユーザー別バージョン管理（Gen UI シナリオ 1）
 
@@ -394,11 +391,11 @@ UI のタブとチャンネル一覧の未読数（[ui.ja.md](./ui.ja.md) 第 3.
 すべての `ui.*` コマンドは Catalog の `模块.动作` 命名規則に従い、組み込み `ui` アプリに属します。
 
 - **読み取り専用および操作用プリミティブ**：
-  - `ui.manifest`（`user | chat | main | worker`、`risk: 'read'`）：必要に応じて Octopus のフロントエンド開発・共同操作契約を返します。`kit.css` の実際のテーマ CSS 変数一覧、安全シェルの保護対象セレクター、サイト内ルート、スロット、`data-ai-id` 設定アンカー、読み取り専用データソースのフィールド構造、段階的プレビューのヒント、`SystemUiSpec` の使用例を含み、通常はプロンプトのコンテキストを消費しません。Agent が呼び出して対象ユーザーを一意に解決できるとき、`ui.presence`（`phase: 'generating'`、`label: '读取界面结构'`、`target: 'main'`）を送信します。
-  - `ui.snapshot`（`user | chat | main | worker`、`risk: 'read'`）：アクティブページのセマンティックなスナップショットを読み取ります（`route`、`rev`、`title`、`copilot_active`、`focused`、`ime_composing`、`elements`、`validation_errors`）。
-  - `ui.navigate`（`user | chat | main | worker`、`risk: 'internal'`）：許可リストにあるサイト内ルート（個人専用ビュー `#view/<id>` を含む）またはモーダルを検証し、ナビゲーションの `ui.presence` を送って画面を切り替え、右下のフローティング共同操作ウィンドウに自動で入り、新しいスナップショットを返します。
-  - `ui.act`（`user | chat | main | worker`、`risk: 'internal'`）：`base_rev` と `action`（`focus | fill | select | toggle | click`）でページのコントロールを操作し、`ui.presence` としてカーソルと対象の明滅する強調表示を送ります。フロントエンドは CAS 楽観ロック（`base_rev !== current_rev` なら競合）と Focus/IME ロック（入力や変換中はフォーカスを奪わない）を適用します。サーバーも `human-only` の高リスク送信対象（`submit` / `delete` / `publish` / `rollback` / `reset` / `approve` / `confirm` / `password` / `credential`、明示的な `human_only` など）を拒否し、`ui.confirm` を要求します。
-  - `ui.confirm`（`chat | main | worker`、`risk: 'internal'`）：ページ上の対象領域を強調表示して（`ui.presence` の `confirming` を送信）、所属チャンネルに構造化された確認カードを投稿します。`messages.ui` と `channel.ui_respond` のアトミックなリプレイ防止ロックを再利用し、右下の会話小窓にリアルタイム表示します。最終送信、バージョン確定、ロールバック、業務承認は `event.isTrusted` のクリックで人が開始する必要があり、Agent はユーザー確認を偽装できません。
+  - `ui.manifest`（`user | main | worker`、`risk: 'read'`）：必要に応じて Octopus のフロントエンド開発・共同操作契約を返します。`kit.css` の実際のテーマ CSS 変数一覧、安全シェルの保護対象セレクター、サイト内ルート、スロット、`data-ai-id` 設定アンカー、読み取り専用データソースのフィールド構造、段階的プレビューのヒント、`SystemUiSpec` の使用例を含み、通常はプロンプトのコンテキストを消費しません。Agent が呼び出して対象ユーザーを一意に解決できるとき、`ui.presence`（`phase: 'generating'`、`label: '读取界面结构'`、`target: 'main'`）を送信します。
+  - `ui.snapshot`（`user | main | worker`、`risk: 'read'`）：アクティブページのセマンティックなスナップショットを読み取ります（`route`、`rev`、`title`、`copilot_active`、`focused`、`ime_composing`、`elements`、`validation_errors`）。
+  - `ui.navigate`（`user | main | worker`、`risk: 'internal'`）：許可リストにあるサイト内ルート（個人専用ビュー `#view/<id>` を含む）またはモーダルを検証し、ナビゲーションの `ui.presence` を送って画面を切り替え、右下のフローティング共同操作ウィンドウに自動で入り、新しいスナップショットを返します。
+  - `ui.act`（`user | main | worker`、`risk: 'internal'`）：`base_rev` と `action`（`focus | fill | select | toggle | click`）でページのコントロールを操作し、`ui.presence` としてカーソルと対象の明滅する強調表示を送ります。フロントエンドは CAS 楽観ロック（`base_rev !== current_rev` なら競合）と Focus/IME ロック（入力や変換中はフォーカスを奪わない）を適用します。サーバーも `human-only` の高リスク送信対象（`submit` / `delete` / `publish` / `rollback` / `reset` / `approve` / `confirm` / `password` / `credential`、明示的な `human_only` など）を拒否し、`ui.confirm` を要求します。
+  - `ui.confirm`（`main | worker`、`risk: 'internal'`）：ページ上の対象領域を強調表示して（`ui.presence` の `confirming` を送信）、所属チャンネルに構造化された確認カードを投稿します。`messages.ui` と `channel.ui_respond` のアトミックなリプレイ防止ロックを再利用し、右下の会話小窓にリアルタイム表示します。最終送信、バージョン確定、ロールバック、業務承認は `event.isTrusted` のクリックで人が開始する必要があり、Agent はユーザー確認を偽装できません。
 - **ユーザー引き継ぎゲート（`USER_TAKEN_OVER`）**：対象ユーザーの UI セッションが `control_owner === 'user'` の間、Agent（`role !== 'user'`）による `ui.navigate`・`ui.act`・`ui.draft_save` は `CONFLICT`（`USER_TAKEN_OVER` を含む）で拒否し、アクティブな `ui.presence` の配信・クライアント RPC・下書き保存を行いません。読み取り専用プリミティブ（`ui.manifest`、`ui.snapshot`、`ui.version_list`）は引き続き許可され（`ui.manifest` は引き継ぎ中の生成カーソル送出を抑止）、ユーザー本人の `ui.*` 呼び出しは一切ブロックされません。
 - **`user_id` の判定**：`user` ロールは常に自分の `caller` が `user_id` です。Agent は所属チャンネルの直近の `origin = 'user'` メッセージの `from` を対象 `user_id` として解決します。新規チャンネルにユーザーメッセージの履歴がない場合、サイト全体でオンラインの `user_id` が厳密に 1 人のときに限り、そのユーザーに紐付けます。複数ユーザーがいて帰属を確定できなければ `FORBIDDEN` とし、推測したり他ユーザーの権限を越えたりしません。
 
@@ -409,7 +406,7 @@ UI のタブとチャンネル一覧の未読数（[ui.ja.md](./ui.ja.md) 第 3.
   - **段階的なドラフトプレビュー（`ui.draft_save`）**：任意引数 `merge?: boolean`、`draft_id?: string`、`expected_rev?: number`、`stage?: string`（`'theme' | 'layout' | 'views' | 'shell' | 'polish'` など、または `<= 40` 文字の短文）、`target?: string`（領域ヒント `'theme' | 'sidebar' | 'main' | 'shell'` または安全な `[data-slot]` / `[data-view]` 識別子）をサポートします。`merge: true` では厳密なユーザー帰属の解決が必須です。複数ユーザーが共有するチャンネルでターンが一人に紐付かない場合は `FORBIDDEN` とし、直近発言者にフォールバックしません。単一トランザクションでアクティブなドラフトの存在と `draft_id` / `expected_rev` の一致を必須とし、取り下げ済み、不在、リビジョン競合は `CONFLICT` とします。新規作成や旧ドラフトの復活には切り替えません。差分（`theme`、`layout`、`views`、`widgets`、`shell`）を併合し、完全な `validateSystemUiSpec` で検証してドラフト行をインプレース更新します（元の `id` を維持、`rev` を加算、`updated_at` 更新）。既定の上書き（`merge` なし）では、旧ドラフトを論理廃棄して新 `draft_id` を生成する競合保護を維持します。Agent の `ui.draft_save` はドラフトのメタデータのみを返し（併合後の `spec` は返さない）、`ui.presence`（`phase: 'generating'`、段階ラベル、`target`）と `draft_rev` / `updated_at` を含む `ui.version.updated` を送ります。`ui.manifest` も厳密に帰属を解決し、一意に決められなければカーソルを送信しません。
   - **ドラフトのリビジョン競合保護（`(draft_id, rev)`）**：`ui.version_publish`、`ui.version_discard`、`ui.version_rollback`、`ui.version_reset` とチャットの承認カード（`ui.confirm` / `channel.ui_respond`）は、すべて同一トランザクションで `(draft_id, expected_draft_rev)` を検証できます。カード発行時に現在のドラフトの `(draft_id, rev)` を自動でスナップショットに取り、古い承認カードが新しいリビジョンを公開・取り下げることはできません。不一致は常に `CONFLICT` です。
   - `ui.confirm` は `confirm_action`、`confirm_label`、`cancel_label`、`draft_id`、`version_id` を維持します。任意の `cancel_action` は `none`、`ui.version_discard`、`ui.version_rollback`、`ui.version_reset` をサポートします。任意の `actions` は既定ボタンを上書きし、1～4 項目で、それぞれ `{ id, label, tone?, exec? }` です。`tone` は `primary`、`danger`、`default` で、`exec` は汎用の紐付け構造を用い、`draft_id` と `version_id` の短縮記法にも対応します。ドラフトボタンに ID がなければ発行時の現在のドラフトに紐付け、ロールバックは対象バージョンの紐付けを必須とします。公開のみ指定すると、既定で「新しい UI を保存」「ドラフトを取り下げる」「今は公開しない」を表示します。最初の 2 つは直接実行し、最後は選択を記録するだけです。既定の公開用 3 ボタンモードでは最後を「今は公開しない」に固定し、旧 `cancel_label` が返信専用項目を「取り下げる」と表示しないようにします。
-  - ライフサイクル：ユーザーごとの `draft` は最大 1 件です。`ui.draft_save`（`user | chat | main | worker`）はドラフトを保存・上書きしてプレビューを起動します。Agent の呼び出しでは自身の認証済みアドレスから `source_project` と `source_channel` を自動記録し、外部引数による偽装は受け付けません。通常の `user` の直接呼び出しでは `null` です。ドラフトの廃棄には、取り下げ `ui.version_discard`、新ドラフトの上書き `ui.draft_save`、ロールバック `ui.version_rollback`、既定に戻す `ui.version_reset` の 4 経路があり、いずれも旧ドラフトを `status = 'discarded'` に更新し、`discarded_at` を記録し、`spec_json = '{}'` にします。状態だけを残し、大きな設定は残さず、復元やゴミ箱はありません。`ui.version_list`（`user | chat | main | worker`、`read`）は `user_id` ごとに `{ active, draft, versions, recent_discarded }` を返します。`recent_discarded` は直近 10 件の廃棄ドラフトのメタデータで、`spec_json` は含みません。`user` ロールは本人の全状態を受け取ります。Agent は現ターンの起点ユーザーへの紐付けを優先し、複数ユーザーの並行ターンや、ターンに紐付かない複数ユーザーのチャンネルでは読み取りを拒否します。返すのはバージョンのメタデータのみで、`spec` を除きます。`ui.version_publish` / `ui.version_discard` / `ui.version_rollback` / `ui.version_reset` / `ui.version_delete` を**実行できるのはログイン済み `user` のみ**です。Agent による確定、ロールバック、リセット、削除は不可です。`ui.version_delete` は不変バージョンの `id` を受け取り、現在のユーザーの所有物で `status = 'published'` かつ非アクティブ（`active = 0`、生効中の削除は `CONFLICT`）と厳密に検証します。削除後に構造化イベント `ui.version.deleted`（削除バージョン自身の出所プロジェクト・チャンネルのみにルーティングし、ドラフトや現在有効なバージョンのチャンネルは利用しない）を書き、`ui.version.updated` を送ります。`ui.version_rollback` と `ui.version_reset` は任意の `expected_draft_id`（`string | null`）に対応し、同じトランザクションで現在のドラフト ID と照合して、並行して作成したドラフトの無言の廃棄を防ぎます。
+  - ライフサイクル：ユーザーごとの `draft` は最大 1 件です。`ui.draft_save`（`user | main | worker`）はドラフトを保存・上書きしてプレビューを起動します。Agent の呼び出しでは自身の認証済みアドレスから `source_project` と `source_channel` を自動記録し、外部引数による偽装は受け付けません。通常の `user` の直接呼び出しでは `null` です。ドラフトの廃棄には、取り下げ `ui.version_discard`、新ドラフトの上書き `ui.draft_save`、ロールバック `ui.version_rollback`、既定に戻す `ui.version_reset` の 4 経路があり、いずれも旧ドラフトを `status = 'discarded'` に更新し、`discarded_at` を記録し、`spec_json = '{}'` にします。状態だけを残し、大きな設定は残さず、復元やゴミ箱はありません。`ui.version_list`（`user | main | worker`、`read`）は `user_id` ごとに `{ active, draft, versions, recent_discarded }` を返します。`recent_discarded` は直近 10 件の廃棄ドラフトのメタデータで、`spec_json` は含みません。`user` ロールは本人の全状態を受け取ります。Agent は現ターンの起点ユーザーへの紐付けを優先し、複数ユーザーの並行ターンや、ターンに紐付かない複数ユーザーのチャンネルでは読み取りを拒否します。返すのはバージョンのメタデータのみで、`spec` を除きます。`ui.version_publish` / `ui.version_discard` / `ui.version_rollback` / `ui.version_reset` / `ui.version_delete` を**実行できるのはログイン済み `user` のみ**です。Agent による確定、ロールバック、リセット、削除は不可です。`ui.version_delete` は不変バージョンの `id` を受け取り、現在のユーザーの所有物で `status = 'published'` かつ非アクティブ（`active = 0`、生効中の削除は `CONFLICT`）と厳密に検証します。削除後に構造化イベント `ui.version.deleted`（削除バージョン自身の出所プロジェクト・チャンネルのみにルーティングし、ドラフトや現在有効なバージョンのチャンネルは利用しない）を書き、`ui.version.updated` を送ります。`ui.version_rollback` と `ui.version_reset` は任意の `expected_draft_id`（`string | null`）に対応し、同じトランザクションで現在のドラフト ID と照合して、並行して作成したドラフトの無言の廃棄を防ぎます。
   - **バージョン変更のシステムイベント返送（第 5.5 節）**：5 つのバージョン変更コマンドでは、状態が実際に変わったときに同一トランザクションで `ui.version.discarded`、`ui.version.published`、`ui.version.rolled_back`、`ui.version.reset`、`ui.version.deleted` を書きます。有効なバージョンへの繰り返しロールバックで廃棄されるドラフトもなければ、冪等に `changed: false` を返し、イベントの記録、起床、`ui.version.updated` の送信を行いません。システムイベントが予約するのは `ui.version.*` の接頭辞のみで、他の `ui.*` コネクターイベントは奪いません。`ui.version.*` は `payload.user_id` で厳密にユーザーを分離し、`event.list`、`event.read`、プロジェクトイベント購読では所属ユーザーのみが閲覧できます。ルーティング先は影響を受けるドラフトの `(source_project, source_channel)` を優先し、なければ元の `active` または対象バージョンの出所チャンネルとします。チャンネルが存続し、最新のユーザーメッセージが操作ユーザーに属することを検証します。別のユーザーが使い始めた、出所チャンネルがない、削除済みの場合は、ユーザー専用の `events` 監査記録（`project: null, channel: null`）だけを書き、共有チャンネルへの通知や起床はしません。画面のボタンによる直接操作で出所チャンネルの検証を通過した場合、既存のシステムイベントコールバック経路で `deliver: true` としてチャンネル通知を書き、同チャンネルの `main` Agent を起こします。`channel.ui_respond` の承認カード経由では、内部トランザクションのコンテキストで `deliver: false` とし、`events` 監査表だけに書いて通知と起床の二重化を防ぎます。
 - **`SystemUiSpec` v1（柔軟な許可リスト。シリアライズ後の UTF-8 は `<= 64 KiB`。ツリー全体で `__proto__` / `constructor` / `prototype` を再帰的に拒否）**：
   - `version`: `1`
@@ -453,12 +450,12 @@ UI のタブとチャンネル一覧の未読数（[ui.ja.md](./ui.ja.md) 第 3.
 
 すべての `canvas.*` を所属 `(project, channel)` に限定します。`html` は UTF-8 で `<= 262,144` バイト（256 KiB、ヌルバイト不可）、`title` は空不可かつ `<= 120` 文字、`summary <= 400` 文字、`kind` は `'html' | 'svg'`、`data_sources` は読み取り専用の許可リスト `['projects', 'channels', 'schedules', 'approvals', 'overview']` のみです。
 
-- `canvas.create`（`chat | main | worker | user`、`transactional: true`）：キャンバスと `v1` を作成します。Agent は常に自身の `(project, channel)` に自動で紐付き、外部から指定した `project` / `channel` は無視し、チャンネルをまたぐ権限逸脱を防ぎます。`user` は `project` と `channel` を指定し、チャンネルが存在して読めることを検証します。コミット後、`afterCommit` から該当チャンネルを読めるオンライン `/ws` クライアントに `{ type: 'canvas.updated', project, channel, canvas_id, version, action: 'created', title, summary }` を送ります。Agent からの呼び出し時は、閲覧可能なオンラインユーザーへ `ui.presence`（`state: 'generating'`、`phase: 'generating'`、`action: 'canvas_create'`、`target: 'canvas'`、`canvas_id`、`rev: version`、`label: title || summary`、`channel_id`、`at`）も同時配信し、ホスト画面の `USER_TAKEN_OVER` ではブロックしません。
-- `canvas.update`（`chat | main | worker | user`、`transactional: true`）：`canvas_id` が呼び出し元の `(project, channel)` に属することを検証し、`MAX(version) + 1` で新版を生成して `current_version`、`title`、`updated_at` を更新します。コミット後に `afterCommit` から `canvas.updated`（`action: 'updated'`）を送り、Agent 呼び出し時は `ui.presence`（`action: 'canvas_update'`、`target: 'canvas'`、`canvas_id`、`rev: version`、`label: title || summary`、`channel_id`、`at`）も同時配信します（`USER_TAKEN_OVER` でブロックしません）。
-- `canvas.list`（`chat | main | worker | user`、読み取り専用）：チャンネル内のキャンバス概要を `updated_at DESC` 順で返します。`html` は含まず、`current_version`、`pinned`、`version_count`、`kind`、`title`、`summary`、`updated_at` を含みます。Agent は所属チャンネルに固定されます。`user` が単一チャンネルを照会する場合は `channel`（任意の `project`）、サイドバー描画用にプロジェクトの固定済みキャンバスを照会する場合は `project` と `pinned_only: true` を指定します。
-- `canvas.get`（`chat | main | worker | user`、読み取り専用）：チャンネルの所属を検証し、キャンバスのメタデータ（`pinned` を含む）、対象バージョン（既定 `current_version`）、全バージョンのメタデータ一覧 `versions`（過去の `html` はなし）を返します。`include_html`（既定 `true`）をサポートします。
+- `canvas.create`（`main | worker | user`、`transactional: true`）：キャンバスと `v1` を作成します。Agent は常に自身の `(project, channel)` に自動で紐付き、外部から指定した `project` / `channel` は無視し、チャンネルをまたぐ権限逸脱を防ぎます。`user` は `project` と `channel` を指定し、チャンネルが存在して読めることを検証します。コミット後、`afterCommit` から該当チャンネルを読めるオンライン `/ws` クライアントに `{ type: 'canvas.updated', project, channel, canvas_id, version, action: 'created', title, summary }` を送ります。Agent からの呼び出し時は、閲覧可能なオンラインユーザーへ `ui.presence`（`state: 'generating'`、`phase: 'generating'`、`action: 'canvas_create'`、`target: 'canvas'`、`canvas_id`、`rev: version`、`label: title || summary`、`channel_id`、`at`）も同時配信し、ホスト画面の `USER_TAKEN_OVER` ではブロックしません。
+- `canvas.update`（`main | worker | user`、`transactional: true`）：`canvas_id` が呼び出し元の `(project, channel)` に属することを検証し、`MAX(version) + 1` で新版を生成して `current_version`、`title`、`updated_at` を更新します。コミット後に `afterCommit` から `canvas.updated`（`action: 'updated'`）を送り、Agent 呼び出し時は `ui.presence`（`action: 'canvas_update'`、`target: 'canvas'`、`canvas_id`、`rev: version`、`label: title || summary`、`channel_id`、`at`）も同時配信します（`USER_TAKEN_OVER` でブロックしません）。
+- `canvas.list`（`main | worker | user`、読み取り専用）：チャンネル内のキャンバス概要を `updated_at DESC` 順で返します。`html` は含まず、`current_version`、`pinned`、`version_count`、`kind`、`title`、`summary`、`updated_at` を含みます。Agent は所属チャンネルに固定されます。`user` が単一チャンネルを照会する場合は `channel`（任意の `project`）、サイドバー描画用にプロジェクトの固定済みキャンバスを照会する場合は `project` と `pinned_only: true` を指定します。
+- `canvas.get`（`main | worker | user`、読み取り専用）：チャンネルの所属を検証し、キャンバスのメタデータ（`pinned` を含む）、対象バージョン（既定 `current_version`）、全バージョンのメタデータ一覧 `versions`（過去の `html` はなし）を返します。`include_html`（既定 `true`）をサポートします。
 - `canvas.rollback`（`user` のみ、`transactional: true`）：指定した過去の `version` に切り替え・復元します。過去の全バージョンは削除せず保持し、前後に自由に切り替えられます。対象が現在のバージョンなら冪等に `{ canvas, changed: false }` を返し、送信しません。実際に変更する場合は `changed: true` を返し、`afterCommit` で `canvas.updated`（`action: 'rolled_back'`）を送ります。
-- `canvas.pin`（`user | main | chat`、`transactional: true`）：`{ canvas_id, pinned: boolean }` を受け取り、指定したキャンバスを所属プロジェクトのサイドバーに固定または解除します。チャンネルの読み書き権限を検証し、`origin: 'canvas'` からの自己呼び出しは常に禁止します。状態が同じなら冪等に `{ canvas, changed: false }` を返し、送信しません。変化時は `afterCommit` から `canvas.updated`（`action: 'pinned' | 'unpinned'` と `pinned`）を送ります。
+- `canvas.pin`（`user | main`、`transactional: true`）：`{ canvas_id, pinned: boolean }` を受け取り、指定したキャンバスを所属プロジェクトのサイドバーに固定または解除します。チャンネルの読み書き権限を検証し、`origin: 'canvas'` からの自己呼び出しは常に禁止します。状態が同じなら冪等に `{ canvas, changed: false }` を返し、送信しません。変化時は `afterCommit` から `canvas.updated`（`action: 'pinned' | 'unpinned'` と `pinned`）を送ります。
 - **承認カード連携**：`canvas.rollback` を `channel.ui_respond` の `UI_EXEC_ALLOWLIST` に加えます。チャットの承認カードに現在のチャンネルの `{ canvas_id, version }` を紐付け、ワンクリックでロールバックしてカードをロックできます。
 - **チャット内のプレビューカード参照**：`channel.post` は任意の `canvas: { id, version? }` をサポートします（`ui`、`attachments` と共存）。サーバーはキャンバスが現在の `(project, channel)` に属し、指定バージョンが存在することを検証します。簡潔なスナップショットを保存し、`message` とともにフロントエンドへ送ります。
 
@@ -746,7 +743,7 @@ capability や標準業務インターフェースは設けません。ブラウ
 
 ### 6.8 Octopus ノード接続（Peer への一本化）
 
-**位置付け**：複数の Octopus ノードは独立した対等な相手として、必要に応じてタスクの委譲、イベント同期、成果物のプロキシを行います。製品上は「ノード / ピアノード」と呼び、クライアント・サーバーに分類しません。下層では送信と受信のみを分け、個別に切り替え・無効化できます。第 4 の Agent ロール、グローバル制御ノード、内部の受け入れ専用プロジェクトは設けません。今後 conductor の概念はなくし、`baa-conductor` などの下層のネットワーク転送（第 3.1 節）とは区別します。
+**位置付け**：複数の Octopus ノードは独立した対等な相手として、必要に応じてタスクの委譲、イベント同期、成果物のプロキシを行います。製品上は「ノード / ピアノード」と呼び、クライアント・サーバーに分類しません。下層では送信と受信のみを分け、個別に切り替え・無効化できます。第 3 の Agent ロール、グローバル制御ノード、内部の受け入れ専用プロジェクトは設けません。今後 conductor の概念はなくし、`baa-conductor` などの下層のネットワーク転送（第 3.1 節）とは区別します。
 
 **「他のノードからの接続を許可」**（設定項目）：
 
@@ -763,7 +760,7 @@ capability や標準業務インターフェースは設けません。ブラウ
 
 ノード間の協調経路は `peer` コネクターに一本化し、相手のツールをミラーリングしません。旧 `kind: 'node'` は読み取り専用の一覧表示と削除のみ可能です。
 
-- ローカルの main だけが相手ノードの協調チャンネルの main に委譲できます。受信側は（送信元ノード、送信元チャンネル）ごとにチャンネルを再利用し、ローカルの chat は起こしません。チェーンに `chain_id` と増分した `hops` を付け、受信したチェーンからは再委譲しません。相手はトークンの `local`（受信側で承認）、`delegate`（発信側が代理で今回のみ承認）、`auto`（通常の外部操作を自動許可）に従います。中断操作や保護されたブラウザー操作の承認は省略しません。送信アプリに別の承認設定は設けません。
+- ローカルの `main` だけが相手ノードの協調チャンネルの `main` に委譲できます（`main <-> main`。ノード間プロトコル `/node/v1/*` と `/node/v1/ws` は変わらず、ローリングアップグレード互換を維持します）。受信側は（送信元ノード、送信元チャンネル）ごとにチャンネルを再利用し、`source.kind === 'peer'` チャンネルではタイムラインのストリーミング出力を無効にします。チェーンに `chain_id` と増分した `hops` を付け、受信したチェーンからは再委譲しません。相手はトークンの `local`（受信側で承認）、`delegate`（発信側が代理で今回のみ承認）、`auto`（通常の外部操作を自動許可）に従います。中断操作や保護されたブラウザー操作の承認は省略しません。送信アプリに別の承認設定は設けません。
 - 協調チャンネルは認証、重複排除、再利用、結果返送のために安定した内部 `id`（`<対象プロジェクト>-collab-<24hex>`）と `source_json` を維持し、`channels.name` は表示専用として本人確認や認可には使いません。発信側の `delegate` は任意の `from_channel_name` を添え、受信側は制御文字や安全でない文字を除去して空白を `-` にまとめ小文字化したうえで、受信側のローカル認証済みピア別名と組み合わせて `<from_channel_name>(<peerAlias>)`（例：`default(mini)`。`<peerAlias>` は常に受信側の認証済みローカル設定から取得し、相手の自己申告は使わない）を生成します。全体の長さは `(<peerAlias>)` を保ったまま最大 64 文字に収め、旧発信側が `from_channel_name` を省略した場合や正規化後に空になった場合は `collab-<hash8>(<peerAlias>)` にフォールバックします。同一プロジェクト内で名前が衝突する場合は `(<peerAlias>)` の前に `-<hash4>`（さらに衝突する場合は連番）を付けて決定的に一意化します。既存の協調チャンネルを再利用する際、現在の `channels.name` が旧形式の `collab-<24hex>` に一致する場合のみ `id` や `source_json` を変えずに読みやすい名前へ自動更新し、その他の名前（手動で改名した名称など）はそのまま維持します。
 - 一つのノードに複数アドレスを設定でき、優先順位と接続の健全性で切り替えます。ローカルの短い別名にドットは使えず、アドレスが変わっても別名は変わりません。複数マシンのプールを表すものでもありません。ノード ID は初回検証時に紐付きます。アプリ全体のスイッチはそのノードの接続、委譲、イベント、成果物プロキシを制御し、コアには影響しません。
 - 成果物は生成元ノードに留め、要求時にストリーミングで中継し、ノードトークンは公開しません。エクスポートするのは自ノードで発生したイベントのみです。リモートイベントの出所は保持し、第 3 ノードには転送しません。以下がプロトコルです。
@@ -771,7 +768,7 @@ capability や標準業務インターフェースは設けません。ブラウ
 - `connector.list({include_builtin: true})` で組み込み `peer` を読み取れます。省略時はインストール済みコネクターだけを列挙する従来の画面契約を維持します。
 - `project_options` はフィールド単位で宣言するプロジェクトレベルのオプションです。`name`、`label`、`type`、`required`、`options_source` で入力と取得元を定義し、`project.update({ id, project_options: { [app]: { [key]: value } } })` で保存します。値はアプリとの紐付けとともに消えます。`peer` アプリ名がそのノードのローカルの短い別名で、`config.endpoints` は優先順の HTTP(S) アドレスです。`target_project` を設定しなければ同名プロジェクトを使います。`app.project_options({name, project})` は `fields` と保存済み `values` を返し、動的候補は `{value, label, recommended?}` です。`peer` の `options_source: "projects"` は `app.get.capabilities.projects` に対応し、各項目は `id`、`name`、有効な `apps`、検出できる `events` を返します。
 - 受信トークンの認可は `projects`（プロジェクト ID 配列、`["*"]` は `octopus` を含む全件）と `approval_policy`（`local`、`delegate`、`auto`、既定 `local`）で行い、新規発行応答以外はトークンの生値を返しません。`auto` は通常の外部操作の承認に限り代替し、中断系操作や自動許可を禁止したブラウザー操作は迂回しません。
-- `peer.delegate({host, body, chain_id?})` は `main` 専用で、実行入口の `request_id` で重複排除し、`{accepted, delegation_id, run_id, state}` を返します。`peer.status({host, delegation_id})` は状態と終端結果を照会し、`peer.cancel({host, delegation_id})` は取り消します。受信側は 1 ホップのみを受け付け、受信したチェーンから再委譲できません。発信元の結果レシートは同じチェーンでの委譲続行や再試行を妨げません。協調チャンネルのアクティブな委譲は一つだけで、サーバー側で永続化する信頼済み `peer_run_id` により因果帰属を一貫管理します。委譲の受信時に `main` 宛てのメッセージへ `peer_run_id`（アクティブな `peer_run` の `delegation_id`）を付与し、`main ↔ worker` の往復、承認の実行記録（`messages.peer_run_id`）、および sleep 状態（`agent_sleep.chain_id`、`agent_sleep.peer_run_id`）を通じて永続的に伝播します。承認コールバック（`approval.resolved`）および純粋なタイマーによる sleep 復帰は、チャンネルから推測せず永続化された帰属記録から元の `chain_id` と `peer_run_id` を復元し、混在バッチのターンでは `outbox.send` で指定された `chain_id` に従って `peer_run_id` を厳密に解決します。`main → chat` はトランザクション内で `row.peer_run_id` が当該チャンネルのアクティブ委譲と一致することを確認できた場合のみローカル `chat` を起こさずに委譲を完了させ、無関係なローカルユーザーメッセージ、UI 操作、ローカル承認、または完了・取消済みの旧委譲からの遅延メッセージがアクティブ委譲を乗っ取ったり上書き・完了させたりすることはありません。
+- `peer.delegate({host, body, chain_id?})` は `main` 専用で、実行入口の `request_id` で重複排除し、`{accepted, delegation_id, run_id, state}` を返します。`peer.status({host, delegation_id})` は状態と終端結果を照会し、`peer.cancel({host, delegation_id})` は取り消します。`peer.complete({result, attachments?})` は `source.kind === 'peer'` 協調チャンネルの `main` 専用（`risk: 'internal'`、本文最大 64,000 文字、同チャンネルの添付最大 10 件）で、進行中のリモート委譲を明示的に完了し、結果と成果物を発信元ノードへ返送します。受信側は 1 ホップのみを受け付け、受信したチェーンから再委譲できません。発信元の結果レシートは同じチェーンでの委譲続行や再試行を妨げません。協調チャンネルのアクティブな委譲は一つだけで、サーバー側で永続化する信頼済み `peer_run_id` により因果帰属を一貫管理します。委譲の受信時に `main` 宛てのメッセージへ `peer_run_id`（アクティブな `peer_run` の `delegation_id`）を付与し、`main ↔ worker` の往復、承認の実行記録（`messages.peer_run_id`）、および sleep 状態（`agent_sleep.chain_id`、`agent_sleep.peer_run_id`）を通じて永続的に伝播します。承認コールバック（`approval.resolved`）および純粋なタイマーによる sleep 復帰は、チャンネルから推測せず永続化された帰属記録から元の `chain_id` と `peer_run_id` を復元し、混在バッチのターンでは `outbox.send` で指定された `chain_id` に従って `peer_run_id` を厳密に解決します。受信側の `main` が `peer.complete` を呼ばず、worker の起動・割り当てや再委譲・`agent.sleep` も行わずにサニタイズ済み最終テキストでターンを終えた場合、アクティブな `peer_run_id` が一意であればランナーが安全なテキストフォールバックで委譲を完了させます。無関係なローカルユーザーメッセージ、UI 操作、ローカル承認、または完了・取消済みの旧委譲からの遅延メッセージがアクティブ委譲を乗っ取ったり上書き・完了させたりすることはありません。
 - `/node/v1/discover` は HTTP POST で許可済みプロジェクトと機能を読み、すべての `/node/v1/*` HTTP 入口と `/node/v1/ws` アップグレードを `peer` へ直接ルーティングします。`/node/v1/ws` は JSON-RPC 2.0 を用い、委譲・照会・取り消しは `delegate`、`status`、`cancel` です。初回送信前のフォールバックに同名の HTTP POST を使えます。送信済みで確認応答がない場合は `uncertain` とし、自動で再実行しません。WS アップグレードは Bearer を使い、`identity` で接続ノードを検証します。別名は最初に検証したノード ID と紐付き、アドレス変更で物理ノードは変えられません。`inbound_grant` に相手が持つ自ノードのトークン番号を設定し、同じ接続上の `bind` で逆方向 RPC を認証して、送信接続しかない側でもリクエストを受けられるようにします。`status` は `waiting_approval` 時に承認リクエストを添えられ、A の既存承認キューで一回限り承認・拒否した後、`approval.decide` で送り返します。同名 HTTP POST は予備の入口です。トークンを取り消すと関連 WebSocket を 4401 で閉じ、受信側の作業を取り消します。`peer` アプリの無効化・削除も紐付くトークンの実行中作業と受信成果物ストリームを中断し、ローカルの当該ノード向けアクティブ委譲を `uncertain` にします。トークン範囲の縮小では、除外されたプロジェクトの実行中作業、受信成果物ストリーム、イベント購読のみを取り消します。協調チャンネルを削除するとアクティブな委譲を取り消しますが、同じ出所向けに再作成は可能です。
 - ログインセッションと協調チャンネルの読み取り権限で保護した `GET /api/peers/:peer/artifacts/:ref?run=<delegation_id>` は、当該協調結果に含まれる成果物のみをプロキシします。受信側の `POST /node/v1/artifact` と WS の `artifact.info` / `artifact.chunk` はプロジェクト範囲を検証し、上限付きストリーミング、安全な MIME、`attachment` を使い、ローカルコピーを保存しません。ノードがオフライン、またはアプリが無効なら 503 `PEER_OFFLINE` です。成果物番号は URL エンコードが必要です。
 - `event.emit({project?, event_type, payload, dedupe_key?})` はローカルプロジェクトにカスタムイベントを発行し、`events({project, after})` は `{next, events}` を返します。WS が使える場合は `events.subscribe` で登録し、`events.available` の通知後にカーソルで読みます。エクスポートの `origin_node` は `local` です。アプリを選択し、イベント購読を有効にしたプロジェクトに限り取得します。インポートしたリモートイベントは、ローカルで出所ノードとアプリを記録し、既存のプロジェクト購読で配信します。リモート発のインポートを再エクスポートしません。カーソルはアプリ、プロジェクト、紐付けごとに保存し、再接続時は HTTP で補完してから WS で新着を読みます。
@@ -786,49 +783,50 @@ capability や標準業務インターフェースは設けません。ブラウ
 
 - 各 cmd の呼び出し元は次の表のとおりです。user は UI の呼び出しロールであり、UI も cmd の呼び出し元の一つです。
 
-  | リソース | cmd | user（UI） | main | worker | chat |
-  | --- | --- | --- | --- | --- | --- |
-  | プロジェクト | `project.list/create/update` | 可 | — | — | — |
-  | 計画 | `schedule.list/get`（第 5.5 節） | 可 | 当該プロジェクト | — | 当該プロジェクト |
-  | 計画 | `schedule.create/update/delete/run_now`（第 5.5 節） | 可 | 当該プロジェクト | — | — |
-  | プロジェクト | `project.get` | 可 | 当該プロジェクト | — | — |
-  | チャンネル | `channel.list` | 可 | 当該プロジェクト | — | — |
-  | チャンネル | `channel.read` | 可 | 当該プロジェクト | — | 当該チャンネル、範囲は第 5.1 節 |
-  | チャンネル | `channel.dialogue`：ユーザーと chat だけの会話履歴を読み取り専用で取得（システム通知、内部メールボックス、実行記録、イベント通知を除く。`limit` は 1..50、既定 20、`before` で逆方向にページングし、時刻の昇順で `messages`、`has_more`、`next_before` を返す。MCP が完全な JSON とカーソルを返せるよう 1 ページ最大 36,000 文字） | 可（`channel` 必須） | 当該プロジェクト（既定は当該チャンネル） | — | 当該チャンネル固定（範囲外は 403） |
-  | チャンネル | `channel.create/archive` | 可 | — | — | — |
-  | チャンネル | `channel.post` | 可（UI 用） | — | — | 当該チャンネル |
-  | チャンネル | `channel.mark_read`：自分の既読位置を保存（第 5.3 節） | 可（UI 用） | — | — | — |
-  | Agent | `agent.list` | 可 | 当該プロジェクト | 当該チャンネル | — |
-  | Agent | `agent.get` | 可 | 当該プロジェクト | 当該チャンネル | 当該チャンネル |
-  | worker | `worker.spawn` | — | 可 | — | — |
-  | worker | `worker.update` | 可 | 当該チャンネル | — | — |
-  | Agent | `agent.resume({report?, channel?, address?})`：停止通知、チャンネル、worker アドレスで再開（第 8.2.1 節） | 可 | 当該チャンネルで、手動・緊急停止・確定的エラーによらず一時停止した worker のみ | — | — |
-  | Agent | `agent.interrupt`：現在の会話の一時停止または緊急停止。`agent.resume`：再開（第 8.2.1 節） | 可 | — | — | — |
-  | Agent | `agent.sleep`：ターンを終え、期限到来または着信時に起床（第 8.2.2 節） | — | 自身 | — | — |
-  | worker | `worker.stop` | 可 | 当該チャンネル | — | — |
-  | 作業台 | `desktop.list/get` | 可 | 当該プロジェクト | — | — |
-  | 作業台 | `desktop.restart/recycle` | 可 | 要求でき、判断表に従い承認 | — | — |
-  | 対象 | `target.list` | — | 当該プロジェクトで選択したサービスの対象 | 起動時に付与された対象 | — |
-  | 接続 | `conn.list` | 当該チャンネルのアクティブな shell 実行接続（`{ channel_id }`、UI 用、user 専用、読み取り専用） | — | — | — |
-  | 接続 | `conn.close` | アクティブな shell 実行接続を閉じる（`{ id, channel_id? }`、UI 用、user 専用、所属チャンネルに監査記録） | — | — | — |
-  | メールボックス | `outbox.send` | — | 当該チャンネルの chat と起動済み・未停止の worker | 自身を起動した main | 当該チャンネルの main |
-  | メールボックス | `inbox.read`、`inbox.ack`、`inbox.claim` | — | 読み取りと確認は可、取得はターン外のみ | 同左 | 同左 |
-  | 記録 | `history.search/get` | 要求したプロジェクトの記録と、プロジェクトに属さない全体記録（第 5.4 節） | 当該プロジェクトの全チャンネルの記録と chat、main、worker の inbox/outbox | 当該チャンネルの記録、自身の inbox/outbox | 当該チャンネルのタイムライン、自身の inbox/outbox |
-  | 成果物 | `artifact.save` | — | — | 可 | — |
-  | 成果物 | `artifact.get` | 要求したプロジェクト（UI 用、読み取り専用） | 当該チャンネル | — | 当該チャンネル |
-  | 成果物 | `artifact.list` | 要求したプロジェクト（UI 用、読み取り専用） | 当該プロジェクト | — | — |
-  | リソース | `asset.list` | 要求したチャンネル（UI 用、読み取り専用） | — | — | — |
-  | 成果物 | `artifact.delete` | — | 当該プロジェクト | — | — |
-  | 承認 | `approval.list/decide` | 可（UI 用、user 専用） | — | — | — |
-  | ルール | `rule.list/revoke` | 可（UI 用、user 専用） | — | — | — |
-  | 機能 | `shell.*`、`ssh.*`、`fetch.*`、`docker.*`、`browser.*`、`screen.*`、`fs.*`、`git.*`、`email.*`、インストール済みコネクターの機能など | — | 実行不可。octopus プロジェクトの main には `docker.*` が見え、worker 起動時に付与可能 | 起動時に付与された cmd と対象 | — |
-  | UI | `ui.show` | — | 可 | — | 可 |
-  | UI 共同操作 | `ui.manifest`、`ui.snapshot`、`ui.navigate`、`ui.act`、`ui.draft_save`、`ui.version_list`（第 5.7 節） | 可（本人のみ） | 当該チャンネルのユーザー | 当該チャンネルのユーザー | 当該チャンネルのユーザー |
-  | UI 確認 | `ui.confirm`（第 5.7 節） | — | 当該チャンネル | 当該チャンネル | 当該チャンネル |
-  | UI バージョン | `ui.version_publish`、`ui.version_discard`、`ui.version_rollback`、`ui.version_reset`、`ui.version_delete`（第 5.7 節） | 可（本人のみ、人による承認ゲート） | 不可視 | 不可視 | 不可視 |
-  | システムログ | `log.read`（第 5.4 節） | 可 | 所属プロジェクトに従う | 所属プロジェクトに従う | 不可視 |
-  | 設定 | `user.set_password`、`account.*`（`account.token_*` と受信切り替え `account.node_access_get/update` を含む、第 6.8 節）、`credential.*`、`connector.*`（第 6.2 節）、`app.*`（第 6.2.4 節）、`system.alerts`、`system.health`（第 5.4 節）、`token.grant_issue/list/revoke` | 可 | 不可視 | 不可視 | 不可視 |
-  | イベント | `event.types/list/subscribe/unsubscribe/subscriptions/read/ack/ingest_key_issue/ingest_key_revoke`（第 5.5 節） | 可 | 当該プロジェクト内で自身の購読の作成、閲覧、確認、解除 | 不可視 | 不可視 |
+  | リソース | cmd | user（UI） | main | worker |
+  | --- | --- | --- | --- | --- |
+  | プロジェクト | `project.list/create/update` | 可 | — | — |
+  | 計画 | `schedule.list/get`（第 5.5 節） | 可 | 当該プロジェクト | — |
+  | 計画 | `schedule.create/update/delete/run_now`（第 5.5 節） | 可 | 当該プロジェクト | — |
+  | プロジェクト | `project.get` | 可 | 当該プロジェクト | — |
+  | チャンネル | `channel.list` | 可 | 当該プロジェクト | — |
+  | チャンネル | `channel.read` | 可 | 当該プロジェクト | — |
+  | チャンネル | `channel.dialogue`：ユーザーと `main` だけの会話履歴を読み取り専用で取得（旧 DB の `chat` 記録は起動時に `main` へ移行済み。システム通知、内部メールボックス、実行記録、イベント通知を除く。`limit` は 1..50、既定 20、`before` で逆方向にページングし、時刻の昇順で `messages`、`has_more`、`next_before` を返す。MCP が完全な JSON とカーソルを返せるよう 1 ページ最大 36,000 文字） | 可（`channel` 必須） | 当該プロジェクト（既定は当該チャンネル） | — |
+  | チャンネル | `channel.create/archive` | 可 | — | — |
+  | チャンネル | `channel.post` | 可（UI 用） | 当該チャンネル | — |
+  | チャンネル | `channel.mark_read`：自分の既読位置を保存（第 5.3 節） | 可（UI 用） | — | — |
+  | Agent | `agent.list` | 可 | 当該プロジェクト | 当該チャンネル |
+  | Agent | `agent.get` | 可 | 当該プロジェクト | 当該チャンネル |
+  | worker | `worker.spawn` | — | 可 | — |
+  | worker | `worker.update` | 可 | 当該チャンネル | — |
+  | Agent | `agent.resume({report?, channel?, address?})`：停止通知、チャンネル、worker アドレスで再開（第 8.2.1 節） | 可 | 当該チャンネルで、手動・緊急停止・確定的エラーによらず一時停止した worker のみ | — |
+  | Agent | `agent.interrupt`：現在の会話の一時停止または緊急停止。`agent.resume`：再開（第 8.2.1 節） | 可 | — | — |
+  | Agent | `agent.sleep`：ターンを終え、期限到来または着信時に起床（第 8.2.2 節） | — | 自身 | — |
+  | worker | `worker.stop` | 可 | 当該チャンネル | — |
+  | 作業台 | `desktop.list/get` | 可 | 当該プロジェクト | — |
+  | 作業台 | `desktop.restart/recycle` | 可 | 要求でき、判断表に従い承認 | — |
+  | 対象 | `target.list` | — | 当該プロジェクトで選択したサービスの対象 | 起動時に付与された対象 |
+  | 接続 | `conn.list` | 当該チャンネルのアクティブな shell 実行接続（`{ channel_id }`、UI 用、user 専用、読み取り専用） | — | — |
+  | 接続 | `conn.close` | アクティブな shell 実行接続を閉じる（`{ id, channel_id? }`、UI 用、user 専用、所属チャンネルに監査記録） | — | — |
+  | メールボックス | `outbox.send` | — | 当該チャンネルの起動済み・未停止の worker | 自身を起動した main |
+  | メールボックス | `inbox.read`、`inbox.ack`、`inbox.claim` | — | 読み取りと確認は可、取得はターン外のみ | 同左 |
+  | 記録 | `history.search/get` | 要求したプロジェクトの記録と、プロジェクトに属さない全体記録（第 5.4 節） | 当該プロジェクトの全チャンネルの記録と全 Agent の inbox/outbox（履歴を含む） | 当該チャンネルの記録、自身の inbox/outbox |
+  | 成果物 | `artifact.save` | — | — | 可 |
+  | 成果物 | `artifact.get` | 要求したプロジェクト（UI 用、読み取り専用） | 当該チャンネル | — |
+  | 成果物 | `artifact.list` | 要求したプロジェクト（UI 用、読み取り専用） | 当該プロジェクト | — |
+  | リソース | `asset.list` | 要求したチャンネル（UI 用、読み取り専用） | — | — |
+  | 成果物 | `artifact.delete` | — | 当該プロジェクト | — |
+  | 承認 | `approval.list/decide` | 可（UI 用、user 専用） | — | — |
+  | ルール | `rule.list/revoke` | 可（UI 用、user 専用） | — | — |
+  | 機能 | `shell.*`、`ssh.*`、`fetch.*`、`docker.*`、`browser.*`、`screen.*`、`fs.*`、`git.*`、`email.*`、インストール済みコネクターの機能など | — | 実行不可。octopus プロジェクトの main には `docker.*` が見え、worker 起動時に付与可能 | 起動時に付与された cmd と対象 |
+  | ノード協働 | `peer.delegate/status/cancel`、`peer.complete`（第 6.8 節） | — | `delegate/status/cancel` はプロジェクトで選択したノード、`complete` は `peer` 協調チャンネル限定 | — |
+  | UI | `ui.show` | — | 可 | — |
+  | UI 共同操作 | `ui.manifest`、`ui.snapshot`、`ui.navigate`、`ui.act`、`ui.draft_save`、`ui.version_list`（第 5.7 節） | 可（本人のみ） | 当該チャンネルのユーザー | 当該チャンネルのユーザー |
+  | UI 確認 | `ui.confirm`（第 5.7 節） | — | 当該チャンネル | 当該チャンネル |
+  | UI バージョン | `ui.version_publish`、`ui.version_discard`、`ui.version_rollback`、`ui.version_reset`、`ui.version_delete`（第 5.7 節） | 可（本人のみ、人による承認ゲート） | 不可視 | 不可視 |
+  | システムログ | `log.read`（第 5.4 節） | 可 | 所属プロジェクトに従う | 所属プロジェクトに従う |
+  | 設定 | `user.set_password`、`account.*`（`account.token_*` と受信切り替え `account.node_access_get/update` を含む、第 6.8 節）、`credential.*`、`connector.*`（第 6.2 節）、`app.*`（第 6.2.4 節）、`system.alerts`、`system.health`（第 5.4 節）、`token.grant_issue/list/revoke` | 可 | 不可視 | 不可視 |
+  | イベント | `event.types/list/subscribe/unsubscribe/subscriptions/read/ack/ingest_key_issue/ingest_key_revoke`（第 5.5 節） | 可 | 当該プロジェクト内で自身の購読の作成、閲覧、確認、解除 | 不可視 |
 
 - メールボックスの宛先規則は第 5 節を参照してください。プロジェクト範囲外と不在は同じエラーを返し、同一プロジェクト内で権限がなければ 403 です。可視でない cmd は `describe/execute` で 404 を返し、実行記録を書きません。ロールの確認後にプロジェクト、チャンネル、対象、スイッチ、付与権限を検査します。ルールと自動実行は承認を省くだけで、権限を広げません。
 - コンテナの管理は信頼済みの制御プレーンに限ります。Agent が自身のチェーンで使用中のコンテナを再起動・回収することや、daemon を再起動することは拒否します。`docker.*` は目標設計でのホスト専用の例外です（第 2 節）。付与を受けるとローカルの全コンテナとホストのファイルを操作でき、保護は内部 `octopus` の `hostOnly` 範囲と承認ポリシーに限られます。ローカルマシン向けの SSH 認証情報は内部プロジェクトのアプリにのみ設定する運用規則であり、対象を自動判定するわけではありません。Octopus 自体の更新には常にユーザーの確認が必要です。
@@ -866,7 +864,7 @@ capability や標準業務インターフェースは設けません。ブラウ
 
 ## 8. Agent の実行
 
-- Agent はホスト CLI または daemon ネイティブのツールループで動き（第 6.7 節）、業務ツールはすべてループバックの `/mcp` を経由します。chat/main は desktop を持たず、`shell.*`、`fs.*`、`browser.*`、`artifact.save` を実行しません。コンテナを管理するのは daemon のみです。Docker やイメージが使えない場合はエラーとし、ホスト実行に切り替えません。
+- Agent はホスト CLI または daemon ネイティブのツールループで動き（第 6.7 節）、業務ツールはすべてループバックの `/mcp` を経由します。main は desktop を持たず、`shell.*`、`fs.*`、`browser.*`、`artifact.save` を実行しません。コンテナを管理するのは daemon のみです。Docker やイメージが使えない場合はエラーとし、ホスト実行に切り替えません。
 - **作業台の隔離**：worker ごとに desktop を 1 台割り当て、初回利用時に作成します。並行した作成は 1 回にまとめます。再起動時はインスタンスと DB の所属ラベルで再取得し、不一致ならエラーとし再利用や自動削除を行いません。コンテナは UID/GID 1000 の一般ユーザー、`--cap-drop ALL`、`no-new-privileges` で動かし、daemon の環境変数を渡さず、ホストのディレクトリをマウントしません。上限は 512 プロセス、メモリー 2 GiB、2 CPU です。`images/desktop/Dockerfile`（Debian slim、ブラウザーなし）を `pnpm desktop-image` でビルドして `octopus-desktop:1` を作成します。既存コンテナは回収まで旧イメージを使います。AI Key、業務認証情報、Agent トークンは持ちません。
 - **ボリュームと回収**：インスタンス固有のボリューム `octopus-workspaces-<instanceTag>` の worker 専用書き込み可能サブディレクトリを `/home/desktop/workspace`（`0700`）に、プロジェクトの `.shared/<projectKey>` を `/home/desktop/shared`（`0755`）に読み取り専用でマウントします。shell の開始位置は `/home/desktop` です。コンテナの `octopus.desktop`、`octopus.desktop.id`、`octopus.desktop.database` でインスタンス、worker、DB の所属を確認し、マウントが一致しなければ成果物をエクスポートしてから回収します。回収時にはコンテナ、作業領域、Git メタデータを削除します。プロジェクト削除時は共有ボリュームも回収します。信頼済みの `pnpm admin desktop-rm <id>` は DB を開かずローカルの残存コンテナを片付けられます。`desktop.health` は読み取り専用、`restart` はキャッシュと fsBridge を消去し、`recycle` は実行中のターンがある worker を拒否します。成果は `git.push` または `artifact.save` で保存します。
 - **shell**：`docker exec` を既定ユーザーで実行し、コマンドは stdin で渡します。子 shell を外側の実行マーカーから分離し、ランダムなマーカーで終了コードと最後の作業ディレクトリを返します。変数は保持しません。セッションはメモリ内のみで、既定で 12 時間アイドルなら回収します。コンテナが変わると旧セッションは再開できません。アイドル回収や `shell.close` は desktop を削除しません。コマンドは最大 600 秒、出力が 20 KiB を超えた場合は先頭と末尾および省略表示を残し、全体を上限内に収めます。
@@ -875,7 +873,7 @@ capability や標準業務インターフェースは設けません。ブラウ
 - **ブラウザー**：`browser.*` は worker 専用、`browsers.*` は user 専用です。エンジン名で `host` を選び、ページは開いた呼び出し元に属します。PNG のスクリーンショットはブリッジで daemon に返し（最大 8 MiB）、プロジェクトの成果物として直接保存します。機密性の高いログインはネイティブ VNC を使います。引数が記録される `browser.type` にパスワードを渡しません。送信後のタイムアウト（1 操作 60 秒、ナビゲーション 30 秒）、切断、不完全な結果は `uncertain` とし、再実行しません。明確なエラーは機密情報を除いた理由を返します。コンテナは第 8.5 節を参照してください。
 ### 8.1 自己改善プロジェクト
 
-- Octopus 自身は内部プロジェクト octopus（`kind: internal`、第 1.1 節）で、初期化時に作成します。通常どおり chat、main、worker を持ち、追加ロールは設けず、権限規則も他プロジェクトと同じです。ホスト権限はここだけで使え、自動実行は既定で有効です（第 7 節）。
+- Octopus 自身は内部プロジェクト octopus（`kind: internal`、第 1.1 節）で、初期化時に作成します。通常どおり main、worker を持ち、追加ロールは設けず、権限規則も他プロジェクトと同じです。ホスト権限はここだけで使え、自動実行は既定で有効です（第 7 節）。
 - desktop の再起動・回収は第 7 節に従います。main は要求のみでき、ルールがなければ自動実行中でもカードでユーザーが選択します。「プロジェクト内で承認」または「常に承認」を選ぶと以後確認せず、daemon が実行します。Agent が自分のチェーンの使用中コンテナを再起動・回収する、または daemon を再起動する操作はカードを出さず拒否します。
 - Octopus 自体のアップグレードでは main はリリースパッケージか PR だけを作ります。ユーザー承認後、現在のチェーンが終わってから daemon が切り替えます。
 
@@ -891,18 +889,18 @@ capability や標準業務インターフェースは設けません。ブラウ
 **ホスト CLI の 1 ターンの手順**：
 
 1. 単一トランザクションで claimed を優先し、残りの枠は queued を ID 順に取得し、最大 20 件とします。`agent_turns`（`message_ids`、`started_at`）を 1 件書き、CLI の起動前にコミットします。daemon が途中でクラッシュしても、次回起動時に記録を使って判定・再開し、副作用を再実行しません。メッセージがなければ実行しません。同じトランザクションで先に `agents.stopped_at` と `paused_report` を読み、非空なら実行しません。自動再開、バックオフ後の再試行、起動時の再実行もこの手順を通ります。
-2. モデルとランタイムを解決してトークンを発行し、ループバック MCP を事前確認し、当該ターンの設定を準備し、Agent の `cwd` で子プロセスを起動します。chat はホスト CLI の組み込みツールを無効化して Octopus の `/mcp` だけを使い、main と worker はホストツールを有効のままにします。Claude のプロンプトは stdin、Codex と agy は各プロトコルで送ります。
+2. モデルとランタイムを解決してトークンを発行し、ループバック MCP を事前確認し、当該ターンの設定を準備し、Agent の `cwd` で子プロセスを起動します。`main` と `worker` はいずれもホスト CLI の組み込みツールを有効のままにします。Claude のプロンプトは stdin、Codex と agy は各プロトコルで送ります。
 3. Claude はロール・プロバイダーごとにセッション UUID を保存し、安定した作業ディレクトリで初回は `--session-id`、以降は `--resume` を使います。CLI がセッション不在を明示したときだけ対応表を再構築し、未確認の副作用は本節の復旧規則で照合します。Codex と agy はそれぞれが返すセッション ID を保存します。初回接続時にホストセッションを作成し、Octopus のメッセージ、実行記録、成果物は保持して cmd でコンテキストを補えます。
 4. Claude の終了コードと結果 JSON、または Codex・agy のプロトコル終端を読みます。トークンを無効化し、当該ターンの設定をクリーンアップし、同一トランザクションで `agent_turns`、メッセージ、失敗数、一時停止状態を更新してシステム通知を書きます。
 
 **ターンのプロンプト、ツールと処理完了**：
 
-- システムプロンプトはロールの責務と上書きできない共通ルールから成り、信頼済みのアドレスとチャンネル、ツール、作業台、冪等性、出所の境界を含みます。認証情報やトークンは含めません。ターンプロンプトの最終行に実際の `当前模型：<提供商 id>/<模型>` を設定し、chat がモデルに関する質問に直接答えられるようにします。新規セッションには、プロジェクト、チャンネル、`grants`/`targets`、アプリのスイッチで絞ったアプリ索引（UTF-8 で 8 KiB 以下）を添えます。用途、コマンドの接頭辞と数、対象、安全な許可リスト設定、カスタムイベントのみを書き、キー、リクエストヘッダー、プロキシ、URL、完全な schema は書きません。
-- chat はあいさつ、確認、モデル名、実行不要な組み込み機能・使い方の説明、および読み取り専用状態概要で賄える現在の進捗・稼働中タスク・最近の成果物の質問を直接ストリーミング返信します。実際の実行、概要で賄えないリアルタイム調査、ファイル・コード・UI の変更、または複数ステップの作業はそのまま main へ転送し、極力 `outbox.send` の `receipt` で受領通知と転送を 1 ステップで行って main に `receipt_sent: true` を渡します。通常の最終応答テキストは第 4.2.1 節に従って一時配信し、成功後に自動保存します（単一の非空チェーン時は `chain_id` を記録）。添付、明示的な `reply_to`、対話ブロック `ui`、複数の独立したメッセージには `channel.post` を使います（任意の `chain_id` 指定、または `reply_to` / 当該ターンの単一非空チェーンからの引き継ぎに対応）。この cmd が同じターンですでに成功した場合、末尾のテキストは保存しません。ツール境界でプレビューを消し、空の返信は保存しません。ユーザーには実行識別子を見せず、成果物参照はそのまま返します。chat はホストの組み込みツールを使いません。
-- main は `project.get({summary: true})` で同じチャンネルから未停止・未一時停止で必要な権限を満たす worker を探し、見つからなければ起動します。独立した読み取り専用の照会は並行処理できます。`receipt_sent: true` を受けたときは空確認を送らず、実質的な進展やマイルストーンがあるときだけ中間報告します。最終回答が完全かつ明確で `ui`・確認・chat 側の言い換えが不要な場合は既定で `passthrough: true` によりサニタイズ直通配信します。割り当ては `worker.*` と `outbox.send`、スケジュールは `schedule.*` を使います。worker は自身の desktop で `fs.*` / `shell.*` を使って作業し、成果を `git.push` または `artifact.save` で保存し、`outbox.send` で main に結果を返します。
+- システムプロンプトはロールの責務と上書きできない共通ルールから成り、信頼済みのアドレスとチャンネル、ツール、作業台、冪等性、出所の境界を含みます。認証情報やトークンは含めません。ターンプロンプトの最終行に実際の `当前模型：<提供商 id>/<模型>` を設定し、`main` がモデルに関する質問に直接答えられるようにします。新規セッションには、プロジェクト、チャンネル、`grants`/`targets`、アプリのスイッチで絞ったアプリ索引（UTF-8 で 8 KiB 以下）を添えます。用途、コマンドの接頭辞と数、対象、安全な許可リスト設定、カスタムイベントのみを書き、キー、リクエストヘッダー、プロキシ、URL、完全な schema は書きません。
+- 通常チャンネル（`source.kind !== 'peer'`）では、`main` の通常の最終応答テキストを第 4.2.1 節に従って一時配信し、成功後に内部識別子をサニタイズして自動保存します（単一の非空チェーン時は `chain_id` を記録）。添付、明示的な `reply_to`、対話ブロック `ui`、複数の独立したメッセージには `channel.post` を使います（任意の `chain_id` 指定、または `reply_to` / 当該ターンの単一非空チェーンからの引き継ぎに対応）。同じターン内で `channel.post` がすでに成功した場合、末尾のテキストは保存しません。ツール境界でプレビューを消し、空の返信は保存しません。ユーザーには内部の worker アドレス、desktop ID、page_id を見せず、成果物参照はそのまま返します。ノード間協働チャンネル（`source.kind === 'peer'`）ではタイムラインのストリーミング配信を無効にし、`main` が `peer.complete({result, attachments?})` で明示的に完了・返送します（`peer.complete` を呼ばず worker 割り当て・再委譲・`agent.sleep` も行わなかった場合、アクティブな `peer_run_id` が一意なら安全なテキストフォールバックで完了します。第 6.8 節）。
+- `main` は `project.get({summary: true})` で同じチャンネルから未停止・未一時停止で必要な権限を満たす worker を探し、見つからなければ `worker.spawn` で起動します。独立した読み取り専用の照会は並行処理できます。割り当ては `worker.*`、`outbox.send`、`agent.sleep`、スケジュールは `schedule.*` を使います。`worker` は自身の desktop で `fs.*` / `shell.*` を使って作業し、成果を `git.push` または `artifact.save` で保存し、`outbox.send` で `main` に結果を返します。
 - メッセージの取得、インライン化、再読み取りは第 5 節を参照してください。プロンプトのメタデータに `id/from/kind/chain_id/created_at/attachments_count` を含めます。イベントには `event_type/event_object/timeline` を、一時停止には理由コードを付けます。`inbox.read` の `ids` は異なる正整数 1～100 件で、MCP の応答予算からあふれた ID は `remaining_ids` で返します。単一メッセージが大きすぎる場合は本文を切り詰め、添付を残します。ターン内では `inbox.claim` を公開せず、`inbox.ack` は当該ターンのメッセージのみを確認します。ターン外で確認できるのは自分が取得済みまたは処理済みのメッセージに限ります。手動取得では期限切れの取得を回収できますが、実行中は回収しません。
 - ターン内のチェーンが一つなら `outbox.send` の `chain_id` は省略できます。複数なら必須で、当該ターンに属するものに限ります。チェーンがなければ新規作成できます。省略によって worker 上限や出所マーカーを迂回することはできません。
-- **処理完了と進捗は別**：`inbox.ack` は指定メッセージのみ、`outbox.send` はその時点で読み取り済みのメッセージのみを完了にします。chat の `channel.post` や正式な自動返信、main の `agent.sleep` でも完了にできます。main による割り当て、worker の処理、結果が得られた読み取り専用ツールは進捗として扱い、誤って完了にはしません。`inbox.read/claim`、`discover/describe`、ツールエラー、実際には再開しなかった `agent.resume`、確認の重複は進捗に数えません。ターン内の新着は成功した MCP 応答の末尾で知らせます。`inbox.read` により取得済みメッセージ、チェーン、処理完了待ちの集合に追加できます。
+- **処理完了と進捗は別**：`inbox.ack` は指定メッセージのみ、`outbox.send` はその時点で読み取り済みのメッセージのみを完了にします。`main` の `channel.post`、正式な自動返信、`peer.complete`（協働チャンネルの安全テキストフォールバックを含む）、または `agent.sleep` でも完了にできます。`main` による割り当て、`worker` の処理、結果が得られた読み取り専用ツールは進捗として扱い、誤って完了にはしません。`inbox.read/claim`、`discover/describe`、ツールエラー、実際には再開しなかった `agent.resume`、確認の重複は進捗に数えません。ターン内の新着は成功した MCP 応答の末尾で知らせます。`inbox.read` により取得済みメッセージ、チェーン、処理完了待ちの集合に追加できます。
 
 **時間制限とエラー**：ホスト CLI の 1 ターンは最大 30 分です。Codex app-server / Agy ACP の制御フレームは個々に 60 秒が上限です（ターン全体を待つ `session/prompt` を除く）。15 分連続で出力がなければ無出力タイムアウトとなります。Claude には無出力タイムアウトを適用しません。タイムアウト時は先にトークンを失効させ、次にプロセスを停止します。手動中断は上書きしません。承認に独立した期限はなく、Codex の MCP ツールの待ち時間は最大 660 秒です。ターン内のやり取りの回数と、チェーン全体のターン数・ホップ数に上限はありません。
 
@@ -924,17 +922,17 @@ capability や標準業務インターフェースは設けません。ブラウ
 
 **ロール設定とモデルプール**：
 
-- フィールドごとにチャンネル → プロジェクト → システムの順で継承します。ロールの責務には組み込み値もあります。継承するのは未指定のフィールドのみで、明示設定が無効でも別の値には切り替えません。コードが共通ルールと信頼済みの身元をシステムプロンプトに組み込み、設定リクエストでは上書きできません。chat/main はモデルを 1 つずつターンごとに解決します。worker はチャンネルの `models` プールから無効、失効、機能非互換、利用枠クールダウン中の候補を除き、候補が 1 つなら `model` を省略でき、複数なら指定が必須です。`describe worker.spawn/update` は任意の `models: [{ref, provider: {id, name}}]` と、候補が 1 つのときだけ `default_model` を返します。起動済み worker は保存済みの `agents.model` を使い、ロール設定の変更には追従しません。手動でのモデル変更は後述します。
-- モデル参照は最初の `/` で分けた `<提供商 id>/<模型>` です。書き込み時にはプロバイダーの一覧に存在し、無効化されていないことが必要です。`model_capabilities[model].agent: false` のモデルはロール、CLI、ランナー、worker の起動には使えません。`true` は宣言にすぎず、未指定は `null`（不明。実行可能だが未検証）として公開し、モデル名から推定しません。不明な機能のために検出や UI を追加しません。保存後に参照先が消失、無効化、非互換となっても、設定を保持して修正を促し、既定モデルに切り替えません。プロバイダー未検査は参照の無効を意味しません。モデルが解決できなければターンを開始せず、chat/main は一時停止し、worker は起動に失敗して登録されません。検出とプロバイダー編集は第 6.7.1 節を参照してください。
-- `effort` は `low | medium | high | max` で、各ターンで同じ階層から読みます。システムにも設定がない場合はランナーの既定値を使います。ロールの責務と共通システムプロンプトは新しい CLI セッションから有効です。設定の保存で既存セッションをリセット・中断しません。`agent.list/get` は chat/main の次回モデルと worker に登録されたモデルを示し、現在実行中のモデルとは表示しません。
-- 状態ディレクトリの `agent-models.json` にシステムのモデル、`agent-prompts.json` に明示設定したロールの責務、`project-agent-config.json` の `projects` / `channels` に各階層の上書きを保存します。権限はいずれも `0600` で、repository が読み書きを検証します。worker は `models[]` で保存し、既存の単一値も読み取れます。永続設定には `null` を書かず、上書き解除で空になったオブジェクトも削除します。`pnpm provider agent-model <角色> <引用>` も同じ設定を使い、worker では 1 要素の一覧を設定します。ファイルが壊れていればエラーにし、未設定とは扱いません。
+- フィールドごとにチャンネル → プロジェクト → システムの順で継承します。ロールの責務には組み込み値もあります。継承するのは未指定のフィールドのみで、明示設定が無効でも別の値には切り替えません。コードが共通ルールと信頼済みの身元をシステムプロンプトに組み込み、設定リクエストでは上書きできません。`main` はモデルを 1 つずつターンごとに解決します。worker はチャンネルの `models` プールから無効、失効、機能非互換、利用枠クールダウン中の候補を除き、候補が 1 つなら `model` を省略でき、複数なら指定が必須です。`describe worker.spawn/update` は任意の `models: [{ref, provider: {id, name}}]` と、候補が 1 つのときだけ `default_model` を返します。起動済み worker は保存済みの `agents.model` を使い、ロール設定の変更には追従しません。手動でのモデル変更は後述します。
+- モデル参照は最初の `/` で分けた `<提供商 id>/<模型>` です。書き込み時にはプロバイダーの一覧に存在し、無効化されていないことが必要です。`model_capabilities[model].agent: false` のモデルはロール、CLI、ランナー、worker の起動には使えません。`true` は宣言にすぎず、未指定は `null`（不明。実行可能だが未検証）として公開し、モデル名から推定しません。不明な機能のために検出や UI を追加しません。保存後に参照先が消失、無効化、非互換となっても、設定を保持して修正を促し、既定モデルに切り替えません。プロバイダー未検査は参照の無効を意味しません。モデルが解決できなければターンを開始せず、`main` は一時停止し、worker は起動に失敗して登録されません。検出とプロバイダー編集は第 6.7.1 節を参照してください。
+- `effort` は `low | medium | high | max` で、各ターンで同じ階層から読みます。システムにも設定がない場合はランナーの既定値を使います。ロールの責務と共通システムプロンプトは新しい CLI セッションから有効です。設定の保存で既存セッションをリセット・中断しません。`agent.list/get` は `main` の次回モデルと worker に登録されたモデルを示し、現在実行中のモデルとは表示しません。
+- 状態ディレクトリの `agent-models.json` にシステムのモデル、`agent-prompts.json` に明示設定したロールの責務、`project-agent-config.json` の `projects` / `channels` に各階層の上書きを保存します。権限はいずれも `0600` で、repository が読み書きを検証します。旧 JSON 設定に残る `"chat"` キー（`effort.chat` を含む）は読み込み時に自動除去され、次回書き込み時に 2 ロール形式で保存されます。worker は `models[]` で保存し、既存の単一値も読み取れます。永続設定には `null` を書かず、上書き解除で空になったオブジェクトも削除します。`pnpm provider agent-model <角色> <引用>` も同じ設定を使い、worker では 1 要素の一覧を設定します。ファイルが壊れていればエラーにし、未設定とは扱いません。
 
 | user 専用コマンド | 入力と戻り値 |
 | --- | --- |
 | `role.get` | `{ project?, channel? }` → `RoleConfigView` |
 | `role.update` | `{ project?, channel?, role, model?, models?, prompt?, effort? }` → 保存後の `RoleConfigView`。モデル、責務、推論の強度のうち少なくとも一つが必要 |
 
-- `role` は `chat | main | worker` です。chat/main は `model` のみ、worker は `models` のみを受け付けます。`models` は全体置換で、空または重複を拒否します。`prompt` は空白だけでない本文を保存します。明示的な `null` は該当階層からの削除、省略は変更なしです。`project` を省略するとシステム範囲になり、`channel` は指定プロジェクトに属する必要があります。未知のフィールドを拒否し、すべての入力を検証してから書き込みます。不在、権限不足、不正なフィールドは第 4.2.1 節に従います。Agent は検出も実行もできません。
+- `role` は `main | worker` です。`main` は `model` のみ、`worker` は `models` のみを受け付けます。`models` は全体置換で、空または重複を拒否します。`prompt` は空白だけでない本文を保存します。明示的な `null` は該当階層からの削除、省略は変更なしです。`project` を省略するとシステム範囲になり、`channel` は指定プロジェクトに属する必要があります。未知のフィールドを拒否し、すべての入力を検証してから書き込みます。不在、権限不足、不正なフィールドは第 4.2.1 節に従います。Agent は検出も実行もできません。
 - `RoleConfigView = { project, channel, roles, public_rules }` の `roles` は、ロールごとに `model`（worker では `models`）、`prompt`、`effort` を持ち、各フィールドに `configured/effective/source` を返します。出所は `channel/project/system` で、値がなければ `null`、責務にはさらに `builtin` と組み込み本文があります。モデルフィールドの `error` は `MODEL_NOT_CONFIGURED`、`MODEL_REFERENCE_INVALID`、`MODEL_CAPABILITY_INCOMPATIBLE`、`MODEL_DISABLED`、または `null` です。エラー時は元の参照と出所を残します。worker の `invalid` には使えない項目と理由を列挙します。無効化の検査はモデルがまだ検出一覧にあるかどうかに依存しません。
 - `project.create.roles` には同じ形式でロールごとのフィールドを指定できます。ロールの重複は不可です。プロジェクト、既定チャンネル、上書き設定は一括で作成または取り消し、トランザクション末尾で上書きファイルを書き、DB のコミットに失敗したら元に戻します。`role.*` とプロジェクト新規作成時のロール引数は、実行開始時から適用範囲、ロール、フィールド名のみ公開します。`role.*` の結果とエラーも概要だけ保存します。完全な責務、引数、非公開の結果は元の呼び出しまたは冪等リプレイのみで使い、`request_id` の衝突は完全な引数で判定します。プロジェクトのロール変更はそのプロジェクトにのみ属し、システム設定とプロジェクト作成の記録は業務プロジェクトに属しません。
 
@@ -943,15 +941,15 @@ capability や標準業務インターフェースは設けません。ブラウ
 - `worker.spawn({grants, targets?, model?, task?, sleep_minutes?})` は当該チャンネルの main のみが呼び出せ、`{address, model, grants, targets, message_id?, chain_id?, sleep_until?}` を返します。`wN` はチャンネルで使用済みの最大番号から増やし、再利用しません。`task` があれば同一トランザクションで outbox から最初のメッセージを送って処理を完了にし、`sleep_minutes` で割り当て後に main を sleep させられます。権限付与は第 7 節に従います。`shell` と `fs` は `local` を暗黙に含み、`artifact.save` などは追加の付与を必要としません。`*`、`shell`、`fs` のいずれかを含む場合にのみ非同期で desktop を事前起動し、その前後で停止マーカーを検査します。チャンネルごとのアクティブ worker、同一 `chain_id` で送受信する未停止 worker はそれぞれ最大 5 台です。超過時はメッセージを書かずチェーンも停止しません。
 - `worker.update({address, model?, grants?, targets?})` は `internal` で、user または当該チャンネルの main が呼び出せます。少なくとも一つを変更し、`{address, model, grants, targets, resumed}` を返します。未停止の worker のみが対象で、main が他チャンネルに対して呼ぶと 403 です。モデルは利用可能なプールと照合し、変更時はセッション ID をリセットします。権限変更は起動時の検査を共用し、必要に応じて desktop を事前起動します。`no_model` での一時停止を引き起こしたモデルを変更できた場合は、一時停止と失敗・再試行のフィールドをクリアして状態を通知します。未処理メッセージがあれば再度起こし、作業領域は保持します。
 - `worker.stop({address})` は user または当該チャンネルの main が呼び出せます。先にトランザクションで `stopped_at` を書き、queued/claimed メッセージを処理済みにし、引き取れなくなった承認を失効させます。システム通知は user による停止時のみ発行します。コミット後にトークンを失効させ、新規呼び出しを拒否し、ターンと shell を終了します。実際に進行中の呼び出しの終了を待ってから（最大 200 秒、タイムアウト時は desktop を削除しない）、worker が開いたブラウザーページを閉じ、desktop とホストの作業ディレクトリを回収します。その後の処理に失敗した場合は残りの手順を伝え、再呼び出しは後処理だけを続けます。すべて完了後の再呼び出しは冪等に成功します。3 コマンドは監査を共用します。user による更新と停止は対象 worker のチャンネルに紐付けます。main が必要時に管理し、自動回収はしません。
-- `agents` に身元、チャンネル、セッション、モデル、権限、停止・一時停止、失敗・バックオフ、残存リソースの後処理状態を保存します。`agent_turns` は `id/address/message_ids/started_at/provider_id/model/effort/ready_at/first_delta_at/first_call_at/finished_at/outcome/usage/error` を記録し、モデルの本文は保存しません。全ロールで `ready_at`（プロセス起動・セッション再開完了後からプロンプト送出前）と `first_delta_at`（最初の非空テキスト増分。WebSocket ストリームフレームは引き続き chat 限定）を記録し、正常終了、`agent.sleep`、未処理、停止、失敗・中断を含むすべてのターン終了経路で観測済み `usage` を保持します。チェーンは `message_ids` で関連付けます。`history.chain_stats({chain_id})` は読み取り専用で `turns/completed_turns/model_turns/input_tokens/output_tokens/duration_ms` に加え、Agent 別（`by_agent`）、ロール別（`by_role`）、ターン別（`turn_details`、`provider_id/model/effort/ready_ms/first_delta_ms/first_call_ms/duration_ms/usage` を含む）の内訳を返し、欠損フィールドはそのまま `null` とします。長時間の無出力時は既定で 30 秒ごとに機密情報を除いたハートビートを送り、main/worker は `agent.progress({summary})` で進捗を報告できます。
+- `agents` に身元、チャンネル、セッション、モデル、権限、停止・一時停止、失敗・バックオフ、残存リソースの後処理状態を保存します。`agent_turns` は `id/address/message_ids/started_at/provider_id/model/effort/ready_at/first_delta_at/first_call_at/finished_at/outcome/usage/error` を記録し、モデルの本文は保存しません。全ロールで `ready_at`（プロセス起動・セッション再開完了後からプロンプト送出前）と `first_delta_at`（最初の非空テキスト増分。WebSocket ストリームフレームは通常チャンネルの `main` に限定）を記録し、正常終了、`agent.sleep`、未処理、停止、失敗・中断を含むすべてのターン終了経路で観測済み `usage` を保持します。チェーンは `message_ids` で関連付けます。`history.chain_stats({chain_id})` は読み取り専用で `turns/completed_turns/model_turns/input_tokens/output_tokens/duration_ms` に加え、Agent 別（`by_agent`）、ロール別（`by_role`）、ターン別（`turn_details`、`provider_id/model/effort/ready_ms/first_delta_ms/first_call_ms/duration_ms/usage` を含む）の内訳を返し、欠損フィールドはそのまま `null` とします。長時間の無出力時は既定で 30 秒ごとに機密情報を除いたハートビートを送り、main/worker は `agent.progress({summary})` で進捗を報告できます。
 - 受け入れゲートは第 8.3 節を参照してください。模擬 CLI でメッセージとロールの分離、冪等性、起動、タイムアウト、中断後の復旧を検証します。ホスト CLI を模擬モデルサービスにつないだ検証では、セッション、取り消し、トークンの失効、プロキシの隔離も確認します。実モデルの呼び出しには事前のユーザー承認が必要です。
 #### 8.2.1 実行状態と一時停止の入口
 
 自動的な制限はありません。ターンが行き詰まったり同じ処理を繰り返したり、main と worker のやり取りが終わらなくなったりしたとき、止められるのはユーザーだけです。そのため手動の入口を用意します。main を止めれば往復も止まります。
 
 - **表示**：チャンネルのステータスバーを入力欄の上に常設し、実行中のロール、指示、機微情報を除いた出力の最終行、経過時間を表示します。待機中は起床時刻、一時停止中はロールと理由を表示します。`agent.list` と `agent.get` が `running_since` を返し、変化は `/ws` で配信します。実行時間は画面で計算します。
-- **第 1 段階：現在の対話を一時停止**。`agent.interrupt({channel, mode: 'chat'})` は本チャンネルの実行中の chat と main を即時に一時停止し、起床待ちの main も対象にします。`mode` を省略すると互換動作を使い、実行中またはスリープ中の Agent を一時停止します。バックグラウンドの worker は独立して実行を続けます。一時停止理由は `manual` です。
-- **第 2 段階：緊急停止**。`agent.interrupt({channel, mode: 'emergency'})` は 1 回の操作で、本チャンネルの実行中の chat、main、すべての worker、および現在処理中のコマンドを即時中断します。再確認は不要です。対象 Agent は再開可能な一時停止状態に入り、理由は `emergency_stop` と記録します。すでに一時停止している Agent の理由は変更しません。
+- **第 1 段階：現在の対話を一時停止**。`agent.interrupt({channel, mode: 'main'})`（互換エイリアス `'chat'` を受理）は本チャンネルの実行中または起床待ちの `main` を即時に一時停止します。`mode` を省略すると互換動作を使い、実行中またはスリープ中の Agent を一時停止します。バックグラウンドの worker は独立して実行を続けます。一時停止理由は `manual` です。
+- **第 2 段階：緊急停止**。`agent.interrupt({channel, mode: 'emergency'})` は 1 回の操作で、本チャンネルの実行中の `main`、すべての `worker`、および現在処理中のコマンドを即時中断します。再確認は不要です。対象 Agent は再開可能な一時停止状態に入り、理由は `emergency_stop` と記録します。すでに一時停止している Agent の理由は変更しません。
 - どちらも user 専用です。先にロールと理由を含む一時停止通知と `paused_report` を永続化し、次いで当該ターンを中断し、ランナーがまとめて終了処理します。セッション、取得済みメッセージ、worker、desktop、ブラウザー、ボリュームは保持します。対象 Agent の呼び出しだけを処理し、実行中で結果不明の非読み取り専用コマンドを `uncertain` とし、承認待ちリクエストを失効させます。該当 Agent がいなければ `{running: false}` を返し、繰り返し押しても通知は増えません。チャンネルが存在しなければ 400 です。
 - **再開**。ステータスバーは `agent.resume({channel})` を呼び、チャンネル内の一時停止中の Agent をすべて再開します。`agent.resume({report})` で一時停止通知を指定して再開することもできます。元のセッションを引き継ぎ、先に結果不明の呼び出しを確認します。タイムラインに残すのは、役割と理由を示すプレーンテキストの一時停止通知だけです。
 
@@ -961,16 +959,16 @@ capability や標準業務インターフェースは設けません。ブラウ
 - inbox への新着メッセージの到着、または sleep の期限到来のどちらかで起床します。送信元や種類による優先順位は設けません。入眠時点ですでに未処理のメッセージも取りこぼしません。
 - メッセージの到着と期限到来が同時なら 1 ターンだけ再開し、メッセージはすべて保持します。予定より早く起床した後は、元の期限に達しても追加で起床しません。待機を続けるには main が改めて sleep します。
 - sleep の期限と状態は永続化します。再起動後は期限が来ていれば再開し、まだなら待機を続けます。
-- sleep は手動停止や一時停止ではありません。現在の対話を一時停止する場合（`agent.interrupt` の `chat` モード）、sleep 中の main も、実行中のターンがなくても同じ停止通知に基づく永続的な一時停止の範囲に含めます（`paused_report` に記録）。その停止通知が main の inbox に入っても、sleep の期限が来ても再開しません。再開できるのはユーザーだけです（第 8.2.1 節）。
+- sleep は手動停止や一時停止ではありません。現在の対話を一時停止する場合（`agent.interrupt` の `main` モード、互換エイリアス `'chat'`）、sleep 中の main も、実行中のターンがなくても同じ停止通知に基づく永続的な一時停止の範囲に含めます（`paused_report` に記録）。その停止通知が main の inbox に入っても、sleep の期限が来ても再開しません。再開できるのはユーザーだけです（第 8.2.1 節）。
 - 独立した定期起床は sleep の拡張としては扱いません。規則、管理の入口、権限付与は未定です。
-- **可視性**：`agent.list` と `agent.get` は `sleep_until` を返します。main が実際に sleep 中なら期限を、それ以外なら空を返します。ターンの実行中（`agent.sleep` を呼んだターンの終了処理前も含む）、期限で起床した後にまだ正常な終了処理を済ませていないとき、一時停止中、停止済みの場合はすべて空です。chat と worker は常に空です。ターン終了時に `/ws` で送る `{type: 'agent', address, running_since}` にも `sleep_until` を含め、画面はそれを用いて「待機中 · 起床時刻」を表示します。ポーリングはしません。
+- **可視性**：`agent.list` と `agent.get` は `sleep_until` を返します。main が実際に sleep 中なら期限を、それ以外なら空を返します。ターンの実行中（`agent.sleep` を呼んだターンの終了処理前も含む）、期限で起床した後にまだ正常な終了処理を済ませていないとき、一時停止中、停止済みの場合はすべて空です。worker は常に空です。ターン終了時に `/ws` で送る `{type: 'agent', address, running_since}` にも `sleep_until` を含め、画面はそれを用いて「待機中 · 起床時刻」を表示します。ポーリングはしません。
 
 ### 8.3 M1 ゲートの契約
 
-- **入口と 2 つのモード**：正式なゲートは `node scripts/gate-m1.mjs --real-model --from claude-o|claude-d` です。`--real-model` がなければ実モデルの呼び出しを拒否します。正式な提供元は `claude-d` で、デバッグには `claude-o` を使います。回帰テスト `node --test scripts/gate-m1.test.mjs` は一時的な PATH に模擬 `claude` と模擬 Docker を置いて同じスクリプトをカバーし、実際の daemon、3 ロールのスケジューリング、ループバック MCP を動かして、CLI がない場合、セッション再開、タイムアウト、中断、失敗、クリーンアップを検証します。模擬モードは正式な M1 の代わりにはなりません。
+- **入口と 2 つのモード**：正式なゲートは `node scripts/gate-m1.mjs --real-model --from claude-o|claude-d` です。`--real-model` がなければ実モデルの呼び出しを拒否します。正式な提供元は `claude-d` で、デバッグには `claude-o` を使います。回帰テスト `node --test scripts/gate-m1.test.mjs` は一時的な PATH に模擬 `claude` と模擬 Docker を置いて同じスクリプトをカバーし、実際の daemon、2 ロールのスケジューリング、ループバック MCP を動かして、CLI がない場合、セッション再開、タイムアウト、中断、失敗、クリーンアップを検証します。模擬モードは正式な M1 の代わりにはなりません。
 - **エンドツーエンドの受け入れ契約**：独立した一時 `OCTOPUS_STATE_DIR`、SQLite、インスタンスラベルで daemon を起動し、`browser.new_page` のプロジェクトルールをあらかじめ設定します。「https://example.com を開いてスクリーンショットを撮り、参照を送ってください」と依頼します。総制限は 10 分、Docker の呼び出し 1 回あたり 60 秒です。次を検証します。
   1. チャンネルに先に受領確認が届き、その後に `artifact` 参照付きの結果が届きます。`artifact.get` はデコード可能な正しい PNG を返します。
-  2. 同じ `chain_id` が `chat` → `main` → `worker` を通じて使われ、スクリーンショット参照は同じ `worker` が対象ページを開いて撮影したものです。
+  2. 同じ `chain_id` が `main` → `worker` を通じて使われ、スクリーンショット参照は同じ `worker` が対象ページを開いて撮影したものです。
   3. チェーン上に一時停止した Agent や `uncertain` がなく、停止済みの worker の CLI、desktop、ホストの作業ディレクトリが回収されています。
 - **観測と必須のクリーンアップ**：daemon を `OCTOPUS_MCP_TRACE=1` で起動し、機微情報を除いた `mcp-call` のメタデータを出力します。終了時に `agent_turns` のターン数とトークン数、呼び出し一覧を集計します。成功、失敗、タイムアウト、Ctrl-C のいずれの場合も、今回のプロセスグループを強制終了し、今回のコンテナ、ボリューム、一時ディレクトリを片付け、回収を再確認します。クリーンアップを確認できなければゲートを失敗とします。
 
@@ -999,7 +997,7 @@ capability や標準業務インターフェースは設けません。ブラウ
 
 ## 9. 一連の処理
 
-ユーザーがチャンネルで依頼すると、`chat` が `main` に渡します。`main` は権限に従って `worker` を再利用するか新たに起動します。daemon が承認、実行、記録を扱い、結果は `main` と `chat` を経てユーザーに戻ります。処理全体を通じて同じ `chain_id` を使い、返信はメッセージ参照で関連付けます。別個のタスクエンティティは設けません。[アーキテクチャの主要フロー](./architecture.ja.md#主要フロー)を参照してください。
+ユーザーがチャンネルで依頼すると、`main` に直接届きます。`main` は必要に応じて直接返信するか、権限に従って `worker` を再利用または新たに起動します。daemon が承認、実行、記録を扱い、結果は `main` を経てユーザーに戻ります。処理全体を通じて同じ `chain_id` を使い、返信はメッセージ参照で関連付けます。別個のタスクエンティティは設けません。[アーキテクチャの主要フロー](./architecture.ja.md#主要フロー)を参照してください。
 ## 10. 動的スクリプト
 
 動的スクリプトは目標で、daemon プロセス内では実行しません。サーバー側スクリプトは program のコンテナ内で cmd を登録し、ブラウザースクリプトは対象ページを操作します。UI スクリプトは iframe または Web Worker のサンドボックス内で実行し、メイン UI のログイン状態を読み取りません。更新時は第 4.3 節に従って Agent に通知し、会話は再起動しません。障害は所属コンテナまたはサンドボックス内に限られます。`ui.show` はコンテンツを表示するだけで権限を付与しません。

@@ -61,7 +61,7 @@ test('channel.delete 与 project.delete：保护内置项目与 default 频道�
   enlistAgent(w.store, 'w1.ch-work.local', { grants: ['fs', 'shell'] });
   enlistAgent(w.store, 'w2.ch-default.local', { grants: ['fs'] });
   w.store.insert({
-    project: 'p1', channel: 'ch-work', kind: 'message', from: USER, to: 'chat.ch-work.local',
+    project: 'p1', channel: 'ch-work', kind: 'message', from: USER, to: 'main.ch-work.local',
     body: 'hello', status: 'queued', hops: 0, chain_id: 'c1', request_id: null, created_at: AT,
   });
 
@@ -80,13 +80,13 @@ test('channel.delete 与 project.delete：保护内置项目与 default 频道�
     name: 'proj.txt', size: 12, saved_by: 'w2.ch-default.local', saved_at: AT,
   });
   // 为 ch-work 和 p1 写入 project_event_subscriptions 与 event_deliveries
-  const subCh = w.store.events.subscribeProject(USER, { project_id: 'p1', channel_id: 'ch-work', event_type: 'test.ev', target_role: 'chat', enabled: true });
-  const subP1 = w.store.events.subscribeProject(USER, { project_id: 'p1', channel_id: 'ch-default', event_type: 'test.ev', target_role: 'chat', enabled: true });
+  const subCh = w.store.events.subscribeProject(USER, { project_id: 'p1', channel_id: 'ch-work', event_type: 'test.ev', target_role: 'main', enabled: true });
+  const subP1 = w.store.events.subscribeProject(USER, { project_id: 'p1', channel_id: 'ch-default', event_type: 'test.ev', target_role: 'main', enabled: true });
   w.store.transaction(() => {
     const evRes = w.store.events.append('test.ev', {}, { project: 'p1', channel: 'ch-work', origin: { caller: USER, request_id: null, cause_id: null }, at: AT });
     assert.ok('event' in evRes && evRes.event);
-    w.store.events.reserve(evRes.event.id, subCh.id, 'chat.ch-work.local', 'handle');
-    w.store.events.reserve(evRes.event.id, subP1.id, 'chat.ch-default.local', 'handle');
+    w.store.events.reserve(evRes.event.id, subCh.id, 'main.ch-work.local', 'handle');
+    w.store.events.reserve(evRes.event.id, subP1.id, 'main.ch-default.local', 'handle');
   });
 
   registerManageCmds(w.daemon.register, w.store, {
@@ -163,7 +163,7 @@ test('channel.delete 与 project.delete：保护内置项目与 default 频道�
   assert.equal(existsSync(artifactPath(artifactsDir, projArtifactFile)), true);
   assert.equal(w.store.events.listOwned(USER).some(s => s.id === subCh.id), false);
   assert.equal(w.store.events.listOwned(USER).some(s => s.id === subP1.id), true);
-  assert.equal(w.store.events.pending('chat.ch-work.local', 10).length, 0);
+  assert.equal(w.store.events.pending('main.ch-work.local', 10).length, 0);
 
   // 删除项目 p1（连同 default 频道、物理产物、项目事件订阅与共享卷一并清理）
   const delProjRes = await fetch(`http://127.0.0.1:${port}/api/projects/p1`, {
@@ -179,7 +179,7 @@ test('channel.delete 与 project.delete：保护内置项目与 default 频道�
   assert.deepEqual(removedShared, ['p1']);
   assert.equal(existsSync(artifactPath(artifactsDir, projArtifactFile)), false);
   assert.equal(w.store.events.listOwned(USER).some(s => s.id === subP1.id), false);
-  assert.equal(w.store.events.pending('chat.ch-default.local', 10).length, 0);
+  assert.equal(w.store.events.pending('main.ch-default.local', 10).length, 0);
 });
 
 test('desktop.health / desktop.restart / desktop.recycle：命令权限、项目隔离、运行中/待审批/有信箱消息拒绝回收', async t => {

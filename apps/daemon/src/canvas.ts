@@ -349,7 +349,7 @@ export function registerCanvasCmds(
     canvas: CanvasDetail,
     action: CanvasUpdatedEvent['action'],
     afterCommit?: (notify: () => void) => void,
-    presence?: { agent: string; role: 'chat' | 'main' | 'worker'; at: string },
+    presence?: { agent: string; role: 'main' | 'worker'; at: string },
   ) {
     const notify = () => {
       emitCanvas?.({
@@ -437,7 +437,7 @@ export function registerCanvasCmds(
       html: z.string(),
       data_sources: z.array(dataSourceSchema).max(CANVAS_DATA_SOURCES.length).optional(),
     }),
-    roles: ['chat', 'main', 'worker', 'user'],
+    roles: ['main', 'worker', 'user'],
     risk: 'internal',
     execute({ project, channel, title, kind, summary, html, data_sources }, { caller, afterCommit }) {
       const me = callerOf(store, caller);
@@ -484,7 +484,7 @@ export function registerCanvasCmds(
       html: z.string(),
       data_sources: z.array(dataSourceSchema).max(CANVAS_DATA_SOURCES.length).optional(),
     }),
-    roles: ['chat', 'main', 'worker', 'user'],
+    roles: ['main', 'worker', 'user'],
     risk: 'internal',
     execute({ canvas_id, title, summary, html, data_sources }, { caller, afterCommit }) {
       const existing = assertCanvasAccess(caller, store.getCanvas(canvas_id), '更新');
@@ -527,7 +527,7 @@ export function registerCanvasCmds(
       channel: text.optional(),
       pinned_only: z.boolean().optional(),
     }),
-    roles: ['chat', 'main', 'worker', 'user'],
+    roles: ['main', 'worker', 'user'],
     risk: 'read',
     execute({ project, channel, pinned_only = false }, { caller }) {
       const cv = parseCanvas(caller);
@@ -562,7 +562,7 @@ export function registerCanvasCmds(
       version: z.int().positive().optional(),
       include_html: z.boolean().default(true),
     }),
-    roles: ['chat', 'main', 'worker', 'user'],
+    roles: ['main', 'worker', 'user'],
     risk: 'read',
     execute({ canvas_id, version, include_html }, { caller }) {
       const base = assertCanvasAccess(caller, store.getCanvas(canvas_id), '读取');
@@ -607,7 +607,7 @@ export function registerCanvasCmds(
     transactional: true,
     description: '固定或取消固定指定画布到所属项目侧边栏（Gen UI 个人微应用）。仅限有权访问该频道的用户或项目内授权角色，禁止沙盒画布自身调用。',
     schema: z.strictObject({ canvas_id: canvasIdSchema, pinned: z.boolean() }),
-    roles: ['user', 'main', 'chat'],
+    roles: ['user', 'main'],
     risk: 'internal',
     execute({ canvas_id, pinned }, { caller, afterCommit }) {
       if (parseCanvas(caller)) {
@@ -1033,7 +1033,7 @@ export function createCanvasDirect({
             project: canvas.project,
             channel: canvas.channel,
             from: 'daemon',
-            to: agentAddress('chat', canvas.channel),
+            to: agentAddress('main', canvas.channel),
             kind: 'message',
             body: `画布「${canvas.title}」(v${canvas.version}) 请求授权执行 ${needItems.map(i => i.cmd).join('、')}`,
             status: 'done',

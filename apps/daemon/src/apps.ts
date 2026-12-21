@@ -242,7 +242,9 @@ export function createApps({ store, connectors, managedConnectors, cmds = () => 
     return !(s.projectApps.get(project)?.disabled.has(name) ?? false);
   };
 
-  const managed = (cmd: string, s = snap()) => isBrowserCmd(cmd) || programOf(cmd) === PEER_CONNECTOR || s.connectorCmds.has(cmd);
+  const peerCommandSet = new Set<string>(peerCommands);
+  const isPeerOutboundCmd = (cmd: string) => peerCommandSet.has(cmd);
+  const managed = (cmd: string, s = snap()) => isBrowserCmd(cmd) || isPeerOutboundCmd(cmd) || s.connectorCmds.has(cmd);
   const browserSwitches = (s = snap()) => new Map(s.appCmds.get(BROWSER) ?? []);
   const browserSwitch = (cmd: string, s = snap()) => s.appCmds.get(BROWSER)?.get(cmd) ?? true;
   const fetchSwitch = (cmd: string, s = snap()) => s.appCmds.get(FETCH)?.get(cmd) ?? true;
@@ -254,7 +256,8 @@ export function createApps({ store, connectors, managedConnectors, cmds = () => 
 
   // 程序在服务里能勾的命令：基础程序声明的、要目标的固定命令，扩展程序读到的命令。
   function programCmds(program: string) {
-    if (program === BROWSER || program === FETCH || program === PEER_CONNECTOR) return cmds().filter(c => programOf(c.name) === program).map(c => ({ name: c.name, summary: c.summary, op: null, supported: true }));
+    if (program === PEER_CONNECTOR) return cmds().filter(c => isPeerOutboundCmd(c.name)).map(c => ({ name: c.name, summary: c.summary, op: null, supported: true }));
+    if (program === BROWSER || program === FETCH) return cmds().filter(c => programOf(c.name) === program).map(c => ({ name: c.name, summary: c.summary, op: null, supported: true }));
     const s = snap();
     if (s.connectors.has(program)) return (s.connectorCmdsByConnector.get(program) ?? []).map(c => ({ name: c.name, summary: c.description.split('\n')[0], op: c.op, supported: c.supported }));
     return [];
@@ -308,10 +311,10 @@ export function createApps({ store, connectors, managedConnectors, cmds = () => 
   }
 
   // target.list 和授予用的范围（第 7 节）：main 是本项目所选的有效服务，只为授予 worker；worker 只有派生时授予的、main 此刻也看得到的，
-  // 授予 * 的是 main 此刻可见的全部，每次调用时现算。chat、user 看不到。
+  // 授予 * 的是 main 此刻可见的全部，每次调用时现算。user 看不到。
   function visibleTargets(caller: string) {
     const agent = locateAgent(store, caller);
-    if (!agent || agent.role === 'chat') return [];
+    if (!agent) return [];
     const all = projectTargets(agent.project, agent.channel);
     if (agent.role !== 'worker') return all;
     const granted = store.getAgent(caller)?.targets ?? [];
@@ -368,7 +371,7 @@ export function createApps({ store, connectors, managedConnectors, cmds = () => 
   // 一次调用写执行记录、找规则、等确认之前先定目标（第 7 节）：受管程序命令目标不对时抛错，不进确认；
   // 其余 cmd 的 host 能解析成调用者能用的服务目标就按 app:<name> 记下，解析不到的不是服务目标（如 local）。
   function resolveTarget(caller: string, cmd: string, host: string): ResolvedTarget | undefined {
-    if (programOf(cmd) === PEER_CONNECTOR) {
+    if (isPeerOutboundCmd(cmd)) {
       const agent = locateAgent(store, caller);
       const service = agent && selected(agent.project, agent.channel).find(app => app.name === host && app.connector === PEER_CONNECTOR);
       if (!service) throw new CmdError('FORBIDDEN', '当前频道未选用此节点');

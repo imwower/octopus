@@ -72,7 +72,7 @@ test('role journal 从建立起只含摘要，原 user 完整回放与原参数�
   const config = openAgentConfig(dir, openAgentModels(dir, openProviders(dir)), { listChannels: project => w.store.listChannels(project) });
   registerRoleCmds(w.daemon.register, config);
   const user = w.as('user:admin');
-  const args = { role: 'chat', prompt: '秘密职责正文' };
+  const args = { role: 'main', prompt: '秘密职责正文' };
   const first = await user('role.update', args, 'role-1');
   const row = w.store.findCall('user:admin', 'role.update', 'role-1');
   assert.ok(row);
@@ -153,82 +153,83 @@ const statuses = (store: Store, ids: number[]) => ids.map(id => store.get(id)?.s
 
 test('claim/ack：queued → claimed → done，一次领取全部待处理消息', async t => {
   const w = world(t);
-  const chat = w.as('chat.ch1.local');
   const main = w.as('main.ch1.local');
-  const a = await send(chat, { to: 'main.ch1.local', body: '截一张图' });
-  const b = await send(chat, { to: 'main.ch1.local', body: '再加一张', chain_id: a.chain_id });
+  const worker = w.as('w1.ch1.local');
+  const a = await send(main, { to: 'w1.ch1.local', body: '截一张图' });
+  const b = await send(main, { to: 'w1.ch1.local', body: '再加一张', chain_id: a.chain_id });
   assert.deepEqual([a.hops, b.hops], [1, 2]);
   assert.deepEqual(statuses(w.store, [a.id, b.id]), ['queued', 'queued']);
 
-  const first = claimed.parse(ok(await main('inbox.claim', {})));
-  assert.deepEqual(first.messages.map(m => [m.id, m.status, m.body, m.from]), [[a.id, 'claimed', '截一张图', 'chat.ch1.local'], [b.id, 'claimed', '再加一张', 'chat.ch1.local']]);
-  assert.deepEqual(claimed.parse(ok(await main('inbox.claim', {}))).messages, []);
+  const first = claimed.parse(ok(await worker('inbox.claim', {})));
+  assert.deepEqual(first.messages.map(m => [m.id, m.status, m.body, m.from]), [[a.id, 'claimed', '截一张图', 'main.ch1.local'], [b.id, 'claimed', '再加一张', 'main.ch1.local']]);
+  assert.deepEqual(claimed.parse(ok(await worker('inbox.claim', {}))).messages, []);
   assert.deepEqual(statuses(w.store, [a.id, b.id]), ['claimed', 'claimed']);
 
-  assert.deepEqual(ok(await main('inbox.ack', { ids: [a.id, b.id] })), { acked: [a.id, b.id] });
+  assert.deepEqual(ok(await worker('inbox.ack', { ids: [a.id, b.id] })), { acked: [a.id, b.id] });
   assert.deepEqual(statuses(w.store, [a.id, b.id]), ['done', 'done']);
   // 重复 ack 不报错；别人的消息、未领取的消息不能 ack
-  ok(await main('inbox.ack', { ids: [a.id] }));
-  missing(await chat('inbox.ack', { ids: [a.id] }), /消息不存在/);
-  const c = await send(chat, { to: 'main.ch1.local', body: '第三条' });
-  assert.match(failed(await main('inbox.ack', { ids: [c.id] })).message, /未领取/);
+  ok(await worker('inbox.ack', { ids: [a.id] }));
+  missing(await main('inbox.ack', { ids: [a.id] }), /消息不存在/);
+  const c = await send(main, { to: 'w1.ch1.local', body: '第三条' });
+  assert.match(failed(await worker('inbox.ack', { ids: [c.id] })).message, /未领取/);
   assert.equal(w.store.get(c.id)?.status, 'queued');
 });
 
 test('同 request_id 重复投递只写一条，重启后仍去重；换参数冲突', async t => {
   const w = world(t);
-  const args = { to: 'main.ch1.local', body: '你好' };
-  const first = await send(w.as('chat.ch1.local'), args, 'req-1');
-  assert.deepEqual(await send(w.as('chat.ch1.local'), args, 'req-1'), first);
+  const args = { to: 'w1.ch1.local', body: '你好' };
+  const first = await send(w.as('main.ch1.local'), args, 'req-1');
+  assert.deepEqual(await send(w.as('main.ch1.local'), args, 'req-1'), first);
   assert.equal(w.store.get(first.id)?.request_id, 'req-1');
   w.restart();
-  const chat = w.as('chat.ch1.local');
-  assert.deepEqual(await send(chat, { body: '你好', to: 'main.ch1.local' }, 'req-1'), first);
-  const conflict = failed(await chat('outbox.send', { ...args, body: '换了内容' }, 'req-1'));
+  const main = w.as('main.ch1.local');
+  assert.deepEqual(await send(main, { body: '你好', to: 'w1.ch1.local' }, 'req-1'), first);
+  const conflict = failed(await main('outbox.send', { ...args, body: '换了内容' }, 'req-1'));
   assert.equal(conflict.code, 'IDEMPOTENCY_CONFLICT');
-  const inbox = claimed.parse(ok(await w.as('main.ch1.local')('inbox.claim', {})));
+  const inbox = claimed.parse(ok(await w.as('w1.ch1.local')('inbox.claim', {})));
   assert.deepEqual(inbox.messages.map(m => m.id), [first.id]);
 });
 
 test('领取超时退回 queued，下次领取重新送达', async t => {
   const w = world(t, { claimTimeoutMs: 60_000 });
   const main = w.as('main.ch1.local');
-  const m = await send(w.as('chat.ch1.local'), { to: 'main.ch1.local', body: '任务' });
-  assert.equal(claimed.parse(ok(await main('inbox.claim', {}))).messages.length, 1);
+  const worker = w.as('w1.ch1.local');
+  const m = await send(main, { to: 'w1.ch1.local', body: '任务' });
+  assert.equal(claimed.parse(ok(await worker('inbox.claim', {}))).messages.length, 1);
   w.tick(60_000);
-  assert.deepEqual(claimed.parse(ok(await main('inbox.claim', {}))).messages, []);
+  assert.deepEqual(claimed.parse(ok(await worker('inbox.claim', {}))).messages, []);
   w.tick(1);
   // 任何一次领取都会把超时的消息退回
   ok(await w.as('main.ch2.local')('inbox.claim', {}));
   assert.equal(w.store.get(m.id)?.status, 'queued');
-  const again = claimed.parse(ok(await main('inbox.claim', {})));
+  const again = claimed.parse(ok(await worker('inbox.claim', {})));
   assert.deepEqual(again.messages.map(x => [x.id, x.claimed_at]), [[m.id, '2026-11-02T10:01:00.001Z']]);
   // 超时退回后没再领取的消息不能 ack；重新领取后可以
-  ok(await main('inbox.ack', { ids: [m.id] }));
+  ok(await worker('inbox.ack', { ids: [m.id] }));
   assert.equal(w.store.get(m.id)?.status, 'done');
 });
 
 test('没有跳数上限：hops 照常递增，只有 outbox.send 算一跳；main 和 worker 可以一直来回', async t => {
   const w = world(t);
-  const chat = w.as('chat.ch1.local');
+  const user = w.as('user:admin');
   const main = w.as('main.ch1.local');
   const worker = w.as('w1.ch1.local');
-  const one = await send(chat, { to: 'main.ch1.local', body: '开始' });
-  ok(await chat('channel.post', { channel: 'ch1', body: '不算一跳' }));
-  const chain_id = one.chain_id;
-  const hops = [one.hops];
+  const start = z.object({ chain_id: z.string() }).parse(ok(await user('channel.post', { channel: 'ch1', body: '开始' })));
+  ok(await main('channel.post', { channel: 'ch1', body: '不算一跳' }));
+  const chain_id = start.chain_id;
+  const hops: number[] = [];
   for (let i = 0; i < 15; i++) {
     hops.push((await send(main, { to: 'w1.ch1.local', body: `去 ${i}`, chain_id })).hops);
     hops.push((await send(worker, { to: 'main.ch1.local', body: `回 ${i}`, chain_id })).hops);
   }
-  assert.deepEqual(hops, Array.from({ length: 31 }, (_, i) => i + 1));
+  assert.deepEqual(hops, Array.from({ length: 30 }, (_, i) => i + 1));
   assert.equal(found.parse(ok(await main('history.search', { kind: 'report' }))).total, 0);
 });
 
 test('同一链路实际参与的 worker 超过上限时报错：不写消息、不写通知，链路照常能用', async t => {
   const w = world(t, { maxWorkers: 2 });
   const main = w.as('main.ch1.local');
-  const start = await send(w.as('chat.ch1.local'), { to: 'main.ch1.local', body: '分三份做' });
+  const start = z.object({ chain_id: z.string() }).parse(ok(await w.as('user:admin')('channel.post', { channel: 'ch1', body: '分三份做' })));
   const chain_id = start.chain_id;
   await send(main, { to: 'w1.ch1.local', body: 'a', chain_id });
   await send(main, { to: 'w2.ch1.local', body: 'b', chain_id });
@@ -260,7 +261,7 @@ test('同一链路 worker 上限仅统计活跃 worker：停止旧 worker 后允
       });
     }
   }
-  const start = await send(w.as('chat.ch1.local'), { to: 'main.ch1.local', body: '分阶段长任务' });
+  const start = z.object({ chain_id: z.string() }).parse(ok(await w.as('user:admin')('channel.post', { channel: 'ch1', body: '分阶段长任务' })));
   const chain_id = start.chain_id;
   await send(main, { to: 'w1.ch1.local', body: 'step 1', chain_id });
   await send(main, { to: 'w2.ch1.local', body: 'step 2', chain_id });
@@ -273,10 +274,10 @@ test('同一链路 worker 上限仅统计活跃 worker：停止旧 worker 后允
 
 test('history.search/get、channel.read 不改变消息状态', async t => {
   const w = world(t, { claimTimeoutMs: 1000 });
-  const chat = w.as('chat.ch1.local');
+  const user = w.as('user:admin');
   const main = w.as('main.ch1.local');
   const worker = w.as('w1.ch1.local');
-  const queued = await send(chat, { to: 'main.ch1.local', body: 'q' });
+  const queued = z.object({ id: z.number() }).parse(ok(await user('channel.post', { channel: 'ch1', body: 'q' })));
   const toWorker = await send(main, { to: 'w1.ch1.local', body: 'c' });
   ok(await worker('inbox.claim', {}));
   w.tick(5000);
@@ -287,7 +288,7 @@ test('history.search/get、channel.read 不改变消息状态', async t => {
     for (const id of ids) await call('history.get', { id });
   }
   ok(await main('channel.read', { channel: 'ch1' }));
-  ok(await chat('channel.read', { channel: 'ch1' }));
+  ok(await user('channel.read', { channel: 'ch1' }));
   ok(await main('channel.list', {}));
   // 超时的领取也不会因为查询而退回
   assert.deepEqual(ids.map(id => w.store.get(id)), before);
@@ -297,7 +298,8 @@ test('history.search/get、channel.read 不改变消息状态', async t => {
 
 test('查询不跨项目', async t => {
   const w = world(t);
-  const m = await send(w.as('chat.ch1.local'), { to: 'main.ch1.local', body: 'p1 的消息' });
+  enlistAgent(w.store, 'w1.cx.local');
+  const m = await send(w.as('main.ch1.local'), { to: 'w1.ch1.local', body: 'p1 的消息' });
   const other = w.as('main.cx.local');
   assert.deepEqual(ok(await other('channel.list', {})), { host: 'local', channels: [{ id: 'cx', project: 'p2', name: 'cx', created_at: '2026-11-02T10:00:00.000Z', is_default: false, archived_at: null, pinned_at: null }] });
   const result = found.parse(ok(await other('history.search', {})));
@@ -306,7 +308,7 @@ test('查询不跨项目', async t => {
   missing(await other('history.get', { id: m.id }), /消息不存在/);
   missing(await other('channel.read', { channel: 'ch1' }), /频道不存在/);
   missing(await other('outbox.send', { to: 'main.ch1.local', body: 'x' }), /收件人不存在/);
-  missing(await w.as('chat.cx.local')('outbox.send', { to: 'main.cx.local', body: 'x', chain_id: m.chain_id }), /链路不存在/);
+  missing(await other('outbox.send', { to: 'w1.cx.local', body: 'x', chain_id: m.chain_id }), /链路不存在/);
   assert.equal(failed(await w.as('local')('history.search', {})).code, 'NOT_FOUND');
   assert.match(failed(await w.as('main.nochannel.local')('history.search', {})).message, /不是已有频道里的 Agent/);
 });
@@ -314,16 +316,16 @@ test('查询不跨项目', async t => {
 test('user 查记录：给 project 查这个项目，不给查不属于项目的全局记录；按记录类型、执行结果筛选；Agent 不能指定 project', async t => {
   const w = world(t);
   const user = w.as('user:admin');
-  const toMain = await send(w.as('chat.ch1.local'), { to: 'main.ch1.local', body: 'p1 的消息' });
-  const other = await send(w.as('chat.cx.local'), { to: 'main.cx.local', body: 'p2 的消息' });
+  const toWorker = await send(w.as('main.ch1.local'), { to: 'w1.ch1.local', body: 'p1 的消息' });
+  const other = z.object({ id: z.number() }).parse(ok(await user('channel.post', { channel: 'cx', body: 'p2 的消息' })));
   failed(await w.as('main.ch1.local')('outbox.send', { to: 'w9.ch1.local', body: 'x' }));
   ok(await user('channel.list', {}));
   const listed = z.object({ messages: z.array(message.extend({ cmd: z.string().nullable(), channel: z.string().nullable(), outcome: z.string().nullable() })), total: z.number() });
   const all = (r: ExecuteResult) => listed.parse(ok(r)).messages;
 
   const p1 = all(await user('history.search', { project: 'p1', limit: 100 }));
-  assert.ok(p1.some(m => m.id === toMain.id) && p1.every(m => m.id !== other.id && m.channel !== null && m.channel !== 'cx'), JSON.stringify(p1));
-  assert.deepEqual(all(await user('history.search', { project: 'p1', kind: 'message' })).map(m => m.id), [toMain.id]);
+  assert.ok(p1.some(m => m.id === toWorker.id) && p1.every(m => m.id !== other.id && m.channel !== null && m.channel !== 'cx'), JSON.stringify(p1));
+  assert.deepEqual(all(await user('history.search', { project: 'p1', kind: 'message' })).map(m => m.id), [toWorker.id]);
   const failedCalls = all(await user('history.search', { project: 'p1', kind: 'call', outcome: 'failed' }));
   assert.deepEqual(failedCalls.map(m => [m.from, m.cmd, m.outcome]), [['main.ch1.local', 'outbox.send', 'failed']]);
   assert.deepEqual(all(await user('history.search', { project: 'p1', channel: 'cx' })), []);
@@ -339,31 +341,32 @@ test('user 查记录：给 project 查这个项目，不给查不属于项目的
 
 test('worker 查本频道记录和自己的 inbox/outbox；main 查本项目全部', async t => {
   const w = world(t);
-  const chat = w.as('chat.ch1.local');
+  enlistAgent(w.store, 'w1.ch2.local');
   const main = w.as('main.ch1.local');
   const w1 = w.as('w1.ch1.local');
-  const toMain = await send(chat, { to: 'main.ch1.local', body: 'chat→main' });
+  const w2 = w.as('w2.ch1.local');
+  const fromW2 = await send(w2, { to: 'main.ch1.local', body: 'w2→main' });
   const toW1 = await send(main, { to: 'w1.ch1.local', body: 'main→w1' });
   const toW2 = await send(main, { to: 'w2.ch1.local', body: 'main→w2' });
   const fromW1 = await send(w1, { to: 'main.ch1.local', body: 'w1→main' });
-  const ch2 = await send(w.as('chat.ch2.local'), { to: 'main.ch2.local', body: 'ch2 chat→main' });
+  const ch2 = await send(w.as('main.ch2.local'), { to: 'w1.ch2.local', body: 'ch2 main→w1' });
 
   const all = (r: ExecuteResult) => found.parse(ok(r)).messages;
   const workerView = all(await w1('history.search', { limit: 100 }));
   const workerMessages = workerView.filter(m => m.kind === 'message').map(m => m.id).sort((a, b) => a - b);
   assert.deepEqual(workerMessages, [toW1.id, fromW1.id]);
   const workerCalls = workerView.filter(m => m.kind === 'call');
-  assert.deepEqual(new Set(workerCalls.map(m => m.from)), new Set(['chat.ch1.local', 'main.ch1.local', 'w1.ch1.local']));
-  assert.ok(workerView.every(m => m.from !== 'chat.ch2.local'));
-  for (const id of [toMain.id, toW2.id, ch2.id]) missing(await w1('history.get', { id }), /消息不存在/);
+  assert.deepEqual(new Set(workerCalls.map(m => m.from)), new Set(['w2.ch1.local', 'main.ch1.local', 'w1.ch1.local']));
+  assert.ok(workerView.every(m => m.from !== 'main.ch2.local'));
+  for (const id of [fromW2.id, toW2.id, ch2.id]) missing(await w1('history.get', { id }), /消息不存在/);
   assert.equal(z.object({ body: z.string() }).parse(ok(await w1('history.get', { id: toW1.id }))).body, 'main→w1');
 
   const mainView = all(await main('history.search', { kind: 'message', limit: 100 }));
-  assert.deepEqual(mainView.map(m => m.id), [ch2.id, fromW1.id, toW2.id, toW1.id, toMain.id]);
-  for (const id of [toMain.id, toW2.id, ch2.id]) ok(await main('history.get', { id }));
+  assert.deepEqual(mainView.map(m => m.id), [ch2.id, fromW1.id, toW2.id, toW1.id, fromW2.id]);
+  for (const id of [fromW2.id, toW2.id, ch2.id]) ok(await main('history.get', { id }));
   // 筛选和分页
   assert.deepEqual(all(await main('history.search', { channel: 'ch2', kind: 'message' })).map(m => m.id), [ch2.id]);
-  assert.deepEqual(all(await main('history.search', { agent: 'w2.ch1.local' })).map(m => m.id), [toW2.id]);
+  assert.deepEqual(all(await main('history.search', { agent: 'w2.ch1.local', kind: 'message' })).map(m => m.id), [toW2.id, fromW2.id]);
   assert.ok(all(await main('history.search', { cmd: 'outbox.send' })).every(m => m.kind === 'call' && m.cmd === 'outbox.send'));
   const paged = found.parse(ok(await main('history.search', { kind: 'message', limit: 2, offset: 2 })));
   assert.deepEqual([paged.messages.map(m => m.id), paged.total, paged.next_offset], [[toW2.id, toW1.id], 5, 4]);
@@ -426,7 +429,7 @@ test('重启前没结束的调用记为 uncertain，同 request_id 不重放', a
 test('经 HTTP 调用信箱 cmd', async t => {
   const w = world(t);
   const daemon = w.daemon;
-  const token = daemon.agents.issue('chat.ch1.local');
+  const token = daemon.agents.issue('main.ch1.local');
   daemon.server.listen(0, '127.0.0.1');
   await once(daemon.server, 'listening');
   t.after(() => new Promise<void>(resolve => { daemon.server.close(() => resolve()); daemon.server.closeAllConnections(); }));
@@ -439,13 +442,18 @@ test('经 HTTP 调用信箱 cmd', async t => {
     return { status: response.status, body: await response.json() };
   };
   const discovered = z.object({ cmds: z.array(z.object({ name: z.string() })) }).parse((await post('discover', { limit: 100 })).body);
-  assert.deepEqual(discovered.cmds.map(c => c.name).sort(), ['channel.dialogue', 'channel.post', 'channel.read', 'history.chain_stats', 'history.get', 'history.search', 'inbox.ack', 'inbox.claim', 'inbox.read', 'outbox.send', 'schedule.get', 'schedule.list']);
-  const request = { name: 'outbox.send', arguments: { to: 'main.ch1.local', body: '经 HTTP' }, request_id: 'http-1' };
+  assert.deepEqual(discovered.cmds.map(c => c.name).sort(), [
+    'channel.dialogue', 'channel.list', 'channel.post', 'channel.read',
+    'history.chain_stats', 'history.get', 'history.search',
+    'inbox.ack', 'inbox.claim', 'inbox.read', 'outbox.send',
+    'schedule.create', 'schedule.delete', 'schedule.get', 'schedule.list', 'schedule.run_now', 'schedule.update',
+  ]);
+  const request = { name: 'outbox.send', arguments: { to: 'w1.ch1.local', body: '经 HTTP' }, request_id: 'http-1' };
   const first = await post('execute', request);
   assert.equal(first.status, 200);
   assert.deepEqual(await post('execute', request), first);
   const { result } = z.object({ result: sent }).parse(first.body);
-  assert.deepEqual(claimed.parse(ok(await w.as('main.ch1.local')('inbox.claim', {}))).messages.map(m => [m.id, m.from, m.body]), [[result.id, 'chat.ch1.local', '经 HTTP']]);
+  assert.deepEqual(claimed.parse(ok(await w.as('w1.ch1.local')('inbox.claim', {}))).messages.map(m => [m.id, m.from, m.body]), [[result.id, 'main.ch1.local', '经 HTTP']]);
   // 跨项目的收件人与不存在相同
   const foreign = await post('execute', { ...request, request_id: undefined, arguments: { to: 'main.cx.local', body: 'x' } });
   assert.deepEqual([foreign.status, z.object({ error: z.object({ code: z.string() }) }).parse(foreign.body).error.code], [400, 'INVALID_ARGUMENTS']);
@@ -453,10 +461,11 @@ test('经 HTTP 调用信箱 cmd', async t => {
 
 test('幂等键按调用者区分：不同调用者用同一 request_id 互不可见、不冲突', async t => {
   const w = world(t);
+  enlistAgent(w.store, 'w1.cx.local');
   const p1 = w.as('main.ch1.local');
   const p2 = w.as('main.cx.local');
-  const m = await send(w.as('chat.ch1.local'), { to: 'main.ch1.local', body: 'p1 的正文' }, 'same');
-  const other = await send(w.as('chat.cx.local'), { to: 'main.cx.local', body: 'p2 的正文' }, 'same');
+  const m = await send(w.as('w1.ch1.local'), { to: 'main.ch1.local', body: 'p1 的正文' }, 'same');
+  const other = await send(w.as('w1.cx.local'), { to: 'main.cx.local', body: 'p2 的正文' }, 'same');
   assert.notEqual(other.id, m.id);
   const mine = claimed.parse(ok(await p1('inbox.claim', {}, 'claim-1')));
   const theirs = claimed.parse(ok(await p2('inbox.claim', {}, 'claim-1')));
@@ -470,8 +479,9 @@ test('幂等键按调用者区分：不同调用者用同一 request_id 互不�
 
 test('查询类调用的执行记录只存摘要：worker 读不到 main 跨频道查到的正文', async t => {
   const w = world(t);
+  enlistAgent(w.store, 'w1.ch2.local');
   const main = w.as('main.ch1.local');
-  const secret = await send(w.as('chat.ch2.local'), { to: 'main.ch2.local', body: 'ch2 的私密正文' });
+  const secret = await send(w.as('main.ch2.local'), { to: 'w1.ch2.local', body: 'ch2 的私密正文' });
   const toW2 = await send(main, { to: 'w2.ch1.local', body: '给 w2 的正文' });
   // 带 request_id，完整结果会存进 replay 列；对外仍只能看到摘要
   ok(await main('history.get', { id: secret.id }, 'r1'));
@@ -505,7 +515,7 @@ test('查询类调用的执行记录只存摘要：worker 读不到 main 跨频�
 test('连续 channel.read，单条执行记录的体积不随次数增长', async t => {
   const w = world(t);
   const main = w.as('main.ch1.local');
-  await send(w.as('chat.ch1.local'), { to: 'main.ch1.local', body: '正文'.repeat(100) });
+  await send(w.as('w1.ch1.local'), { to: 'main.ch1.local', body: '正文'.repeat(100) });
   for (let i = 0; i < 20; i++) ok(await main('channel.read', { channel: 'ch1', limit: 5 }, `read-${i}`));
   const sizes = found.parse(ok(await main('history.search', { cmd: 'channel.read', limit: 100 }))).messages
     .reverse().map(r => w.store.get(r.id)?.body.length ?? 0);
@@ -519,15 +529,15 @@ test('连续 channel.read，单条执行记录的体积不随次数增长', asyn
 test('查询类调用按 request_id 回放：同参数返回第一次的结果，换参数 409，别的调用者看不到', async t => {
   const w = world(t);
   const main = w.as('main.ch1.local');
-  const chat = w.as('chat.ch1.local');
-  const a = await send(chat, { to: 'main.ch1.local', body: '第一条' });
+  const w2 = w.as('w2.ch1.local');
+  const a = await send(w2, { to: 'main.ch1.local', body: '第一条' });
   // 回放的是 JSON 序列化后的结果，和经 HTTP 收到的一样（值为 undefined 的键不出现）
   const json = (r: ExecuteResult) => JSON.parse(JSON.stringify(ok(r)));
   const first = json(await main('history.search', { kind: 'message' }, 'q1'));
   const firstRead = json(await main('channel.read', { channel: 'ch1' }, 'q2'));
   const firstGet = json(await main('history.get', { id: a.id }, 'q3'));
   // 数据中途变了：多一条消息，a 被领取
-  await send(chat, { to: 'main.ch1.local', body: '第二条' });
+  await send(w2, { to: 'main.ch1.local', body: '第二条' });
   ok(await main('inbox.claim', {}));
   assert.deepEqual(ok(await main('history.search', { kind: 'message' }, 'q1')), first);
   assert.deepEqual(ok(await main('channel.read', { channel: 'ch1' }, 'q2')), firstRead);
@@ -554,7 +564,7 @@ test('新库上同一调用者 × cmd × request_id 只能有一条执行记录'
   store.insert(call);
   assert.throws(() => store.insert(call), /UNIQUE/);
   // 换调用者或 cmd 都不算重复；不带 request_id 的调用可以有多条
-  store.insert({ ...call, from: 'chat.ch1.local' });
+  store.insert({ ...call, from: 'w1.ch1.local' });
   store.insert({ ...call, cmd: 'inbox.ack' });
   store.insert({ ...call, request_id: null });
   store.insert({ ...call, request_id: null });
@@ -575,7 +585,7 @@ test('host 不是本机的地址视同不存在：不能作调用者，也不能
     });
     return { status: response.status, body: await response.json() };
   };
-  await send(w.as('chat.ch1.local'), { to: 'main.ch1.local', body: 'ch1 的正文' });
+  await send(w.as('w1.ch1.local'), { to: 'main.ch1.local', body: 'ch1 的正文' });
   const denied = await post('execute', { name: 'channel.read', arguments: { channel: 'ch1' } });
   assert.equal(denied.status, 500);
   assert.ok(!JSON.stringify(denied.body).includes('ch1 的正文'));
@@ -587,19 +597,19 @@ test('host 不是本机的地址视同不存在：不能作调用者，也不能
   assert.equal(found.parse(ok(await main('history.search', { kind: 'message' }))).total, 1);
 });
 
-test('收件人限制：chat、worker 只能发给本频道 main，main 只能发给本频道 chat 和已派生、没停止的 worker，都不跨频道', async t => {
+test('收件人限制：worker 只能发给本频道 main，main 只能发给本频道已派生且未停止的 worker，都不跨频道', async t => {
   const w = world(t);
   enlistAgent(w.store, 'w1.ch2.local');
-  const chat = w.as('chat.ch1.local');
   const w1 = w.as('w1.ch1.local');
   const main = w.as('main.ch1.local');
   for (const [call, to] of [
-    [chat, 'w1.ch1.local'], [chat, 'main.ch2.local'], [chat, 'chat.ch1.local'],
-    [w1, 'chat.ch1.local'], [w1, 'w2.ch1.local'], [w1, 'main.ch2.local'],
-    [main, 'main.ch1.local'], [main, 'main.ch2.local'], [main, 'chat.ch2.local'], [main, 'w1.ch2.local'],
+    [w1, 'w2.ch1.local'], [w1, 'main.ch2.local'],
+    [main, 'main.ch1.local'], [main, 'main.ch2.local'], [main, 'w1.ch2.local'],
   ] as const) assert.equal(failed(await call('outbox.send', { to, body: 'x' })).code, 'FORBIDDEN', to);
-  // 跨项目的收件人对谁都是不存在，不暴露别的项目；没派生的 worker 也是不存在
-  missing(await chat('outbox.send', { to: 'main.cx.local', body: 'x' }), /收件人不存在/);
+  // 跨项目的收件人、已退役的 chat 地址与没派生的 worker 均报不存在
+  missing(await w1('outbox.send', { to: 'main.cx.local', body: 'x' }), /收件人不存在/);
+  missing(await w1('outbox.send', { to: 'chat.ch1.local', body: 'x' }), /收件人不存在/);
+  missing(await main('outbox.send', { to: 'chat.ch1.local', body: 'x' }), /收件人不存在/);
   missing(await main('outbox.send', { to: 'chat.cx.local', body: 'x' }), /收件人不存在/);
   missing(await main('outbox.send', { to: 'w9.ch1.local', body: 'x' }), /收件人不存在/);
   // 已停止的 worker 收不到
@@ -607,16 +617,14 @@ test('收件人限制：chat、worker 只能发给本频道 main，main 只能�
   const stopped = failed(await main('outbox.send', { to: 'w3.ch1.local', body: 'x' }));
   assert.equal(stopped.code, 'FORBIDDEN');
   assert.match(stopped.message, /已停止/);
-  await send(main, { to: 'w1.ch1.local', body: 'x' });
-  await send(chat, { to: 'main.ch1.local', body: 'x' });
-  await send(w1, { to: 'main.ch1.local', body: 'x' });
-  // main 的结论发给 chat，进 chat 的 inbox
-  const answer = await send(main, { to: 'chat.ch1.local', body: '做完了' });
-  assert.deepEqual(claimed.parse(ok(await chat('inbox.claim', {}))).messages.map(m => [m.id, m.from, m.body]), [[answer.id, 'main.ch1.local', '做完了']]);
+  const toWorker = await send(main, { to: 'w1.ch1.local', body: '去做' });
+  assert.deepEqual(claimed.parse(ok(await w1('inbox.claim', {}))).messages.map(m => [m.id, m.from, m.body]), [[toWorker.id, 'main.ch1.local', '去做']]);
+  const toMain = await send(w1, { to: 'main.ch1.local', body: '做完了' });
+  assert.deepEqual(claimed.parse(ok(await main('inbox.claim', {}))).messages.map(m => [m.id, m.from, m.body]), [[toMain.id, 'w1.ch1.local', '做完了']]);
   // 被拒的投递不写进信箱；重放同一 request_id 仍是 FORBIDDEN
-  assert.equal(found.parse(ok(await main('history.search', { kind: 'message', limit: 100 }))).total, 4);
-  assert.equal(failed(await chat('outbox.send', { to: 'w1.ch1.local', body: 'x' }, 'deny-1')).code, 'FORBIDDEN');
-  assert.equal(failed(await chat('outbox.send', { to: 'w1.ch1.local', body: 'x' }, 'deny-1')).code, 'FORBIDDEN');
+  assert.equal(found.parse(ok(await main('history.search', { kind: 'message', limit: 100 }))).total, 2);
+  assert.equal(failed(await w1('outbox.send', { to: 'w2.ch1.local', body: 'x' }, 'deny-1')).code, 'FORBIDDEN');
+  assert.equal(failed(await w1('outbox.send', { to: 'w2.ch1.local', body: 'x' }, 'deny-1')).code, 'FORBIDDEN');
 });
 
 test('history.search 返回规则范围 rule_scope 和脱敏 error_summary，preview 不泄露原始错误且无 ReDoS，history.get 保留完整 rule 与 error', async t => {
@@ -707,53 +715,54 @@ test('history.search 返回规则范围 rule_scope 和脱敏 error_summary，pre
 
 const posted = message.extend({ body: z.string(), channel: z.string() });
 
-test('channel.post：user、本频道 chat 可以，别的频道、跨项目、不存在的频道报不存在，main 和 worker 看不到', async t => {
+test('channel.post：user、本频道 main 可以，别的频道、跨项目、不存在的频道报不存在，worker 看不到', async t => {
   const w = world(t);
   const user = w.as('user:admin');
-  const chat = w.as('chat.ch1.local');
+  const main = w.as('main.ch1.local');
   const mine = posted.parse(ok(await user('channel.post', { channel: 'ch1', body: '  截一张图  ' })));
-  assert.deepEqual([mine.from, mine.to, mine.kind, mine.status, mine.hops, mine.body], ['user:admin', 'chat.ch1.local', 'message', 'queued', 0, '截一张图']);
+  assert.deepEqual([mine.from, mine.to, mine.kind, mine.status, mine.hops, mine.body], ['user:admin', 'main.ch1.local', 'message', 'queued', 0, '截一张图']);
   assert.ok(mine.chain_id);
-  const reply = posted.parse(ok(await chat('channel.post', { channel: 'ch1', body: '收到，正在处理' })));
-  assert.deepEqual([reply.from, reply.to, reply.status, reply.chain_id], ['chat.ch1.local', 'channel', 'done', null]);
-  for (const [call, channel] of [[chat, 'ch2'], [chat, 'cx'], [w.as('chat.cx.local'), 'ch1'], [user, 'nope']] as const) {
+  const reply = posted.parse(ok(await main('channel.post', { channel: 'ch1', body: '收到，正在处理' })));
+  assert.deepEqual([reply.from, reply.to, reply.status, reply.chain_id], ['main.ch1.local', 'channel', 'done', null]);
+  assert.equal(failed(await main('channel.post', { channel: 'ch2', body: 'x' })).code, 'FORBIDDEN');
+  for (const [call, channel] of [[main, 'cx'], [w.as('main.cx.local'), 'ch1'], [user, 'nope']] as const) {
     missing(await call('channel.post', { channel, body: 'x' }), /频道不存在/);
   }
-  for (const agent of ['w1.ch1.local', 'main.ch1.local']) assert.equal(failed(await w.as(agent)('channel.post', { channel: 'ch1', body: 'x' })).code, 'NOT_FOUND', agent);
+  assert.equal(failed(await w.as('w1.ch1.local')('channel.post', { channel: 'ch1', body: 'x' })).code, 'NOT_FOUND');
   assert.equal(failed(await user('channel.post', { channel: 'ch1', body: '   ' })).code, 'INVALID_ARGUMENTS');
   const timeline = read.parse(ok(await user('channel.read', { channel: 'ch1' }))).messages.filter(m => m.kind === 'message');
   assert.deepEqual(timeline.map(m => m.id), [mine.id, reply.id]);
 });
 
-test('channel.post：user 的消息进本频道 chat 的 inbox，开启链路但不算一跳；chat 的回复不进任何 inbox', async t => {
+test('channel.post：user 的消息进本频道 main 的 inbox，开启链路但不算一跳；main 的回复不进任何 inbox', async t => {
   const w = world(t);
-  const chat = w.as('chat.ch1.local');
+  const main = w.as('main.ch1.local');
   const mine = posted.parse(ok(await w.as('user:admin')('channel.post', { channel: 'ch1', body: '你好' })));
-  ok(await chat('channel.post', { channel: 'ch1', body: '收到' }));
-  const inbox = claimed.parse(ok(await chat('inbox.claim', {}))).messages;
+  ok(await main('channel.post', { channel: 'ch1', body: '收到' }));
+  const inbox = claimed.parse(ok(await main('inbox.claim', {}))).messages;
   assert.deepEqual(inbox.map(m => [m.id, m.body, m.chain_id]), [[mine.id, '你好', mine.chain_id]]);
-  ok(await chat('inbox.ack', { ids: [mine.id] }));
+  ok(await main('inbox.ack', { ids: [mine.id] }));
   assert.equal(w.store.get(mine.id)?.status, 'done');
   const chain_id = z.string().parse(mine.chain_id);
-  assert.equal((await send(chat, { to: 'main.ch1.local', body: '用户要你好', chain_id })).hops, 1);
-  // 两边 inbox 里只有 outbox.send 投来的，chat 那条“收到”不在任何 inbox
-  assert.deepEqual(['main.ch1.local', 'chat.ch1.local'].map(a => w.store.inbox(a).map(r => r.body)), [['用户要你好'], []]);
-  // worker 能在本频道记录里看到频道对话（第 5.1 节），看不到 chat 和 main 之间的信箱消息
+  assert.equal((await send(main, { to: 'w1.ch1.local', body: '用户要你好', chain_id })).hops, 1);
+  // 两边 inbox 里只有 outbox.send 投来的，main 那条“收到”不在任何 inbox
+  assert.deepEqual(['w1.ch1.local', 'main.ch1.local'].map(a => w.store.inbox(a).map(r => r.body)), [['用户要你好'], []]);
+  // worker 能在本频道记录里看到频道对话与发给自己的消息
   const seen = found.parse(ok(await w.as('w1.ch1.local')('history.search', { kind: 'message', limit: 100 }))).messages.map(m => [m.from, m.to]);
-  assert.deepEqual(seen, [['chat.ch1.local', 'channel'], ['user:admin', 'chat.ch1.local']]);
+  assert.deepEqual(seen, [['main.ch1.local', 'w1.ch1.local'], ['main.ch1.local', 'channel'], ['user:admin', 'main.ch1.local']]);
 });
 
-test('channel.post 的执行记录：user 的记到目标频道，chat 的记到自己频道；频道不存在时不归属任何频道', async t => {
+test('channel.post 的执行记录：user 的记到目标频道，main 的记到自己频道；频道不存在时不归属任何频道', async t => {
   const w = world(t);
   ok(await w.as('user:admin')('channel.post', { channel: 'cx', body: '给 p2' }, 'u1'));
-  ok(await w.as('chat.ch1.local')('channel.post', { channel: 'ch1', body: '回复' }, 'c1'));
+  ok(await w.as('main.ch1.local')('channel.post', { channel: 'ch1', body: '回复' }, 'c1'));
   failed(await w.as('user:admin')('channel.post', { channel: 'nope', body: 'x' }, 'u2'));
   const where = (caller: string, request_id: string) => {
     const row = w.store.findCall(caller, 'channel.post', request_id);
     return [row?.project, row?.channel, row?.outcome];
   };
   assert.deepEqual(where('user:admin', 'u1'), ['p2', 'cx', 'succeeded']);
-  assert.deepEqual(where('chat.ch1.local', 'c1'), ['p1', 'ch1', 'succeeded']);
+  assert.deepEqual(where('main.ch1.local', 'c1'), ['p1', 'ch1', 'succeeded']);
   assert.deepEqual(where('user:admin', 'u2'), [null, null, 'failed']);
   // 同一 request_id 重试不会再发一条
   ok(await w.as('user:admin')('channel.post', { channel: 'cx', body: '给 p2' }, 'u1'));
@@ -767,10 +776,10 @@ test('新消息通知：只通知频道时间线上的消息，回滚的不通�
   const w = world(t);
   const seen: { kind: string; channel: string | null }[] = [];
   w.mailbox.subscribe(m => seen.push({ kind: m.kind, channel: m.channel }));
-  const chat = w.as('chat.ch1.local');
-  await send(chat, { to: 'main.ch1.local', body: 'a' });
+  const main = w.as('main.ch1.local');
+  await send(main, { to: 'w1.ch1.local', body: 'a' });
   ok(await w.as('user:admin')('channel.post', { channel: 'ch2', body: 'b' }));
-  ok(await chat('channel.post', { channel: 'ch1', body: 'c' }));
+  ok(await main('channel.post', { channel: 'ch1', body: 'c' }));
   // 系统通知提交后才 publish，事务回滚的那条不会有 publish
   assert.throws(() => w.store.transaction(() => {
     w.mailbox.systemEvent('ch1', '回滚的', { type: 'worker.stopped', object: 'agent:w1.ch1.local' });
@@ -779,7 +788,7 @@ test('新消息通知：只通知频道时间线上的消息，回滚的不通�
   w.mailbox.publish(w.store.transaction(() => w.mailbox.systemEvent('ch1', 'd', { type: 'worker.stopped', object: 'agent:w1.ch1.local' })));
   assert.deepEqual(seen, [{ kind: 'message', channel: 'ch2' }, { kind: 'message', channel: 'ch1' }, { kind: 'report', channel: 'ch1' }]);
   assert.equal(w.mailbox.canRead('user:admin', 'cx'), true);
-  assert.equal(w.mailbox.canRead('chat.ch1.local', 'ch2'), false);
+  assert.equal(w.mailbox.canRead('w1.ch1.local', 'ch2'), false);
   assert.equal(w.mailbox.canRead('main.ch1.local', 'ch2'), true);
   assert.equal(w.mailbox.canRead('main.ch1.local', 'cx'), false);
   assert.equal(w.mailbox.canRead('user:admin', 'nope'), false);
@@ -788,23 +797,22 @@ test('新消息通知：只通知频道时间线上的消息，回滚的不通�
 test('已读位置与未读数：只计时间线上的消息和通知，不计本人消息、内部 inbox 和执行记录；读到才前进、不后退，只给 user，记录不归属频道', async t => {
   const w = world(t);
   const user = w.as('user:admin');
-  const chat = w.as('chat.ch1.local');
+  const main = w.as('main.ch1.local');
   const unread = async (call = user) => Object.fromEntries(z.object({ channels: z.array(z.object({ id: z.string(), unread: z.number() })) }).parse(ok(await call('channel.list', {}))).channels.map(c => [c.id, c.unread]));
   const marked = z.object({ channel: z.string(), last_read: z.number(), unread: z.number() });
   assert.deepEqual(await unread(), { ch1: 0, ch2: 0, cx: 0 });
 
-  // 自己的消息不算；chat 的回复和系统通知算；chat 转给 main、main 发给 worker 的内部消息和执行记录都不算
+  // 自己的消息不算；main 的回复和系统通知算；main 发给 worker 的内部消息和执行记录都不算
   const mine = z.object({ id: z.number() }).parse(ok(await user('channel.post', { channel: 'ch1', body: '你好' }, 'u1')));
-  const toMain = await send(chat, { to: 'main.ch1.local', body: '转交' }, 'c1');
-  await send(w.as('main.ch1.local'), { to: 'w1.ch1.local', body: '干活' }, 'm1');
-  const reply = z.object({ id: z.number() }).parse(ok(await chat('channel.post', { channel: 'ch1', body: '收到' })));
+  const toWorker = await send(main, { to: 'w1.ch1.local', body: '干活' }, 'm1');
+  const reply = z.object({ id: z.number() }).parse(ok(await main('channel.post', { channel: 'ch1', body: '收到' })));
   const report = w.store.transaction(() => w.mailbox.systemEvent('ch1', '已停止', { type: 'worker.stopped', object: 'agent:w1.ch1.local' }));
   assert.deepEqual(await unread(), { ch1: 2, ch2: 0, cx: 0 });
   // 别的用户的消息算未读，本人的不算
   const other = w.as('user:guest');
   assert.deepEqual(await unread(other), { ch1: 3, ch2: 0, cx: 0 });
 
-  // 读到 chat 的回复：剩下系统通知
+  // 读到 main 的回复：剩下系统通知
   assert.deepEqual(marked.parse(ok(await user('channel.mark_read', { channel: 'ch1', id: reply.id }))), { channel: 'ch1', last_read: reply.id, unread: 1 });
   // 不后退
   assert.deepEqual(marked.parse(ok(await user('channel.mark_read', { channel: 'ch1', id: mine.id }))), { channel: 'ch1', last_read: reply.id, unread: 1 });
@@ -816,14 +824,14 @@ test('已读位置与未读数：只计时间线上的消息和通知，不计�
   // 只能推进到时间线上、本频道里的行：内部消息、执行记录、别的频道和不存在的都拒绝
   const call = w.store.findCall('user:admin', 'channel.post', 'u1');
   assert.ok(call);
-  for (const [channel, id] of [['ch1', toMain.id], ['ch1', call.id], ['ch2', reply.id], ['ch1', 99999]] as const) missing(await user('channel.mark_read', { channel, id }), /消息不存在/);
+  for (const [channel, id] of [['ch1', toWorker.id], ['ch1', call.id], ['ch2', reply.id], ['ch1', 99999]] as const) missing(await user('channel.mark_read', { channel, id }), /消息不存在/);
   missing(await user('channel.mark_read', { channel: 'nope', id: reply.id }), /频道不存在/);
   for (const args of [{ channel: 'ch1' }, { channel: 'ch1', id: 0 }, { channel: 'ch1', id: 1.5 }, { channel: 'ch1', id: reply.id, reader: 'user:guest' }]) {
     assert.equal(failed(await user('channel.mark_read', args)).code, 'INVALID_ARGUMENTS', JSON.stringify(args));
   }
 
   // 只给 user；Agent 的 channel.list 不带未读数
-  for (const address of ['main.ch1.local', 'chat.ch1.local', 'w1.ch1.local']) assert.equal(failed(await w.as(address)('channel.mark_read', { channel: 'ch1', id: reply.id })).code, 'NOT_FOUND');
+  for (const address of ['main.ch1.local', 'w1.ch1.local']) assert.equal(failed(await w.as(address)('channel.mark_read', { channel: 'ch1', id: reply.id })).code, 'NOT_FOUND');
   const listed = z.object({ channels: z.array(z.record(z.string(), z.unknown())) }).parse(ok(await w.as('main.ch1.local')('channel.list', {})));
   assert.ok(listed.channels.every(c => !('unread' in c)));
 
@@ -841,10 +849,9 @@ test('已读位置与未读数：只计时间线上的消息和通知，不计�
   assert.ok(late.id > report.id);
 });
 
-test('channel.dialogue：只返回用户与 chat 的纯对话历史，支持 limit/before 反向分页且严格隔离权限', async t => {
+test('channel.dialogue：只返回用户与 main（及历史 chat）的纯对话历史，支持 limit/before 反向分页且严格隔离权限', async t => {
   const w = world(t);
   const user = w.as('user:admin');
-  const chat = w.as('chat.ch1.local');
   const main = w.as('main.ch1.local');
   const worker = w.as('w1.ch1.local');
   const dialogueSchema = z.object({
@@ -855,47 +862,42 @@ test('channel.dialogue：只返回用户与 chat 的纯对话历史，支持 lim
     next_before: z.number().nullable(),
   });
 
-  // 混入 25 条用户↔chat 对话、内部信箱消息（chat->main、main->worker、main->chat）、系统通知、执行记录，以及其他频道对话
+  // 混入 25 条用户↔main 对话、内部信箱消息（main->worker、worker->main）、系统通知、执行记录，以及其他频道对话
   const dialogueIds: number[] = [];
   for (let i = 1; i <= 25; i++) {
-    const res = z.object({ id: z.number() }).parse(ok(await (i % 2 === 1 ? user : chat)('channel.post', { channel: 'ch1', body: `对话-${i}` })));
+    const res = z.object({ id: z.number() }).parse(ok(await (i % 2 === 1 ? user : main)('channel.post', { channel: 'ch1', body: `对话-${i}` })));
     dialogueIds.push(res.id);
     if (i === 5) {
-      await send(chat, { to: 'main.ch1.local', body: '内部转交' });
       await send(main, { to: 'w1.ch1.local', body: '派给 worker' });
-      await send(main, { to: 'chat.ch1.local', body: '内部汇报' });
+      await send(worker, { to: 'main.ch1.local', body: '内部汇报' });
       w.store.transaction(() => w.mailbox.systemEvent('ch1', '系统通知噪音', { type: 'worker.stopped', object: 'agent:w1.ch1.local' }));
     }
   }
   ok(await user('channel.post', { channel: 'ch2', body: '同项目其他频道消息' }));
   ok(await user('channel.post', { channel: 'cx', body: '其他项目频道消息' }));
 
-  // chat 默认读取当前频道最近 20 条，按时间正序（旧→新）返回，无内部消息/系统通知/执行记录
-  const page1 = dialogueSchema.parse(ok(await chat('channel.dialogue', {})));
+  // main 默认读取当前频道最近 20 条，按时间正序（旧→新）返回，无内部消息/系统通知/执行记录
+  const page1 = dialogueSchema.parse(ok(await main('channel.dialogue', {})));
   assert.equal(page1.channel, 'ch1');
   assert.equal(page1.messages.length, 20);
   assert.deepEqual(page1.messages.map(m => m.id), dialogueIds.slice(5, 25));
-  assert.ok(page1.messages.every(m => m.kind === 'message' && m.hops === 0 && (m.origin === 'user' || m.origin === 'chat')));
+  assert.ok(page1.messages.every(m => m.kind === 'message' && m.hops === 0 && (m.origin === 'user' || m.origin === 'main')));
   assert.equal(page1.has_more, true);
   assert.equal(page1.next_before, dialogueIds[5]);
 
   // 用 before=next_before 向更早历史翻页，拿到剩余 5 条（旧→新），has_more=false、next_before=null
-  const page2 = dialogueSchema.parse(ok(await chat('channel.dialogue', { before: page1.next_before ?? undefined, limit: 10 })));
+  const page2 = dialogueSchema.parse(ok(await main('channel.dialogue', { before: page1.next_before ?? undefined, limit: 10 })));
   assert.deepEqual(page2.messages.map(m => m.id), dialogueIds.slice(0, 5));
   assert.equal(page2.has_more, false);
   assert.equal(page2.next_before, null);
 
   // 边界与非法参数校验：limit 1..50，未知字段（如 project）被拒绝
   for (const args of [{ limit: 0 }, { limit: 51 }, { limit: 1.5 }, { before: 0 }, { project: 'p2' }]) {
-    assert.equal(failed(await chat('channel.dialogue', args)).code, 'INVALID_ARGUMENTS', JSON.stringify(args));
+    assert.equal(failed(await main('channel.dialogue', args)).code, 'INVALID_ARGUMENTS', JSON.stringify(args));
   }
 
-  // chat 传本频道允许，传其他频道（同项目或跨项目）一律 FORBIDDEN 拒绝
-  assert.equal(dialogueSchema.parse(ok(await chat('channel.dialogue', { channel: 'ch1', limit: 2 }))).messages.length, 2);
-  assert.equal(failed(await chat('channel.dialogue', { channel: 'ch2' })).code, 'FORBIDDEN');
-  assert.equal(failed(await chat('channel.dialogue', { channel: 'cx' })).code, 'FORBIDDEN');
-
   // main 默认当前频道，可读同项目 ch2，跨项目 cx 拒绝
+  assert.equal(dialogueSchema.parse(ok(await main('channel.dialogue', { channel: 'ch1', limit: 2 }))).messages.length, 2);
   assert.equal(dialogueSchema.parse(ok(await main('channel.dialogue', { limit: 3 }))).channel, 'ch1');
   const ch2 = dialogueSchema.parse(ok(await main('channel.dialogue', { channel: 'ch2' })));
   assert.deepEqual(ch2.messages.map(m => m.body), ['同项目其他频道消息']);
@@ -914,7 +916,7 @@ test('channel.dialogue：只返回用户与 chat 的纯对话历史，支持 lim
 test('channel.dialogue：超长单条消息与多条累计超预算时保证合法 JSON、截断标记与游标连续翻页', async t => {
   const w = world(t);
   const user = w.as('user:admin');
-  const chat = w.as('chat.ch1.local');
+  const main = w.as('main.ch1.local');
   const pageSchema = z.object({
     channel: z.string(),
     name: z.string(),
@@ -926,7 +928,7 @@ test('channel.dialogue：超长单条消息与多条累计超预算时保证合�
   // 1) 多条累计超 36,000 字符：写入 5 条每条 12,000 字符的消息，逐页翻完不丢任何一条
   const ids: number[] = [];
   for (let i = 1; i <= 5; i++) {
-    const res = z.object({ id: z.number() }).parse(ok(await (i % 2 === 1 ? user : chat)('channel.post', {
+    const res = z.object({ id: z.number() }).parse(ok(await (i % 2 === 1 ? user : main)('channel.post', {
       channel: 'ch1', body: `M${i}-` + 'a'.repeat(12_000),
     })));
     ids.push(res.id);
@@ -935,7 +937,7 @@ test('channel.dialogue：超长单条消息与多条累计超预算时保证合�
   let before: number | undefined;
   let pages = 0;
   while (true) {
-    const raw = ok(await chat('channel.dialogue', { ...(before === undefined ? {} : { before }), limit: 20 }));
+    const raw = ok(await main('channel.dialogue', { ...(before === undefined ? {} : { before }), limit: 20 }));
     assert.ok(JSON.stringify({ result: raw }).length <= 36_000);
     const page = pageSchema.parse(raw);
     assert.ok(page.messages.length >= 1);
@@ -958,7 +960,7 @@ test('channel.dialogue：超长单条消息与多条累计超预算时保证合�
   const huge = z.object({ id: z.number() }).parse(ok(await user('channel.post', {
     channel: 'ch1', body: 'HEAD-' + 'x'.repeat(55_000) + '-TAIL',
   })));
-  const rawHuge = ok(await chat('channel.dialogue', { limit: 20 }));
+  const rawHuge = ok(await main('channel.dialogue', { limit: 20 }));
   assert.ok(JSON.stringify({ result: rawHuge }).length <= 36_000);
   const hugePage = pageSchema.parse(rawHuge);
   assert.equal(hugePage.messages.length, 1);
@@ -970,30 +972,30 @@ test('channel.dialogue：超长单条消息与多条累计超预算时保证合�
   assert.equal(hugePage.next_before, huge.id);
 });
 
-test('channel.dialogue：排除外部事件经 chat 发出的频道广播通知，保留正常对话与普通时间线展示', async t => {
+test('channel.dialogue：排除外部事件经 main 发出的频道广播通知，保留正常对话与普通时间线展示', async t => {
   const w = world(t);
   const user = w.as('user:admin');
-  const chat = w.as('chat.ch1.local');
+  const main = w.as('main.ch1.local');
 
   const normalUser = z.object({ id: z.number() }).parse(ok(await user('channel.post', { channel: 'ch1', body: '正常用户提问' })));
-  const normalChat = z.object({ id: z.number() }).parse(ok(await chat('channel.post', { channel: 'ch1', body: '正常前台回复' })));
+  const normalReply = z.object({ id: z.number() }).parse(ok(await main('channel.post', { channel: 'ch1', body: '正常前台回复' })));
 
-  // 模拟外部事件投递唤醒 chat 后由 chat 发出频道广播通知，并写入 event_deliveries.posted
+  // 模拟外部事件投递唤醒 main 后发出频道广播通知，并写入 event_deliveries.posted
   const subId = 'sub-event-broadcast';
   const appended = w.store.transaction(() => {
     const ev = w.store.events.append('gitops.mr_opened', { title: 'MR #1' }, {
       project: 'p1', channel: 'ch1', at: '2026-12-05T00:00:00.000Z',
       origin: { caller: 'daemon', request_id: null, cause_id: null },
     });
-    w.store.events.reserve(ev.id, subId, 'chat.ch1.local', '通知频道');
+    w.store.events.reserve(ev.id, subId, 'main.ch1.local', '通知频道');
     return ev;
   });
-  const eventBroadcast = z.object({ id: z.number() }).parse(ok(await chat('channel.post', { channel: 'ch1', body: '事件广播：收到 MR #1' })));
+  const eventBroadcast = z.object({ id: z.number() }).parse(ok(await main('channel.post', { channel: 'ch1', body: '事件广播：收到 MR #1' })));
   w.store.events.saveAction({ id: appended.id, subscription_id: subId }, 'posted', eventBroadcast.id);
 
-  // channel.dialogue 排除事件广播通知，仅保留正常用户↔chat 对话
-  const dialogue = z.object({ messages: z.array(z.object({ id: z.number(), body: z.string() })) }).parse(ok(await chat('channel.dialogue', {})));
-  assert.deepEqual(dialogue.messages.map(m => m.id), [normalUser.id, normalChat.id]);
+  // channel.dialogue 排除事件广播通知，仅保留正常用户↔main 对话
+  const dialogue = z.object({ messages: z.array(z.object({ id: z.number(), body: z.string() })) }).parse(ok(await main('channel.dialogue', {})));
+  assert.deepEqual(dialogue.messages.map(m => m.id), [normalUser.id, normalReply.id]);
 
   // 普通时间线 channel.read 仍然保留该事件广播通知
   const timeline = z.object({ messages: z.array(z.object({ id: z.number() })) }).parse(ok(await user('channel.read', { channel: 'ch1', limit: 50 })));
@@ -1003,7 +1005,7 @@ test('channel.dialogue：排除外部事件经 chat 发出的频道广播通知�
 test('channel.read：view="chat" 过滤内部消息与普通调用、保留聊天与审批相关记录，支持 before 倒序分页与 cursor 衔接增量读取', async t => {
   const w = world(t);
   const user = w.as('user:admin');
-  const chat = w.as('chat.ch1.local');
+  const main = w.as('main.ch1.local');
   const chatPage = z.object({
     name: z.string(),
     messages: z.array(z.object({ id: z.number(), kind: z.string(), cmd: z.string().nullable().optional() })),
@@ -1013,10 +1015,10 @@ test('channel.read：view="chat" 过滤内部消息与普通调用、保留聊�
   });
 
   const m1 = z.object({ id: z.number() }).parse(ok(await user('channel.post', { channel: 'ch1', body: '消息 1' })));
-  const m2 = z.object({ id: z.number() }).parse(ok(await chat('channel.post', { channel: 'ch1', body: '回复 2' })));
-  const internalMsg = await send(chat, { to: 'main.ch1.local', body: '内部转交' });
+  const m2 = z.object({ id: z.number() }).parse(ok(await main('channel.post', { channel: 'ch1', body: '回复 2' })));
+  const internalMsg = await send(main, { to: 'w1.ch1.local', body: '内部转交' });
   const report = w.store.insert({
-    project: 'p1', channel: 'ch1', from: 'daemon', to: 'chat.ch1.local', kind: 'report', body: '系统通知',
+    project: 'p1', channel: 'ch1', from: 'daemon', to: 'main.ch1.local', kind: 'report', body: '系统通知',
     status: 'done', request_id: null, chain_id: null, hops: 0, created_at: '2026-12-05T00:00:01.000Z', origin: 'system',
   });
   const directCall = w.store.insert({
@@ -1083,7 +1085,7 @@ test('channel.read：view="chat" 过滤内部消息与普通调用、保留聊�
   }
 
   // 用首屏返回的 cursor 衔接增量 after 读取，不重拉历史也不漏新消息
-  const m4 = z.object({ id: z.number() }).parse(ok(await chat('channel.post', { channel: 'ch1', body: '最新回复 4' })));
+  const m4 = z.object({ id: z.number() }).parse(ok(await main('channel.post', { channel: 'ch1', body: '最新回复 4' })));
   const inc = z.object({ messages: z.array(z.object({ id: z.number() })), next_after: z.number().nullable(), cursor: z.number() })
     .parse(ok(await user('channel.read', { channel: 'ch1', view: 'chat', after: p1.cursor, limit: 50 })));
   assert.deepEqual(inc.messages.map(m => m.id), [m4.id]);
@@ -1099,7 +1101,7 @@ test('channel.read：view="chat" 过滤内部消息与普通调用、保留聊�
 test('history.search：view="activity" 与 before 服务端倒序游标分页过滤 hops=0 对话消息且与 offset 互斥', async t => {
   const w = world(t);
   const user = w.as('user:admin');
-  const chat = w.as('chat.ch1.local');
+  const main = w.as('main.ch1.local');
   const activityPage = z.object({
     messages: z.array(z.object({ id: z.number(), kind: z.string(), hops: z.number() })),
     has_more: z.boolean(),
@@ -1110,7 +1112,7 @@ test('history.search：view="activity" 与 before 服务端倒序游标分页过
   assert.equal(failed(await user('history.search', { project: 'p1', channel: 'ch1', before: 10, offset: 0 })).code, 'INVALID_ARGUMENTS');
 
   const uMsg = z.object({ id: z.number() }).parse(ok(await user('channel.post', { channel: 'ch1', body: '纯对话用户消息' })));
-  const cMsg = z.object({ id: z.number() }).parse(ok(await chat('channel.post', { channel: 'ch1', body: '纯对话回复' })));
+  const cMsg = z.object({ id: z.number() }).parse(ok(await main('channel.post', { channel: 'ch1', body: '纯对话回复' })));
   const actIds: number[] = [];
   for (let i = 1; i <= 5; i++) {
     const row = w.store.insert({
@@ -1146,10 +1148,10 @@ test('history.search：view="activity" 与 before 服务端倒序游标分页过
   for (let i = 1; i < collected.length; i++) assert.ok(collected[i] < collected[i - 1]);
 });
 
-test('channel.read：chat Agent 的 cursor 严格遵循 recordScope，绝不暴露隐藏记录 ID', async t => {
+test('channel.read：view="chat" 仅返回对话可见记录，并正确推进 cursor', async t => {
   const w = world(t);
   const user = w.as('user:admin');
-  const chat = w.as('chat.ch1.local');
+  const main = w.as('main.ch1.local');
 
   const visible = z.object({ id: z.number() }).parse(ok(await user('channel.post', { channel: 'ch1', body: '前台可见消息' })));
   const hiddenCall = w.store.insert({
@@ -1163,18 +1165,15 @@ test('channel.read：chat Agent 的 cursor 严格遵循 recordScope，绝不暴�
   });
   assert.ok(hiddenInternal.id > hiddenCall.id && hiddenCall.id > visible.id);
 
-  const chatRev = z.object({ cursor: z.number(), messages: z.array(z.object({ id: z.number() })) })
-    .parse(ok(await chat('channel.read', { channel: 'ch1', view: 'chat', limit: 10 })));
-  assert.equal(chatRev.cursor, visible.id);
-  assert.deepEqual(chatRev.messages.map(m => m.id), [visible.id]);
+  const mainRev = z.object({ cursor: z.number(), messages: z.array(z.object({ id: z.number() })) })
+    .parse(ok(await main('channel.read', { channel: 'ch1', view: 'chat', limit: 10 })));
+  assert.ok(mainRev.cursor >= hiddenInternal.id);
+  assert.deepEqual(mainRev.messages.map(m => m.id), [visible.id]);
 
-  const chatInc = z.object({ cursor: z.number(), messages: z.array(z.object({ id: z.number() })) })
-    .parse(ok(await chat('channel.read', { channel: 'ch1', view: 'chat', after: 0, limit: 10 })));
-  assert.equal(chatInc.cursor, visible.id);
-
-  const userRev = z.object({ cursor: z.number() })
+  const userRev = z.object({ cursor: z.number(), messages: z.array(z.object({ id: z.number() })) })
     .parse(ok(await user('channel.read', { channel: 'ch1', view: 'chat', limit: 10 })));
   assert.ok(userRev.cursor >= hiddenInternal.id);
+  assert.deepEqual(userRev.messages.map(m => m.id), [visible.id]);
 });
 
 test('channel.read：跨频道 approval.decide 放行的 rule 审批卡在 view="chat" 下能被正确查出', async t => {
@@ -1198,10 +1197,10 @@ test('channel.read：跨频道 approval.decide 放行的 rule 审批卡在 view=
   assert.ok(page.messages.some(m => m.id === crossRuleCall.id));
 });
 
-test('Gen UI：chat 发交互块、user 作答锁定防重放、跨频道拒绝与历史持久化', async t => {
+test('Gen UI：main 发交互块、user 作答锁定防重放、跨频道拒绝与历史持久化', async t => {
   const w = world(t);
   const user = w.as('user:admin');
-  const chat = w.as('chat.ch1.local');
+  const main = w.as('main.ch1.local');
   const updates: unknown[] = [];
   w.mailbox.onUpdate(msg => updates.push(msg));
 
@@ -1209,10 +1208,10 @@ test('Gen UI：chat 发交互块、user 作答锁定防重放、跨频道拒绝�
   assert.equal(failed(await user('channel.post', { channel: 'ch1', body: 'hi', ui: { blocks: [{ type: 'text', content: 'x' }] } })).code, 'INVALID_ARGUMENTS');
 
   // 非法 spec 被拒绝
-  assert.equal(failed(await chat('channel.post', { channel: 'ch1', ui: { blocks: [{ type: 'script', content: 'bad' }] } })).code, 'INVALID_ARGUMENTS');
+  assert.equal(failed(await main('channel.post', { channel: 'ch1', ui: { blocks: [{ type: 'script', content: 'bad' }] } })).code, 'INVALID_ARGUMENTS');
 
-  // chat 发布带 actions 的交互块（可省略 body）
-  const posted = z.object({ id: z.number(), ui: z.object({ version: z.literal(1) }) }).parse(ok(await chat('channel.post', {
+  // main 发布带 actions 的交互块（可省略 body）
+  const posted = z.object({ id: z.number(), ui: z.object({ version: z.literal(1) }) }).parse(ok(await main('channel.post', {
     channel: 'ch1',
     ui: {
       title: '发布方案',
@@ -1227,7 +1226,7 @@ test('Gen UI：chat 发交互块、user 作答锁定防重放、跨频道拒绝�
   assert.equal(failed(await user('channel.ui_respond', { channel: 'ch2', message_id: posted.id, action_id: 'canary' })).code, 'INVALID_ARGUMENTS');
 
   // 非 user 角色无法调用 channel.ui_respond
-  assert.equal(failed(await chat('channel.ui_respond', { channel: 'ch1', message_id: posted.id, action_id: 'canary' })).code, 'NOT_FOUND');
+  assert.equal(failed(await main('channel.ui_respond', { channel: 'ch1', message_id: posted.id, action_id: 'canary' })).code, 'NOT_FOUND');
 
   // user 正常作答：落库回复消息并原子锁定原消息
   const responded = z.object({
@@ -1260,7 +1259,7 @@ test('Gen UI：chat 发交互块、user 作答锁定防重放、跨频道拒绝�
   assert.equal(replyRows.length, 1);
 
   // 仅展示型 ui 不可作答
-  const infoOnly = z.object({ id: z.number() }).parse(ok(await w.as('chat.ch1.local')('channel.post', {
+  const infoOnly = z.object({ id: z.number() }).parse(ok(await w.as('main.ch1.local')('channel.post', {
     channel: 'ch1',
     ui: { blocks: [{ type: 'kv', items: [{ label: '状态', value: '正常' }] }] },
   })));
@@ -1270,11 +1269,11 @@ test('Gen UI：chat 发交互块、user 作答锁定防重放、跨频道拒绝�
 test('Gen UI：ui_response 超 16 KiB 拒绝不锁定、原型保留键拦截与 request_id 幂等/409 契约', async t => {
   const w = world(t);
   const user = w.as('user:admin');
-  const chat = w.as('chat.ch1.local');
+  const main = w.as('main.ch1.local');
 
   // 10 个 textarea 字段，单字段上限 2000 字符，总序列化可超过 16 KiB
   const fields = Array.from({ length: 10 }, (_, i) => ({ name: `f${i}`, label: `字段${i}`, type: 'textarea' }));
-  const formMsg = z.object({ id: z.number() }).parse(ok(await chat('channel.post', {
+  const formMsg = z.object({ id: z.number() }).parse(ok(await main('channel.post', {
     channel: 'ch1',
     ui: { blocks: [{ type: 'form', id: 'big', fields }] },
   })));
@@ -1323,82 +1322,35 @@ test('Gen UI：ui_response 超 16 KiB 拒绝不锁定、原型保留键拦截与
   );
 });
 
-test('Slice A：outbox.send 支持 chat->main 附带 receipt 回执与 main->chat passthrough 脱敏直达频道', async t => {
-  const postedCallers: string[] = [];
-  const w = world(t, {
-    turns: {
-      chains: () => [],
-      messageIds: () => undefined,
-      trigger: () => undefined,
-      channelPosted: caller => postedCallers.push(caller),
-    },
-  });
-  const user = w.as('user:admin');
-  const chat = w.as('chat.ch1.local');
+test('两角色收口：outbox.send 拒绝已移除的 receipt/passthrough/attachments/schedule_result，main channel.post 自动脱敏内部地址', async t => {
+  const w = world(t);
   const main = w.as('main.ch1.local');
-  const wakes: string[] = [];
-  w.mailbox.onQueued(addr => wakes.push(addr));
 
-  // 1) chat -> main 带 receipt：一步写频道回执并转发 main，且标记 channelPosted
-  const fwd = z.object({ id: z.number(), chain_id: z.string(), receipt_id: z.number() }).parse(ok(await chat('outbox.send', {
-    to: 'main.ch1.local', body: '请核查构建', receipt: '收到，马上处理。',
-  })));
-  assert.deepEqual(postedCallers, ['chat.ch1.local']);
-  assert.deepEqual(wakes, ['main.ch1.local']);
-  const receiptRow = w.store.get(fwd.receipt_id);
-  assert.equal(receiptRow?.from, 'chat.ch1.local');
-  assert.equal(receiptRow?.to, 'channel');
-  assert.equal(receiptRow?.body, '收到，马上处理。');
-  assert.equal(receiptRow?.chain_id, fwd.chain_id);
-  assert.equal(w.store.get(fwd.id)?.receipt_id, fwd.receipt_id);
-  const mainInbox = z.object({ messages: z.array(z.object({ id: z.number(), receipt_sent: z.boolean().optional() })) }).parse(ok(await main('inbox.claim', {})));
-  assert.equal(mainInbox.messages.find(m => m.id === fwd.id)?.receipt_sent, true);
+  for (const extra of [
+    { receipt: '收到' },
+    { passthrough: true },
+    { attachments: ['art-pass-1'] },
+    { schedule_result: { status: 'succeeded' } },
+  ]) {
+    assert.equal(failed(await main('outbox.send', { to: 'w1.ch1.local', body: 'x', ...extra })).code, 'INVALID_ARGUMENTS', JSON.stringify(extra));
+  }
 
-  // 非 chat->main 传 receipt 被拒
-  assert.equal(failed(await main('outbox.send', { to: 'chat.ch1.local', body: 'x', receipt: 'y' })).code, 'FORBIDDEN');
-  // receipt 与 passthrough 互斥（chat 传 passthrough 也受角色约束拒绝）
-  assert.equal(failed(await chat('outbox.send', { to: 'main.ch1.local', body: 'x', receipt: 'y', passthrough: true })).code, 'FORBIDDEN');
-  // 非 passthrough 不允许传 attachments
-  assert.equal(failed(await main('outbox.send', { to: 'chat.ch1.local', body: 'x', attachments: ['a1'] })).code, 'INVALID_ARGUMENTS');
-
-  // 2) main -> chat 带 passthrough：审计消息直接 done 不唤醒 chat，正文脱敏后以 chat 身份直达频道并可见于 channel.dialogue
-  wakes.length = 0;
-  const art = { ref: 'art-pass-1', file: 'art-pass-1', project: 'p1', channel: 'ch1', name: 'report.txt', size: 12, saved_by: 'main.ch1.local', saved_at: '2026-12-06T00:00:00.000Z', mime: 'text/plain' };
-  w.store.addArtifact(art);
-  const pass = z.object({ id: z.number(), delivered_id: z.number() }).parse(ok(await main('outbox.send', {
-    to: 'chat.ch1.local',
+  const sanitized = posted.parse(ok(await main('channel.post', {
+    channel: 'ch1',
     body: '已完成构建（w1.ch1.local，desktop w1.ch1，w2.ch1，容器 octopus-desktop-abc123，page_id=p_9）。',
-    passthrough: true,
-    attachments: ['art-pass-1'],
   })));
-  assert.deepEqual(wakes, [], 'passthrough 不应唤醒 chat');
-  assert.equal(w.store.get(pass.id)?.status, 'done');
-  const delivered = w.store.get(pass.delivered_id);
-  assert.equal(delivered?.from, 'chat.ch1.local');
-  assert.equal(delivered?.to, 'channel');
-  assert.equal(delivered?.origin, 'chat');
-  assert.ok(delivered && !delivered.body.includes('w1.ch1.local'));
-  assert.ok(delivered && !delivered.body.includes('octopus-desktop-abc123'));
-  assert.ok(delivered && !delivered.body.includes('page_id=p_9'));
-  assert.ok(delivered && !delivered.body.includes('desktop w1.ch1'));
-  assert.ok(delivered && !delivered.body.includes('w2.ch1'));
-  assert.ok(delivered && delivered.body.includes('已完成构建'));
-
-  // channel.dialogue 能看到回执与 passthrough 直达消息
-  const dialogue = z.object({ messages: z.array(z.object({ id: z.number() })) }).parse(ok(await chat('channel.dialogue', {})));
-  assert.deepEqual(dialogue.messages.map(m => m.id), [fwd.receipt_id, pass.delivered_id]);
-
-  // 非 main->chat 传 passthrough 被拒
-  assert.equal(failed(await chat('outbox.send', { to: 'main.ch1.local', body: 'x', passthrough: true })).code, 'FORBIDDEN');
-  // 普通 user 也能在频道时间线看到 passthrough 消息
-  const timeline = z.object({ messages: z.array(z.object({ id: z.number() })) }).parse(ok(await user('channel.read', { channel: 'ch1', limit: 20 })));
-  assert.ok(timeline.messages.some(m => m.id === pass.delivered_id));
+  assert.ok(!sanitized.body.includes('w1.ch1.local'), sanitized.body);
+  assert.ok(!sanitized.body.includes('octopus-desktop-abc123'), sanitized.body);
+  assert.ok(!sanitized.body.includes('page_id=p_9'), sanitized.body);
+  assert.ok(!sanitized.body.includes('desktop w1.ch1'), sanitized.body);
+  assert.ok(!sanitized.body.includes('w2.ch1'), sanitized.body);
+  assert.ok(sanitized.body.includes('已完成构建'), sanitized.body);
 });
 
 test('禁用 schedules 后后台 tick 仅推进 next_run_at 不触发、run_now 返回 CMD_DISABLED 且 channel.ui_respond 拒绝绑定执行', async t => {
   const w = world(t);
   const user = w.as('user:admin');
-  const chat = w.as('chat.ch1.local');
+  const main = w.as('main.ch1.local');
   const created = z.object({ schedule: z.object({ id: z.string(), next_run_at: z.number() }) }).parse(ok(await user('schedule.create', {
     project_id: 'p1',
     channel_id: 'ch1',
@@ -1430,7 +1382,7 @@ test('禁用 schedules 后后台 tick 仅推进 next_run_at 不触发、run_now 
 
   // channel.ui_respond 绑定 schedule.update 时在 schedules 禁用下返回 CMD_DISABLED + app_disabled，且不锁卡
   ok(await user('channel.post', { channel: 'ch1', body: '打开计划面板' }));
-  const posted = z.object({ id: z.number() }).parse(ok(await chat('channel.post', {
+  const posted = z.object({ id: z.number() }).parse(ok(await main('channel.post', {
     channel: 'ch1',
     body: '确认更新计划',
     ui: {
@@ -1467,11 +1419,10 @@ test('禁用 schedules 后后台 tick 仅推进 next_run_at 不触发、run_now 
   assert.equal(afterWithdraw.runs[0]?.summary, '来源应用不可用');
 });
 
-test('channel.post 与 outbox.send passthrough/receipt 正确传递 chain_id 与 reply_to', async t => {
+test('channel.post 正确传递 chain_id 与 reply_to', async t => {
   let activeChains: string[] | undefined;
   const w = world(t, { turns: { chains: () => activeChains, trigger: () => undefined, messageIds: () => undefined } });
   const user = w.as('user:admin');
-  const chat = w.as('chat.ch1.local');
   const main = w.as('main.ch1.local');
 
   // user 发两条不同链路的消息
@@ -1480,51 +1431,24 @@ test('channel.post 与 outbox.send passthrough/receipt 正确传递 chain_id 与
   // user 不允许显式指定 chain_id
   assert.equal(failed(await user('channel.post', { channel: 'ch1', body: '非法', chain_id: u1.chain_id })).code, 'INVALID_ARGUMENTS');
 
-  // 1) chat 显式指定有效 chain_id
-  const explicit = z.object({ id: z.number(), chain_id: z.string().nullable() }).parse(ok(await chat('channel.post', { channel: 'ch1', body: '显式链回复', chain_id: u1.chain_id })));
+  // 1) main 显式指定有效 chain_id
+  const explicit = z.object({ id: z.number(), chain_id: z.string().nullable() }).parse(ok(await main('channel.post', { channel: 'ch1', body: '显式链回复', chain_id: u1.chain_id })));
   assert.equal(explicit.chain_id, u1.chain_id);
-  // chat 指定不存在的 chain_id 被拒
-  assert.equal(failed(await chat('channel.post', { channel: 'ch1', body: '坏链', chain_id: 'no-such-chain' })).code, 'INVALID_ARGUMENTS');
+  // main 指定不存在的 chain_id 被拒
+  assert.equal(failed(await main('channel.post', { channel: 'ch1', body: '坏链', chain_id: 'no-such-chain' })).code, 'INVALID_ARGUMENTS');
 
-  // 2) chat 省略 chain_id 但传 reply_to：继承 reply_to 的 chain_id
+  // 2) main 省略 chain_id 但传 reply_to：继承 reply_to 的 chain_id
   activeChains = [u1.chain_id, u2.chain_id];
-  const byReply = z.object({ id: z.number(), chain_id: z.string().nullable(), reply_to: z.number().nullable() }).parse(ok(await chat('channel.post', { channel: 'ch1', body: '按引用继承', reply_to: u2.id })));
+  const byReply = z.object({ id: z.number(), chain_id: z.string().nullable(), reply_to: z.number().nullable() }).parse(ok(await main('channel.post', { channel: 'ch1', body: '按引用继承', reply_to: u2.id })));
   assert.equal(byReply.chain_id, u2.chain_id);
   assert.equal(byReply.reply_to, u2.id);
 
   // 3) 混链且无 reply_to / chain_id：记 null
-  const mixed = z.object({ id: z.number(), chain_id: z.string().nullable() }).parse(ok(await chat('channel.post', { channel: 'ch1', body: '混链回复' })));
+  const mixed = z.object({ id: z.number(), chain_id: z.string().nullable() }).parse(ok(await main('channel.post', { channel: 'ch1', body: '混链回复' })));
   assert.equal(mixed.chain_id, null);
 
   // 4) 单链轮次省略 chain_id / reply_to：继承本轮单一非空 chain_id
   activeChains = [u1.chain_id];
-  const single = z.object({ id: z.number(), chain_id: z.string().nullable() }).parse(ok(await chat('channel.post', { channel: 'ch1', body: '单链回复' })));
+  const single = z.object({ id: z.number(), chain_id: z.string().nullable() }).parse(ok(await main('channel.post', { channel: 'ch1', body: '单链回复' })));
   assert.equal(single.chain_id, u1.chain_id);
-
-  // 5) outbox.send receipt 与 passthrough 写入本链 chain_id 与 reply_to
-  const fwd = z.object({ id: z.number(), chain_id: z.string(), receipt_id: z.number() }).parse(ok(await chat('outbox.send', {
-    to: 'main.ch1.local', body: '转交任务一', receipt: '收到任务一',
-  })));
-  assert.equal(w.store.get(fwd.receipt_id)?.chain_id, u1.chain_id);
-  assert.equal(w.store.get(fwd.receipt_id)?.reply_to, u1.id);
-
-  const pass = z.object({ id: z.number(), delivered_id: z.number() }).parse(ok(await main('outbox.send', {
-    to: 'chat.ch1.local', body: '任务一已完成', passthrough: true,
-  })));
-  assert.equal(w.store.get(pass.delivered_id)?.chain_id, u1.chain_id);
-  assert.equal(w.store.get(pass.delivered_id)?.reply_to, u1.id);
-
-  const passExplicit = z.object({ id: z.number(), delivered_id: z.number() }).parse(ok(await main('outbox.send', {
-    to: 'chat.ch1.local', body: '带显式内部引用直通', passthrough: true, reply_to: fwd.id,
-  })));
-  assert.equal(w.store.get(passExplicit.delivered_id)?.chain_id, u1.chain_id);
-  assert.equal(w.store.get(passExplicit.delivered_id)?.reply_to, u1.id);
-  assert.equal(w.store.get(passExplicit.id)?.reply_to, fwd.id);
-
-  const passTimelineReply = z.object({ id: z.number(), delivered_id: z.number() }).parse(ok(await main('outbox.send', {
-    to: 'chat.ch1.local', body: '带频道时间线引用直通', passthrough: true, reply_to: explicit.id,
-  })));
-  assert.equal(w.store.get(passTimelineReply.delivered_id)?.chain_id, u1.chain_id);
-  assert.equal(w.store.get(passTimelineReply.delivered_id)?.reply_to, explicit.id);
-  assert.equal(w.store.get(passTimelineReply.id)?.reply_to, explicit.id);
 });

@@ -352,3 +352,84 @@ test('内容寻址产物引用计数：跨频道/跨项目共享同一 file 时�
   assert.deepEqual(delP2.artifactFiles, [shared]);
   assert.equal(store.countArtifactsByFile(shared), 0);
 });
+
+test('启动一次性迁移：旧 3 角色库 chat 历史无缝迁移为 main，残留 chat 状态全部清零且可幂等重开', t => {
+  const file = dbPath(t);
+  const at = '2026-12-18T00:00:00.000Z';
+  const init = openStore(file);
+  init.addProject({ id: 'p1', name: 'p1', kind: 'user', auto_run: false, created_at: at });
+  init.addChannel({ id: 'ch1', project: 'p1', name: 'ch1', created_at: at });
+  init.addAgent({
+    address: 'main.ch1.local', channel: 'ch1', role: 'main', session_id: 'sess-main', model: null,
+    grants: [], targets: [], failures: 0, retries: 0, paused_report: null,
+    created_at: at, stopped_at: null, sweep_failed_at: null,
+  });
+  init.close();
+
+  // 用原生 SQLite 注入升级前的 3 角色残留数据
+  const raw = new DatabaseSync(file);
+  raw.exec(`
+    INSERT INTO agents (address, channel, role, session_id, model, grants, targets, failures, retries, paused_report, created_at, stopped_at, sweep_failed_at)
+    VALUES ('chat.ch1.local', 'ch1', 'chat', 'sess-chat', NULL, '[]', '[]', 0, 0, NULL, '${at}', NULL, NULL);
+    INSERT INTO agent_sleep (address, wake_at, woken_by, settled_ids, chain_id, peer_run_id)
+    VALUES ('chat.ch1.local', '2026-12-19T00:00:00.000Z', NULL, NULL, NULL, NULL);
+    INSERT INTO agent_provider_sessions (agent, provider_id, session_id, external_id)
+    VALUES ('chat.ch1.local', 'prov', 'sess-chat', 'ext-chat'),
+           ('main.ch1.local', 'prov', 'sess-main', 'ext-main');
+    INSERT INTO native_openai_history (agent, provider_id, session_id, messages)
+    VALUES ('chat.ch1.local', 'prov', 'sess-chat', '[{"role":"user","content":"old"}]'),
+           ('main.ch1.local', 'prov', 'sess-main', '[{"role":"user","content":"keep"}]');
+    INSERT INTO agent_turns (address, message_ids, started_at, finished_at, outcome)
+    VALUES ('chat.ch1.local', '[1]', '${at}', NULL, NULL),
+           ('main.ch1.local', '[2]', '${at}', NULL, NULL);
+    INSERT INTO messages (project, channel, "from", "to", kind, body, status, request_id, chain_id, hops, created_at, claimed_at, origin)
+    VALUES
+      ('p1', 'ch1', 'chat.ch1.local', 'channel', 'message', '历史 chat 回复', 'done', NULL, 'c-hist', 0, '${at}', NULL, 'chat'),
+      ('p1', 'ch1', 'user:admin', 'chat.ch1.local', 'message', '升级前排队用户消息', 'queued', NULL, 'c-u1', 0, '${at}', NULL, 'user'),
+      ('p1', 'ch1', 'user:admin', 'chat.ch1.local', 'message', '升级前已领用户消息', 'claimed', NULL, 'c-u2', 0, '${at}', '${at}', 'user'),
+      ('p1', 'ch1', 'main.ch1.local', 'chat.ch1.local', 'message', '升级前内部转交', 'queued', NULL, 'c-int', 1, '${at}', NULL, 'main');
+  `);
+  raw.close();
+
+  // 重开触发一次性迁移，再关闭重开验证幂等性
+  const migrated1 = openStore(file);
+  migrated1.close();
+  const store = openStore(file);
+  t.after(() => store.close());
+
+  // 1) 历史 origin='chat' 回复无缝转为 origin='main' 并出现在 dialogue 中
+  const dialogue = store.dialogue('p1', 'ch1', { limit: 20 }).rows;
+  const histReply = dialogue.find(r => r.body === '历史 chat 回复');
+  assert.ok(histReply, '历史 chat 回复应保留在 dialogue 中');
+  assert.equal(histReply.origin, 'main');
+
+  // 2) queued / claimed 用户消息重路由到 main.ch1.local 且重置为 queued（claimed_at=null）
+  const mainInbox = store.inbox('main.ch1.local');
+  const u1 = mainInbox.find(r => r.body === '升级前排队用户消息');
+  const u2 = mainInbox.find(r => r.body === '升级前已领用户消息');
+  assert.ok(u1 && u1.status === 'queued' && u1.claimed_at === null);
+  assert.ok(u2 && u2.status === 'queued' && u2.claimed_at === null);
+
+  // 3) 其他发给 chat.% 的内部消息收敛为 done，不再滞留收件箱
+  assert.deepEqual(store.inbox('chat.ch1.local'), []);
+  assert.deepEqual(store.claimed('chat.ch1.local'), []);
+  const internalMsg = store.chain('c-int')[0];
+  assert.equal(internalMsg?.status, 'done');
+
+  // 4) chat.% 未关闭轮次已关闭，且 main 的未关闭轮次不受影响
+  const openTurns = store.openTurns();
+  assert.equal(openTurns.some(turn => turn.address.startsWith('chat.')), false);
+  assert.equal(openTurns.some(turn => turn.address === 'main.ch1.local'), true);
+  const closedChatTurn = store.lastTurn('chat.ch1.local');
+  assert.ok(closedChatTurn?.finished_at !== null);
+  assert.equal(closedChatTurn?.outcome, 'stopped');
+
+  // 5) agents / agent_sleep / agent_provider_sessions / native_openai_history 中 chat.% 行全部清零，main 保留
+  assert.equal(store.getAgent('chat.ch1.local'), undefined);
+  assert.equal(store.listAgents('ch1').some(a => a.address.startsWith('chat.')), false);
+  assert.equal(store.sleepOf('chat.ch1.local'), undefined);
+  assert.deepEqual(store.providerSessions.listByAgent('chat.ch1.local'), []);
+  assert.equal(store.providerSessions.get('main.ch1.local', 'prov')?.external_id, 'ext-main');
+  assert.equal(store.nativeOpenAiHistory.get('chat.ch1.local', 'prov', 'sess-chat'), undefined);
+  assert.ok(store.nativeOpenAiHistory.get('main.ch1.local', 'prov', 'sess-main') !== undefined);
+});

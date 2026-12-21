@@ -337,12 +337,12 @@ test('内置应用按项目和频道控制 Agent 工具，保留用户管理、�
   registerGrantTokenCmds(w.daemon.register, openConductorAuth(w.dir));
   const schema = z.strictObject({});
   // 生产尚未注册 ui.* 或宿主专属命令，测试走真实目录和角色校验。
-  w.daemon.register({ name: 'ui.show', description: '测试界面命令', schema, roles: ['chat', 'main'], risk: 'read', execute: () => ({}) });
+  w.daemon.register({ name: 'ui.show', description: '测试界面命令', schema, roles: ['main'], risk: 'read', execute: () => ({}) });
   w.daemon.register({ name: 'hosttest.ping', description: '测试宿主权限', schema, roles: ['main'], risk: 'internal', hostOnly: true, execute: () => ({}) });
   w.daemon.register({ name: 'desktop.restart', description: '测试需要确认的 daemon 命令', schema, roles: ['main'], risk: 'interrupt', execute: () => assert.fail('禁用的请求不得执行') });
   const calls = [
     ['artifact', MAIN, 'artifact.list', {}], ['artifact', W1, 'artifact.save', { name: 'test.txt', path: 'test.txt' }],
-    ['ui', CHAT, 'ui.show', {}], ['ui', MAIN, 'ui.show', {}], ['daemon', MAIN, 'desktop.list', {}], ['daemon', W1, 'target.list', {}],
+    ['ui', MAIN, 'ui.show', {}], ['daemon', MAIN, 'desktop.list', {}], ['daemon', W1, 'target.list', {}],
   ] as const;
   async function check(on: boolean) {
     for (const [, caller, name, args] of calls) {
@@ -354,7 +354,7 @@ test('内置应用按项目和频道控制 Agent 工具，保留用户管理、�
     }
   }
   await check(true);
-  for (const [app, caller, command] of [['artifact', MAIN, 'artifact.list'], ['ui', CHAT, 'ui.show'], ['daemon', MAIN, 'desktop.list']] as const) {
+  for (const [app, caller, command] of [['artifact', MAIN, 'artifact.list'], ['ui', MAIN, 'ui.show'], ['daemon', MAIN, 'desktop.list']] as const) {
     ok(await w.user('project.update', { id: 'p1', disabled_apps: [app] }));
     for (const [owner, actor, name] of calls) {
       assert.equal(w.listed(actor).find(cmd => cmd.name === name)?.enabled, owner !== app, `${app}: ${name}`);
@@ -369,12 +369,12 @@ test('内置应用按项目和频道控制 Agent 工具，保留用户管理、�
   await check(false);
   for (const name of ['app.list', 'connector.list', 'token.grant_list', 'project.list']) ok(await w.user(name, {}));
   ok(await w.user('artifact.list', { project: 'p1' }));
-  const sent = z.object({ id: z.number() }).parse(ok(await w.exec(CHAT, 'outbox.send', { to: MAIN, body: '收到' })));
-  ok(await w.exec(MAIN, 'inbox.claim', {}));
-  const inbox = z.object({ messages: z.array(z.object({ id: z.number() })) }).parse(ok(await w.exec(MAIN, 'inbox.read', {})));
+  const sent = z.object({ id: z.number() }).parse(ok(await w.exec(MAIN, 'outbox.send', { to: W1, body: '收到' })));
+  ok(await w.exec(W1, 'inbox.claim', {}));
+  const inbox = z.object({ messages: z.array(z.object({ id: z.number() })) }).parse(ok(await w.exec(W1, 'inbox.read', {})));
   assert.ok(inbox.messages.some(message => message.id === sent.id));
-  ok(await w.exec(MAIN, 'inbox.ack', { ids: [sent.id] }));
-  ok(await w.exec(CHAT, 'channel.post', { channel: 'ch1', body: '继续对话' }));
+  ok(await w.exec(W1, 'inbox.ack', { ids: [sent.id] }));
+  ok(await w.exec(MAIN, 'channel.post', { channel: 'ch1', body: '继续对话' }));
   ok(await w.exec(MAIN, 'history.search', {}));
   ok(await w.user('channel.update', { id: 'ch1', apps: { artifact: true, ui: true, daemon: true } }));
   await check(true);
@@ -649,7 +649,7 @@ test('连接器真实变更会写状态事件，订阅读得到且 main 不收�
   const { id, cursor } = opened.subscription;
   const channelScope = { project_id: 'p1', channel_id: 'ch1', event_type: 'connector.updated' };
   const scoped = z.object({ subscription }).parse(ok(await w.user('event.subscribe', { ...channelScope, target_role: 'stream' }))).subscription;
-  ok(await w.user('event.subscribe', { ...channelScope, target_role: 'chat' }));
+  ok(await w.user('event.subscribe', { ...channelScope, target_role: 'main' }));
   const eventPage = z.object({ cursor: z.number(), events: z.array(z.object({
     id: z.uuid(), cursor: z.number(), caller: z.string(), request_id: z.string(), payload: z.object({ name: z.string(), version: z.string() }),
   })) });
@@ -1034,12 +1034,12 @@ test('应用级全局启用/禁用开关：覆盖外部应用与 7 个内置能�
   const emptySchema = z.strictObject({});
   const hostSchema = z.strictObject({ host: z.string() });
   w.daemon.register({ name: 'browser.new_page', description: '打开浏览器页面', schema: hostSchema, roles: ['worker'], grantable: true, risk: 'external', execute: () => ({ ok: true }) });
-  w.daemon.register({ name: 'fetch.get', description: '抓取网页', schema: emptySchema, roles: ['worker', 'main', 'chat'], grantable: true, risk: 'read', execute: () => ({ ok: true }) });
+  w.daemon.register({ name: 'fetch.get', description: '抓取网页', schema: emptySchema, roles: ['worker', 'main'], grantable: true, risk: 'read', execute: () => ({ ok: true }) });
   w.daemon.register({ name: 'shell.exec', description: '执行命令', schema: emptySchema, roles: ['worker'], grantable: true, risk: 'external', execute: () => ({ ok: true }) });
   w.daemon.register({ name: 'fs.read', description: '读取文件', schema: emptySchema, roles: ['worker'], grantable: true, risk: 'read', execute: () => ({ ok: true }) });
-  w.daemon.register({ name: 'schedule.list', description: '列出计划', schema: emptySchema, roles: ['main', 'chat'], risk: 'read', execute: () => ({ ok: true }) });
-  w.daemon.register({ name: 'canvas.list', description: '列出画布', schema: emptySchema, roles: ['main', 'chat', 'worker'], risk: 'read', execute: () => ({ ok: true }) });
-  w.daemon.register({ name: 'ui.show', description: '展示页面', schema: emptySchema, roles: ['main', 'chat'], risk: 'read', execute: () => ({ ok: true }) });
+  w.daemon.register({ name: 'schedule.list', description: '列出计划', schema: emptySchema, roles: ['main'], risk: 'read', execute: () => ({ ok: true }) });
+  w.daemon.register({ name: 'canvas.list', description: '列出画布', schema: emptySchema, roles: ['main', 'worker'], risk: 'read', execute: () => ({ ok: true }) });
+  w.daemon.register({ name: 'ui.show', description: '展示页面', schema: emptySchema, roles: ['main'], risk: 'read', execute: () => ({ ok: true }) });
 
   ok(await w.user('app.add', { name: 'shop_dev', credential: DEV.id, connector: 'shop', config: { base_url: DEV_URL }, cmds: ['shop.list_orders'] }));
   ok(await w.select('p1', ['shop_dev']));

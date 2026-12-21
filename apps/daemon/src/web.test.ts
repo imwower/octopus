@@ -12,6 +12,7 @@ import { createAuth, openPasswords } from './auth.ts';
 import { createDaemon } from './index.ts';
 import { createMailbox } from './mailbox.ts';
 import { openStore } from './store.ts';
+import { enlistAgent } from './worker.ts';
 
 const PASSWORD = 'test-password';
 
@@ -40,6 +41,7 @@ async function serve(t: TestContext, { pingMs }: { pingMs?: number } = {}) {
   const store = openStore(join(dir, 'octopus.sqlite'));
   t.after(() => store.close());
   for (const [id, project] of [['ch1', 'p1'], ['ch2', 'p1'], ['cx', 'p2']]) store.addChannel({ id, project, name: id, created_at: '2026-11-04T10:00:00.000Z' });
+  enlistAgent(store, 'w1.ch1.local', { grants: ['shell'] });
   // 这里测的是执行本身，不是确认：p1 打开自动执行，shell.exec、fs.delete 不等确认（确认见 approval.test.ts）。
   store.updateProject('p1', { auto_run: true });
   const passwords = openPasswords(dir);
@@ -314,7 +316,7 @@ test('WebSocket：只接受登录的 user，校验路径、Origin 和协议版�
   };
   assert.equal(await status({}), 401);
   assert.equal(await status({ cookie: 'octopus_session=forged' }), 401);
-  assert.equal(await status(bearer('chat.ch1.local')), 401);
+  assert.equal(await status(bearer('w1.ch1.local')), 401);
   // 带了 Authorization 就不看 cookie，和 cmd 入口一致
   assert.equal(await status({ cookie, ...bearer('main.ch1.local') }), 401);
   assert.equal(await status({ cookie }, '/ws/x'), 404);
@@ -332,19 +334,19 @@ test('WebSocket：推频道时间线上的新消息，信箱里的内部消息�
   const { port, cookie, caller, bearer } = await serve(t);
   const ws = await open(port, { cookie, origin: `http://127.0.0.1:${port}` });
   const user = caller({ cookie });
-  const chat = caller(bearer('chat.ch1.local'));
+  const main = caller(bearer('main.ch1.local'));
   assert.equal((await user('channel.post', { channel: 'cx', body: '给 p2' })).status, 200);
   const first = textOf(await ws.next());
-  assert.deepEqual([first.channel, first.from, first.to, first.body], ['cx', 'user:admin', 'chat.cx.local', '给 p2']);
+  assert.deepEqual([first.channel, first.from, first.to, first.body], ['cx', 'user:admin', 'main.cx.local', '给 p2']);
   // 执行记录有了结果时带项目和频道
   assert.deepEqual(frameOf(await ws.next()), { type: 'record', project: 'p2', channel: 'cx' });
-  // chat 发给 main 的消息不推，只推它的执行记录；只读的 channel.read 什么都不推；接下来是 chat 的回复
-  assert.equal((await chat('outbox.send', { to: 'main.ch1.local', body: '内部转达' })).status, 200);
+  // main 发给 worker 的消息不推，只推它的执行记录；只读的 channel.read 什么都不推；接下来是 main 的回复
+  assert.equal((await main('outbox.send', { to: 'w1.ch1.local', body: '内部转达' })).status, 200);
   assert.deepEqual(frameOf(await ws.next()), { type: 'record', project: 'p1', channel: 'ch1' });
-  assert.equal((await chat('channel.read', { channel: 'ch1' })).status, 200);
-  assert.equal((await chat('channel.post', { channel: 'ch1', body: '收到' })).status, 200);
+  assert.equal((await main('channel.read', { channel: 'ch1' })).status, 200);
+  assert.equal((await main('channel.post', { channel: 'ch1', body: '收到' })).status, 200);
   const reply = textOf(await ws.next());
-  assert.deepEqual([reply.channel, reply.from, reply.to, reply.body], ['ch1', 'chat.ch1.local', 'channel', '收到']);
+  assert.deepEqual([reply.channel, reply.from, reply.to, reply.body], ['ch1', 'main.ch1.local', 'channel', '收到']);
   assert.deepEqual(frameOf(await ws.next()), { type: 'record', project: 'p1', channel: 'ch1' });
   // 客户端的 ping 有 pong，数据帧丢掉不影响推送
   ws.socket.write(clientFrame(9, Buffer.from('hi')));

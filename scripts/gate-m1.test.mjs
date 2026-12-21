@@ -20,8 +20,8 @@ async function fakeClaudeTurn() {
   const token = Authorization.slice('Bearer '.length);
   const proxy = new URL(process.env.ANTHROPIC_BASE_URL);
   if (proxy.origin !== new URL(url).origin || !proxy.pathname.startsWith('/ai/') || process.env.ANTHROPIC_AUTH_TOKEN !== token) throw new Error('模型代理配置错误');
-  const [, address, channel, chat, main] = /地址 (\S+?)，在频道 (\S+?)。本频道的 chat 是 (\S+?)，main 是 (\S+?)。/.exec(system);
-  const role = address.startsWith('chat.') ? 'chat' : address.startsWith('main.') ? 'main' : 'worker';
+  const [, address, channel, main] = /地址 (\S+?)，在频道 (\S+?)。本频道的 main 是 (\S+?)。/.exec(system);
+  const role = address.startsWith('main.') ? 'main' : 'worker';
   appendFileSync(process.env.FAKE_DOCKER_LOG, `turn ${role} ${process.pid}\n`);
   let calls = 0;
 
@@ -55,22 +55,18 @@ async function fakeClaudeTurn() {
   }
   const { messages } = process.env.FAKE_AGENT_IDLE === role ? { messages: [] } : await cmd('inbox.read', {});
   for (const m of messages) {
-    if (role === 'chat' && m.from.startsWith('user:')) {
+    if (role === 'main' && m.from.startsWith('user:')) {
       await cmd('channel.post', { channel, body: '收到，正在处理。' });
       for (let i = 1; i <= Number(process.env.FAKE_CHANNEL_NOISE ?? 0); i += 1) await cmd('channel.post', { channel, body: `进度 ${i}` });
-      await cmd('outbox.send', { ...(m.chain_id ? { chain_id: m.chain_id } : {}), to: main, body: m.body });
-    } else if (role === 'chat' && m.from === main) {
-      await cmd('channel.post', { channel, body: m.body });
+      const { address: worker } = await cmd('worker.spawn', { grants: ['browser'] });
+      await cmd('outbox.send', { ...(m.chain_id ? { chain_id: m.chain_id } : {}), to: worker, body: '用浏览器服务 chrome 打开 https://example.com 截一张图，把引用发回给我。' });
+    } else if (role === 'main' && /^w\d+\./.test(m.from)) {
+      await cmd('channel.post', { channel, body: `截图好了：${m.body}` });
+      await cmd('worker.stop', { address: m.from });
       if (process.env.FAKE_AGENT_AUTH_ERROR_AFTER_RESULT === role) {
         console.log(JSON.stringify({ type: 'result', is_error: true, result: 'invalid_api_key' }));
         return;
       }
-    } else if (role === 'main' && m.from === chat) {
-      const { address: worker } = await cmd('worker.spawn', { grants: ['browser'] });
-      await cmd('outbox.send', { ...(m.chain_id ? { chain_id: m.chain_id } : {}), to: worker, body: '用浏览器服务 chrome 打开 https://example.com 截一张图，把引用发回给我。' });
-    } else if (role === 'main' && /^w\d+\./.test(m.from)) {
-      await cmd('outbox.send', { ...(m.chain_id ? { chain_id: m.chain_id } : {}), to: chat, body: `截图好了：${m.body}` });
-      await cmd('worker.stop', { address: m.from });
     } else if (role === 'worker') {
       if (process.env.FAKE_WORKER_RETRY) {
         await tool('describe', { name: 'browser.screenshot' });
@@ -227,14 +223,13 @@ test('完整流程通过：断言、agent_turns 汇总，结束后只删这次�
   const { code, out } = await w.gate(['--real-model', '--from', 'claude-o']);
   assert.equal(code, 0, out);
   assert.match(out, /模型 ollama-glm\/fake-model/);
-  assert.match(out, /chat #\d+：收到，正在处理。/);
-  assert.match(out, /chat #\d+：截图好了：artifact:screenshot\.png\/[0-9a-f]+/);
+  assert.match(out, /main #\d+：收到，正在处理。/);
+  assert.match(out, /main #\d+：截图好了：artifact:screenshot\.png\/[0-9a-f]+/);
   assert.match(out, /已停止的 worker：w1\.\S+\.local/);
-  assert.match(out, /chat\.\S+\.local：2 轮，回合 10，输入 1000，输出 100/);
-  assert.match(out, /合计：5 轮，回合 \d+/);
+  assert.match(out, /main\.\S+\.local：2 轮，回合 14，输入 1400，输出 140/);
+  assert.match(out, /合计：3 轮，回合 \d+/);
   // worker 已停止、工作目录已清理，清单里还有它的调用
-  assert.match(out, /chat\.\S+：10 次调用，失败 0 次，重复 3 次/);
-  assert.match(out, /main\.\S+：12 次调用，失败 0 次，重复 3 次/);
+  assert.match(out, /main\.\S+：14 次调用，失败 0 次，重复 3 次/);
   assert.match(out, /w1\.\S+：10 次调用，失败 0 次，重复 0 次\n    1\. \+0\.0s describe inbox\.read \d+ms\n    2\. \+\d+\.\ds execute inbox\.read \d+ms\n    3\. \+\d+\.\ds describe browser\.new_page \d+ms\n/);
   const list = section(out);
   assert.doesNotMatch(list, /fake-|https?:|收到，正在处理|artifact:|request_id|page_id|revision/);
@@ -287,7 +282,6 @@ test('中途 Ctrl-C：停 daemon，删掉正在跑的容器和卷、临时目录
   assert.ok(sent, out);
   assert.equal(code, 1, out);
   assert.match(out, /已中止/);
-  assert.match(section(out), /chat\.\S+：\d+ 次调用/);
   assert.match(out, /main 发给 worker 的任务：\n  没有\n/);
   assert.match(out, /已删除这次的容器、卷和临时目录/);
   assert.deepEqual(w.left(), FOREIGN);
@@ -351,12 +345,12 @@ if (process.argv[1]?.endsWith('/apps/daemon/src/main.ts')) {
   assert.deepEqual(w.tmpLeft(), []);
 });
 
-test('chat 发出结论后因模型认证失败暂停：不判通过', LIMIT, async t => {
+test('main 发出结论后因模型认证失败暂停：不判通过', LIMIT, async t => {
   const w = await world(t);
-  const { code, out } = await w.gate(RUN, { fake: { FAKE_AGENT_AUTH_ERROR_AFTER_RESULT: 'chat' } });
+  const { code, out } = await w.gate(RUN, { fake: { FAKE_AGENT_AUTH_ERROR_AFTER_RESULT: 'main' } });
   assert.equal(code, 1, out);
-  assert.match(out, /秒后 chat 回复了结果 #\d+/);
-  assert.match(out, /Agent 暂停了：chat 已暂停：请登录模型服务或检查 API 密钥/);
+  assert.match(out, /秒后 main 回复了结果 #\d+/);
+  assert.match(out, /Agent 暂停了：main 已暂停：请登录模型服务或检查 API 密钥/);
   assert.match(out, /门禁未通过/);
   assert.deepEqual(w.left(), FOREIGN);
   assert.deepEqual(w.tmpLeft(), []);
@@ -366,8 +360,8 @@ test('频道超过一页时读到后面的结论', LIMIT, async t => {
   const w = await world(t);
   const { code, out } = await w.gate(RUN, { fake: { FAKE_CHANNEL_NOISE: '120' } });
   assert.equal(code, 0, out);
-  assert.match(out, /chat #\d+：进度 120/);
-  assert.match(out, /chat #\d+：截图好了：artifact:/);
+  assert.match(out, /main #\d+：进度 120/);
+  assert.match(out, /main #\d+：截图好了：artifact:/);
   assert.match(out, /门禁通过/);
 });
 
@@ -493,8 +487,7 @@ if (process.argv[1]?.endsWith('/apps/daemon/src/main.ts')) {
   const list = section(out);
   assert.match(list, /中文\.ch1\.local：1 次调用/);
   assert.match(list, /last\.ch1\.local：1 次调用/);
-  assert.match(list, /chat\.\S+：10 次调用/);
-  assert.match(list, /main\.\S+：12 次调用/);
+  assert.match(list, /main\.\S+：14 次调用/);
   assert.match(list, /w1\.\S+：10 次调用/);
   assert.doesNotMatch(out, /half\.ch1\.local|undefined|\uFFFD/);
 });

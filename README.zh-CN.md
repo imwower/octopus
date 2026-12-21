@@ -2,7 +2,7 @@
 
 [English](README.md) · [简体中文](README.zh-CN.md) · [日本語](README.ja.md)
 
-Octopus 是一套可以自行部署的 AI Agent 协作系统。Agent 在项目频道内分工。`chat` 与用户对话，`main` 制定计划并派发工作，`worker` 负责执行。Agent 通过信箱传递指令和结果。
+Octopus 是一套可以自行部署的 AI Agent 协作系统。Agent 在项目频道内分工。`main` 直接与用户对话、制定计划并统筹调度，`worker` 负责隔离执行。Agent 通过信箱传递指令和结果。
 
 ## 核心功能
 

@@ -12,7 +12,7 @@ import { markdown, streamMarkdown, attachmentList, composerSize, lightbox } from
 import { patchRecordsPanel } from './pages/activity.js';
 import { connectorPages, paramsOf } from './pages/connectors.js';
 import { appPages } from './pages/apps.js';
-import { roleDutyDraft } from './pages/role-editor.js';
+import { ROLES, roleDutyDraft } from './pages/role-editor.js';
 import { validateUiSpec } from '../daemon/src/gen-ui.ts';
 import { systemTypes } from '../daemon/src/events.ts';
 import { createApi, SessionEnded } from './api.js';
@@ -1956,7 +1956,7 @@ test('Figma 多 Agent 光标：常驻不超时、不活跃 .is-idle 外围呼吸
     if (t.ms === 220) { timers.delete(id); t.fn(); }
   }
   assert.equal(layerEl.children.length, 0);
-  layer.updatePresence({ agent: 'ghost.ch1', role: 'chat', state: 'idle', x: 100, y: 100 });
+  layer.updatePresence({ agent: 'ghost.ch1', role: 'main', state: 'idle', x: 100, y: 100 });
   assert.equal(layerEl.children.length, 0, '未活跃 Agent 收到 idle 不应生成幽灵光标');
   assert.equal(layer.listActive().length, 0);
 
@@ -2951,28 +2951,29 @@ test('生成期协作光标（phase=generating）目标区域定位、脉冲高�
 
   // 1. phase='generating' 定位目标区域、显示阶段浮标与脉冲高亮框
   const layer = C.createCursorLayer({ doc: fakeDoc, win: fakeWin, idleMs: 5000, leaveMs: 0 });
-  layer.updatePresence({ agent: 'chat.ch1.local', role: 'chat', phase: 'generating', label: '搭建界面布局', target: 'sidebar' });
+  layer.updatePresence({ agent: 'main.ch1.local', role: 'main', phase: 'generating', label: '搭建界面布局', target: 'sidebar' });
   const layerEl = fakeDoc.getElementById('copilot-layer');
   assert.ok(layerEl, '应挂载 #copilot-layer');
   const cursorEl = layerEl.children.find(c => c.classList.contains('copilot-cursor'));
   const frameEl = layerEl.children.find(c => c.classList.contains('copilot-gen-frame'));
   assert.ok(cursorEl && cursorEl.classList.contains('is-generating'), '生成态光标应带 is-generating 类');
+  assert.equal(cursorEl.classList.contains('is-main'), true, '默认 main 角色光标应带 is-main 类');
   assert.equal(cursorEl._labelEl.textContent, '搭建界面布局');
   assert.ok(frameEl, '应渲染脉冲高亮框 .copilot-gen-frame');
   assert.equal(frameEl.style.getPropertyValue('--gw'), '240px');
 
   // 支持安全 [data-slot="..."] 选择器
-  layer.updatePresence({ agent: 'chat.ch1.local', role: 'chat', phase: 'generating', label: '更新界面视图', target: '[data-slot="channel.top"]' });
+  layer.updatePresence({ agent: 'main.ch1.local', role: 'main', phase: 'generating', label: '更新界面视图', target: '[data-slot="channel.top"]' });
   assert.equal(frameEl.style.getPropertyValue('--gx'), '280px');
   assert.equal(frameEl.style.getPropertyValue('--gw'), '600px');
 
   // 未找到目标时安全回落视口中心并清理高亮框
-  layer.updatePresence({ agent: 'chat.ch1.local', role: 'chat', phase: 'generating', label: '构建界面壳层', target: 'nonexistent-region' });
+  layer.updatePresence({ agent: 'main.ch1.local', role: 'main', phase: 'generating', label: '构建界面壳层', target: 'nonexistent-region' });
   assert.equal(cursorEl.getAttribute('data-cx'), '640');
   assert.equal(layerEl.children.filter(c => c.classList.contains('copilot-gen-frame')).length, 0);
 
   // clearGenerating 与 phase='idle' 均清理光标与高亮框
-  layer.updatePresence({ agent: 'chat.ch1.local', role: 'chat', phase: 'generating', label: '更新界面视图', target: 'main' });
+  layer.updatePresence({ agent: 'main.ch1.local', role: 'main', phase: 'generating', label: '更新界面视图', target: 'main' });
   assert.equal(layerEl.children.filter(c => c.classList.contains('copilot-gen-frame')).length, 1);
   layer.clearGenerating();
   assert.equal(layer.listActive().length, 0);
@@ -4193,10 +4194,11 @@ test('i18n 6 项缺口修复：内置连接器描述、能力审批卡、画布�
     assert.ok(tr(zh, 'ja') && tr(zh, 'ja') !== zh && tr(zh, 'ja') !== tr(zh, 'en'));
   }
 
-  // 6. 角色提示词 textarea 去掉多余 translate="no"：aria-label 在 en/ja 翻译，textarea 内容原样跳过
-  const taHtml = roleDutyDraft('chat', 'f-chat', 'data-role="chat"', '用户输入：拒绝');
+  // 6. 角色编辑器仅暴露 main 与 worker，职责提示词 textarea 去掉多余 translate="no"：aria-label 在 en/ja 翻译，textarea 内容原样跳过
+  assert.deepEqual(ROLES, ['main', 'worker']);
+  const taHtml = roleDutyDraft('main', 'f-main', 'data-role="main"', '用户输入：拒绝');
   assert.doesNotMatch(taHtml, /translate="no"/);
-  assert.match(taHtml, /aria-label="chat 的职责提示词"/);
+  assert.match(taHtml, /aria-label="main 的职责提示词"/);
   const makeFakeTextarea = (ariaLabel, body) => {
     const attrs = new Map([['aria-label', ariaLabel]]);
     const el = {
@@ -4224,8 +4226,8 @@ test('i18n 6 项缺口修复：内置连接器描述、能力审批卡、画布�
     const root = { querySelectorAll: () => [el] };
     return { root, el, textNode };
   };
-  for (const [lang, expectedLabel] of [['en', 'Duty prompt for chat'], ['ja', 'chat の役割プロンプト']]) {
-    const { root, el, textNode } = makeFakeTextarea('chat 的职责提示词', '拒绝');
+  for (const [lang, expectedLabel] of [['en', 'Duty prompt for main'], ['ja', 'main の役割プロンプト']]) {
+    const { root, el, textNode } = makeFakeTextarea('main 的职责提示词', '拒绝');
     apply(root, lang);
     assert.equal(el.getAttribute('aria-label'), expectedLabel);
     assert.equal(textNode.nodeValue, '拒绝', `${lang} 下 textarea 正文不得被翻译`);
@@ -5168,7 +5170,7 @@ test('Gen UI Live Control：氛围光状态、即时清场、四源实时播报�
   });
 
   // 1. 氛围光按 presence 状态切换与优先级（confirming > generating > acting），且计时器按秒递增
-  live.onPresence({ agent: 'chat.ch1', role: 'chat', channel_id: 'ch1', state: 'acting', action: 'click', label: '点击保存' }, { channelName: 'default' });
+  live.onPresence({ agent: 'main.ch1', role: 'main', channel_id: 'ch1', state: 'acting', action: 'click', label: '点击保存' }, { channelName: 'default' });
   const auraEl = fakeDoc.getElementById('copilot-aura');
   const pillEl = fakeDoc.getElementById('copilot-live-pill');
   assert.ok(auraEl && pillEl, '激活后应挂载 #copilot-aura 与 #copilot-live-pill');
@@ -5177,7 +5179,7 @@ test('Gen UI Live Control：氛围光状态、即时清场、四源实时播报�
   assert.equal(pillEl.classList.contains('is-active'), true);
   const initialTitleRef = pillEl._refs['[data-pill-role="title"]'];
   const initialTickerRef = pillEl._refs['[data-pill-role="ticker-text"]'];
-  assert.equal(initialTitleRef.textContent, '# default · chat');
+  assert.equal(initialTitleRef.textContent, '# default · main');
   assert.equal(initialTickerRef.textContent, '点击保存');
 
   nowMs += 3000;
@@ -5208,16 +5210,16 @@ test('Gen UI Live Control：氛围光状态、即时清场、四源实时播报�
   assert.equal(pillEl._refs['[data-pill-role="ticker-text"]'], initialTickerRef);
 
   // confirming 优先级高于 generating
-  live.onPresence({ agent: 'chat.ch1', role: 'chat', channel_id: 'ch1', state: 'confirming', label: '确认发布' });
+  live.onPresence({ agent: 'main.ch1', role: 'main', channel_id: 'ch1', state: 'confirming', label: '确认发布' });
   assert.equal(auraEl.classList.contains('is-confirming'), true);
 
   // 3. 逐 Agent idle 与频道级 idle（无 agent 字段）即时清场，并自动变形为草稿就绪条
   cursors.updatePresence({ agent: 'main.ch1', state: 'idle', reason: 'done' });
   assert.equal(cursors.listActive().length, 0);
-  cursors.updatePresence({ agent: 'chat.ch1', role: 'chat', channel_id: 'ch1', state: 'acting', label: '操作中' });
-  cursors.updatePresence({ agent: 'chat.ch2', role: 'chat', channel_id: 'ch2', state: 'acting', label: '另一频道' });
+  cursors.updatePresence({ agent: 'main.ch1', role: 'main', channel_id: 'ch1', state: 'acting', label: '操作中' });
+  cursors.updatePresence({ agent: 'main.ch2', role: 'main', channel_id: 'ch2', state: 'acting', label: '另一频道' });
   cursors.updatePresence({ state: 'idle', channel_id: 'ch1', reason: 'interrupted' });
-  assert.deepEqual(Array.from(cursors.listActive(), a => a.agent), ['chat.ch2'], '按频道清场只清理对应频道光标');
+  assert.deepEqual(Array.from(cursors.listActive(), a => a.agent), ['main.ch2'], '按频道清场只清理对应频道光标');
   cursors.updatePresence({ state: 'idle', reason: 'taken_over' });
   assert.equal(cursors.listActive().length, 0, '无 channel_id 时应清理全部光标');
 
@@ -5238,7 +5240,7 @@ test('Gen UI Live Control：氛围光状态、即时清场、四源实时播报�
 
   // 4. 接管态抑制光标、关闭氛围光并支持最小化/展开
   cursors.setSuppressed(true);
-  cursors.updatePresence({ agent: 'chat.ch1', role: 'chat', channel_id: 'ch1', state: 'acting', label: '应被抑制' });
+  cursors.updatePresence({ agent: 'main.ch1', role: 'main', channel_id: 'ch1', state: 'acting', label: '应被抑制' });
   assert.equal(cursors.listActive().length, 0, '接管期间应抑制新光标渲染');
   live.setControlOwner('user', { channelId: 'ch1' });
   assert.equal(auraEl.classList.contains('is-taken-over'), true);
@@ -5454,8 +5456,8 @@ test('Live Control 回归：host-safe 级联、最小化去重 chip、matchesPre
   };
   const win = { innerWidth: 1280, innerHeight: 800, addEventListener() {}, removeEventListener() {} };
   const cursors = createCursorLayer({ doc, win, idleMs: 0, leaveMs: 0 });
-  cursors.updatePresence({ agent: 'orphan-agent', role: 'chat', channel_id: null, state: 'acting', label: '无频道归属' });
-  cursors.updatePresence({ agent: 'chat.ch1', role: 'chat', channel_id: 'ch1', state: 'acting', label: '频道 1' });
+  cursors.updatePresence({ agent: 'orphan-agent', role: 'main', channel_id: null, state: 'acting', label: '无频道归属' });
+  cursors.updatePresence({ agent: 'main.ch1', role: 'main', channel_id: 'ch1', state: 'acting', label: '频道 1' });
   cursors.updatePresence({ state: 'idle', channel_id: 'ch1', reason: 'interrupted' });
   assert.deepEqual(
     Array.from(cursors.listActive(), a => a.agent),
@@ -5463,7 +5465,7 @@ test('Live Control 回归：host-safe 级联、最小化去重 chip、matchesPre
     '按 ch1 清场不得误删 channel_id=null 且地址不属 ch1 的 presence',
   );
   const live = createLiveControl({ doc, win });
-  live.onPresence({ agent: 'orphan-agent', role: 'chat', channel_id: null, state: 'acting', label: '无频道归属' });
+  live.onPresence({ agent: 'orphan-agent', role: 'main', channel_id: null, state: 'acting', label: '无频道归属' });
   live.onPresence({ agent: 'w1.ch1', role: 'worker', channel_id: 'ch1', state: 'generating', label: '生成中' });
   assert.equal(live.getActiveAgent()?.role, 'worker', 'getActiveAgent 应返回当前驱动胶囊的高优先级 worker');
   live.onPresence({ state: 'idle', channel_id: 'ch1', reason: 'interrupted' });

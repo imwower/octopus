@@ -760,6 +760,66 @@ export function createPeer({ store, mailbox, artifacts, readSecret, cancelWork, 
   store.nodeTokens.onAccessChange(() => { if (!store.nodeTokens.inboundEnabled()) for (const token of store.nodeTokens.list()) revoke(token.id); });
 
 
+  function completeRun(
+    caller: string,
+    channel: string,
+    result: string,
+    attachments: readonly string[] = [],
+    options?: { requestId?: string | null; at?: string; deferNotify?: boolean },
+  ) {
+    const agent = locateAgent(store, caller);
+    const found = store.getChannel(channel);
+    if (!agent || agent.role !== 'main' || agent.channel !== channel || !found || found.source?.kind !== 'peer') {
+      throw new CmdError('INVALID_ARGUMENTS', '只能在跨节点协作频道中调用 peer.complete');
+    }
+    const existing = runs.forChannel(channel);
+    if (!existing || !activePeerRun(existing)) {
+      throw new CmdError('NOT_FOUND', '当前协作频道没有进行中的远端委派任务');
+    }
+    const refs = [...new Set(attachments)];
+    const finalResult = result.trim().slice(0, 64_000);
+    if (!finalResult && refs.length === 0) {
+      throw new CmdError('INVALID_ARGUMENTS', '须提供结果正文或附件');
+    }
+    const completed = store.transaction(() => {
+      const current = runs.forChannel(channel);
+      if (!current || !activePeerRun(current) || current.delegation_id !== existing.delegation_id) {
+        throw new CmdError('NOT_FOUND', '当前协作频道没有进行中的远端委派任务');
+      }
+      for (const ref of refs) {
+        const artifact = store.getArtifact(ref);
+        if (!artifact || artifact.project !== found.project || artifact.channel !== found.id) {
+          throw new CmdError('INVALID_ARGUMENTS', `附件不存在：${ref}`);
+        }
+      }
+      const row = store.insert({
+        project: found.project,
+        channel: found.id,
+        from: caller,
+        to: current.from,
+        kind: 'message',
+        body: finalResult,
+        status: 'done',
+        request_id: options?.requestId ?? null,
+        chain_id: current.chain_id,
+        peer_run_id: current.delegation_id,
+        hops: 1,
+        created_at: options?.at ?? new Date().toISOString(),
+        origin: 'main',
+        attachments: refs.length ? refs : null,
+      });
+      for (const ref of refs) store.bindArtifact(ref, row.id);
+      const next: PeerRun = { ...current, state: 'completed', result: finalResult, artifacts: refs };
+      runs.save(next);
+      return next;
+    });
+    const notify = () => {
+      if (!closed) notifyRun(completed);
+    };
+    if (!options?.deferNotify) queueMicrotask(notify);
+    return { view: publicState(completed), notify };
+  }
+
   return {
     bindingChanged, upgrade, discover, seedEventCursor, seedProjectEventCursors,
     async projectOptions(host: string, project: string, signal?: AbortSignal) {
@@ -771,18 +831,7 @@ export function createPeer({ store, mailbox, artifacts, readSecret, cancelWork, 
         throw new CmdError('EXECUTION_FAILED', error.message);
       }
     },
-    outboxRoute(from: string, to: string, channel: string, peerRunId?: string | null) {
-      if (from !== agentAddress('main', channel) || to !== agentAddress('chat', channel)) return;
-      if (!peerRunId) return;
-      const run = runs.forChannel(channel);
-      if (!run || !activePeerRun(run) || run.delegation_id !== peerRunId) return;
-      return (row: import('./store.ts').Row) => {
-        const current = runs.forChannel(channel);
-        if (!current || !activePeerRun(current) || current.delegation_id !== row.peer_run_id) return;
-        runs.save({ ...current, state: 'completed', result: row.body.slice(0, 64_000), artifacts: row.attachments ?? [] });
-        queueMicrotask(() => { if (!closed) notifyRun(current); });
-      };
-    },
+    completeRun,
     summary: (host: string) => discovered.get(host) ?? null,
     isPolling: () => timer !== undefined,
     maxArtifactSize: effectiveMaxArtifactSize,
@@ -937,6 +986,21 @@ export function createPeer({ store, mailbox, artifacts, readSecret, cancelWork, 
             syncRun(run, state);
             return state;
           });
+        },
+      });
+      add({
+        name: 'peer.complete',
+        description: '在跨节点协作频道中结束当前正在运行的远端委派任务，将最终结果与产物回传给发起节点。',
+        roles: ['main'],
+        risk: 'internal',
+        schema: z.strictObject({
+          result: resultText,
+          attachments: z.array(key).max(10).optional(),
+        }),
+        execute({ result, attachments }, { caller, request_id }) {
+          const agent = locateAgent(store, caller);
+          if (!agent) throw new CmdError('INVALID_ARGUMENTS', '只能在跨节点协作频道中调用 peer.complete');
+          return completeRun(caller, agent.channel, result, attachments ?? [], { requestId: request_id ?? null }).view;
         },
       });
     },

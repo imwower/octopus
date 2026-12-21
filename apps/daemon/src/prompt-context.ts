@@ -1,4 +1,4 @@
-// 动态应用摘要索引：为 chat / main / worker 的系统提示生成当前项目与频道已启用应用的精简索引与调用指南。
+// 动态应用摘要索引：为 main / worker 的系统提示生成当前项目与频道已启用应用的精简索引与调用指南。
 import type { Agent } from './address.ts';
 import { builtinAppSchemas, isAppConfigValid, PEER_CONNECTOR, type AppSchema, type ConfigValue } from './connector.ts';
 import { connectorEventDetails } from './events.ts';
@@ -113,10 +113,8 @@ export function buildAppIndex(store: Store, agent: Agent, availability?: AppAvai
         pushDisabled(name, globalOn(name));
         continue;
       }
-      if (agent.role === 'chat') {
-        lines.push('- daemon：对话与历史查询（channel.dialogue、channel.post、outbox.send、history.*）');
-      } else if (agent.role === 'main') {
-        lines.push('- daemon：项目调度、Worker 与目标管理（project.get、worker.spawn/stop、agent.resume、desktop.*、target.list、agent.sleep、history.*）');
+      if (agent.role === 'main') {
+        lines.push('- daemon：对话回复、项目调度、Worker 与目标管理（channel.dialogue、channel.post、project.get、worker.spawn/stop、agent.resume、desktop.*、target.list、agent.sleep、history.*）');
       } else {
         lines.push('- daemon：基础查询（target.list、history.*）');
       }
@@ -125,7 +123,7 @@ export function buildAppIndex(store: Store, agent: Agent, availability?: AppAvai
         pushDisabled(name, globalOn(name));
         continue;
       }
-      const cmds = agent.role === 'chat' ? 'artifact.get' : agent.role === 'main' ? 'artifact.list、artifact.get、artifact.delete' : 'artifact.save';
+      const cmds = agent.role === 'main' ? 'artifact.list、artifact.get、artifact.delete' : 'artifact.save';
       lines.push(`- artifact：频道产物管理（${cmds}）`);
     } else if (name === 'ui') {
       if (agent.role === 'worker') continue;
@@ -147,11 +145,9 @@ export function buildAppIndex(store: Store, agent: Agent, availability?: AppAvai
         pushDisabled(name, globalOn(name));
         continue;
       }
-      lines.push(agent.role === 'chat'
-        ? '- schedules：项目计划查询（schedule.list/get）'
-        : '- schedules：项目定时与事件计划（schedule.*）');
+      lines.push('- schedules：项目定时与事件计划（schedule.*）');
     } else if (name === 'fs') {
-      if (agent.role === 'chat' || !hasGrant('fs')) continue;
+      if (!hasGrant('fs')) continue;
       if (!isOn) {
         pushDisabled(name, globalOn(name));
         continue;
@@ -160,7 +156,7 @@ export function buildAppIndex(store: Store, agent: Agent, availability?: AppAvai
         ? '- fs：桌面工作区文件读写（/home/desktop/workspace，fs.*）'
         : '- fs：工作区文件读写（fs.*，由 worker 执行）');
     } else if (name === 'shell') {
-      if (agent.role === 'chat' || !hasGrant('shell')) continue;
+      if (!hasGrant('shell')) continue;
       if (!isOn) {
         pushDisabled(name, globalOn(name));
         continue;

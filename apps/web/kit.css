@@ -27,7 +27,7 @@
   --r-box-sm: min(var(--r-sm), 8px); --r-box-md: min(var(--r-md), 14px);
   --t-fast: 140ms; --t-mid: 220ms; --t-slow: 300ms; --t-spring: 340ms;
   --ease: cubic-bezier(0.2, 0, 0, 1); --ease-decel: cubic-bezier(0.16, 1, 0.3, 1); --ease-spring: cubic-bezier(0.22, 1.12, 0.36, 1);
-  --agent-chat: oklch(0.55 0.22 258); --agent-main: oklch(0.56 0.21 29); --agent-worker: oklch(0.52 0.16 158); --agent-w1: oklch(0.53 0.23 296); --agent-w2: oklch(0.54 0.22 346);
+  --agent-main: oklch(0.56 0.21 29); --agent-worker: oklch(0.52 0.16 158); --agent-w1: oklch(0.53 0.23 296); --agent-w2: oklch(0.54 0.22 346);
   --cursor-stroke: oklch(0.99 0 0); --cursor-tag-border: oklch(1 0 0 / 0.32); --cursor-shadow: oklch(0 0 0 / 0.20); --cursor-shadow-far: oklch(0 0 0 / 0.10); --cursor-tag-ink: oklch(0.99 0 0);
   --cursor-bubble-bg: oklch(0.99 0 0 / 0.94); --cursor-bubble-border: oklch(0 0 0 / 0.10); --cursor-bubble-ink: oklch(0.20 0 0);
   --aura-act: oklch(0.60 0.22 246); --aura-act-2: oklch(0.69 0.18 206);
@@ -63,7 +63,7 @@
     --glass-border: oklch(1 0 0 / 0.11); --glass-highlight: inset 0 1px 0 oklch(1 0 0 / 0.08); --glass-blur: blur(var(--fx-glass-blur, var(--glass-blur-radius))) saturate(1.3);
     --shadow-pop: 0 4px 14px oklch(0 0 0 / 0.36), 0 14px 32px -4px oklch(0 0 0 / 0.48); --shadow-float: 0 2px 8px oklch(0 0 0 / 0.38), 0 20px 48px -6px oklch(0 0 0 / 0.58);
     --ring: oklch(0.556 0 0); --lift: 0 1px 2px oklch(0 0 0 / 0.3); --seg-lift: 0 1px 2px oklch(0 0 0 / 0.08), 0 0 0 1px var(--line);
-    --agent-chat: oklch(0.56 0.22 258); --agent-main: oklch(0.57 0.21 29); --agent-worker: oklch(0.53 0.16 158); --agent-w1: oklch(0.55 0.23 296); --agent-w2: oklch(0.56 0.22 346);
+    --agent-main: oklch(0.57 0.21 29); --agent-worker: oklch(0.53 0.16 158); --agent-w1: oklch(0.55 0.23 296); --agent-w2: oklch(0.56 0.22 346);
     --cursor-stroke: oklch(0.98 0 0); --cursor-tag-border: oklch(1 0 0 / 0.26); --cursor-shadow: oklch(0 0 0 / 0.42); --cursor-shadow-far: oklch(0 0 0 / 0.26); --cursor-tag-ink: oklch(0.99 0 0);
     --cursor-bubble-bg: oklch(0.18 0.014 255 / 0.92); --cursor-bubble-border: oklch(1 0 0 / 0.16); --cursor-bubble-ink: oklch(0.97 0 0);
     --aura-act: oklch(0.70 0.20 238); --aura-act-2: oklch(0.76 0.17 200);
@@ -99,7 +99,7 @@
   --glass-border: oklch(1 0 0 / 0.11); --glass-highlight: inset 0 1px 0 oklch(1 0 0 / 0.08); --glass-blur: blur(var(--fx-glass-blur, var(--glass-blur-radius))) saturate(1.3);
   --shadow-pop: 0 4px 14px oklch(0 0 0 / 0.36), 0 14px 32px -4px oklch(0 0 0 / 0.48); --shadow-float: 0 2px 8px oklch(0 0 0 / 0.38), 0 20px 48px -6px oklch(0 0 0 / 0.58);
   --ring: oklch(0.556 0 0); --lift: 0 1px 2px oklch(0 0 0 / 0.3); --seg-lift: 0 1px 2px oklch(0 0 0 / 0.08), 0 0 0 1px var(--line);
-  --agent-chat: oklch(0.56 0.22 258); --agent-main: oklch(0.57 0.21 29); --agent-worker: oklch(0.53 0.16 158); --agent-w1: oklch(0.55 0.23 296); --agent-w2: oklch(0.56 0.22 346);
+  --agent-main: oklch(0.57 0.21 29); --agent-worker: oklch(0.53 0.16 158); --agent-w1: oklch(0.55 0.23 296); --agent-w2: oklch(0.56 0.22 346);
   --cursor-stroke: oklch(0.98 0 0); --cursor-tag-border: oklch(1 0 0 / 0.26); --cursor-shadow: oklch(0 0 0 / 0.42); --cursor-shadow-far: oklch(0 0 0 / 0.26); --cursor-tag-ink: oklch(0.99 0 0);
   --cursor-bubble-bg: oklch(0.18 0.014 255 / 0.92); --cursor-bubble-border: oklch(1 0 0 / 0.16); --cursor-bubble-ink: oklch(0.97 0 0);
   --aura-act: oklch(0.70 0.20 238); --aura-act-2: oklch(0.76 0.17 200);

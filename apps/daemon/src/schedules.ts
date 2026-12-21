@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { CmdError } from '@octopus/catalog';
 import { agentAddress, locateAgent, parseCanvas, type Agent } from './address.ts';
 import { cron } from './cron.ts';
-import { connectorEventDetails, distributeEvent, eventAppInProject, eventPattern, matchesEvent, SCHEDULE_SUBSCRIPTION_OWNER, systemTypes, type BusEvent } from './events.ts';
+import { connectorEventDetails, distributeEvent, eventAppInProject, eventPattern, matchesEvent, SCHEDULE_SUBSCRIPTION_OWNER, systemTypes, type BusEvent, type PendingEvent } from './events.ts';
 import type { Register } from './index.ts';
 import { scheduleConfig, type Schedule, type ScheduleConfig, type ScheduleRun } from './schedule-store.ts';
 import type { Store, Turn } from './store.ts';
@@ -149,10 +149,9 @@ export function createSchedules(
     if (overlap) return;
     const label = schedule.trigger_kind === 'event' ? '系统事件' : '定时任务';
     const mode = schedule.notify_mode === 'always' ? '报告完成结果；遇到异常或需要确认时及时说明。' : '正常完成时保持安静；遇到异常或需要确认时及时说明。';
-    store.events.reserve(event.id, schedule.subscription_id, agentAddress('chat', schedule.channel_id),
-      `${schedule.prompt}\n汇报要求（转交 main）：${mode}`);
-    const posted = notice(schedule.channel_id, `${label}：${schedule.name} 已触发`, event.type, runId);
-    store.events.saveAction({ id: event.id, subscription_id: schedule.subscription_id }, 'posted', posted);
+    store.events.reserve(event.id, schedule.subscription_id, agentAddress('main', schedule.channel_id),
+      `${schedule.prompt}\n汇报要求：${mode}`);
+    notice(schedule.channel_id, `${label}：${schedule.name} 已触发`, event.type, runId);
   }
 
   function publish(schedule: Schedule, slot: number | string) {
@@ -191,7 +190,7 @@ export function createSchedules(
     changed?.(run.project_id);
     const schedule = db.get(run.schedule_id);
     if (!schedule) return;
-    store.events.done(agentAddress('chat', run.channel_id), [{ id: run.event_id, subscription_id: schedule.subscription_id }]);
+    store.events.done(agentAddress('main', run.channel_id), [{ id: run.event_id, subscription_id: schedule.subscription_id }]);
     if (status === 'failed' || run.notify_mode === 'always') {
       notice(run.channel_id, `计划：${schedule.name} ${status === 'done' ? '已完成' : '运行失败'}`, `schedule.${status}`, run.id);
     }
@@ -247,7 +246,7 @@ export function createSchedules(
     }
     const subscriptionConfig = {
       project_id: projectId, channel_id: config.channel_id, event_type: config.event_type ?? 'schedule.fired',
-      target_role: 'chat' as const, enabled: config.enabled,
+      target_role: 'main' as const, enabled: config.enabled,
     };
     const subscription = previous?.subscription_id ?? store.events.subscribeProject(SCHEDULE_SUBSCRIPTION_OWNER, subscriptionConfig).id;
     if (previous) store.events.updateProject(SCHEDULE_SUBSCRIPTION_OWNER, subscription, subscriptionConfig);
@@ -259,8 +258,26 @@ export function createSchedules(
   function activeForMessages(channel: string, messages: number[]) {
     if (!messages.length) return [];
     const chains = new Set(messages.map(message => store.get(message)?.chain_id).filter(Boolean));
-    return db.running().filter(run => run.channel_id === channel && run.dispatched !== null &&
-      (messages.includes(run.dispatched) || chains.has(store.get(run.dispatched)?.chain_id)));
+    return db.running().filter(run => run.channel_id === channel && (
+      (run.dispatched !== null && (messages.includes(run.dispatched) || chains.has(store.get(run.dispatched)?.chain_id)))
+      || chains.has(store.events.get(run.event_id)?.chain_id)
+    ));
+  }
+
+  function activeForEvent(eventId: string, subId: string) {
+    const schedule = db.forSubscription(subId);
+    if (!schedule) return undefined;
+    const run = db.knownRun(schedule.id, eventId);
+    return run && run.status === 'running' ? run : undefined;
+  }
+
+  function activeForEvents(channel: string, events: readonly PendingEvent[]) {
+    const out: ScheduleRun[] = [];
+    for (const event of events) {
+      const run = activeForEvent(event.id, event.subscription_id);
+      if (run && run.channel_id === channel) out.push(run);
+    }
+    return out;
   }
 
   return {
@@ -269,6 +286,8 @@ export function createSchedules(
       for (const schedule of db.subscribed()) if (!projects || projects.has(schedule.project_id)) receive(schedule, event);
     },
     isDelivery(sub: string) { return Boolean(db.forSubscription(sub)); },
+    activeForEvent,
+    activeForEvents,
     dispatched(event: string, sub: string, message: number) {
       if (!db.dispatch(event, sub, message)) return;
       const schedule = db.forSubscription(sub);
@@ -279,22 +298,31 @@ export function createSchedules(
     },
     activeForMessages,
     approvalRequired(channel: string, chain: string) {
-      const run = db.running().find(run => run.channel_id === channel && run.dispatched !== null && store.get(run.dispatched)?.chain_id === chain);
+      const run = db.running().find(run => run.channel_id === channel && (
+        (run.dispatched !== null && store.get(run.dispatched)?.chain_id === chain)
+        || store.events.get(run.event_id)?.chain_id === chain
+      ));
       const schedule = run && db.get(run.schedule_id);
       if (run && schedule) notice(channel, `计划：${schedule.name} 需要确认`, 'schedule.approval', run.id);
     },
-    report(channel: string, chain: string, runId: string, status: 'done' | 'failed', summary: string) {
-      const run = db.running().find(run => run.id === runId && run.channel_id === channel &&
-        run.dispatched !== null && store.get(run.dispatched)?.chain_id === chain);
-      if (!run) throw new CmdError('NOT_FOUND', '此链路没有正在执行的计划');
-      db.report(run.id, status, summary);
-      return run.notify_mode === 'always' || status === 'failed';
-    },
-    turnSettled(channel: string, turn: Turn, related: number[], status: 'done' | 'failed', summary: string) {
-      for (const run of activeForMessages(channel, [...turn.message_ids, ...related])) {
-        const chain = run.dispatched !== null && store.get(run.dispatched)?.chain_id;
+    turnSettled(channel: string, turn: Turn, related: number[], status: 'done' | 'failed', summary: string, events: readonly PendingEvent[] = []) {
+      const runs = new Map<string, ScheduleRun>();
+      for (const run of activeForMessages(channel, [...turn.message_ids, ...related])) runs.set(run.id, run);
+      for (const run of activeForEvents(channel, events)) runs.set(run.id, run);
+      for (const run of runs.values()) {
+        const original = run.dispatched === null ? store.events.get(run.event_id) : undefined;
+        const withdrawn = !schedulesOn(run.project_id, run.channel_id)
+          || (original?.source_app != null && !eventAppInProject(store, original.source_app, run.project_id, original.type, run.channel_id))
+          || (run.dispatched === null && events.some(e => e.id === run.event_id && !store.events.actions(e)));
+        if (withdrawn) {
+          settle(run, 'failed', '来源应用不可用');
+          continue;
+        }
+        const chain = run.dispatched !== null
+          ? store.get(run.dispatched)?.chain_id
+          : store.events.get(run.event_id)?.chain_id;
         if (status === 'done' && chain && store.chain(chain).some(row =>
-          row.kind === 'message' && row.to !== agentAddress('chat', channel) && (row.status === 'queued' || row.status === 'claimed') ||
+          row.kind === 'message' && (row.status === 'queued' || row.status === 'claimed') ||
           row.kind === 'call' && row.state === 'waiting')) continue;
         settle(run, status === 'failed' ? status : run.reported_status ?? status, status === 'failed' ? summary : run.summary ?? summary);
       }
@@ -303,7 +331,7 @@ export function createSchedules(
       const at = now().getTime();
       store.transaction(() => {
         for (const run of db.running()) {
-          const address = agentAddress(run.dispatched === null ? 'chat' : 'main', run.channel_id);
+          const address = agentAddress('main', run.channel_id);
           const agent = store.getAgent(address);
           const original = run.dispatched === null ? store.events.get(run.event_id) : undefined;
           const withdrawn = !schedulesOn(run.project_id, run.channel_id) ||
@@ -346,7 +374,7 @@ export function createSchedules(
       return scheduleSummary.parse({ ...previous, channel: channel.name });
     },
     register(add: Register) {
-      add({ name: 'schedule.list', roles: ['user', 'main', 'chat'], risk: 'read', description: '列出项目计划和可用事件。Agent 默认使用当前项目。', schema: scope,
+      add({ name: 'schedule.list', roles: ['user', 'main'], risk: 'read', description: '列出项目计划和可用事件。Agent 默认使用当前项目。', schema: scope,
         async execute({ project_id }, { caller, signal }) {
           const cv = parseCanvas(caller);
           if (cv && project_id !== undefined && project_id !== cv.project) throw new CmdError('FORBIDDEN', '不能操作其他项目的计划');
@@ -358,7 +386,7 @@ export function createSchedules(
           const rows = cv ? db.list(id).filter(schedule => schedule.channel_id === cv.channel) : db.list(id);
           return { schedules: rows.map(schedule => ({ ...present(schedule), recent_runs: db.recent(schedule.id, 3) })), event_types: eventTypes(id, channelId) };
         } });
-      add({ name: 'schedule.get', roles: ['user', 'main', 'chat'], risk: 'read', description: '查看项目计划和运行记录。', schema: key,
+      add({ name: 'schedule.get', roles: ['user', 'main'], risk: 'read', description: '查看项目计划和运行记录。', schema: key,
         execute({ project_id, id }, { caller }) {
           const cv = parseCanvas(caller);
           if (cv) {

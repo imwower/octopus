@@ -1001,7 +1001,7 @@ export function projectPages(ctx) {
       }
       if (ds.draft === 'ps-role') { Object.assign(st(), { draft: e.target.value, restore: false }); return false; }
       // 新建项目的角色字段：只改这一行的标签，不重新渲染，保留焦点、光标和输入法组字。
-      const rf = ctx.P.modal?.kind === 'newproj' && ds.field?.match(/^(chat|main|worker)(Model|Prompt)$/);
+      const rf = ctx.P.modal?.kind === 'newproj' && ds.field?.match(/^(main|worker)(Model|Prompt)$/);
       if (rf) {
         const tag = document.getElementById(`newproj-tag-${rf[1]}`), text = roleTag(ctx.P.modal, rf[1]);
         if (tag) tag.textContent = window.OCTO_I18N.tr(text, ctx.S.lang) ?? text;

@@ -33,7 +33,7 @@ function seed(db, nodeApproval, channelActivity, scheduleApprovals, seedApproval
   const ask = (ch, from, cmd, target, risk, say) => {
     n++;
     const chain = `seed-${n}`;
-    const cause = store.insert({ project: ch.project, channel: ch.id, from: 'user:admin', to: `chat.${ch.id}.local`, kind: 'message', body: say, status: 'done', request_id: null, chain_id: chain, hops: 0, created_at: at(20 - n), origin: 'user' });
+    const cause = store.insert({ project: ch.project, channel: ch.id, from: 'user:admin', to: `main.${ch.id}.local`, kind: 'message', body: say, status: 'done', request_id: null, chain_id: chain, hops: 0, created_at: at(20 - n), origin: 'user' });
     return store.insert({
       project: ch.project, channel: ch.id, from: `${from}.${ch.id}.local`, to: 'daemon', kind: 'call', status: 'done', request_id: chain, chain_id: chain, hops: 1, created_at: at(19 - n),
       cmd, target, state: 'waiting', body: JSON.stringify({ arguments: { host: target, n }, approval: { risk, reason: '会向外部接口发送请求', cause_id: cause.id } }),
@@ -767,11 +767,15 @@ test('频道状态栏：角色强度、活动推送、暂停恢复和急停', { 
   const { channels } = await other('channel.list', {});
   const channel = channels.find(c => c.project === 'acme-web').id;
   const alternate = channels.find(c => c.project === 'billing').id;
-  await other('role.update', { role: 'chat', effort: 'low' });
-  await other('role.update', { project: 'acme-web', role: 'chat', effort: 'medium' });
+  await other('role.update', { role: 'main', effort: 'low' });
+  await other('role.update', { project: 'acme-web', role: 'main', effort: 'medium' });
   await other('role.update', { project: 'acme-web', role: 'main', model: 'zhipu/glm-4.5-air' });
   await other('role.update', { project: 'acme-web', role: 'worker', models: ['zhipu/glm-4.5-air'] });
-  const b = boot(base);
+  const interruptCalls = [];
+  const b = boot(base, { intercept: (name, response, args) => {
+    if (name === 'agent.interrupt') interruptCalls.push(args);
+    return response;
+  } });
   const scrim = { dataset: { act: 'scrim' }, closest: s => s === '[data-act]' ? scrim : null };
   const clickScrim = () => b.root.on.click({ target: scrim });
   await b.until(/id="login-user"/, '登录页');
@@ -783,6 +787,7 @@ test('频道状态栏：角色强度、活动推送、暂停恢复和急停', { 
   assert.match(b.html(), /id="run-emergency" data-act="run-emergency" aria-label="紧急急停" disabled><svg/);
   b.act('run-model');
   await b.until(/class="modal modal-md modal-fixed"[^]*频道设置[^]*思考强度[^]*项目覆盖/, '频道设置弹窗');
+  assert.doesNotMatch(b.html(), /data-role="chat"|ps-model-chat|<h3>chat<\/h3>/);
   assert.match(b.html(), /aria-selected="true" data-act="cs-tab" data-v="role"/);
   assert.match(b.html(), /data-act="cs-save" disabled>保存/);
   clickScrim();
@@ -795,25 +800,23 @@ test('频道状态栏：角色强度、活动推送、暂停恢复和急停', { 
   assert.doesNotMatch(b.html(), /id="m-title"/);
   assert.equal((await other('role.get', { project: 'acme-web', channel })).roles.main.model.configured, null);
   b.act('run-model');
-  for (const role of ['chat', 'main']) {
-    b.act('ps-edit', { role, f: 'model' });
-    const select = assertGroupedModels(b.html(), `ps-model-${role}`, 'Zhipu', 'zhipu/glm-4.6', 'glm-4.6');
-    if (role === 'chat') assert.match(select, /^<option value="" selected>默认<\/option>/);
-    b.input({ psModel: role }, 'zhipu/glm-4.6');
-  }
-  b.act('ps-edit', { role: 'chat', f: 'effort' });
-  b.input({ psEffort: 'chat' }, 'high');
+  b.act('ps-edit', { role: 'main', f: 'model' });
+  const select = assertGroupedModels(b.html(), 'ps-model-main', 'Zhipu', 'zhipu/glm-4.6', 'glm-4.6');
+  assert.match(select, /^<option value="" selected>默认<\/option>/);
+  b.input({ psModel: 'main' }, 'zhipu/glm-4.6');
+  b.act('ps-edit', { role: 'main', f: 'effort' });
+  b.input({ psEffort: 'main' }, 'high');
   assert.doesNotMatch(b.html(), /data-act="ps-(?:model|effort)-save"/);
-  assert.equal((await other('role.get', { project: 'acme-web', channel })).roles.chat.effort.configured, null);
+  assert.equal((await other('role.get', { project: 'acme-web', channel })).roles.main.effort.configured, null);
   b.act('cs-save');
   await b.until(/^(?![\s\S]*id="m-title")/, '模型配置保存并关闭弹窗');
   const { roles } = await other('role.get', { project: 'acme-web', channel });
-  assert.equal(roles.chat.model.configured, 'zhipu/glm-4.6');
   assert.equal(roles.main.model.configured, 'zhipu/glm-4.6');
+  assert.equal(roles.main.effort.configured, 'high');
   b.act('run-model');
   await b.until(/modal-md modal-fixed[^]*频道覆盖/, '弹窗刷新频道覆盖');
-  b.act('ps-edit', { role: 'chat', f: 'effort' });
-  b.input({ psEffort: 'chat' }, '');
+  b.act('ps-edit', { role: 'main', f: 'effort' });
+  b.input({ psEffort: 'main' }, '');
   clickScrim();
   assert.match(b.html(), /id="m-title"/);
   b.act('ps-edit', { role: 'main', f: 'model' });
@@ -823,8 +826,8 @@ test('频道状态栏：角色强度、活动推送、暂停恢复和急停', { 
   b.act('cs-save');
   await b.until(/^(?![\s\S]*id="m-title")/, '模型配置保存并关闭弹窗');
   const locked = (await other('role.get', { project: 'acme-web', channel })).roles;
-  assert.equal(locked.chat.effort.configured, null);
-  assert.equal(locked.chat.effort.effective, 'medium');
+  assert.equal(locked.main.effort.configured, null);
+  assert.equal(locked.main.effort.effective, 'medium');
   assert.equal(locked.main.model.configured, null);
   assert.equal(locked.main.model.effective, 'zhipu/glm-4.5-air');
   assert.deepEqual(locked.worker.models.configured, ['zhipu/glm-4.5-air']);
@@ -835,18 +838,18 @@ test('频道状态栏：角色强度、活动推送、暂停恢复和急停', { 
   await b.until(/^(?![\s\S]*id="m-title")/, 'worker 模型恢复默认');
   assert.equal((await other('role.get', { project: 'acme-web', channel })).roles.worker.models.configured, null);
   b.act('run-model');
-  b.act('ps-edit', { role: 'chat', f: 'effort' });
-  b.input({ psEffort: 'chat' }, 'high');
-  b.input({ psEffort: 'chat' }, '');
+  b.act('ps-edit', { role: 'main', f: 'effort' });
+  b.input({ psEffort: 'main' }, 'high');
+  b.input({ psEffort: 'main' }, '');
   clickScrim();
   assert.doesNotMatch(b.html(), /id="m-title"/);
   await other('role.update', { project: 'acme-web', channel, role: 'main', model: null });
   await other('role.update', { project: 'acme-web', role: 'main', model: null });
 
-  const address = `chat.${channel}.local`;
+  const address = `main.${channel}.local`;
   const at = new Date().toISOString();
-  const frame = { type: 'agent', address, channel, role: 'chat', running_since: at, sleep_until: null, paused_report: null, pause_code: null, pause_message: null, stopped_at: null };
-  const activity = { type: 'agent.activity', address, channel, role: 'chat', at };
+  const frame = { type: 'agent', address, channel, role: 'main', running_since: at, sleep_until: null, paused_report: null, pause_code: null, pause_message: null, stopped_at: null };
+  const activity = { type: 'agent.activity', address, channel, role: 'main', at };
   b.push(frame);
   b.push({ ...activity, kind: 'tool', summary: '读取文档' });
   b.flushFrame();
@@ -856,10 +859,10 @@ test('频道状态栏：角色强度、活动推送、暂停恢复和急停', { 
   b.push({ ...activity, kind: 'output', line: '<done>' });
   b.flushFrame();
   assert.equal(b.html(), `${beforeOutput}<!-- 保留本地 DOM -->`);
-  assert.match(b.html(), /is-running[^]*class="runbar-core"><code translate="no">chat<\/code> <span>处理中<\/span><\/span><span class="runbar-summary" translate="no">· 读取文档<\/span><span class="runbar-elapsed">· <span id="elapsed"/);
+  assert.match(b.html(), /is-running[^]*class="runbar-core"><code translate="no">main<\/code> <span>处理中<\/span><\/span><span class="runbar-summary" translate="no">· 读取文档<\/span><span class="runbar-elapsed">· <span id="elapsed"/);
   assert.doesNotMatch(b.html(), /&lt;done&gt;|runbar-output/);
 
-  // 仅 worker 运行中、chat/main 空闲未暂停时，#run-pause 保持可点击
+  // 仅 worker 运行中、main 空闲未暂停时，#run-pause 保持可点击
   const workerAddr = `w1.${channel}.local`;
   b.push({ ...frame, running_since: null });
   b.push({ type: 'agent', address: workerAddr, channel, role: 'worker', running_since: at, sleep_until: null, retry_at: null, paused_report: null, pause_code: null, pause_message: null, stopped_at: null });
@@ -886,7 +889,7 @@ test('频道状态栏：角色强度、活动推送、暂停恢复和急停', { 
   assert.doesNotMatch(b.html(), /原频道活动|迟到的活动/);
   b.push({ ...frame, running_since: null, sleep_until: new Date(Date.now() + 60_000).toISOString() });
   b.flushFrame();
-  assert.match(b.html(), /is-sleeping[^]*>chat<\/code> · <span translate="no">[^<]+<\/span>/);
+  assert.match(b.html(), /is-sleeping[^]*>main<\/code> · <span translate="no">[^<]+<\/span>/);
   for (const pause_code of ['manual', 'no_model', 'model_unrecognized', 'auth_required', 'auth_expired', 'quota_exceeded']) {
     b.push({ ...frame, running_since: null, paused_report: 12345, pause_code, pause_message: '提供商认证失败' });
     b.flushFrame();
@@ -899,7 +902,7 @@ test('频道状态栏：角色强度、活动推送、暂停恢复和急停', { 
     assert.equal(/data-act="run-provider-settings">AI 提供商设置<\/button>/.test(b.html()), ['auth_required', 'auth_expired', 'quota_exceeded'].includes(pause_code));
     b.act('modal-close');
   }
-  assert.match(b.html(), /data-act="run-status"><span translate="no">chat 已暂停：提供商认证失败/);
+  assert.match(b.html(), /data-act="run-status"><span translate="no">main 已暂停：提供商认证失败/);
   b.act('run-status');
   assert.match(b.html(), /id="activity-tab-status" role="tab" aria-selected="true"/);
   assert.doesNotMatch(b.html(), /class="role-sub"/);
@@ -919,8 +922,9 @@ test('频道状态栏：角色强度、活动推送、暂停恢复和急停', { 
   b.act('go', { view: 'channel' });
   b.push(frame);
   b.act('run-pause');
-  await b.until(/chat、main 已暂停：用户暂停|main、chat 已暂停：用户暂停/, '真实暂停原因');
-  assert.ok((await other('agent.list', { channel })).agents.filter(a => ['chat', 'main'].includes(a.role)).every(a => a.pause_code === 'manual'));
+  await b.until(/main 已暂停：用户暂停/, '真实暂停原因');
+  assert.deepEqual(interruptCalls.at(-1), { channel, mode: 'main' });
+  assert.equal((await other('agent.list', { channel })).agents.find(a => a.role === 'main')?.pause_code, 'manual');
   assert.doesNotMatch(b.html(), /class="notice"[^<]*<span[^]*data-act="resume"/);
   b.act('run-resume');
   await b.until(/id="run-resume" data-act="run-resume" aria-label="恢复" disabled/, '真实恢复');
@@ -937,15 +941,14 @@ test('频道状态栏：角色强度、活动推送、暂停恢复和急停', { 
   await b.until(/id="run-emergency" data-act="run-emergency" aria-label="紧急急停" disabled><svg/, '退避到期后自动刷新 runbar 状态');
   b.push(frame);
   b.act('run-emergency');
-  await b.until(/(?:chat、main|main、chat) 已暂停：用户紧急暂停了频道/, '真实急停原因');
+  await b.until(/main 已暂停：用户紧急暂停了频道/, '真实急停原因');
+  assert.deepEqual(interruptCalls.at(-1), { channel, mode: 'emergency' });
   const { agents: stopped } = await other('agent.list', { channel });
-  const chat = stopped.find(a => a.role === 'chat');
+  assert.equal(stopped.find(a => a.role === 'chat'), undefined);
   const main = stopped.find(a => a.role === 'main');
-  assert.equal(chat?.pause_code, 'emergency_stop');
-  assert.equal(chat?.stopped_at, null);
   assert.equal(main?.stopped_at, null);
   assert.equal(main?.pause_code, 'emergency_stop');
-  assert.equal(main?.paused_report, chat?.paused_report);
+  assert.ok(main?.paused_report != null);
   assert.deepEqual(b.problems, []);
 });
 
@@ -1209,16 +1212,16 @@ test('界面：登录、频道、待确认、规则、设置和登出都走真�
   assert.match(b.html(), /<span class="count warn" aria-label="4 个待审批">4<\/span>/);
   assert.match(b.html(), /给订单 1024 退款/);
   assert.match(b.html(), /w1 要在 shop 上执行 http\.post/);
-  // 发消息：没配模型，chat 和 main 暂停（之后的系统通知经 /ws 推送，这里不验）
+  // 发消息：没配模型，main 暂停（之后的系统通知经 /ws 推送，这里不验）
   b.fields['#composer'] = '你好';
   b.act('send');
   await b.until(/<div class="bubble"><div class="md" translate="no"><p>你好<\/p><\/div>/, '自己发的消息');
   // 动态面板：角色、运行记录（时间线上已有的消息不列）、运行连接；再点一次关闭，焦点回到按钮
   b.act('panel');
   await b.until(/<aside class="panel" aria-label="动态">[\s\S]*role-name/, '动态面板的状态');
-  assert.match(b.html(), /<span class="role-name" translate="no">chat<\/span>/);
+  assert.doesNotMatch(b.html(), /<span class="role-name" translate="no">chat<\/span>/);
   assert.match(b.html(), /<span class="role-name" translate="no">main<\/span>/);
-  assert.match(b.html(), /class="role-top"><span class="role-name" translate="no">chat<\/span>\s*<span class="role-model-name[^>]*title="chat\.ch1\.local(?: · [^"]+)?">[^<]*<\/span>\s*<span class="role-inbox[^>]*>收信 [^]*?class="pill s-/);
+  assert.match(b.html(), /class="role-top"><span class="role-name" translate="no">main<\/span>\s*<span class="role-model-name[^>]*title="main\.ch1\.local(?: · [^"]+)?">[^<]*<\/span>\s*<span class="role-inbox[^>]*>收信 [^]*?class="pill s-/);
   b.act('activity-tab', { tab: 'records' });
   await b.until(/<aside class="panel" aria-label="动态">[\s\S]*http\.post/, '动态面板的记录');
   const panel = b.html().slice(b.html().indexOf('<aside class="panel"'));
@@ -1550,10 +1553,9 @@ describe('设置各页和项目设置都走真实的 cmd 入口', () => {
     // 角色：系统默认的职责可以编辑、恢复内置
     go('roles');
     await b.until(/<ul class="role-list">/, '角色页');
-    for (const role of ['chat', 'main']) {
-      const select = assertGroupedModels(b.html(), `sys-model-${role}`, 'Zhipu', 'zhipu/glm-4.6', 'glm-4.6');
-      assert.doesNotMatch(select, /embedding-test/);
-    }
+    assert.doesNotMatch(b.html(), /id="sys-model-chat"|<h3>chat<\/h3>/);
+    const select = assertGroupedModels(b.html(), 'sys-model-main', 'Zhipu', 'zhipu/glm-4.6', 'glm-4.6');
+    assert.doesNotMatch(select, /embedding-test/);
     assert.doesNotMatch(b.html(), /角色指令声明/);
 
     b.act('role-edit', { role: 'main' });
@@ -1574,9 +1576,9 @@ describe('设置各页和项目设置都走真实的 cmd 入口', () => {
     assert.match(b.html(), /<h2>公共规则<\/h2>/);
     assert.match(b.html(), /请选择模型/);
     // 选了模型立即保存
-    b.inputId('sys-model-chat', 'zhipu/glm-4.5-air', { roleModel: 'chat' });
+    b.inputId('sys-model-main', 'zhipu/glm-4.5-air', { roleModel: 'main' });
     await b.until(/value="zhipu\/glm-4\.5-air" selected translate="no"/, '保存模型');
-    assert.equal((await other('role.get', {})).roles.chat.model.configured, 'zhipu/glm-4.5-air');
+    assert.equal((await other('role.get', {})).roles.main.model.configured, 'zhipu/glm-4.5-air');
     assert.equal((b.html().match(/网络：开启/g) ?? []).length, 1);
     // worker 是“可用模型”多选，勾了立即保存；只剩一个时它不能取消
     assert.doesNotMatch(b.html(), /id="sys-model-worker"/);
@@ -2232,7 +2234,7 @@ describe('设置各页和项目设置都走真实的 cmd 入口', () => {
       peerUI.act('peer-discover', { v: 'smoke-peer' });
       await peerUI.until(/Agent 事件订阅[^]*监听远端报告[^]*已启用[^]*report\.ready[^]*data-act="go" data-view="schedules" data-pid="acme-web"/, 'Agent 事件计划展示与计划页跳转入口');
       assert.doesNotMatch(peerUI.html(), /历史手动订阅/);
-      const { subscription: sub } = await other('event.subscribe', { project_id: 'acme-web', channel_id: acmeChannel.id, event_type: 'report.ready', target_role: 'chat' });
+      const { subscription: sub } = await other('event.subscribe', { project_id: 'acme-web', channel_id: acmeChannel.id, event_type: 'report.ready', target_role: 'main' });
       peerUI.act('peer-discover', { v: 'smoke-peer' });
       await peerUI.until(/Agent 事件订阅[^]*监听远端报告[^]*历史手动订阅[^]*report\.ready[^]*取消订阅/, 'Agent 事件计划与历史手动订阅分组展示');
       peerUI.act('go', { view: 'schedules', pid: 'acme-web', sid: agentSch.id });
@@ -2370,26 +2372,27 @@ describe('设置各页和项目设置都走真实的 cmd 入口', () => {
     await b.until(/acme-web<\/span> · 管理/, '回到项目管理');
     b.act('ps-tab', { v: 'role' });
     await b.until(/<span class="cfg-k">职责提示词<\/span>/, '角色 tab');
-    b.act('ps-edit', { role: 'chat', f: 'prompt' });
+    assert.doesNotMatch(b.html(), /data-role="chat"|<h3>chat<\/h3>/);
+    b.act('ps-edit', { role: 'main', f: 'prompt' });
     b.input({ draft: 'ps-role' }, '回复用中文');
     b.act('ps-prompt-save');
     await b.until(/回复用中文<\/p><div class="row"><span class="tag">项目覆盖<\/span>/, '项目覆盖');
     // 职责的继承系统默认：先进草稿，保存才清除覆盖
-    b.act('ps-unprompt', { role: 'chat' });
+    b.act('ps-unprompt', { role: 'main' });
     assert.match(b.html(), /id="role-edit"/);
-    assert.equal((await other('role.get', { project: 'acme-web' })).roles.chat.prompt.configured, '回复用中文');
+    assert.equal((await other('role.get', { project: 'acme-web' })).roles.main.prompt.configured, '回复用中文');
     b.act('ps-prompt-save');
     await b.until(/^(?![^]*项目覆盖)/, '继承系统默认');
-    assert.equal((await other('role.get', { project: 'acme-web' })).roles.chat.prompt.configured, null);
+    assert.equal((await other('role.get', { project: 'acme-web' })).roles.main.prompt.configured, null);
     // 模型覆盖：系统默认是 glm-4.5-air，项目里改成 glm-4.6，再继承回去
     assert.match(b.html(), /<code translate="no">glm-4\.5-air · Zhipu<\/code>[^]*<span class="tag">系统默认<\/span>/);
-    b.act('ps-edit', { role: 'chat', f: 'model' });
+    b.act('ps-edit', { role: 'main', f: 'model' });
     assertGroupedModels(b.html(), 'ps-model', 'Zhipu', 'zhipu/glm-4.6', 'glm-4.6');
     b.input({ psModel: '1' }, 'zhipu/glm-4.6');
     b.act('ps-model-save');
     await b.until(/<code translate="no">glm-4\.6 · Zhipu<\/code>[^]*<span class="tag">项目覆盖<\/span>/, '模型覆盖');
-    assert.equal((await other('role.get', { project: 'acme-web' })).roles.chat.model.configured, 'zhipu/glm-4.6');
-    b.act('ps-inherit', { role: 'chat', f: 'model' });
+    assert.equal((await other('role.get', { project: 'acme-web' })).roles.main.model.configured, 'zhipu/glm-4.6');
+    b.act('ps-inherit', { role: 'main', f: 'model' });
     await b.until(/^(?![^]*项目覆盖)/, '模型继承');
     // worker 的可用模型：项目整组覆盖（勾选只改草稿，保存才生效），再继承系统默认
     b.act('ps-edit', { role: 'worker', f: 'models' });
@@ -2402,7 +2405,7 @@ describe('设置各页和项目设置都走真实的 cmd 入口', () => {
     b.act('ps-inherit', { role: 'worker', f: 'models' });
     await b.until(/^(?![^]*项目覆盖)/, '可用模型继承');
     assert.equal((await other('role.get', { project: 'acme-web' })).roles.worker.models.configured, null);
-    await other('role.update', { role: 'chat', model: null });
+    await other('role.update', { role: 'main', model: null });
     b.act('ps-tab', { v: 'rec' });
     await b.until(/<ul class="prec-list">/, '项目动态');
     assert.match(b.html(), /<span class="pill s-sleeping">待确认<\/span>/);
@@ -2453,8 +2456,8 @@ describe('设置各页和项目设置都走真实的 cmd 入口', () => {
     assert.match(b.html(), /aria-selected="true" data-act="cs-tab" data-v="role"/);
     b.act('ps-edit', { role: 'main', f: 'model' });
     assertGroupedModels(b.html(), 'ps-model-main', 'Zhipu', 'zhipu/glm-4.6', 'glm-4.6');
-    b.act('ps-edit', { role: 'chat', f: 'prompt' });
-    b.input({ psPrompt: 'chat' }, '未保存的草稿职责');
+    b.act('ps-edit', { role: 'main', f: 'prompt' });
+    b.input({ psPrompt: 'main' }, '未保存的草稿职责');
     b.act('cs-tab', { v: 'app' });
     assert.doesNotMatch(b.html(), /psvc-add|psvc-remove/);
     assert.match(b.html(), /data-act="cs-toggle" data-v="browser" checked/);
@@ -2463,23 +2466,23 @@ describe('设置各页和项目设置都走真实的 cmd 入口', () => {
     assert.match(b.html(), /<span class="tag">频道设置<\/span><button type="button" class="btn sm" data-act="cs-inherit" data-v="shop_dev"/);
     // 切回“角色”保留草稿，点取消不发请求
     b.act('cs-tab', { v: 'role' });
-    assert.match(b.html(), /id="ps-prompt-chat"[^>]*>未保存的草稿职责<\/textarea>/);
+    assert.match(b.html(), /id="ps-prompt-main"[^>]*>未保存的草稿职责<\/textarea>/);
     b.act('modal-close');
     const ch = (await other('channel.list', {})).channels.find(c => c.project === 'acme-web');
     assert.deepEqual(ch.apps ?? {}, {});
-    assert.equal((await other('role.get', { project: 'acme-web', channel: ch.id })).roles.chat.prompt.configured, null);
+    assert.equal((await other('role.get', { project: 'acme-web', channel: ch.id })).roles.main.prompt.configured, null);
     // 重新打开：同时改角色职责和禁用应用，点保存后统一提交
     b.act('run-model');
     await b.until(/id="m-title">频道设置<\/h2>/, '再次打开频道设置弹窗');
-    b.act('ps-edit', { role: 'chat', f: 'prompt' });
-    b.input({ psPrompt: 'chat' }, '只在这个频道用英文');
+    b.act('ps-edit', { role: 'main', f: 'prompt' });
+    b.input({ psPrompt: 'main' }, '只在这个频道用英文');
     b.act('cs-tab', { v: 'app' });
     b.act('cs-toggle', { v: 'fetch' });
     b.act('cs-toggle', { v: 'shop_dev' });
     b.act('cs-save');
     await b.until(/^(?![\s\S]*id="m-title")/, '统一保存并关闭');
-    assert.equal((await other('role.get', { project: 'acme-web', channel: ch.id })).roles.chat.prompt.configured, '只在这个频道用英文');
-    assert.equal((await other('role.get', { project: 'acme-web' })).roles.chat.prompt.configured, null);
+    assert.equal((await other('role.get', { project: 'acme-web', channel: ch.id })).roles.main.prompt.configured, '只在这个频道用英文');
+    assert.equal((await other('role.get', { project: 'acme-web' })).roles.main.prompt.configured, null);
     const updatedCh = (await other('channel.list', {})).channels.find(c => c.id === ch.id);
     assert.deepEqual(updatedCh.apps, { fetch: false, shop_dev: false });
     // 兼容历史 hash：#channel-settings/<ch>/app 打开应用页并恢复沿用项目
@@ -2493,10 +2496,10 @@ describe('设置各页和项目设置都走真实的 cmd 入口', () => {
     // 兼容历史 hash：#channel-settings/<proj>/<ch> 默认打开角色页并恢复继承项目
     b.hash(`#channel-settings/acme-web/${ch.id}`);
     await b.until(/只在这个频道用英文<\/p><div class="row"><span class="tag">频道覆盖<\/span>/, '历史链接打开角色页');
-    b.act('ps-unprompt', { role: 'chat' });
+    b.act('ps-unprompt', { role: 'main' });
     b.act('cs-save');
     await b.until(/^(?![\s\S]*id="m-title")/, '保存继承项目');
-    assert.equal((await other('role.get', { project: 'acme-web', channel: ch.id })).roles.chat.prompt.configured, null);
+    assert.equal((await other('role.get', { project: 'acme-web', channel: ch.id })).roles.main.prompt.configured, null);
     assert.deepEqual(b.problems.splice(0), []);
   });
 
@@ -2511,11 +2514,10 @@ describe('设置各页和项目设置都走真实的 cmd 入口', () => {
     b.act('newproj-svc', { v: 'shop_dev' });
     assert.match(b.html(), /<span class="tok-cat-n"(?: id="[^"]+")? translate="no">1\/1<\/span>/);
     b.act('newproj-tab', { v: 'role' });
-    for (const role of ['chat', 'main']) {
-      const select = assertGroupedModels(b.html(), `f-${role}Model`, 'Zhipu', 'zhipu/glm-4.6', 'glm-4.6');
-      assert.match(select, /^<option value="">沿用系统设置<\/option>/);
-      assert.doesNotMatch(select, /embedding-test/);
-    }
+    assert.doesNotMatch(b.html(), /f-chatModel|f-chatPrompt|<h3>chat<\/h3>/);
+    const select = assertGroupedModels(b.html(), 'f-mainModel', 'Zhipu', 'zhipu/glm-4.6', 'glm-4.6');
+    assert.match(select, /^<option value="">沿用系统设置<\/option>/);
+    assert.doesNotMatch(select, /embedding-test/);
     b.input({ field: 'workerPrompt' }, '只读，不改数据');
     b.act('newproj-ok');
     await b.until(/<span class="ellip" translate="no">shop-ops<\/span>/, '新项目');
@@ -2698,7 +2700,7 @@ test('提供商：宿主 CLI 发现、状态、模型折叠和编辑弹窗', { t
 
   // 角色页模型选择器保持单数语义（无 data-pl）
   b.act('go', { view: 'settings', set: 'roles' });
-  await b.until(/id="role-models-chat">模型<\/span>/, '角色页单数模型标签');
+  await b.until(/id="role-models-main">模型<\/span>/, '角色页单数模型标签');
 
   // 切回模型页：关闭供应商开关，变灰“已禁用”、行内刷新禁用、保留模型列表
   b.act('go', { view: 'settings', set: 'providers' });
@@ -2758,11 +2760,12 @@ test('提供商：模型启停、筛选及历史禁用引用', { timeout: 30000 
     models, default_model: models[0], status: 'unchecked', checked_at: null, error: null,
   } });
   const ref = `test-provider/${models[0]}`;
-  await other('role.update', { role: 'chat', model: ref });
+  await other('role.update', { role: 'main', model: ref });
   await other('role.update', { role: 'worker', models: [ref, 'test-provider/model-beta'] });
   await other('account.update', { id: 'test-provider', disabled_models: [models[0], 'old-model'] });
+  let simulateMissing = false;
   const b = boot(base, { hash: '#config', async intercept(name, response, args) {
-    if (name !== 'role.get' || args.project !== 'acme-web' || args.channel) return response;
+    if (!simulateMissing || name !== 'role.get' || args.project !== 'acme-web' || args.channel) return response;
     const body = await response.json();
     const model = body.result.roles.main.model;
     Object.assign(model, { configured: 'test-provider/missing', effective: 'test-provider/missing', error: 'MODEL_REFERENCE_INVALID', source: 'project' });
@@ -2793,9 +2796,9 @@ test('提供商：模型启停、筛选及历史禁用引用', { timeout: 30000 
   await b.until(/selected>model-alpha · 已禁用<\/option>/, '所选模型回显');
   assert.doesNotMatch(b.html(), /<optgroup label="Test provider"/);
   assert.match(b.html(), /data-pool-pick="test-provider\/model-alpha" checked>[^]*<span class="tag">已禁用<\/span>/);
-  b.inputId('sys-effort-chat', 'high', { roleEffort: 'chat' });
-  await b.until(/id="sys-effort-chat"[^>]*>[^<]*(?:<option[^>]*>[^<]*<\/option>)*<option value="high" selected/, '仅保存思考强度');
-  const cfg = (await other('role.get', {})).roles.chat;
+  b.inputId('sys-effort-main', 'high', { roleEffort: 'main' });
+  await b.until(/id="sys-effort-main"[^>]*>[^<]*(?:<option[^>]*>[^<]*<\/option>)*<option value="high" selected/, '仅保存思考强度');
+  const cfg = (await other('role.get', {})).roles.main;
   assert.equal(cfg.model.configured, ref);
   assert.equal(cfg.effort.configured, 'high');
   b.check({ poolPick: ref }, false);
@@ -2808,27 +2811,32 @@ test('提供商：模型启停、筛选及历史禁用引用', { timeout: 30000 
   assert.match(b.html(), /data-pool-pick="test-provider\/model-alpha" checked/);
 
   b.hash('#project-settings/acme-web/role');
-  await b.until(/data-act="ps-edit" data-role="chat" data-f="model"/, '项目角色');
-  b.act('ps-edit', { role: 'chat', f: 'model' });
+  await b.until(/data-act="ps-edit" data-role="main" data-f="model"/, '项目角色');
+  b.act('ps-edit', { role: 'main', f: 'model' });
   assert.match(b.html(), /id="ps-model"[^]*selected>model-alpha · 已禁用<\/option>/);
   assert.match(b.html(), /data-act="ps-model-save" disabled/);
   b.act('ps-model-save');
-  assert.equal((await other('role.get', { project: 'acme-web' })).roles.chat.model.configured, null);
+  assert.equal((await other('role.get', { project: 'acme-web' })).roles.main.model.configured, null);
   b.act('ps-cancel');
+  simulateMissing = true;
+  b.hash('#config');
+  b.hash('#project-settings/acme-web/role');
+  await b.until(/data-act="ps-edit" data-role="main" data-f="model"[^>]*>重新选择/, '失效模型引用提示');
   b.act('ps-edit', { role: 'main', f: 'model' });
   assert.match(b.html(), /id="ps-model"[^>]*><option value="" selected>—<\/option>/);
   assert.match(b.html(), /data-act="ps-model-save" disabled/);
   assert.doesNotMatch(b.html(), /<option[^>]*test-provider\/missing/);
+  simulateMissing = false;
   const { channels } = await other('channel.list', {});
   const channel = channels.find(c => c.project === 'acme-web').id;
   b.hash(`#ch/${channel}`);
   await b.until(/id="run-model"/, '频道状态栏');
   b.act('run-model');
-  await b.until(/data-act="ps-edit" data-role="chat" data-f="model"/, '状态栏模型弹窗');
-  b.act('ps-edit', { role: 'chat', f: 'effort' });
-  b.input({ psEffort: 'chat' }, 'medium');
-  b.act('ps-edit', { role: 'chat', f: 'model' });
-  assert.match(b.html(), /id="ps-model-chat"[^>]*><option value="" selected>默认/);
+  await b.until(/data-act="ps-edit" data-role="main" data-f="model"/, '状态栏模型弹窗');
+  b.act('ps-edit', { role: 'main', f: 'effort' });
+  b.input({ psEffort: 'main' }, 'medium');
+  b.act('ps-edit', { role: 'main', f: 'model' });
+  assert.match(b.html(), /id="ps-model-main"[^>]*><option value="" selected>默认/);
   assert.match(b.html(), /data-act="cs-save" >/);
   b.act('ps-edit', { role: 'worker', f: 'models' });
   b.input({ psModelsMode: '' }, 'custom');
@@ -2839,7 +2847,7 @@ test('提供商：模型启停、筛选及历史禁用引用', { timeout: 30000 
   b.input({ psModelsMode: '' }, '');
   b.act('cs-save');
   await b.until(/^(?![\s\S]*id="m-title")/, '模型配置保存并关闭弹窗');
-  const channelRole = (await other('role.get', { project: 'acme-web', channel })).roles.chat;
+  const channelRole = (await other('role.get', { project: 'acme-web', channel })).roles.main;
   assert.equal(channelRole.model.effective, ref);
   assert.equal(channelRole.model.error, 'MODEL_DISABLED');
   assert.doesNotMatch(b.html(), /runbar-model/);
@@ -2850,9 +2858,9 @@ test('提供商：模型启停、筛选及历史禁用引用', { timeout: 30000 
   await b.until(/model-alpha<\/code><code class="tag"[^>]*>model-beta/, '重新启用模型');
   b.hash(`#channel/${channel}`);
   b.act('run-model');
-  await b.until(/data-act="ps-edit" data-role="chat" data-f="model"/, '重新打开频道模型');
-  b.act('ps-edit', { role: 'chat', f: 'model' });
-  b.input({ psModel: 'chat' }, ref);
+  await b.until(/data-act="ps-edit" data-role="main" data-f="model"/, '重新打开频道模型');
+  b.act('ps-edit', { role: 'main', f: 'model' });
+  b.input({ psModel: 'main' }, ref);
   await b.until(/data-act="cs-save" >/, '已启用模型可保存');
   assert.doesNotMatch(b.html(), /selected>model-alpha · 已禁用/);
   b.act('modal-close');
@@ -2922,18 +2930,18 @@ test('提供商：添加、读取模型、编辑与删除（含引用保护）',
   await b.until(/<span class="item-name" translate="no">My Proxy Renamed<\/span>/, '改名成功');
 
   // 被系统角色引用时拒绝删除
-  await other('role.update', { role: 'chat', model: 'my-proxy/proxy-sonnet' });
+  await other('role.update', { role: 'main', model: 'my-proxy/proxy-sonnet' });
   b.act('prov-edit', { id: 'my-proxy' });
   b.act('prov-del', { id: 'my-proxy' });
   assert.match(b.html(), /<h2 id="m-title">删除 My Proxy Renamed？<\/h2>/);
   b.act('prov-del-ok', { id: 'my-proxy' });
-  await b.until(/系统默认 · chat/, '引用保护阻止删除');
+  await b.until(/系统默认 · main/, '引用保护阻止删除');
   assert.ok((await other('account.list', {})).some(p => p.id === 'my-proxy'));
   b.act('modal-close');
   b.act('modal-close');
 
   // 解除引用后删除成功
-  await other('role.update', { role: 'chat', model: null });
+  await other('role.update', { role: 'main', model: null });
   b.act('prov-edit', { id: 'my-proxy' });
   b.act('prov-del', { id: 'my-proxy' });
   b.act('prov-del-ok', { id: 'my-proxy' });
@@ -3536,8 +3544,8 @@ test('频道设置弹窗：切频道自动关闭、busy 禁关、部分失败保
   // 2) & 3) busy 期间禁止关闭弹窗；role.update 成功 + channel.update 失败 + role.get 失败时展示新角色值且重试不重发 role.update
   b.act('run-model');
   await b.until(/<span class="cfg-k">职责提示词<\/span>/, 'ch1 频道设置角色页');
-  b.act('ps-edit', { role: 'chat', f: 'prompt' });
-  b.input({ psPrompt: 'chat' }, '新角色职责-仅本频道');
+  b.act('ps-edit', { role: 'main', f: 'prompt' });
+  b.input({ psPrompt: 'main' }, '新角色职责-仅本频道');
   b.act('cs-tab', { v: 'app' });
   b.act('cs-toggle', { v: 'fetch' });
 
@@ -3575,25 +3583,25 @@ test('频道设置弹窗：切频道自动关闭、busy 禁关、部分失败保
   await b.until(/^(?![\s\S]*id="m-title">频道设置<\/h2>)/, '重试保存完成并关闭');
   assert.equal(roleUpdateCount, 1);
   assert.equal(channelUpdateCount, 2);
-  assert.equal((await other('role.get', { project: 'acme-web', channel: ch1 })).roles.chat.prompt.configured, '新角色职责-仅本频道');
+  assert.equal((await other('role.get', { project: 'acme-web', channel: ch1 })).roles.main.prompt.configured, '新角色职责-仅本频道');
   assert.deepEqual((await other('channel.list', {})).channels.find(c => c.id === ch1).apps, { fetch: false });
 
   // 4) IME 组字期间收到 WS 推送不替换正在输入的弹窗 DOM，compositionend 后正常补刷
   b.act('run-model');
   await b.until(/id="m-title">频道设置<\/h2>/, '再次打开频道设置');
-  b.act('ps-edit', { role: 'chat', f: 'prompt' });
-  assert.match(b.html(), /id="ps-prompt-chat"/);
-  const imeTarget = { id: 'ps-prompt-chat', isConnected: true, closest: s => (s === '.modal' ? {} : null) };
+  b.act('ps-edit', { role: 'main', f: 'prompt' });
+  assert.match(b.html(), /id="ps-prompt-main"/);
+  const imeTarget = { id: 'ps-prompt-main', isConnected: true, closest: s => (s === '.modal' ? {} : null) };
   b.root.on.compositionstart({ target: imeTarget });
   const beforePushHtml = b.html();
-  b.push({ type: 'message', message: { id: 9999, channel: ch1, from: `chat.${ch1}.local`, to: 'channel', kind: 'message', hops: 0, body: 'IME组字期间到达的新消息', created_at: now } });
+  b.push({ type: 'message', message: { id: 9999, channel: ch1, from: `main.${ch1}.local`, to: 'channel', kind: 'message', origin: 'main', hops: 0, body: 'IME组字期间到达的新消息', created_at: now } });
   b.flushFrame();
   assert.equal(b.html(), beforePushHtml);
 
   b.root.on.compositionend({ type: 'compositionend', target: imeTarget });
   b.flushFrame();
   assert.match(b.html(), /IME组字期间到达的新消息/);
-  assert.match(b.html(), /id="ps-prompt-chat"/);
+  assert.match(b.html(), /id="ps-prompt-main"/);
   b.act('modal-close');
 });
 
@@ -3643,16 +3651,25 @@ test('聊天真流式渲染：stream.delta 局部更新、正式 message 原子�
   assert.equal(streamEl.dataset.streamId, 'turn_1');
   assert.match(streamEl.querySelector('.md').innerHTML, /你好，<strong>世界<\/strong>/);
 
-  // 2. 收到正式 message + stream.end(message_id)：原子替换，无重复气泡
+  // 2. 收到正式 main message + stream.end(message_id)：原子替换，无重复气泡
   b.push({
     type: 'message',
-    message: { id: 9999, project: 'acme-web', channel, from: `chat.${channel}.local`, to: 'channel', kind: 'message', hops: 0, body: '你好，**世界**', origin: 'chat', created_at: new Date().toISOString() },
+    message: { id: 9999, project: 'acme-web', channel, from: `main.${channel}.local`, to: 'channel', kind: 'message', hops: 0, body: '你好，**世界**', origin: 'main', created_at: new Date().toISOString() },
   });
   b.push({ type: 'stream.end', project: 'acme-web', channel, stream_id: 'turn_1', message_id: 9999 });
   b.flushFrame();
   assert.equal(streamEl, null, '正式消息到达后暂态气泡应被清除');
   assert.match(b.html(), /data-mark="9999"[^]*你好，<strong>世界<\/strong>/);
   assert.equal((b.html().match(/你好，<strong>世界<\/strong>/g) ?? []).length, 1);
+
+  // 2b. 启动迁移后的历史回复（from 保留旧地址，origin 已统一为 main）与新回复在同一时间线正常共存渲染
+  b.push({
+    type: 'message',
+    message: { id: 9998, project: 'acme-web', channel, from: `chat.${channel}.local`, to: 'channel', kind: 'message', hops: 0, body: '历史对话回复', origin: 'main', created_at: new Date().toISOString() },
+  });
+  b.flushFrame();
+  assert.match(b.html(), /<div class="msg" data-mark="9998"[^]*历史对话回复/);
+  assert.match(b.html(), /<div class="msg" data-mark="9999"[^]*你好，<strong>世界<\/strong>/);
 
   // 3. stream.end(null) 清理暂态气泡
   b.push({ type: 'stream.delta', project: 'acme-web', channel, stream_id: 'turn_2', seq: 1, delta: '将被取消' });
@@ -3663,7 +3680,7 @@ test('聊天真流式渲染：stream.delta 局部更新、正式 message 原子�
   assert.equal(streamEl, null, 'stream.end(null) 应清理暂态气泡');
 
   // 4. stream.snapshot 刷新/重连恢复并继续流式追加（且忽略过期 seq）
-  b.push({ type: 'stream.snapshot', project: 'acme-web', channel, stream_id: 'turn_3', seq: 2, text: '已生成片段', from: `chat.${channel}.local` });
+  b.push({ type: 'stream.snapshot', project: 'acme-web', channel, stream_id: 'turn_3', seq: 2, text: '已生成片段', from: `main.${channel}.local` });
   b.push({ type: 'stream.delta', project: 'acme-web', channel, stream_id: 'turn_3', seq: 2, delta: '重复片段' });
   b.push({ type: 'stream.delta', project: 'acme-web', channel, stream_id: 'turn_3', seq: 3, delta: '+后续' });
   b.flushFrame();
@@ -3681,7 +3698,7 @@ test('聊天真流式渲染：stream.delta 局部更新、正式 message 原子�
   for (let i = 0; i < 100 && b.sockets.length === prevSockets; i++) await new Promise(r => setTimeout(r, 30));
   assert.equal(b.sockets.length, prevSockets + 1);
   // 推流先于 channel.list 完成到达（此时 P.channels 中尚无 newChannel）
-  b.push({ type: 'stream.snapshot', project: 'acme-web', channel: newChannel, stream_id: 'turn_new', seq: 2, text: '新频道快照', from: `chat.${newChannel}.local` });
+  b.push({ type: 'stream.snapshot', project: 'acme-web', channel: newChannel, stream_id: 'turn_new', seq: 2, text: '新频道快照', from: `main.${newChannel}.local` });
   b.push({ type: 'stream.delta', project: 'acme-web', channel: newChannel, stream_id: 'turn_new', seq: 3, delta: '+增量' });
   b.socket().onopen();
   await b.until(/reconnect-stream/, '重连后补齐新频道列表');
@@ -3892,7 +3909,7 @@ test('IME 回归：切频道草稿归属、发送清空防回写、同文件重�
   b.push({ type: 'stream.delta', project: 'acme-web', channel: ch1, stream_id: 'ime_stream_1', seq: 2, delta: '，即将完成' });
   b.push({
     type: 'message',
-    message: { id: 9955, channel: ch1, from: `chat.${ch1}.local`, to: 'channel', kind: 'message', origin: 'chat', hops: 0, body: '流式回复进行中，即将完成（正式）', created_at: now },
+    message: { id: 9955, channel: ch1, from: `main.${ch1}.local`, to: 'channel', kind: 'message', origin: 'main', hops: 0, body: '流式回复进行中，即将完成（正式）', created_at: now },
   });
   b.push({ type: 'stream.end', project: 'acme-web', channel: ch1, stream_id: 'ime_stream_1', message_id: 9955 });
   b.flushFrame();
@@ -6182,7 +6199,7 @@ test('分阶段 Gen UI 实时预览：主题原地更新零 iframe 重载，壳�
     target: 'theme',
     spec: { version: 1, theme: { mode: 'dark', accent: '#38bdf8', tokens: { '--accent': '#38bdf8' } } },
   });
-  b.push({ type: 'ui.presence', agent: 'chat.ch1.local', role: 'chat', channel_id: 'ch1', state: 'generating', phase: 'generating', target: 'theme', label: '配置主题配色' });
+  b.push({ type: 'ui.presence', agent: 'main.ch1.local', role: 'main', channel_id: 'ch1', state: 'generating', phase: 'generating', target: 'theme', label: '配置主题配色' });
   b.push({ type: 'ui.version.updated', user_id: 'user:admin', state: s1.state, draft_rev: s1.draft.rev, updated_at: s1.draft.updated_at });
   await b.until(() => b.win.document.documentElement.style.getPropertyValue('--accent') === '#38bdf8', '阶段 1 主题变量即时生效');
   assert.ok(layerEl, '生成期协作光标层应已挂载');
@@ -6401,7 +6418,7 @@ test('Stage 2 端到端：peer 频道小窗隔离、作用域过滤、source_kin
   assert.doesNotMatch(b.html(), /LEGACY_CHANNEL_WIDGET/, 'peer 协作频道默认排除无 channel_kinds 的 channel.top 挂件');
 
   // 2. 小窗隔离：ui.presence 与 chat-compact 绝不将 dockChannelId 绑定到 peer 频道，小窗频道选择器也不含 peer 频道
-  b.push({ type: 'ui.presence', agent: `chat.${peerChId}.local`, role: 'chat', channel_id: peerChId, state: 'navigating', label: '测试' });
+  b.push({ type: 'ui.presence', agent: `main.${peerChId}.local`, role: 'main', channel_id: peerChId, state: 'navigating', label: '测试' });
   b.act('chat-compact');
   await b.until(() => Boolean(dockEl) && bodyBox.innerHTML.includes(acmeNormal.id), '小窗打开频道选择器并列出普通频道');
   assert.doesNotMatch(bodyBox.innerHTML, new RegExp(`data-channel="${peerChId}"`), '小窗频道选择器不得列出 peer 协作频道');
@@ -6896,14 +6913,14 @@ test('Gen UI Live Control 端到端：氛围光/胶囊四源更新、不误弹�
 
   // 1. navigating / acting 不强弹 #copilot-dock，但激活氛围光与底部实时胶囊
   assert.match(dockEl.className, /\bis-minimized\b/, '初始态小窗保持最小化');
-  b.push({ type: 'ui.presence', agent: `chat.${ch.id}.local`, role: 'chat', channel_id: ch.id, state: 'navigating', action: 'navigate', label: '正在切换页面…' });
+  b.push({ type: 'ui.presence', agent: `main.${ch.id}.local`, role: 'main', channel_id: ch.id, state: 'navigating', action: 'navigate', label: '正在切换页面…' });
   await b.until(() => elementsById.has('copilot-aura') && elementsById.has('copilot-live-pill'), '挂载氛围光与实时控制胶囊');
   const auraEl = elementsById.get('copilot-aura');
   const pillEl = elementsById.get('copilot-live-pill');
   assert.equal(auraEl.classList.contains('is-navigating'), true);
   assert.match(dockEl.className, /\bis-minimized\b/, 'navigating 不应强弹 #copilot-dock 遮挡工作区');
 
-  b.push({ type: 'ui.presence', agent: `chat.${ch.id}.local`, role: 'chat', channel_id: ch.id, state: 'acting', action: 'click', label: '点击按钮' });
+  b.push({ type: 'ui.presence', agent: `main.${ch.id}.local`, role: 'main', channel_id: ch.id, state: 'acting', action: 'click', label: '点击按钮' });
   assert.equal(auraEl.classList.contains('is-acting'), true);
   assert.match(dockEl.className, /\bis-minimized\b/, 'acting 同样不强弹 #copilot-dock');
 
@@ -6928,7 +6945,7 @@ test('Gen UI Live Control 端到端：氛围光/胶囊四源更新、不误弹�
   assert.equal(auraEl.classList.contains('is-taken-over'), true, '接管后氛围光立即收起');
   assert.equal(layerEl.children.filter(c => c.classList?.contains('copilot-cursor')).length, 0, '接管后立即清除活跃光标');
 
-  b.push({ type: 'ui.presence', agent: `chat.${ch.id}.local`, role: 'chat', channel_id: ch.id, state: 'acting', label: '被抑制的操作' });
+  b.push({ type: 'ui.presence', agent: `main.${ch.id}.local`, role: 'main', channel_id: ch.id, state: 'acting', label: '被抑制的操作' });
   assert.equal(layerEl.children.filter(c => c.classList?.contains('copilot-cursor')).length, 0, '接管期间应抑制新光标');
   assert.equal(auraEl.classList.contains('is-taken-over'), true, '接管期间氛围光保持关闭');
 
@@ -6936,7 +6953,7 @@ test('Gen UI Live Control 端到端：氛围光/胶囊四源更新、不误弹�
   clickPill('hand-back');
   const backMsg = ws.sent.map(s => JSON.parse(s)).find(m => m.type === 'ui.control' && m.owner === 'agent');
   assert.ok(backMsg, '点击交还应通过 WS 发送 ui.control(owner: agent)');
-  b.push({ type: 'ui.presence', agent: `chat.${ch.id}.local`, role: 'chat', channel_id: ch.id, state: 'confirming', label: '请确认发布' });
+  b.push({ type: 'ui.presence', agent: `main.${ch.id}.local`, role: 'main', channel_id: ch.id, state: 'confirming', label: '请确认发布' });
   assert.equal(auraEl.classList.contains('is-confirming'), true);
   assert.doesNotMatch(dockEl.className, /\bis-minimized\b/, 'confirming 应自动展开 #copilot-dock 呈现确认卡');
 
@@ -6947,12 +6964,13 @@ test('Gen UI Live Control 端到端：氛围光/胶囊四源更新、不误弹�
   b.push({ type: 'ui.control.updated', owner: 'agent', session_id: 'other-tab', channel_id: ch.id, at: new Date().toISOString() });
   assert.equal(pillEl.classList.contains('is-taken-over'), false);
 
-  // 6. 点击「停止」调用 agent.interrupt 并立即清场
-  b.push({ type: 'ui.presence', agent: `chat.${ch.id}.local`, role: 'chat', channel_id: ch.id, state: 'generating', phase: 'generating', label: '生成布局' });
+  // 6. 点击「停止」调用 agent.interrupt(mode: main) 并立即清场
+  b.push({ type: 'ui.presence', agent: `main.${ch.id}.local`, role: 'main', channel_id: ch.id, state: 'generating', phase: 'generating', label: '生成布局' });
   assert.equal(auraEl.classList.contains('is-generating'), true);
   cmdCalls.length = 0;
   clickPill('stop');
   await b.until(() => cmdCalls.some(([n]) => n === 'agent.interrupt'), '点击停止调用 agent.interrupt');
+  assert.deepEqual(cmdCalls.find(([n]) => n === 'agent.interrupt'), ['agent.interrupt', { channel: ch.id, mode: 'main' }]);
   assert.equal(auraEl.classList.contains('is-idle'), true, '点击停止应立即清除氛围光');
   assert.equal(layerEl.children.filter(c => c.classList?.contains('copilot-cursor')).length, 0);
 

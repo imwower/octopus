@@ -66,7 +66,7 @@ const eventRow = scope.extend({
 const subscription = z.object({ id: z.string(), type: eventPattern, cursor, service: z.string().nullable() });
 const projectSubscription = z.object({
   project_id: z.string().min(1), channel_id: z.string().min(1), event_type: eventPattern,
-  target_role: z.enum(['chat', 'stream']), filter_json: z.record(z.string(), z.union([z.string(), z.number(), z.boolean(), z.null()])).optional(),
+  target_role: z.enum(['main', 'stream']), filter_json: z.record(z.string(), z.union([z.string(), z.number(), z.boolean(), z.null()])).optional(),
   prompt: z.string().min(1).max(4000).optional(), enabled: z.boolean().default(true),
 });
 const projectSub = projectSubscription.extend({ id: z.uuid(), cursor });
@@ -74,11 +74,11 @@ const savedProjectSub = z.object({ id: z.uuid(), cursor, config: z.string() });
 const savedOwnedProjectSub = savedProjectSub.extend({ owner: z.string() });
 const parseProjectSub = (row: unknown) => {
   const { config, ...saved } = savedProjectSub.parse(row);
-  return projectSub.parse({ ...JSON.parse(config), ...saved });
+  return projectSub.parse({ ...(JSON.parse(config) as Record<string, unknown>), ...saved });
 };
 const parseOwnedProjectSub = (row: unknown) => {
   const { config, owner, ...saved } = savedOwnedProjectSub.parse(row);
-  return { ...projectSub.parse({ ...JSON.parse(config), ...saved }), owner };
+  return { ...projectSub.parse({ ...(JSON.parse(config) as Record<string, unknown>), ...saved }), owner };
 };
 const keyHash = (key: string) => createHash('sha256').update(key).digest('hex');
 
@@ -131,6 +131,12 @@ export function openEvents(db: DatabaseSync) {
         DELETE FROM event_ingest_keys WHERE app = OLD.name;
         DELETE FROM event_deliveries WHERE event_id IN (SELECT id FROM events WHERE source_app = OLD.name);
       END;
+      UPDATE project_event_subscriptions
+        SET config = json_set(config, '$.target_role', 'main')
+        WHERE json_valid(config) AND json_extract(config, '$.target_role') = 'chat';
+      UPDATE event_deliveries
+        SET address = 'main.' || substr(address, 6)
+        WHERE done = 0 AND address LIKE 'chat.%';
     `);
     db.exec('COMMIT');
   } catch (error) {
@@ -392,14 +398,14 @@ export function distributeEvent(store: Store, event: BusEvent, triggered: (chann
   let sourceAppEligible = false;
   const isUiVersionEvent = event.type.startsWith(UI_VERSION_EVENT_PREFIX);
   const eventUserId = isUiVersionEvent && typeof event.payload.user_id === 'string' ? event.payload.user_id : null;
-  const canDeliverChat = event.source_app !== null || event.type === 'schedule.fired' || !isReservedSystemEvent(event.type);
+  const canDeliverMain = event.source_app !== null || event.type === 'schedule.fired' || !isReservedSystemEvent(event.type);
 
   for (const sub of subs) {
     if (!sub.enabled || (projects && !projects.has(sub.project_id)) || (event.project !== null && sub.project_id !== event.project) || (event.channel !== null && sub.channel_id !== event.channel)) continue;
     if (!matchesEvent(sub.event_type, event.type)) continue;
     if (isUiVersionEvent && (!eventUserId || sub.owner !== eventUserId)) continue;
     if (sub.filter_json && Object.entries(sub.filter_json).some(([key, value]) => !Object.hasOwn(event.payload, key) || event.payload[key] !== value)) continue;
-    if (sub.target_role !== 'stream' && !canDeliverChat) continue;
+    if (sub.target_role !== 'stream' && !canDeliverMain) continue;
 
     let ch = channelCache.get(sub.channel_id);
     if (ch === undefined) {
@@ -431,7 +437,7 @@ export function distributeEvent(store: Store, event: BusEvent, triggered: (chann
 
     if (sub.target_role === 'stream') {
       store.events.reserve(event.id, sub.id, null);
-    } else if (store.events.reserve(event.id, sub.id, agentAddress('chat', sub.channel_id), sub.prompt) && !shown.has(sub.channel_id)) {
+    } else if (store.events.reserve(event.id, sub.id, agentAddress('main', sub.channel_id), sub.prompt) && !shown.has(sub.channel_id)) {
       shown.add(sub.channel_id);
       triggered(sub.channel_id);
     }

@@ -489,7 +489,7 @@ function stopFromLiveControl(ch = null) {
   const active = liveControl?.getActiveAgent?.()
     || cursorLayer?.listActive?.().find(p => !channel || !p.channel_id || p.channel_id === channel)
     || null;
-  const interruptMode = active?.role === 'worker' ? 'emergency' : 'chat';
+  const interruptMode = active?.role === 'worker' ? 'emergency' : 'main';
   if (interruptMode === 'emergency') {
     if (channel) cursorLayer?.clearChannel?.(channel);
     else cursorLayer?.clearAll?.();
@@ -507,7 +507,7 @@ function stopFromLiveControl(ch = null) {
     }
     if (toClear.size > 0) {
       for (const [agent, info] of toClear.entries()) {
-        const ev = { state: 'idle', channel_id: info.channel_id || channel, agent, role: info.role || 'chat', reason: 'interrupted' };
+        const ev = { state: 'idle', channel_id: info.channel_id || channel, agent, role: info.role || 'main', reason: 'interrupted' };
         cursorLayer?.updatePresence?.(ev);
         liveControl?.onPresence?.(ev);
       }
@@ -1036,7 +1036,7 @@ const copilotDock = C?.createCopilotDock?.({
     }
     if (act === 'run-pause') {
       const ch = dockChannel();
-      if (ch) controlAgents('chat', ch);
+      if (ch) controlAgents('main', ch);
       return;
     }
     if (act === 'run-resume') {
@@ -2479,7 +2479,7 @@ function receive(row) {
   const c = channelOf(row.channel);
   const tl = P.timelines[row.channel];
   if (!c || tl?.ids.has(row.id)) return false;
-  if (row.origin === 'chat' && P.streams.has(row.channel)) {
+  if (row.origin === 'main' && P.streams.has(row.channel)) {
     P.streams.delete(row.channel);
     if (activeComposing() && P.view === 'channel' && P.active === row.channel) P.heldStreams.add(row.channel);
   }
@@ -3174,11 +3174,11 @@ function channelControl(ch) {
   const hasRunning = agents.some(a => agentState(a) === 'running');
   const hasRetrying = agents.some(isRetryingAgent);
   const hasActive = hasRunning || hasRetrying || agents.some(a => agentState(a) === 'sleeping');
-  const hasUnpausedChatMain = agents.some(a => a.role !== 'worker' && agentState(a) !== 'paused');
+  const hasUnpausedMain = agents.some(a => a.role !== 'worker' && agentState(a) !== 'paused');
   return {
     paused: agents.some(a => agentState(a) === 'paused'),
     busy: P.busy[`control:${ch}`],
-    canPause: hasActive && hasUnpausedChatMain,
+    canPause: hasActive && hasUnpausedMain,
     canStop: hasRunning || hasRetrying,
   };
 }
@@ -4136,7 +4136,7 @@ const ACT = {
   'ui-action-err-dismiss': () => {
     P.uiActionErr = '';
   },
-  'run-pause': () => { controlAgents('chat'); return false; },
+  'run-pause': () => { controlAgents('main'); return false; },
   'run-resume': () => { controlAgents(); return false; },
   'run-emergency': () => { controlAgents('emergency'); return false; },
   'run-provider-settings': () => { if (P.modal?.busy) return false; closeModal(); go({ dataset: { view: 'settings', set: 'providers' } }); },

@@ -105,22 +105,22 @@ test('项目事件订阅内存缓存：增改删及删频道/删项目后立即�
 
   // subscribeProject 后立即生效
   const sub1 = store.events.subscribeProject('user:u1', {
-    project_id: 'p1', channel_id: 'ch1', event_type: 'custom.*', target_role: 'chat', enabled: true,
+    project_id: 'p1', channel_id: 'ch1', event_type: 'custom.*', target_role: 'main', enabled: true,
   });
   assert.deepEqual(emitAndCollect('custom.ping'), ['ch1']);
 
   // updateProject 禁用后立即生效
   store.events.updateProject('user:u1', sub1.id, {
-    project_id: 'p1', channel_id: 'ch1', event_type: 'custom.*', target_role: 'chat', enabled: false,
+    project_id: 'p1', channel_id: 'ch1', event_type: 'custom.*', target_role: 'main', enabled: false,
   });
   assert.deepEqual(emitAndCollect('custom.ping'), []);
 
   // 重新启用并新增 ch2 订阅
   store.events.updateProject('user:u1', sub1.id, {
-    project_id: 'p1', channel_id: 'ch1', event_type: 'custom.*', target_role: 'chat', enabled: true,
+    project_id: 'p1', channel_id: 'ch1', event_type: 'custom.*', target_role: 'main', enabled: true,
   });
   const sub2 = store.events.subscribeProject('user:u1', {
-    project_id: 'p1', channel_id: 'ch2', event_type: 'custom.*', target_role: 'chat', enabled: true,
+    project_id: 'p1', channel_id: 'ch2', event_type: 'custom.*', target_role: 'main', enabled: true,
   });
   assert.deepEqual(emitAndCollect('custom.ping').sort(), ['ch1', 'ch2']);
 
@@ -138,4 +138,35 @@ test('项目事件订阅内存缓存：增改删及删频道/删项目后立即�
   store.deleteChannel('ch2');
   assert.equal(store.events.projectSubscriptions().some(s => s.id === sub2.id), false);
   assert.deepEqual(emitAndCollect('custom.ping'), []);
+});
+
+test('启动幂等迁移：旧库 project_event_subscriptions(chat) 与待投递 chat.<ch>.local 自动迁往 main', t => {
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  db.exec(`
+    CREATE TABLE apps (name TEXT PRIMARY KEY, connector TEXT, enabled INTEGER);
+    CREATE TABLE project_apps (project TEXT, app TEXT, enabled INTEGER);
+    CREATE TABLE connectors (name TEXT PRIMARY KEY, options_schema TEXT, protocol TEXT);
+  `);
+  // 先初始化一次建表，再写入旧版 chat 订阅与待投递记录
+  openEvents(db);
+  db.exec(`
+    INSERT INTO events (id, type, project, channel, caller, created_at, payload, depth)
+    VALUES ('00000000-0000-4000-8000-000000000011', 'custom.ping', 'p1', 'ch1', 'user:u1', '2026-12-07T00:00:00.000Z', '{}', 0);
+    INSERT INTO project_event_subscriptions (id, owner, cursor, config)
+    VALUES ('00000000-0000-4000-8000-000000000022', 'user:u1', 0,
+      '{"project_id":"p1","channel_id":"ch1","event_type":"custom.*","target_role":"chat","enabled":true}');
+    INSERT INTO event_deliveries (event_id, subscription_id, address, instruction, done)
+    VALUES ('00000000-0000-4000-8000-000000000011', '00000000-0000-4000-8000-000000000022', 'chat.ch1.local', '执行检查', 0);
+  `);
+  // 重复打开两次验证幂等
+  openEvents(db);
+  const events = openEvents(db);
+  const subs = events.listOwned('user:u1');
+  assert.equal(subs.length, 1);
+  assert.equal(subs[0].target_role, 'main');
+  assert.deepEqual(events.pendingRecipients(), ['main.ch1.local']);
+  const pending = events.pending('main.ch1.local', 10);
+  assert.equal(pending.length, 1);
+  assert.equal(pending[0].instruction, '执行检查');
 });

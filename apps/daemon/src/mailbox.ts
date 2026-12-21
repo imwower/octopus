@@ -1,12 +1,13 @@
 import { messageAttachments } from './artifact.ts';
 // 信箱与频道：outbox.send、inbox.read/claim/ack、history.search/get、channel.list/read/post，以及写进消息表的执行记录。见 docs/design.md 第 4.6、5 节。
-import { connectorEvent, distributeEvent, emitConnectorEvent, eventAppInProject, EVENT_INGEST_KEY_ISSUE, type PendingEvent, type SystemEventType } from './events.ts';
+import { connectorEvent, distributeEvent, emitConnectorEvent, EVENT_INGEST_KEY_ISSUE, type SystemEventType } from './events.ts';
 import { createSchedules, scheduleSummary, type PeerDiscover, type PeerSeedEventCursor, type PeerSummary } from './schedules.ts';
 import type { PauseNotice } from './store.ts';
 import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { CmdError, disabledReasons, errorCodes, type Call, type ExecuteResult, type Failure, type Journal } from '@octopus/catalog';
-import { agentAddress, agentOf, callerOf, LOCAL, locateAgent, originOf, parseAgent, parseCanvas, roleOf, type Agent } from './address.ts';
+import { agentAddress, agentOf, callerOf, LOCAL, locateAgent, originOf, parseAgent, parseCanvas, roleOf, sanitizeChannelBody, type Agent } from './address.ts';
+export { sanitizeChannelBody };
 import { approvalPreview, createApprovals, ruleRef, sanitizeApprovalValue, verdict, type ApprovalChange, type Policy, type RuleRef } from './approval.ts';
 import { isBrowserTargetId, staticAppOf, type ResolvedTarget } from './apps.ts';
 import { browserDomainPolicy, checkBrowserUrl, isBrowserUrlWhitelisted } from './browser.ts';
@@ -31,14 +32,13 @@ const executedSummary = (execution: Extract<UiExecution, { mode: 'executed' }>) 
 
 export interface MailboxOptions {
   store: Store;
-  outboxRoute?: (from: string, to: string, channel: string, peerRunId?: string | null) => ((row: Row) => void) | undefined;
   approvalRoute?: (channel: string, peerRunId?: string | null) => 'local' | 'delegate' | 'auto' | undefined;
   scheduleError?: (message: string, project: string) => void;
   peerSummary?: PeerSummary;
   peerDiscover?: PeerDiscover;
   peerSeedEventCursor?: PeerSeedEventCursor;
   // 运行器记着每一轮消息的链路，轮内的 outbox.send 按它取 chain_id（第 8.2 节）。不经运行器的测试不传。
-  turns?: Pick<Turns, 'chains' | 'messageIds' | 'trigger'> & Partial<Pick<Turns, 'markRead' | 'absorb' | 'settle' | 'lockOutboxSettlement' | 'markProgressed' | 'channelPosted' | 'peerRunForChain' | 'unambiguousPeerRun' | 'recordWorkerDispatch'>>;
+  turns?: Pick<Turns, 'chains' | 'messageIds' | 'trigger'> & Partial<Pick<Turns, 'markRead' | 'absorb' | 'settle' | 'lockOutboxSettlement' | 'markProgressed' | 'channelPosted' | 'peerRunForChain' | 'unambiguousPeerRun' | 'recordWorkerDispatch' | 'isRemoteOnlyPeerTurn'>>;
   maxWorkers?: number;
   claimTimeoutMs?: number;
   now?: () => Date;
@@ -409,25 +409,8 @@ function sanitizeUiArgs(name: string, args: unknown): unknown {
   };
 }
 const page = { limit: z.int().min(1).max(100).optional(), offset: z.int().min(0).optional() };
-// chat 回复用户的消息没有收件的 Agent，to 写这个值，不进任何 inbox。
+// main 回复用户的消息没有收件的 Agent，to 写这个值，不进任何 inbox。
 export const CHANNEL = 'channel';
-
-// main -> chat 直通交付脱敏：剥离内部 Agent 地址、desktop 容器 ID 与内部 page_id。
-export function sanitizePassthroughBody(raw: string): string {
-  return raw
-    .replace(/\b(?:w\d+|main|chat)\.[^.\s,;:)"'\]>}]+\.local\b/g, '')
-    .replace(/\boctopus-desktop-[a-z0-9_.-]+\b/gi, '')
-    .replace(/\b(?:desktop_id|container_id)\s*[:=]\s*[a-zA-Z0-9_.:-]+\b/gi, '')
-    .replace(/\b(?:desktop\s*(?:[:=]\s*)?)?w\d+\.ch\d+\b/gi, '')
-    .replace(/\bpage_id\s*[:=]\s*[a-zA-Z0-9_.:-]+\b/gi, '')
-    .replace(/\bpage[-_][a-zA-Z0-9_-]{4,}\b/g, '')
-    .replace(/[（(]\s*[)）]/g, '')
-    .replace(/[ \t]{2,}/g, ' ')
-    .split('\n')
-    .map(line => line.trimEnd())
-    .join('\n')
-    .trim();
-}
 // user 不属于某个项目，这些 cmd 的执行记录记到目标频道所在的项目和频道（第 5 节）。
 const uiChannelSchema = z.object({ channel: text.optional(), channel_id: text.optional() });
 function uiChannelOf({ channel, channel_id }: z.infer<typeof uiChannelSchema>) {
@@ -470,16 +453,16 @@ const targetProject: Partial<Record<string, (args: unknown) => string | undefine
   'channel.create': args => z.object({ project: text }).parse(args).project,
 };
 
-export function createMailbox({ store, turns, maxWorkers = 5, claimTimeoutMs = 10 * 60_000, now = () => new Date(), redact = (_name, args) => args, readOnly = cmd => READ_ONLY.includes(cmd), resolveTarget, resolveConnectionChannel, scheduleError, peerSummary, peerDiscover, peerSeedEventCursor, approvalRoute, outboxRoute }: MailboxOptions) {
+export function createMailbox({ store, turns, maxWorkers = 5, claimTimeoutMs = 10 * 60_000, now = () => new Date(), redact = (_name, args) => args, readOnly = cmd => READ_ONLY.includes(cmd), resolveTarget, resolveConnectionChannel, scheduleError, peerSummary, peerDiscover, peerSeedEventCursor, approvalRoute }: MailboxOptions) {
   // 上次运行时没有结束的调用：执行中的非只读结果不明，不重放；只读的记失败（第 8.2 节）。等待确认的留着，见确认模块（第 7 节）。
   store.abandonCalls(now().toISOString(), readOnly);
 
   const locate = (address: string) => locateAgent(store, address);
 
-  // 调用者能看到的频道：user 全部，main 本项目，chat 本频道。
+  // 调用者能看到的频道：user 全部，main 本项目，worker 本频道。
   const canSee = (me: Agent | 'user', channel: Channel) => me === 'user' || (me.role === 'main' ? channel.project === me.project : channel.id === me.channel);
 
-  // 频道时间线上新增的消息（用户消息、chat 和 main 的回复、系统通知）。提交后才通知，回滚的不会推出去。
+  // 频道时间线上新增的消息（用户消息、main 回复、历史 chat 回复、系统通知）。提交后才通知，回滚的不会推出去。
   const listeners = new Set<(message: ReturnType<typeof view>) => void>();
   // 原消息状态更新（如交互块已作答锁定态），推送给前端原地更新而不增加未读数。
   const updates = new Set<(message: ReturnType<typeof view>) => void>();
@@ -498,16 +481,16 @@ export function createMailbox({ store, turns, maxWorkers = 5, claimTimeoutMs = 1
     for (const listener of updates) listener(message);
   }
 
-  function projectEvent(channel: string, body: string, type: string, object: string | null, role: 'main' | 'chat', pause?: PauseNotice) {
+  function projectEvent(channel: string, body: string, type: string, object: string | null, pause?: PauseNotice) {
     const found = store.getChannel(channel);
     if (!found) throw new Error('事件频道不存在');
-    return store.insert({ project: found.project, channel, from: 'daemon', to: agentAddress(role, channel), kind: 'report', body,
+    return store.insert({ project: found.project, channel, from: 'daemon', to: agentAddress('main', channel), kind: 'report', body,
       status: 'done', request_id: null, chain_id: null, hops: 0, created_at: now().toISOString(),
       origin: 'system', event_type: type, event_object: object, pause });
   }
 
   const schedules = createSchedules(store, (channel, body, type, object) => {
-    const row = projectEvent(channel, body, type, object, 'chat');
+    const row = projectEvent(channel, body, type, object);
     queueMicrotask(() => { if (store.get(row.id)?.event_object === object) publish(row); });
     return row.id;
   }, now, scheduleError, project => queueMicrotask(() => { for (const listener of finished) listener(project, null); }), peerSummary, peerDiscover, peerSeedEventCursor);
@@ -529,7 +512,7 @@ export function createMailbox({ store, turns, maxWorkers = 5, claimTimeoutMs = 1
     });
     if (event.type === 'schedule.fired') {
       if (!written.duplicate) distributeEvent(store, written.event, target => {
-        const projection = projectEvent(target, `定时任务：${body} 已触发`, event.type, event.object, 'chat');
+        const projection = projectEvent(target, `定时任务：${body} 已触发`, event.type, event.object);
         queueMicrotask(() => { if (store.events.exists(written.id)) publish(projection); });
       });
       return { id: written.id, duplicate: written.duplicate };
@@ -542,7 +525,7 @@ export function createMailbox({ store, turns, maxWorkers = 5, claimTimeoutMs = 1
     schedules.receive(written.event);
     distributeEvent(store, written.event, () => {});
     const label = event.type === 'approval.resolved' ? '确认请求已处理' : body;
-    return projectEvent(channel, label, event.type, event.object, 'main', event.pause);
+    return projectEvent(channel, label, event.type, event.object, event.pause);
   }
 
   function connectorUpdated(name: string, version: string, caller: string, request_id: string | null) {
@@ -555,7 +538,7 @@ export function createMailbox({ store, turns, maxWorkers = 5, claimTimeoutMs = 1
     schedules.receive(written.event, projects);
     distributeEvent(store, written.event, () => {}, projects);
     const rows = [...projects].flatMap(project => store.listChannels(project)).map(channel =>
-      projectEvent(channel.id, `连接器 ${name} 已更新`, written.event.type, `connector:${name}`, 'main'));
+      projectEvent(channel.id, `连接器 ${name} 已更新`, written.event.type, `connector:${name}`));
     return () => { for (const row of rows) publish(row); };
   }
 
@@ -570,7 +553,7 @@ export function createMailbox({ store, turns, maxWorkers = 5, claimTimeoutMs = 1
       schedules.receive(written.event, projects);
       distributeEvent(store, written.event, () => {}, projects);
       const rows = [...projects].flatMap(project => store.listChannels(project)).map(channel =>
-        projectEvent(channel.id, `凭证 ${credential_name} 刷新失败：${reason}`, written.event.type, `credential:${credential_id}`, 'main'));
+        projectEvent(channel.id, `凭证 ${credential_name} 刷新失败：${reason}`, written.event.type, `credential:${credential_id}`));
       return () => { for (const row of rows) publish(row); };
     });
     after();
@@ -585,7 +568,7 @@ export function createMailbox({ store, turns, maxWorkers = 5, claimTimeoutMs = 1
       if (!written.duplicate) {
         schedules.receive(written.event);
         distributeEvent(store, written.event, channel => rows.push(projectEvent(channel,
-          `系统事件：${written.event.type} 已触发`, written.event.type, null, 'chat')));
+          `系统事件：${written.event.type} 已触发`, written.event.type, null)));
       }
       return { id: written.id, duplicate: written.duplicate, rows };
     });
@@ -593,23 +576,12 @@ export function createMailbox({ store, turns, maxWorkers = 5, claimTimeoutMs = 1
     return { id: result.id, duplicate: result.duplicate };
   }
 
-  function triggerAction(event: PendingEvent | undefined, project: string, channel: string, action: 'posted' | 'dispatched') {
-    if (!event) return undefined;
-    const actions = store.events.actions(event);
-    if (!actions || (event.source_app !== null && !eventAppInProject(store, event.source_app, project, event.type, channel))) {
-      throw new CmdError('FORBIDDEN', '事件订阅已取消');
-    }
-    const previous = actions[action];
-    return previous === null ? undefined : store.get(previous);
-  }
-
   const approvals = createApprovals({ store, now, report: (channel, body, event) => systemEvent(channel, body, event), publish, chains: caller => turns?.chains(caller) });
 
-  // history.search/get 的范围（第 5.1 节），chat 的 channel.read 也按它过滤；哪些角色能调用由 roles 决定。
-  // chat 只读时间线和自己的信箱，不读执行记录：main 的调度过程不给它看。
+  // history.search/get 的范围（第 5.1 节）；哪些角色能调用由 roles 决定。
   function recordScope(agent: Agent): Scope {
     if (agent.role === 'main') return { project: agent.project };
-    return { project: agent.project, channel: agent.channel, self: agent.address, calls: agent.role === 'worker' };
+    return { project: agent.project, channel: agent.channel, self: agent.address, calls: true };
   }
 
   // 回复引用（第 5.2 节）：只能指向调用者按 history.get 读得到的、收件频道里的消息或系统通知。
@@ -900,14 +872,10 @@ export function createMailbox({ store, turns, maxWorkers = 5, claimTimeoutMs = 1
     body: string;
     chain_id?: string;
     reply_to?: number;
-    schedule_result?: { run_id: string; status: 'done' | 'failed' };
-    receipt?: string;
-    passthrough?: boolean;
-    attachments?: string[];
   }
 
   function sendOutbox(
-    { to, body, chain_id: given, reply_to, schedule_result, receipt, passthrough = false, attachments }: SendOutboxInput,
+    { to, body, chain_id: given, reply_to }: SendOutboxInput,
     { caller, request_id }: { caller: string; request_id?: string },
     options?: { deferNotify?: boolean },
   ) {
@@ -916,116 +884,66 @@ export function createMailbox({ store, turns, maxWorkers = 5, claimTimeoutMs = 1
     if (!recipient || recipient.project !== from.project) throw new CmdError('INVALID_ARGUMENTS', `收件人不存在：${to}`);
     if (recipient.channel !== from.channel) throw new CmdError('FORBIDDEN', '不能发到别的频道');
     if (from.role === 'main') {
-      if (recipient.role === 'main') throw new CmdError('FORBIDDEN', 'main 只能发给本频道的 chat 和 worker');
-      if (recipient.role === 'worker') {
-        const record = store.getAgent(to);
-        if (!record) throw new CmdError('INVALID_ARGUMENTS', `收件人不存在：${to}`);
-        if (record.stopped_at !== null) throw new CmdError('FORBIDDEN', `${to} 已停止`);
-      }
+      if (recipient.role !== 'worker') throw new CmdError('FORBIDDEN', 'main 只能发给本频道的 worker');
+      const record = store.getAgent(to);
+      if (!record) throw new CmdError('INVALID_ARGUMENTS', `收件人不存在：${to}`);
+      if (record.stopped_at !== null) throw new CmdError('FORBIDDEN', `${to} 已停止`);
     } else {
       const main = agentAddress('main', from.channel, from.host);
       if (to !== main) throw new CmdError('FORBIDDEN', `${from.role} 只能发给 ${main}`);
     }
-    if (schedule_result && (from.role !== 'main' || recipient.role !== 'chat')) throw new CmdError('FORBIDDEN', '只有 main 可向 chat 汇报计划结果');
-    if (receipt !== undefined && (from.role !== 'chat' || recipient.role !== 'main')) throw new CmdError('FORBIDDEN', '只有 chat 向 main 转交时可使用 receipt');
-    if (passthrough && (from.role !== 'main' || recipient.role !== 'chat')) throw new CmdError('FORBIDDEN', '只有 main 向 chat 发信时可使用 passthrough');
-    const refs = [...new Set(attachments ?? [])];
-    if (refs.length > 0 && !passthrough) throw new CmdError('INVALID_ARGUMENTS', 'attachments 仅在 passthrough: true 时使用');
-    const sanitized = passthrough ? sanitizePassthroughBody(body) : '';
-    if (passthrough && !sanitized && refs.length === 0) throw new CmdError('INVALID_ARGUMENTS', '脱敏后正文为空，无法直通交付');
     // 轮内的链路规则（第 8.2 节）：漏填 chain_id 不能变成开新链路，绕过 worker 数的上限。
     const chains = turns?.chains(caller);
     if (chains && given === undefined && chains.length > 1) throw new CmdError('INVALID_ARGUMENTS', `这一轮的消息有多条链路，须填 chain_id：${chains.join('、')}`);
     if (chains && given !== undefined && !chains.includes(given)) throw new CmdError('INVALID_ARGUMENTS', `chain_id 不是这一轮消息的链路：${given}`);
     const chain_id = given ?? chains?.[0];
     const trigger = turns?.trigger(caller);
-    // 同一来源事件可能触发多个计划；分别派发才能准确关联 main 的结单。
-    const scheduleDelivery = trigger && schedules.isDelivery(trigger.subscription_id);
-    const chain = scheduleDelivery ? randomUUID() : chain_id ?? randomUUID();
-    const turnPeerRun = scheduleDelivery ? null : turns?.peerRunForChain?.(caller, chain_id);
-    const { sent, fresh, receiptRow, receiptFresh, delivered } = store.transaction(() => {
-      const prior = triggerAction(trigger, from.project, from.channel, 'dispatched');
-      if (prior) return { sent: prior, fresh: false, receiptRow: undefined as Row | undefined, receiptFresh: false, delivered: undefined as Row | undefined };
+    // 同一来源事件可能触发多个计划；为每个计划运行分配独立链路，供多轮 worker 派单准确关联结单。
+    const scheduleRun = trigger && schedules.isDelivery(trigger.subscription_id)
+      ? schedules.activeForEvent(trigger.id, trigger.subscription_id)
+      : undefined;
+    const scheduleChain = scheduleRun?.dispatched != null ? (store.get(scheduleRun.dispatched)?.chain_id ?? undefined) : undefined;
+    const chain = scheduleRun ? (scheduleChain ?? randomUUID()) : (chain_id ?? randomUUID());
+    const turnPeerRun = scheduleRun ? null : turns?.peerRunForChain?.(caller, chain_id);
+    const { sent } = store.transaction(() => {
       const replied = reply_to === undefined ? null : replyTarget(from, reply_to, from.project, recipient.channel);
-      const rows = chain_id === undefined ? [] : store.chain(chain_id).filter(row => row.project === from.project);
-      if (chain_id !== undefined && !rows.some(r => r.kind === 'message' && r.project === from.project) &&
+      const rows = scheduleRun
+        ? (scheduleChain ? store.chain(scheduleChain).filter(row => row.project === from.project) : [])
+        : (chain_id === undefined ? [] : store.chain(chain_id).filter(row => row.project === from.project));
+      if (!scheduleRun && chain_id !== undefined && !rows.some(r => r.kind === 'message' && r.project === from.project) &&
           !(chains?.includes(chain_id) && store.events.deliveredChain(from.address, chain_id))) throw new CmdError('INVALID_ARGUMENTS', `链路不存在：${chain_id}`);
-      for (const ref of refs) {
-        const artifact = store.getArtifact(ref);
-        if (!artifact || artifact.project !== from.project || artifact.channel !== recipient.channel) throw new CmdError('INVALID_ARGUMENTS', `附件不存在：${ref}`);
-      }
       // hops 只用来区分对话（0）和显示顺序，不做拦截（第 5 节）。只有 outbox.send 算一跳。
-      const earlier = scheduleDelivery ? [] : rows.filter(r => r.kind === 'message' && r.hops > 0);
+      const earlier = rows.filter(r => r.kind === 'message' && r.hops > 0);
       const hops = earlier.length + 1;
       const workers = new Set(
         [...earlier.flatMap(r => [r.from, r.to]), from.address, to]
           .filter(a => parseAgent(a)?.role === 'worker' && (store.getAgent(a)?.stopped_at ?? null) === null),
       );
       if (workers.size > maxWorkers) throw new CmdError('FORBIDDEN', `链路 ${chain} 参与的 worker 超出上限 ${maxWorkers}`);
-      const original = from.role === 'chat' && !scheduleDelivery ? rows.find(r => r.kind === 'message' && r.hops === 0 &&
-        r.channel === from.channel && r.project === from.project && r.origin === 'user') : undefined;
-      const peerRunId = scheduleDelivery
+      const peerRunId = scheduleRun
         ? null
         : turnPeerRun !== undefined
           ? turnPeerRun
           : chain_id !== undefined
             ? ([...rows].reverse().find(r => r.kind === 'message' && r.peer_run_id !== null)?.peer_run_id ?? null)
             : null;
-      const forward = outboxRoute?.(caller, to, from.channel, peerRunId);
-      const report = !schedule_result || schedules.report(recipient.channel, chain, schedule_result.run_id, schedule_result.status, body);
       const at = now().toISOString();
-      const shouldQueue = report && !passthrough && !forward;
-      const repliedRow = replied === null ? undefined : store.get(replied);
-      const channelReplyTo = repliedRow && repliedRow.hops === 0 ? replied : store.chainCause(chain);
-      let receiptRow: Row | undefined;
-      let receiptFresh = false;
-      if (receipt !== undefined) {
-        const priorPosted = triggerAction(trigger, from.project, from.channel, 'posted');
-        if (priorPosted) {
-          receiptRow = priorPosted;
-        } else {
-          receiptRow = store.insert({
-            project: from.project, channel: from.channel, from: from.address, to: CHANNEL, kind: 'message', body: receipt,
-            status: 'done', request_id: null, chain_id: chain, hops: 0, created_at: at,
-            origin: 'chat', reply_to: channelReplyTo, attachments: null,
-          });
-          if (trigger) store.events.saveAction(trigger, 'posted', receiptRow.id);
-          receiptFresh = true;
-        }
-      }
       const sent = store.insert({
-        project: from.project, channel: recipient.channel, from: from.address, to, kind: 'message', body: forward && passthrough ? sanitized : body, status: shouldQueue ? 'queued' : 'done',
+        project: from.project, channel: recipient.channel, from: from.address, to, kind: 'message', body, status: 'queued',
         request_id: request_id ?? null, chain_id: chain, peer_run_id: peerRunId, hops, created_at: at,
-        origin: from.role, reply_to: replied, receipt_id: receiptRow?.id ?? null,
-        attachments: passthrough ? (refs.length ? refs : null) : original?.attachments,
+        origin: from.role, reply_to: replied, receipt_id: null, attachments: null,
       });
-      if (trigger) {
-        store.events.saveAction(trigger, 'dispatched', sent.id);
-        schedules.dispatched(trigger.id, trigger.subscription_id, sent.id);
+      if (scheduleRun && scheduleRun.dispatched === null) {
+        schedules.dispatched(trigger!.id, trigger!.subscription_id, sent.id);
       }
-      let delivered: Row | undefined;
-      if (forward) {
-        for (const ref of refs) store.bindArtifact(ref, sent.id);
-        forward(sent);
-      } else if (passthrough && report) {
-        delivered = store.insert({
-          project: from.project, channel: recipient.channel, from: to, to: CHANNEL, kind: 'message', body: sanitized,
-          status: 'done', request_id: null, chain_id: chain, hops: 0, created_at: at,
-          origin: 'chat', reply_to: channelReplyTo, attachments: refs.length ? refs : null,
-        });
-        for (const ref of refs) store.bindArtifact(ref, delivered.id);
-      }
-      return { sent, fresh: shouldQueue, receiptRow, receiptFresh, delivered };
+      return { sent };
     });
     turns?.lockOutboxSettlement?.(caller, sent.id, reply_to ?? null);
     if (from.role === 'main' && recipient.role === 'worker') {
       turns?.recordWorkerDispatch?.(caller, sent.chain_id, sent.peer_run_id);
     }
-    if (receiptRow) turns?.channelPosted?.(caller);
     const notify = () => {
-      if (fresh) queued(sent);
-      if (receiptRow && receiptFresh) publish(receiptRow);
-      if (delivered) publish(delivered);
+      queued(sent);
     };
     if (!options?.deferNotify) notify();
     return {
@@ -1033,8 +951,6 @@ export function createMailbox({ store, turns, maxWorkers = 5, claimTimeoutMs = 1
         id: sent.id,
         chain_id: sent.chain_id,
         hops: sent.hops,
-        ...(receiptRow ? { receipt_id: receiptRow.id } : {}),
-        ...(delivered ? { delivered_id: delivered.id } : {}),
       },
       peer_run_id: sent.peer_run_id,
       notify,
@@ -1053,26 +969,23 @@ export function createMailbox({ store, turns, maxWorkers = 5, claimTimeoutMs = 1
       recipients.add(listener);
     },
     publish,
-    recordChatReply(caller: string, channel: string, body: string, at: string, trigger?: PendingEvent, chain_id: string | null = null) {
-      const trimmed = body.trim();
-      if (!trimmed) return undefined;
+    recordMainReply(caller: string, channel: string, body: string, at: string, chain_id: string | null = null) {
+      const sanitized = sanitizeChannelBody(body);
+      if (!sanitized) return undefined;
       const found = store.getChannel(channel);
-      if (!found) return undefined;
-      const prior = triggerAction(trigger, found.project, found.id, 'posted');
-      if (prior) return { row: prior, fresh: false };
+      if (!found || found.source?.kind === 'peer') return undefined;
       const message = store.insert({
-        project: found.project, channel, from: caller, to: CHANNEL, kind: 'message', body: trimmed,
+        project: found.project, channel, from: caller, to: CHANNEL, kind: 'message', body: sanitized,
         status: 'done', request_id: null, chain_id, hops: 0, created_at: at,
-        origin: 'chat', reply_to: null, attachments: null,
+        origin: 'main', reply_to: null, attachments: null,
       });
-      if (trigger) store.events.saveAction(trigger, 'posted', message.id);
       return { row: message, fresh: true };
     },
     schedules,
     systemEvent,
     publishMessage: publish,
     systemReport(channel: string, body: string, type: string) {
-      publish(projectEvent(channel, body, type, null, 'main'));
+      publish(projectEvent(channel, body, type, null));
     },
     connectorUpdated,
     credentialRefreshFailed,
@@ -1158,7 +1071,7 @@ export function createMailbox({ store, turns, maxWorkers = 5, claimTimeoutMs = 1
         chain_id: null,
         hops: 0,
         created_at: now().toISOString(),
-        origin: originOf(caller) ?? 'chat',
+        origin: originOf(caller) ?? 'main',
         reply_to: null,
         attachments: null,
         ui: validated,
@@ -1368,15 +1281,11 @@ export function createMailbox({ store, turns, maxWorkers = 5, claimTimeoutMs = 1
       schedules.register(add);
       add({
         name: 'outbox.send',
-        description: '计划任务的 main 可用 schedule_result（run_id 和 done/failed）向 chat 汇报终态，正文为结果摘要。按计划的汇报策略转发。\n发消息给本频道的另一个 Agent，写入对方 inbox。chat、worker 发给本频道 main；main 发给本频道 chat 或已派生、没停止的 worker。\nchat 向 main 转交时可附 receipt（简短确认收到文案），一次调用同时完成转交并向频道发布回执（返回 receipt_id）。\nmain 向 chat 发信时，若结论清晰完整且无需交互卡片或追问，可设 passthrough: true（可选 attachments），系统在链路上落库审计后脱敏直通发布到频道（返回 delivered_id），不再唤醒 chat。\n继续一条链路时带上收到的 chain_id：这一轮的消息只有一条链路时可以不填，有多条时必填；不带且这一轮没有链路时新开一条。同一链路实际参与的 worker 有数量上限。\nreply_to 填被回复的消息 id（须是本频道你读得到的消息），只用来关联，不改变链路。',
+        description: '发消息给本频道的另一个 Agent，写入对方 inbox。main 发给本频道已派生且未停止的 worker；worker 发给本频道 main。\n继续一条链路时带上收到的 chain_id：这一轮的消息只有一条链路时可以不填，有多条时必填；不带且这一轮没有链路时新开一条。同一链路实际参与的 worker 有数量上限。\nreply_to 填被回复的消息 id（须是本频道你读得到的消息），只用来关联，不改变链路。',
         schema: z.strictObject({
           to: text, body: text, chain_id: text.optional(), reply_to: z.int().positive().optional(),
-          schedule_result: z.strictObject({ run_id: text, status: z.enum(['done', 'failed']) }).optional(),
-          receipt: text.optional(),
-          passthrough: z.boolean().optional(),
-          attachments: z.array(text).max(10).optional(),
         }),
-        roles: ['main', 'worker', 'chat'], risk: 'internal',
+        roles: ['main', 'worker'], risk: 'internal',
         execute(input, { caller, request_id }) {
           return sendOutbox(input, { caller, request_id }).result;
         },
@@ -1387,7 +1296,7 @@ export function createMailbox({ store, turns, maxWorkers = 5, claimTimeoutMs = 1
         description: '批量查收信件正文及附件。不传 ids 时读取本轮全部信件（并动态领取运行中新到达的 queued 信件），轮外读取自己已领取的信件。remaining_ids 非空时将它传给下一次调用的 ids。',
         schema: z.strictObject({ ids: z.array(z.int().positive()).min(1).max(100)
           .refine(ids => new Set(ids).size === ids.length, '信件 ID 不能重复').optional() }),
-        roles: ['main', 'worker', 'chat'], risk: 'read',
+        roles: ['main', 'worker'], risk: 'read',
         execute({ ids }, { caller }) {
           const me = agentOf(store, caller);
           let active = turns?.messageIds(caller);
@@ -1422,7 +1331,7 @@ export function createMailbox({ store, turns, maxWorkers = 5, claimTimeoutMs = 1
         name: 'inbox.claim',
         description: '领取自己 inbox 里全部待处理的消息，状态变为 claimed。\n处理完用 inbox.ack 标记；领取后超时未 ack 的消息会退回，下次领取时重新送达。',
         schema: z.strictObject({}),
-        roles: ['main', 'worker', 'chat'], risk: 'internal',
+        roles: ['main', 'worker'], risk: 'internal',
         execute(_args, { caller }) {
           const me = agentOf(store, caller);
           const at = now();
@@ -1440,7 +1349,7 @@ export function createMailbox({ store, turns, maxWorkers = 5, claimTimeoutMs = 1
         name: 'inbox.ack',
         description: '把自己领取过的消息标记为处理完成（done）。',
         schema: z.strictObject({ ids: z.array(z.int().positive()).min(1) }),
-        roles: ['main', 'worker', 'chat'], risk: 'internal',
+        roles: ['main', 'worker'], risk: 'internal',
         execute({ ids }, { caller }) {
           const me = agentOf(store, caller);
           const active = turns?.messageIds(caller);
@@ -1469,7 +1378,7 @@ export function createMailbox({ store, turns, maxWorkers = 5, claimTimeoutMs = 1
           since: z.iso.datetime({ offset: true }).optional(), until: z.iso.datetime({ offset: true }).optional(),
           view: z.enum(['activity']).optional(), before: z.int().positive().optional(), ...page,
         }),
-        roles: ['user', 'main', 'worker', 'chat'], risk: 'read',
+        roles: ['user', 'main', 'worker'], risk: 'read',
         execute({ project, limit = 20, offset, before, view: searchView, since, until, ...filter }, { caller }) {
           if (before !== undefined && offset !== undefined) throw new CmdError('INVALID_ARGUMENTS', 'before 和 offset 不能同时使用');
           const me = callerOf(store, caller);
@@ -1498,7 +1407,7 @@ export function createMailbox({ store, turns, maxWorkers = 5, claimTimeoutMs = 1
         name: 'history.get',
         description: '按 ID 读一条消息或执行记录的完整内容。只读，不改变消息状态。',
         schema: z.strictObject({ id: z.int().positive() }),
-        roles: ['user', 'main', 'worker', 'chat'], risk: 'read',
+        roles: ['user', 'main', 'worker'], risk: 'read',
         execute({ id }, { caller }) {
           const me = callerOf(store, caller);
           // user 能读所有项目和全局记录（同 history.search 的范围）；私有参数和完整结果本来就不在 body 里，只在 replay。
@@ -1512,7 +1421,7 @@ export function createMailbox({ store, turns, maxWorkers = 5, claimTimeoutMs = 1
         name: 'history.chain_stats',
         description: '按 chain_id 聚合查询一次任务链的累计执行轮次（turns）、耗时（duration_ms）与 token 统计（input_tokens、output_tokens），以及按 Agent（by_agent）、按角色（by_role）和逐轮（turn_details，含 provider_id/model/effort/ready_ms/first_delta_ms/first_call_ms/duration_ms/usage）明细；缺失字段如实返回 null。',
         schema: z.strictObject({ chain_id: text }),
-        roles: ['user', 'main', 'worker', 'chat'], risk: 'read',
+        roles: ['user', 'main', 'worker'], risk: 'read',
         execute({ chain_id }, { caller }) {
           const me = callerOf(store, caller);
           const allRows = store.chain(chain_id);
@@ -1569,13 +1478,13 @@ export function createMailbox({ store, turns, maxWorkers = 5, claimTimeoutMs = 1
           view: z.enum(['chat']).optional(),
           limit: page.limit,
         }),
-        roles: ['user', 'main', 'chat'], risk: 'read',
+        roles: ['user', 'main'], risk: 'read',
         execute({ channel, after, before, view: readView, limit = 50 }, { caller }) {
           if (after !== undefined && before !== undefined) throw new CmdError('INVALID_ARGUMENTS', 'after 和 before 不能同时使用');
           const me = callerOf(store, caller);
           const found = store.getChannel(channel);
           if (!found || !canSee(me, found)) throw new CmdError('INVALID_ARGUMENTS', `频道不存在：${channel}`);
-          const scope = me !== 'user' && me.role === 'chat' ? recordScope(me) : { project: found.project };
+          const scope = { project: found.project };
           const viewOpts = readView === 'chat' ? { sanitizeCall: true } : undefined;
           const reverse = before !== undefined || (readView === 'chat' && after === undefined);
           if (reverse) {
@@ -1610,13 +1519,13 @@ export function createMailbox({ store, turns, maxWorkers = 5, claimTimeoutMs = 1
 
       add({
         name: 'channel.dialogue',
-        description: '读取频道内用户与 chat 之间的历史对话记录（不含系统通知、内部信箱和执行记录）。\n按时间正序（旧到新）返回最近 limit 条（默认 20，最大 50）；用返回的 next_before 作为 before 可继续向更早历史翻页。chat 仅限当前频道，main 仅限本项目（默认当前频道）。',
+        description: '读取频道内用户与 main 之间的历史对话记录（不含系统通知、内部信箱和执行记录）。\n按时间正序（旧到新）返回最近 limit 条（默认 20，最大 50）；用返回的 next_before 作为 before 可继续向更早历史翻页。main 仅限本项目（默认当前频道）。',
         schema: z.strictObject({
           channel: text.optional(),
           before: z.int().positive().optional(),
           limit: z.int().min(1).max(50).optional(),
         }),
-        roles: ['user', 'main', 'chat'], risk: 'read',
+        roles: ['user', 'main'], risk: 'read',
         execute({ channel, before, limit = 20 }, { caller }) {
           const me = callerOf(store, caller);
           let found: Channel | undefined;
@@ -1624,10 +1533,6 @@ export function createMailbox({ store, turns, maxWorkers = 5, claimTimeoutMs = 1
             if (channel === undefined) throw new CmdError('INVALID_ARGUMENTS', '请指定频道');
             found = store.getChannel(channel);
             if (!found) throw new CmdError('INVALID_ARGUMENTS', `频道不存在：${channel}`);
-          } else if (me.role === 'chat') {
-            if (channel !== undefined && channel !== me.channel) throw new CmdError('FORBIDDEN', '只能读取当前频道的对话记录');
-            found = store.getChannel(me.channel);
-            if (!found || found.project !== me.project) throw new CmdError('INVALID_ARGUMENTS', `频道不存在：${me.channel}`);
           } else {
             const target = channel ?? me.channel;
             found = store.getChannel(target);
@@ -1640,7 +1545,7 @@ export function createMailbox({ store, turns, maxWorkers = 5, claimTimeoutMs = 1
 
       add({
         name: 'channel.post',
-        description: '在频道发一条消息。\nuser 从界面发，消息进本频道 chat 的 inbox 并开启一条链路；chat 回复用户，只能发到自己所在频道，不进任何 inbox。\nchat 需要展示方案对比、指标/图例、决策选项或简短参数表单时，可附带声明式 JSON 交互块 ui（支持 card/stack/text/kv/metrics/chart/actions/form，总大小 <= 16 KiB，节点 <= 40，深度 <= 5）。按钮或表单可通过 ui.manifest 所述 exec 绑定服务端白名单动作。',
+        description: '在频道发一条消息。\nuser 从界面发，消息进本频道 main 的 inbox 并开启一条链路；main 回复用户，只能发到自己所在频道，不进任何 inbox，系统会自动脱敏内部标识。\nmain 需要展示方案对比、指标/图例、决策选项或简短参数表单时，可附带声明式 JSON 交互块 ui（支持 card/stack/text/kv/metrics/chart/actions/form，总大小 <= 16 KiB，节点 <= 40，深度 <= 5）。按钮或表单可通过 ui.manifest 所述 exec 绑定服务端白名单动作。',
         schema: z.strictObject({
           channel: text,
           body: z.string().trim().optional(),
@@ -1653,35 +1558,37 @@ export function createMailbox({ store, turns, maxWorkers = 5, claimTimeoutMs = 1
             version: z.int().positive().optional(),
           }).optional(),
         }),
-        roles: ['user', 'chat'], risk: 'internal',
+        roles: ['user', 'main'], risk: 'internal',
         execute({ channel, body = '', attachments = [], reply_to, chain_id: givenChain, ui, canvas }, { caller, request_id }) {
           const me = callerOf(store, caller);
           const found = store.getChannel(channel);
           if (!found || !canSee(me, found)) throw new CmdError('INVALID_ARGUMENTS', `频道不存在：${channel}`);
+          if (me !== 'user' && channel !== me.channel) throw new CmdError('FORBIDDEN', '只能向当前频道发送消息');
           if (found.archived_at !== null) throw new CmdError('CONFLICT', '频道已归档，请先恢复后再发送消息');
           const fromUser = me === 'user';
-          if (fromUser && ui !== undefined) throw new CmdError('INVALID_ARGUMENTS', '只有 chat 可以在消息中附带 ui 交互块');
-          if (fromUser && givenChain !== undefined) throw new CmdError('INVALID_ARGUMENTS', '只有 chat 可以在 channel.post 中指定 chain_id');
+          if (!fromUser && found.source?.kind === 'peer' && turns?.isRemoteOnlyPeerTurn?.(caller)) {
+            throw new CmdError('INVALID_ARGUMENTS', '跨节点协作频道的远端委派轮次不能调用 channel.post，请调用 peer.complete 回传最终结果');
+          }
+          if (fromUser && ui !== undefined) throw new CmdError('INVALID_ARGUMENTS', '只有 main 可以在消息中附带 ui 交互块');
+          if (fromUser && givenChain !== undefined) throw new CmdError('INVALID_ARGUMENTS', '只有 main 可以在 channel.post 中指定 chain_id');
           const uiSpec = ui === undefined ? null : bindUi(validateUiSpec(ui), found);
           const refs = [...new Set(attachments)];
-          if (!body && !refs.length && !uiSpec && !canvas) throw new CmdError('INVALID_ARGUMENTS', '须提供正文、附件、ui 交互块或画布引用');
+          const effectiveBody = fromUser ? body : sanitizeChannelBody(body);
+          if (!effectiveBody && !refs.length && !uiSpec && !canvas) throw new CmdError('INVALID_ARGUMENTS', '须提供正文、附件、ui 交互块或画布引用');
           const replied = reply_to === undefined ? null : replyTarget(me, reply_to, found.project, found.id);
-          const trigger = turns?.trigger(caller);
           const turnChains = fromUser ? undefined : turns?.chains(caller);
           const { row, fresh } = store.transaction(() => {
-            const prior = triggerAction(trigger, found.project, found.id, 'posted');
-            if (prior) return { row: prior, fresh: false };
-            let chatChainId: string | null = null;
+            let postChainId: string | null = null;
             if (!fromUser) {
               if (givenChain !== undefined) {
                 const chainRows = store.chain(givenChain).filter(r => r.project === found.project && r.channel === found.id);
                 const validInTurn = Boolean(turnChains?.includes(givenChain));
                 if (!chainRows.length && !validInTurn) throw new CmdError('INVALID_ARGUMENTS', `链路不存在：${givenChain}`);
-                chatChainId = givenChain;
+                postChainId = givenChain;
               } else {
                 const repliedChain = replied !== null ? (store.get(replied)?.chain_id ?? null) : null;
                 const singleTurnChain = turnChains?.length === 1 ? turnChains[0] : null;
-                chatChainId = repliedChain ?? singleTurnChain;
+                postChainId = repliedChain ?? singleTurnChain;
               }
             }
             for (const ref of refs) {
@@ -1706,12 +1613,11 @@ export function createMailbox({ store, turns, maxWorkers = 5, claimTimeoutMs = 1
               };
             }
             const message = store.insert({
-              project: found.project, channel, from: caller, to: fromUser ? agentAddress('chat', channel) : CHANNEL, kind: 'message', body,
-              status: fromUser ? 'queued' : 'done', request_id: request_id ?? null, chain_id: fromUser ? randomUUID() : chatChainId, hops: 0, created_at: now().toISOString(),
-              origin: fromUser ? 'user' : 'chat', reply_to: replied, attachments: refs.length ? refs : null, ui: uiSpec, canvas: canvasSnapshot,
+              project: found.project, channel, from: caller, to: fromUser ? agentAddress('main', channel) : CHANNEL, kind: 'message', body: effectiveBody,
+              status: fromUser ? 'queued' : 'done', request_id: request_id ?? null, chain_id: fromUser ? randomUUID() : postChainId, hops: 0, created_at: now().toISOString(),
+              origin: fromUser ? 'user' : 'main', reply_to: replied, attachments: refs.length ? refs : null, ui: uiSpec, canvas: canvasSnapshot,
             });
             for (const ref of refs) store.bindArtifact(ref, message.id);
-            if (trigger) store.events.saveAction(trigger, 'posted', message.id);
             return { row: message, fresh: true };
           });
           if (fresh) publish(row);
@@ -1768,7 +1674,7 @@ export function createMailbox({ store, turns, maxWorkers = 5, claimTimeoutMs = 1
               project: found.project,
               channel: found.id,
               from: caller,
-              to: agentAddress('chat', found.id),
+              to: agentAddress('main', found.id),
               kind: 'message',
               body: summary,
               status: 'queued',

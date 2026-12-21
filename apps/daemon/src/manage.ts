@@ -273,14 +273,14 @@ export function registerManageCmds(
     });
   }
 
-  // 调用者能看到的频道：user 全部，main 本项目，worker、chat 本频道。
+  // 调用者能看到的频道：user 全部，main 本项目，worker 本频道。
   function visibleChannels(me: Agent | 'user') {
     if (me === 'user') return store.listChannels();
     const channels = store.listChannels(me.project);
     return me.role === 'main' ? channels : channels.filter(c => c.id === me.channel);
   }
 
-  // chat、main 每个频道固定有，第一次被唤醒时才登记；模型每一轮读配置。worker 的模型派生时定下来。
+  // main 每个频道固定有，第一次被唤醒时才登记；模型每一轮读配置。worker 的模型派生时定下来。
   interface AgentListBatch {
     inboxCounts: Map<string, number>;
     openTurns: Map<string, string>;
@@ -288,7 +288,7 @@ export function registerManageCmds(
     agentsByAddress: Map<string, AgentRecord>;
     nowMs: number;
   }
-  function view(name: 'chat' | 'main', channel: Channel, batch?: AgentListBatch) {
+  function view(name: 'main', channel: Channel, batch?: AgentListBatch) {
     const address = agentAddress(name, channel.id);
     const record = batch ? batch.agentsByAddress.get(address) : store.getAgent(address);
     const runningSince = batch ? (batch.openTurns.get(address) ?? null) : (store.openTurn(address)?.started_at ?? null);
@@ -303,7 +303,7 @@ export function registerManageCmds(
     };
   }
 
-  // worker 不会 sleep（agent.sleep 只给 main），sleep_until 恒为空，字段和 chat、main 保持一致。
+  // worker 不会 sleep（agent.sleep 只给 main），sleep_until 恒为空，字段和 main 保持一致。
   function workerView(record: AgentRecord, channel: Channel, batch?: AgentListBatch) {
     const { address, grants, model, paused_report, pause_code, pause_message, stopped_at, sweep_failed_at } = record;
     const runningSince = batch ? (batch.openTurns.get(address) ?? null) : (store.openTurn(address)?.started_at ?? null);
@@ -319,11 +319,11 @@ export function registerManageCmds(
   add({
     name: 'agent.list',
     description: '列出 Agent 及 inbox 待处理数，可按角色、项目、频道筛选。\nmain 看本项目，worker 看本频道。',
-    schema: z.strictObject({ role: z.enum(['chat', 'main', 'worker']).optional(), project: text.optional(), channel: text.optional() }),
+    schema: z.strictObject({ role: z.enum(['main', 'worker']).optional(), project: text.optional(), channel: text.optional() }),
     roles: ['user', 'main', 'worker'], risk: 'read',
     execute({ role, project, channel }, { caller }) {
       const channels = visibleChannels(callerOf(store, caller)).filter(c => (project === undefined || c.project === project) && (channel === undefined || c.id === channel));
-      const names = (['chat', 'main'] as const).filter(name => role === undefined || role === name);
+      const names = (['main'] as const).filter(name => role === undefined || role === name);
       if (!channels.length) return { agents: [] };
       const allAgents = store.allAgents();
       const agentsByAddress = new Map<string, AgentRecord>();
@@ -363,7 +363,7 @@ export function registerManageCmds(
     name: 'agent.get',
     description: '按地址查看一个 Agent。',
     schema: z.strictObject({ address: text }),
-    roles: ['user', 'main', 'worker', 'chat'], risk: 'read',
+    roles: ['user', 'main', 'worker'], risk: 'read',
     execute({ address }, { caller }) {
       const parsed = parseAgent(address);
       const channel = visibleChannels(callerOf(store, caller)).find(c => c.id === parsed?.channel);
@@ -549,7 +549,7 @@ export function registerManageCmds(
 
   add({
     name: 'channel.unarchive',
-    description: '恢复已归档频道：清除 archived_at 并允许 chat/main 重新处理新消息，原已停止的 worker 与已暂停的计划保持不变。',
+    description: '恢复已归档频道：清除 archived_at 并允许 main 重新处理新消息，原已停止的 worker 与已暂停的计划保持不变。',
     schema: z.strictObject({ id: text }),
     roles: ['user'], risk: 'internal',
     execute({ id }) {

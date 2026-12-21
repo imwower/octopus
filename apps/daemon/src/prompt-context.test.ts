@@ -186,7 +186,7 @@ test('buildAppIndex 仅列出当前项目/频道已启用且实际可用的应�
   assert.ok(!mainIndex.includes('secret_schema_marker_xyz'));
 
   // 频道级禁用生效：ch2 的 browser 不在已启用列表，出现在单行禁用摘要
-  const ch2Index = buildAppIndex(store, agent('chat', 'ch2'), { hasReadyBrowser: () => true });
+  const ch2Index = buildAppIndex(store, agent('main', 'ch2'), { hasReadyBrowser: () => true });
   assert.ok(!ch2Index.includes('- browser：'));
   assert.match(ch2Index, /已安装但未启用的应用.*browser（当前项目未开启）/);
   assert.match(ch2Index, /my_git：/);
@@ -326,17 +326,11 @@ test('buildAppIndex 严格限制超长 operationId 与总 UTF-8 字节预算（<
   assert.match(index, /另有 \d+ 个已启用应用未展开，请用 discover 查询/);
 });
 
-test('三角色系统提示包含各自关键引导且可注入动态应用索引，chat 文案保持中性表达', () => {
-  const chatPrompt = systemPrompt(agent('chat'), BUILTIN_DUTIES.chat.join('\n'), 'APP_INDEX_SAMPLE');
+test('双角色系统提示包含各自关键引导且可注入动态应用索引', () => {
   const mainPrompt = systemPrompt(agent('main'), BUILTIN_DUTIES.main.join('\n'), 'APP_INDEX_SAMPLE');
   const workerPrompt = systemPrompt(agent('worker', 'ch1', 'p1', 'w1'), BUILTIN_DUTIES.worker.join('\n'), 'APP_INDEX_SAMPLE');
 
-  assert.match(chatPrompt, /channel\.dialogue/);
-  assert.match(chatPrompt, /schedule\.list/);
-  assert.match(chatPrompt, /schedule\.get/);
-  assert.ok(!BUILTIN_DUTIES.chat.join('\n').includes('与你'));
-  assert.match(chatPrompt, /APP_INDEX_SAMPLE/);
-
+  assert.match(mainPrompt, /channel\.dialogue/);
   assert.match(mainPrompt, /应用索引/);
   assert.match(mainPrompt, /自定义事件/);
   assert.match(mainPrompt, /schedule\.\*/);

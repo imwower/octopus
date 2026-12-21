@@ -12,18 +12,18 @@ import { BUILTIN_DUTIES, PUBLIC_RULES } from './runner.ts';
 import { ensurePrivateDir, writePrivate } from './state.ts';
 
 const text = z.string().refine(value => value.trim().length > 0, '须包含非空白内容');
-const roleSchema = z.enum(['chat', 'main', 'worker']);
+const roleSchema = z.enum(['main', 'worker']);
 const effortSchema = z.enum(['low', 'medium', 'high', 'max']);
 export type Effort = z.infer<typeof effortSchema>;
-const systemEffortSchema = z.strictObject({ chat: effortSchema.optional(), main: effortSchema.optional(), worker: effortSchema.optional() });
-const promptsSchema = z.strictObject({ chat: text.optional(), main: text.optional(), worker: text.optional(), effort: systemEffortSchema.optional() });
+const systemEffortSchema = z.strictObject({ main: effortSchema.optional(), worker: effortSchema.optional() });
+const promptsSchema = z.strictObject({ main: text.optional(), worker: text.optional(), effort: systemEffortSchema.optional() });
 const projectSchema = z.string().trim().min(1);
 const refList = z.array(text).min(1, '可用模型至少一个').refine(list => new Set(list).size === list.length, '可用模型不能重复');
 // worker 没有单个模型，覆盖的是可用模型 models（第 8.2 节）。
 const overrideSchema = z.strictObject({ model: text.optional(), models: refList.optional(), prompt: text.optional(), effort: effortSchema.optional() });
 // 之前的版本里 worker 的覆盖是单个 model：读的时候按一项的可用模型处理，下次写入时存成 models。
 const workerOverride = overrideSchema.transform(({ model, ...rest }): z.output<typeof overrideSchema> => (model === undefined || rest.models !== undefined ? rest : { ...rest, models: [model] }));
-const rolesSchema = z.strictObject({ chat: overrideSchema.optional(), main: overrideSchema.optional(), worker: workerOverride.optional() });
+const rolesSchema = z.strictObject({ main: overrideSchema.optional(), worker: workerOverride.optional() });
 // 频道覆盖按频道 ID 存在 channels 下，继承链为频道 → 项目 → 系统（第 8.2 节）。
 const projectConfigSchema = z.strictObject({ projects: z.record(projectSchema, rolesSchema), channels: z.record(projectSchema, rolesSchema).optional() });
 const CHANNEL_HINT = '带 channel 时须同时带 project';
@@ -33,8 +33,8 @@ const roleFields = { role: roleSchema, model: text.nullable().optional(), models
 type Fields = { role: AgentRole; model?: unknown; models?: unknown; prompt?: unknown; effort?: unknown };
 const hasField = (value: Fields) => value.model !== undefined || value.models !== undefined || value.prompt !== undefined || value.effort !== undefined;
 const fitsRole = (value: Fields) => value.role === 'worker' ? value.model === undefined : value.models === undefined;
-const FIELD_HINT = '须提供 model（chat、main）、models（worker）、prompt 或 effort';
-const ROLE_HINT = 'worker 用 models 设可用模型，chat、main 用 model';
+const FIELD_HINT = '须提供 model（main）、models（worker）、prompt 或 effort';
+const ROLE_HINT = 'worker 用 models 设可用模型，main 用 model';
 export const roleUpdateSchema = z.strictObject({ project: projectSchema.optional(), channel: projectSchema.optional(), ...roleFields })
   .refine(hasField, FIELD_HINT).refine(fitsRole, ROLE_HINT).refine(scoped, CHANNEL_HINT);
 // project.create 同时带的角色配置：每项是 role.update 的参数去掉 project，同一角色只能出现一次。
@@ -68,11 +68,46 @@ export type RoleConfigView = {
   public_rules: string[];
 };
 
+function stripLegacyPromptsChat(raw: unknown): unknown {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return raw;
+  const copy: Record<string, unknown> = { ...(raw as Record<string, unknown>) };
+  delete copy.chat;
+  if (copy.effort && typeof copy.effort === 'object' && !Array.isArray(copy.effort) && 'chat' in copy.effort) {
+    const { chat: _legacyEffort, ...restEffort } = copy.effort as Record<string, unknown>;
+    if (Object.keys(restEffort).length) copy.effort = restEffort;
+    else delete copy.effort;
+  }
+  return copy;
+}
+
+function stripLegacyScopedChat(raw: unknown): unknown {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return raw;
+  const record = raw as Record<string, unknown>;
+  const stripMap = (value: unknown) => {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
+    const out: Record<string, unknown> = {};
+    for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+      if (entry && typeof entry === 'object' && !Array.isArray(entry) && 'chat' in entry) {
+        const { chat: _legacy, ...rest } = entry as Record<string, unknown>;
+        out[key] = rest;
+      } else {
+        out[key] = entry;
+      }
+    }
+    return out;
+  };
+  return {
+    ...record,
+    ...('projects' in record ? { projects: stripMap(record.projects) } : {}),
+    ...('channels' in record ? { channels: stripMap(record.channels) } : {}),
+  };
+}
+
 export function openAgentConfig(dir: string, models: AgentModels, projects: Pick<Store, 'listChannels'>) {
   const file = join(dir, 'agent-prompts.json');
   const projectFile = join(dir, 'project-agent-config.json');
-  const systemCache = cachedStateFile(file, text => promptsSchema.parse(JSON.parse(text)), () => ({}));
-  const projectCache = cachedStateFile(projectFile, text => projectConfigSchema.parse(JSON.parse(text)), () => ({ projects: {} }));
+  const systemCache = cachedStateFile(file, text => promptsSchema.parse(stripLegacyPromptsChat(JSON.parse(text))), () => ({}));
+  const projectCache = cachedStateFile(projectFile, text => projectConfigSchema.parse(stripLegacyScopedChat(JSON.parse(text))), () => ({ projects: {} }));
   const read = systemCache.read;
   const readProjects = projectCache.read;
   function requireScope(project: string | undefined, channel?: string) {
@@ -140,7 +175,7 @@ export function openAgentConfig(dir: string, models: AgentModels, projects: Pick
         prompt: promptField('worker'), effort: effortField('worker'),
       };
     }
-    return { project: project ?? null, channel: channel ?? null, roles: { chat: role('chat'), main: role('main'), worker: worker() }, public_rules: [...PUBLIC_RULES] };
+    return { project: project ?? null, channel: channel ?? null, roles: { main: role('main'), worker: worker() }, public_rules: [...PUBLIC_RULES] };
   }
   function checkModel(model: string | null | undefined) {
     if (model === undefined || model === null) return;
@@ -268,17 +303,16 @@ export function openAgentConfig(dir: string, models: AgentModels, projects: Pick
       const usesAny = (list: string[] | undefined) => list?.some(ref => ref.startsWith(prefix)) === true;
       const refs: string[] = [];
       const sys = models.read();
-      if (uses(sys.chat)) refs.push('系统默认 · chat');
       if (uses(sys.main)) refs.push('系统默认 · main');
       if (usesAny(sys.worker)) refs.push('系统默认 · worker');
       const scoped = readProjects();
       for (const [project, roles] of Object.entries(scoped.projects)) {
-        if (uses(roles.chat?.model) || uses(roles.main?.model) || usesAny(roles.worker?.models)) {
+        if (uses(roles.main?.model) || usesAny(roles.worker?.models)) {
           refs.push(`项目 ${project}`);
         }
       }
       for (const [channel, roles] of Object.entries(scoped.channels ?? {})) {
-        if (uses(roles.chat?.model) || uses(roles.main?.model) || usesAny(roles.worker?.models)) {
+        if (uses(roles.main?.model) || usesAny(roles.worker?.models)) {
           refs.push(`频道 ${channel}`);
         }
       }
@@ -324,7 +358,7 @@ export function registerRoleCmds(add: Register, config: AgentConfig, opts?: { on
   add({ name: 'role.get', description: '读取系统默认、项目或频道（带 project 和 channel）的角色模型、职责和公共规则', schema: roleGetSchema, roles: ['user'], risk: 'read', execute: args => config.view(args.project, args.channel) });
   add({
     name: 'role.update',
-    description: '更新单个系统、项目或频道（带 project 和 channel）角色的模型、职责或思考强度；chat、main 用 model，worker 用 models（可用模型，整组替换，至少一个）；null 清除本层设置，职责在新会话生效',
+    description: '更新单个系统、项目或频道（带 project 和 channel）角色的模型、职责或思考强度；main 用 model，worker 用 models（可用模型，整组替换，至少一个）；null 清除本层设置，职责在新会话生效',
     schema: roleUpdateSchema,
     roles: ['user'],
     risk: 'internal',

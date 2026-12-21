@@ -954,7 +954,7 @@ test('实时控制胶囊拖拽与视口边界钳制（桌面 / 640px / 300px）�
   vm.runInContext(readFileSync(new URL('./copilot.js', import.meta.url), 'utf8'), ctx);
   vm.runInContext(readFileSync(new URL('./canvas.js', import.meta.url), 'utf8'), ctx);
   const live = ctx.window.OCTO_COPILOT.createLiveControl({ doc, win });
-  live.onPresence({ agent: 'chat.ch1', role: 'chat', channel_id: 'ch1', state: 'acting', label: '拖拽测试' });
+  live.onPresence({ agent: 'main.ch1', role: 'main', channel_id: 'ch1', state: 'acting', label: '拖拽测试' });
   const pill = doc.getElementById('copilot-live-pill');
   const gripTarget = { closest: s => (s === '[data-live-pill-grip]' ? gripTarget : null) };
 
@@ -1198,7 +1198,7 @@ test('Live Control 回归：胶囊拖拽指针捕获与 lostpointercapture/blur 
 
   // 1. 拖拽抓手调用 setPointerCapture，lostpointercapture 与 window blur 均释放捕获并结束拖拽态
   const live = createLiveControl({ doc, win });
-  live.onPresence({ agent: 'chat.ch1', role: 'chat', channel_id: 'ch1', state: 'acting', label: '拖拽测试' });
+  live.onPresence({ agent: 'main.ch1', role: 'main', channel_id: 'ch1', state: 'acting', label: '拖拽测试' });
   const pill = doc.getElementById('copilot-live-pill');
   const grip = pill._refs['[data-live-pill-grip]'];
 
@@ -1386,8 +1386,8 @@ test('Declarative Effects 前端运行时：applySystemUi 钳制与 CSSOM 应用
   // 2. createLiveControl 单步 ui.presence.fx 仅临时覆写 #copilot-aura / #copilot-live-pill，idle 与 taken_over 彻底清除且不破坏 :root 持久主题
   const live = C.createLiveControl({ doc, win });
   live.onPresence({
-    agent: 'chat.ch1',
-    role: 'chat',
+    agent: 'main.ch1',
+    role: 'main',
     channel_id: 'ch1',
     state: 'acting',
     label: '执行炫酷特效',
@@ -1403,7 +1403,7 @@ test('Declarative Effects 前端运行时：applySystemUi 钳制与 CSSOM 应用
   assert.equal(root.getAttribute('data-fx-aura'), 'neon', ':root 持久主题 aura_style 保持不变');
 
   // idle 清场应移除临时 fx 覆写
-  live.onPresence({ agent: 'chat.ch1', state: 'idle' });
+  live.onPresence({ agent: 'main.ch1', state: 'idle' });
   assert.equal(aura.getAttribute('data-fx-aura'), null);
   assert.equal(aura.style.getPropertyValue('--fx-aura-opacity'), '');
   assert.equal(aura.style.getPropertyValue('--fx-aura-c1'), '');

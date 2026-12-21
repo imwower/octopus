@@ -178,7 +178,7 @@ test('密码修改与登录共用失败计数，失败重试不再次计数，�
 test('Agent 不可发现、描述或调用改密码，拒绝及 MCP trace 不泄露参数', async t => {
   const { dir, post, bearer, traces } = await serve(t);
   const before = readFileSync(join(dir, 'admin-password.json'), 'utf8');
-  for (const address of ['chat.ch1.local', 'main.ch1.local', 'w1.ch1.local']) {
+  for (const address of ['main.ch1.local', 'w1.ch1.local']) {
     const headers = bearer(address);
     const found = await post('discover', { query: 'user.set_password' }, headers);
     assert.equal(found.body.total, 0);
@@ -350,7 +350,7 @@ test('Agent 令牌：每个地址一个，重新签发作废旧令牌；不能�
   assert.equal((await post('discover', {}, { authorization: `Bearer ${second}` })).status, 200);
   daemon.agents.revoke('main.ch1.local');
   assert.equal((await post('discover', {}, { authorization: `Bearer ${second}` })).status, 401);
-  for (const address of ['user:admin', 'web1.local', 'local', 'Main.ch1.local']) assert.throws(() => daemon.agents.issue(address), /不是 Agent 地址/);
+  for (const address of ['user:admin', 'web1.local', 'local', 'Main.ch1.local', 'chat.ch1.local']) assert.throws(() => daemon.agents.issue(address), /不是 Agent 地址/);
   const { cookie } = await login();
   for (const path of ['token', 'agent-token', 'tokens/issue']) assert.equal((await post(path, { address: 'main.ch1.local' }, { cookie })).status, 404);
   // 带了 Authorization 就只认令牌，不再回落到 cookie
@@ -360,16 +360,15 @@ test('Agent 令牌：每个地址一个，重新签发作废旧令牌；不能�
 // design.md 第 7 节权限表中已注册的 cmd。
 const visible: Record<string, string[]> = {
   user: ['account.check', 'account.clear_quota', 'account.create', 'account.delete', 'account.fetch_models', 'account.list', 'account.update', 'agent.get', 'agent.interrupt', 'agent.list', 'agent.resume', 'app.add', 'app.get', 'app.list', 'app.project_options', 'app.remove', 'app.update', 'approval.decide', 'approval.list', 'artifact.get', 'artifact.list', 'channel.archive', 'channel.create', 'channel.delete', 'channel.dialogue', 'channel.list', 'channel.mark_read', 'channel.post', 'channel.read', 'channel.ui_respond', 'channel.unarchive', 'channel.update', 'conn.close', 'conn.list', 'credential.add', 'credential.delete', 'credential.list', 'credential.refresh', 'credential.update', 'desktop.get', 'desktop.health', 'desktop.list', 'desktop.recycle', 'desktop.restart', 'history.chain_stats', 'history.get', 'history.search', 'log.read', 'project.create', 'project.delete', 'project.get', 'project.list', 'project.update', 'rule.list', 'rule.revoke', 'schedule.create', 'schedule.delete', 'schedule.get', 'schedule.list', 'schedule.run_now', 'schedule.update', 'system.alerts', 'system.alerts_dismiss', 'system.config_update', 'system.health', 'user.set_password', 'worker.stop', 'worker.update'],
-  // main 只调度：没有 channel.post、shell.*、browser.*、artifact.save
-  main: ['agent.get', 'agent.list', 'agent.progress', 'agent.resume', 'agent.sleep', 'artifact.delete', 'artifact.get', 'artifact.list', 'channel.dialogue', 'channel.list', 'channel.read', 'desktop.get', 'desktop.health', 'desktop.list', 'desktop.recycle', 'desktop.restart', 'history.chain_stats', 'history.get', 'history.search', 'inbox.ack', 'inbox.claim', 'inbox.read', 'log.read', 'outbox.send', 'project.get', 'schedule.create', 'schedule.delete', 'schedule.get', 'schedule.list', 'schedule.run_now', 'schedule.update', 'target.list', 'worker.spawn', 'worker.stop', 'worker.update'],
+  // main 直接面向用户并调度 worker：有 channel.post，没有 shell.*、browser.*、artifact.save
+  main: ['agent.get', 'agent.list', 'agent.progress', 'agent.resume', 'agent.sleep', 'artifact.delete', 'artifact.get', 'artifact.list', 'channel.dialogue', 'channel.list', 'channel.post', 'channel.read', 'desktop.get', 'desktop.health', 'desktop.list', 'desktop.recycle', 'desktop.restart', 'history.chain_stats', 'history.get', 'history.search', 'inbox.ack', 'inbox.claim', 'inbox.read', 'log.read', 'outbox.send', 'project.get', 'schedule.create', 'schedule.delete', 'schedule.get', 'schedule.list', 'schedule.run_now', 'schedule.update', 'target.list', 'worker.spawn', 'worker.stop', 'worker.update'],
   worker: ['agent.get', 'agent.list', 'agent.progress', 'artifact.save', 'history.chain_stats', 'history.get', 'history.search', 'inbox.ack', 'inbox.claim', 'inbox.read', 'log.read', 'outbox.send', 'shell.close', 'shell.exec', 'target.list'],
-  chat: ['agent.get', 'artifact.get', 'channel.dialogue', 'channel.post', 'channel.read', 'history.chain_stats', 'history.get', 'history.search', 'inbox.ack', 'inbox.claim', 'inbox.read', 'outbox.send', 'schedule.get', 'schedule.list'],
 };
 
-test('user 与 chat、main、worker 各自只看到、只能执行自己的 cmd；越权不进目录，chat 执行 log.read 返回 FORBIDDEN', async t => {
+test('user 与 main、worker 各自只看到、只能执行自己的 cmd；越权不进目录', async t => {
   const { post, login, bearer, store } = await serve(t);
   const identities: Record<string, Record<string, string>> = {
-    user: { cookie: (await login()).cookie }, main: bearer('main.ch1.local'), worker: bearer('w1.ch1.local'), chat: bearer('chat.ch1.local'),
+    user: { cookie: (await login()).cookie }, main: bearer('main.ch1.local'), worker: bearer('w1.ch1.local'),
   };
   const names = z.object({ cmds: z.array(z.object({ name: z.string() })), total: z.number() });
   const all = [...new Set(Object.values(visible).flat())].sort();
@@ -393,8 +392,7 @@ test('user 与 chat、main、worker 各自只看到、只能执行自己的 cmd�
       const described = await post('describe', { name }, headers);
       assert.deepEqual([described.status, code(described)], [404, 'NOT_FOUND'], `${role} describe ${name}`);
       const executed = await post('execute', { name, arguments: {} }, headers);
-      const expected = role === 'chat' && name === 'log.read' ? [403, 'FORBIDDEN'] : [404, 'NOT_FOUND'];
-      assert.deepEqual([executed.status, code(executed)], expected, `${role} execute ${name}`);
+      assert.deepEqual([executed.status, code(executed)], [404, 'NOT_FOUND'], `${role} execute ${name}`);
     }
   }
   // 越权调用没有执行，也没有写执行记录
@@ -418,7 +416,7 @@ test('浏览器接管命令仅登录用户可调用，Agent 不能发现或执�
     const stopped = await post('execute', args, user);
     assert.equal(code(stopped), 'INVALID_ARGUMENTS');
     assert.match(errorBody.parse(stopped.body).error.message, /浏览器未启动/);
-    for (const address of ['chat.ch1.local', 'main.ch1.local', 'w1.ch1.local']) {
+    for (const address of ['main.ch1.local', 'w1.ch1.local']) {
       const headers = bearer(address);
       for (const response of [await post('describe', { name }, headers), await post('execute', args, headers)]) {
         assert.deepEqual([response.status, code(response)], [404, 'NOT_FOUND']);
@@ -508,23 +506,18 @@ test('计划 Agent 只能访问本项目，停用计划模块会拒绝调用并�
   const user = caller({ cookie: (await login()).cookie });
   const mainHeaders = bearer('main.ch1.local');
   const main = caller(mainHeaders);
-  const chat = caller(bearer('chat.ch1.local'));
   const { schedule: foreign } = planResult.parse((await user('schedule.create', { ...scheduleInput, project_id: 'p2', channel_id: 'cx' })).body.result);
-  for (const agent of [main, chat]) {
-    assert.deepEqual(z.object({ schedules: z.array(z.unknown()) }).parse((await agent('schedule.list', {})).body.result).schedules, []);
-    assert.equal(code(await agent('schedule.list', { project_id: 'p2' })), 'FORBIDDEN');
-    for (const scope of [{}, { project_id: 'p2' }]) assert.equal(code(await agent('schedule.get', { ...scope, id: foreign.id })), 'FORBIDDEN');
-  }
+  assert.deepEqual(z.object({ schedules: z.array(z.unknown()) }).parse((await main('schedule.list', {})).body.result).schedules, []);
+  assert.equal(code(await main('schedule.list', { project_id: 'p2' })), 'FORBIDDEN');
+  for (const scope of [{}, { project_id: 'p2' }]) assert.equal(code(await main('schedule.get', { ...scope, id: foreign.id })), 'FORBIDDEN');
   for (const scope of [{}, { project_id: 'p2' }]) {
     assert.equal(code(await main('schedule.create', { ...scheduleInput, ...scope, channel_id: 'cx' })), 'FORBIDDEN');
     for (const cmd of ['schedule.update', 'schedule.delete', 'schedule.run_now']) {
       assert.equal(code(await main(cmd, { ...scope, id: foreign.id })), 'FORBIDDEN');
-      assert.equal(code(await chat(cmd, { ...scope, id: foreign.id })), 'NOT_FOUND');
     }
   }
-  assert.equal(code(await chat('schedule.create', scheduleInput)), 'NOT_FOUND');
   const { schedule: own } = planResult.parse((await user('schedule.create', { ...scheduleInput, project_id: 'p1', channel_id: 'ch2' })).body.result);
-  for (const agent of [main, chat]) assert.equal(planResult.parse((await agent('schedule.get', { id: own.id })).body.result).schedule.id, own.id);
+  assert.equal(planResult.parse((await main('schedule.get', { id: own.id })).body.result).schedule.id, own.id);
   assert.equal(code(await main('schedule.update', { id: own.id, channel_id: 'cx' })), 'FORBIDDEN');
   assert.deepEqual(pendingPlans.parse((await user('approval.list', {})).body.result).approvals, []);
   const queued = main('schedule.update', { id: own.id, enabled: false }, 'disabled-plan');
@@ -537,7 +530,7 @@ test('计划 Agent 只能访问本项目，停用计划模块会拒绝调用并�
   assert.deepEqual([described.status, described.body.enabled], [200, false]);
   assert.equal(code(await main('schedule.create', scheduleInput)), 'CMD_DISABLED');
   assert.equal(code(await main('schedule.list', {})), 'CMD_DISABLED');
-  assert.equal(code(await chat('schedule.get', { id: own.id })), 'CMD_DISABLED');
+  assert.equal(code(await main('schedule.get', { id: own.id })), 'CMD_DISABLED');
 });
 
 test('user 能用 account.* 和 channel.*，Agent 不能用 account.*', async t => {
@@ -549,7 +542,7 @@ test('user 能用 account.* 和 channel.*，Agent 不能用 account.*', async t 
   assert.deepEqual(z.object({ channels: z.array(z.object({ id: z.string() })) }).parse(channels.body.result).channels.map(c => c.id), ['ch1', 'ch2', 'cx']);
   assert.equal((await user('channel.read', { channel: 'cx' })).status, 200);
   assert.deepEqual(missing(await user('channel.read', { channel: 'nope' })), [400, 'INVALID_ARGUMENTS', true]);
-  for (const address of ['main.ch1.local', 'w1.ch1.local', 'chat.ch1.local']) {
+  for (const address of ['main.ch1.local', 'w1.ch1.local']) {
     const agent = caller(bearer(address));
     assert.equal(code(await agent('account.list', {})), 'NOT_FOUND');
     assert.equal(code(await agent('account.check', { id: 'x' })), 'NOT_FOUND');
@@ -557,23 +550,22 @@ test('user 能用 account.* 和 channel.*，Agent 不能用 account.*', async t 
 });
 
 test('只读管理 cmd：按角色收窄范围，没有的数据返回空或不存在', async t => {
-  const { caller, login, bearer, daemon } = await serve(t);
+  const { caller, login, bearer } = await serve(t);
   const user = caller({ cookie: (await login()).cookie });
   const main = caller(bearer('main.ch1.local'));
   const worker = caller(bearer('w1.ch1.local'));
   const agents = z.object({ agents: z.array(z.object({ address: z.string(), role: z.string(), inbox: z.number(), model: z.null(), desktop: z.null() })) });
   const addresses = async (call: typeof user, args: object) => agents.parse((await call('agent.list', args)).body.result).agents.map(a => a.address);
-  assert.deepEqual(await addresses(user, {}), ['chat.ch1.local', 'main.ch1.local', 'w1.ch1.local', 'chat.ch2.local', 'main.ch2.local', 'chat.cx.local', 'main.cx.local']);
-  assert.deepEqual(await addresses(user, { project: 'p2' }), ['chat.cx.local', 'main.cx.local']);
-  assert.deepEqual(await addresses(main, {}), ['chat.ch1.local', 'main.ch1.local', 'w1.ch1.local', 'chat.ch2.local', 'main.ch2.local']);
+  assert.deepEqual(await addresses(user, {}), ['main.ch1.local', 'w1.ch1.local', 'main.ch2.local', 'main.cx.local']);
+  assert.deepEqual(await addresses(user, { project: 'p2' }), ['main.cx.local']);
+  assert.deepEqual(await addresses(main, {}), ['main.ch1.local', 'w1.ch1.local', 'main.ch2.local']);
   assert.deepEqual(await addresses(main, { role: 'main' }), ['main.ch1.local', 'main.ch2.local']);
   assert.deepEqual(await addresses(main, { project: 'p2' }), []);
-  assert.deepEqual(await addresses(worker, {}), ['chat.ch1.local', 'main.ch1.local', 'w1.ch1.local']);
+  assert.deepEqual(await addresses(worker, {}), ['main.ch1.local', 'w1.ch1.local']);
   assert.deepEqual(await addresses(worker, { role: 'worker' }), ['w1.ch1.local']);
 
   // inbox 是真实的待处理数
-  const chat = caller({ authorization: `Bearer ${daemon.agents.issue('chat.ch1.local')}` });
-  assert.equal((await chat('outbox.send', { to: 'main.ch1.local', body: '你好' })).status, 200);
+  assert.equal((await user('channel.post', { channel: 'ch1', body: '你好' })).status, 200);
   assert.equal(z.object({ inbox: z.number() }).parse((await user('agent.get', { address: 'main.ch1.local' })).body.result).inbox, 1);
   // 跨项目、范围外与不存在报同样的错
   for (const address of ['main.cx.local', 'w9.ch1.local', 'main.nope.local', 'main.ch1.mbp']) assert.deepEqual(missing(await main('agent.get', { address })), [400, 'INVALID_ARGUMENTS', true], address);
@@ -596,10 +588,11 @@ test('只读管理 cmd：按角色收窄范围，没有的数据返回空或不�
   assert.deepEqual(missing(await user('account.check', { id: 'none' }), /未知 AI 提供商/), [400, 'INVALID_ARGUMENTS', true]);
 });
 
-test('管理查询和领取的执行记录只存摘要：本频道 worker、chat 读不到 main 查到的完整结果，main 自己按 request_id 回放完整结果', async t => {
-  const { caller, bearer } = await serve(t);
+test('管理查询和领取的执行记录只存摘要：本频道 worker 读不到 main 查到的完整结果，main 自己按 request_id 回放完整结果', async t => {
+  const { caller, bearer, store } = await serve(t);
+  enlistAgent(store, 'w2.ch1.local', { grants: ['shell'] });
   const main = caller(bearer('main.ch1.local'));
-  assert.equal((await caller(bearer('chat.ch1.local'))('outbox.send', { to: 'main.ch1.local', body: 'chat 发给 main 的正文' })).status, 200);
+  assert.equal((await caller(bearer('w2.ch1.local'))('outbox.send', { to: 'main.ch1.local', body: 'w2 发给 main 的正文' })).status, 200);
   const queries: [string, object][] = [
     ['agent.get', { address: 'main.ch2.local' }], ['agent.list', {}], ['project.get', {}], ['desktop.list', {}], ['inbox.claim', {}],
   ];
@@ -609,9 +602,9 @@ test('管理查询和领取的执行记录只存摘要：本频道 worker、chat
     assert.equal(r.status, 200, name);
     first.push(r.body);
   }
-  const results = ['chat.ch2.local', '"inbox"', '"channels"', '"desktops"', 'replay'];
-  // 消息本身在 ch1，chat 能读到；worker 只能看自己收发的消息
-  const leaked = (json: string, markers = [...results, 'chat 发给 main 的正文']) => markers.filter(s => json.includes(s));
+  const results = ['"inbox"', '"channels"', '"desktops"', 'replay'];
+  // worker 只能看自己收发的消息，读不到 main 的管理查询完整结果与 w2 发给 main 的正文
+  const leaked = (json: string, markers = [...results, 'w2 发给 main 的正文']) => markers.filter(s => json.includes(s));
 
   const worker = caller(bearer('w1.ch1.local'));
   const records = z.object({ messages: z.array(z.object({ id: z.number(), from: z.string(), cmd: z.string().nullable() })) });
@@ -626,10 +619,6 @@ test('管理查询和领取的执行记录只存摘要：本频道 worker、chat
   const agentGet = z.object({ result: z.unknown() }).parse((await worker('history.get', { id: calls.find(r => r.cmd === 'agent.get')?.id })).body.result);
   assert.deepEqual(agentGet.result, { address: 'main.ch2.local' });
 
-  const read = await caller(bearer('chat.ch1.local'))('channel.read', { channel: 'ch1', limit: 100 });
-  assert.equal(read.status, 200);
-  assert.deepEqual(leaked(JSON.stringify(read.body), results), []);
-
   for (const [i, [name, args]] of queries.entries()) assert.deepEqual((await main(name, args, `q${i}`)).body, first[i], name);
   assert.equal(z.object({ inbox: z.number(), project: z.string() }).parse(z.object({ result: z.unknown() }).parse(first[0]).result).project, 'p1');
 });
@@ -640,13 +629,13 @@ test('不同调用者用同一个 request_id，结果互相隔离；同一调用
   const main = caller(bearer('main.ch1.local'));
   const mainCx = caller(bearer('main.cx.local'));
   const [a, b, c] = await Promise.all([
-    user('agent.list', { project: 'p2' }, 'same'), main('agent.list', {}, 'same'), mainCx('agent.list', { role: 'chat' }, 'same'),
+    user('agent.list', { project: 'p2' }, 'same'), main('agent.list', {}, 'same'), mainCx('agent.list', { role: 'main' }, 'same'),
   ]);
   assert.deepEqual([a.status, b.status, c.status], [200, 200, 200]);
   const addresses = (r: { body: Record<string, unknown> }) => z.object({ agents: z.array(z.object({ address: z.string() })) }).parse(r.body.result).agents.map(x => x.address);
-  assert.deepEqual(addresses(a), ['chat.cx.local', 'main.cx.local']);
-  assert.deepEqual(addresses(b), ['chat.ch1.local', 'main.ch1.local', 'w1.ch1.local', 'chat.ch2.local', 'main.ch2.local']);
-  assert.deepEqual(addresses(c), ['chat.cx.local']);
+  assert.deepEqual(addresses(a), ['main.cx.local']);
+  assert.deepEqual(addresses(b), ['main.ch1.local', 'w1.ch1.local', 'main.ch2.local']);
+  assert.deepEqual(addresses(c), ['main.cx.local']);
   // 各自重试拿回自己的结果
   assert.deepEqual((await user('agent.list', { project: 'p2' }, 'same')).body, a.body);
   assert.deepEqual((await main('agent.list', {}, 'same')).body, b.body);

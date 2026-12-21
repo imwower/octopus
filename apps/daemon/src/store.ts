@@ -13,7 +13,7 @@ import type { AppSchema } from './connector.ts';
 import type { ProviderSessions } from './runtime.ts';
 import type { UiAnswer, UiResponse, UiSpec } from './gen-ui.ts';
 
-export const origins = ['user', 'chat', 'main', 'worker', 'system', 'program', 'node', 'canvas'] as const;
+export const origins = ['user', 'main', 'worker', 'system', 'program', 'node', 'canvas'] as const;
 export const outcomes = ['succeeded', 'failed', 'rejected', 'expired', 'uncertain'] as const;
 export const TOGGLEABLE_BUILTIN_APPS = ['ui', 'canvas', 'schedules', 'fs', 'shell', 'browser', 'fetch'] as const;
 export const CORE_BUILTIN_APPS = ['daemon', 'artifact'] as const;
@@ -101,11 +101,11 @@ const projectSchema = z.object({
 // 产物的归属由 daemon 按保存者的可信身份写入；file 是后端目录里的文件名，只在 daemon 内部用（第 4.5 节）。
 const artifactSchema = z.object({ ref: z.string(), file: z.string(), project: z.string(), channel: z.string(), name: z.string(), size: z.number(), saved_by: z.string(), saved_at: z.string(), source: z.enum(['user', 'agent']), mime: z.string().nullable(), message_id: z.number().nullable() });
 
-// Agent 登记（第 8.2 节）：chat、main 第一次被唤醒时登记，worker 在 worker.spawn 时登记。grants 是授予的 cmd 前缀。
+// Agent 登记（第 8.2 节）：main 第一次被唤醒时登记，worker 在 worker.spawn 时登记。grants 是授予的 cmd 前缀。
 const agentSchema = z.object({
   address: z.string(),
   channel: z.string(),
-  role: z.enum(['chat', 'main', 'worker']),
+  role: z.enum(['main', 'worker']),
   session_id: z.string(),
   model: z.string().nullable(),
   grants: z.string().transform(text => z.array(z.string()).parse(JSON.parse(text))),
@@ -1000,6 +1000,31 @@ export function openStore(path: string) {
     }
     db.exec("UPDATE channels SET is_default = 1 WHERE name = 'default' AND NOT EXISTS (SELECT 1 FROM channels c2 WHERE c2.project = channels.project AND c2.is_default = 1)");
     db.exec('CREATE INDEX IF NOT EXISTS canvases_project_pinned_updated ON canvases (project, pinned, updated_at DESC)');
+    // 一次性幂等启动迁移：收敛历史 3 角色库遗留的 chat 记录到 main，避免运行期散落 chat 分支。
+    db.exec(`
+      UPDATE messages SET origin = 'main' WHERE origin = 'chat';
+      UPDATE messages
+        SET "to" = 'main.' || substr("to", 6),
+            status = 'queued',
+            claimed_at = NULL
+        WHERE "to" LIKE 'chat.%'
+          AND kind IN ('message', 'report')
+          AND status IN ('queued', 'claimed')
+          AND origin = 'user';
+      UPDATE messages
+        SET status = 'done'
+        WHERE "to" LIKE 'chat.%'
+          AND kind IN ('message', 'report')
+          AND status IN ('queued', 'claimed');
+      UPDATE agent_turns
+        SET finished_at = COALESCE(finished_at, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+            outcome = COALESCE(outcome, 'stopped')
+        WHERE address LIKE 'chat.%' AND finished_at IS NULL;
+      DELETE FROM agent_sleep WHERE address LIKE 'chat.%';
+      DELETE FROM agent_provider_sessions WHERE agent LIKE 'chat.%';
+      DELETE FROM native_openai_history WHERE agent LIKE 'chat.%';
+      DELETE FROM agents WHERE role = 'chat' OR address LIKE 'chat.%';
+    `);
     db.prepare("INSERT OR IGNORE INTO meta (key, value) VALUES ('schema_version', ?)").run(SCHEMA_VERSION);
     db.exec('COMMIT');
   } catch (error) {
@@ -1211,8 +1236,8 @@ export function openStore(path: string) {
     return [...new Set(parsed.map(name => name.trim()).filter(Boolean))];
   }
   const events = openEvents(db);
-  const dialogueStmt = db.prepare(`SELECT ${MESSAGE_LIST_COLUMNS} FROM messages WHERE project = ? AND channel = ? AND kind = 'message' AND hops = 0 AND origin IN ('user', 'chat') AND NOT EXISTS (SELECT 1 FROM event_deliveries ed WHERE ed.posted = messages.id) ORDER BY id DESC LIMIT ?`);
-  const dialogueBeforeStmt = db.prepare(`SELECT ${MESSAGE_LIST_COLUMNS} FROM messages WHERE project = ? AND channel = ? AND kind = 'message' AND hops = 0 AND origin IN ('user', 'chat') AND id < ? AND NOT EXISTS (SELECT 1 FROM event_deliveries ed WHERE ed.posted = messages.id) ORDER BY id DESC LIMIT ?`);
+  const dialogueStmt = db.prepare(`SELECT ${MESSAGE_LIST_COLUMNS} FROM messages WHERE project = ? AND channel = ? AND kind = 'message' AND hops = 0 AND origin IN ('user', 'main') AND NOT EXISTS (SELECT 1 FROM event_deliveries ed WHERE ed.posted = messages.id) ORDER BY id DESC LIMIT ?`);
+  const dialogueBeforeStmt = db.prepare(`SELECT ${MESSAGE_LIST_COLUMNS} FROM messages WHERE project = ? AND channel = ? AND kind = 'message' AND hops = 0 AND origin IN ('user', 'main') AND id < ? AND NOT EXISTS (SELECT 1 FROM event_deliveries ed WHERE ed.posted = messages.id) ORDER BY id DESC LIMIT ?`);
   const lastChannelUserStmt = db.prepare(`SELECT "from" FROM messages WHERE channel = ? AND kind = 'message' AND origin = 'user' AND "from" LIKE 'user:%' ORDER BY id DESC LIMIT 1`);
   const channelUsersStmt = db.prepare(`SELECT DISTINCT "from" FROM messages WHERE channel = ? AND kind = 'message' AND origin = 'user' AND "from" LIKE 'user:%'`);
   const uiVersionById = db.prepare('SELECT * FROM ui_versions WHERE user_id = ? AND id = ?');

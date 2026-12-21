@@ -117,7 +117,7 @@ const artifacts = join(dir, 'artifacts');
 // 服务目录按容器引擎的状态列出内置浏览器（第 8.5 节）。
 const browser = createBrowser({ store, artifacts, emitAsset: channel => { daemon.emitAsset(channel); }, emit: event => { daemon.emitBrowserEngine(event); }, container: createBrowserContainers({ instance: dir, database: store.instanceId }) });
 const apps = createApps({ store, connectors, managedConnectors: managed, peerSummary: name => peer.summary(name), peerDiscover: (name, signal) => peer.discover(name, signal), projectOptions: { peer: (app, project, signal) => peer.projectOptions(app.name, project, signal) }, cmds: () => daemon.cmds(), browserEngineStatus: browser.engineStatus, turnChains: turns.chains });
-const mailbox = createMailbox({ store, turns, approvalRoute: (...args) => peer.approvalRoute(...args), outboxRoute: (...args) => peer.outboxRoute(...args), peerSummary: name => peer.summary(name), peerDiscover: (name, signal) => peer.discover(name, signal), peerSeedEventCursor: (name, project, signal) => peer.seedEventCursor(name, project, signal), redact: redactCredentialArgs(secrets), readOnly: apps.readOnly, resolveTarget: apps.resolveTarget, resolveConnectionChannel: id => shell.channelOf(id), scheduleError: (message, project) => logs.write('error', 'schedules', message, project) });
+const mailbox = createMailbox({ store, turns, approvalRoute: (...args) => peer.approvalRoute(...args), peerSummary: name => peer.summary(name), peerDiscover: (name, signal) => peer.discover(name, signal), peerSeedEventCursor: (name, project, signal) => peer.seedEventCursor(name, project, signal), redact: redactCredentialArgs(secrets), readOnly: apps.readOnly, resolveTarget: apps.resolveTarget, resolveConnectionChannel: id => shell.channelOf(id), scheduleError: (message, project) => logs.write('error', 'schedules', message, project) });
 const onMcpCall = process.env.OCTOPUS_MCP_TRACE === '1' ? (call: McpCall) => console.log(`mcp-call ${JSON.stringify(call)}`) : undefined;
 const auth = createAuth({ passwords });
 const providers = openProviders(dir);
@@ -165,6 +165,7 @@ const openai = createNativeOpenAiRuntime({
 });
 const runner = createRunner({
   store, mailbox, daemon, turns, models, providers: providers.repository, config, shell, apps, url: () => agentUrl, log: logs, runtimes: { codex, agy, claude, openai },
+  completePeerRun: (caller, channel, result, at) => peer.completeRun(caller, channel, result, [], { at, deferNotify: true }),
   onPresenceClear: info => {
     uiBridge.clearPresence({
       ...info,

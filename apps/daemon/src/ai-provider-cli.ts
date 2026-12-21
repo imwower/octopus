@@ -1,4 +1,4 @@
-// 用法：pnpm provider import --from claude-d|claude-o；pnpm provider check <id>；pnpm provider list；pnpm provider agent-model <chat|main|worker> <提供商 id>/<模型>
+// 用法：pnpm provider import --from claude-d|claude-o；pnpm provider check <id>；pnpm provider list；pnpm provider agent-model <main|worker> <提供商 id>/<模型>
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
@@ -20,14 +20,14 @@ try {
     console.log(JSON.stringify(await checkProvider(providers, id, claudeCheckRunner()), null, 2));
   } else if (action === 'list') {
     console.log(JSON.stringify(listProviders(providers), null, 2));
-  } else if (action === 'agent-model' && ref && (id === 'chat' || id === 'main' || id === 'worker')) {
+  } else if (action === 'agent-model' && ref && (id === 'main' || id === 'worker')) {
     // worker 的可用模型设为只有这一个。
     const models = openAgentModels(stateDir(), providers);
     if (id === 'worker') models.setWorkers([ref]);
     else models.set(id, ref);
     console.log(`${id} 的模型已设为 ${ref}`);
   } else {
-    throw new Error('用法：provider import --from claude-d|claude-o；provider check <id>；provider list；provider agent-model <chat|main|worker> <提供商 id>/<模型>');
+    throw new Error('用法：provider import --from claude-d|claude-o；provider check <id>；provider list；provider agent-model <main|worker> <提供商 id>/<模型>');
   }
 } catch (error) {
   console.error(error instanceof Error ? error.message : '执行失败');

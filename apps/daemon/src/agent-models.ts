@@ -1,19 +1,25 @@
-// Agent 的模型配置（design.md 第 8.2 节）：状态目录下的 agent-models.json，{chat, main, worker}。chat、main 各是一个模型引用
-// <提供商 id>/<模型>，worker 是可用模型的引用列表（旧文件里的单值按一项的列表读，下次写入时存成列表）。
-// 不设默认值；chat、main 每一轮读，worker 派生时从可用模型里定下来。
+// Agent 的模型配置（design.md 第 8.2 节）：状态目录下的 agent-models.json，{main, worker}。main 是一个模型引用
+// <提供商 id>/<模型>，worker 是可用模型的引用列表（旧文件里的单值按一项的列表读，旧的 chat 键在读取时自动忽略，下次写入时存成新格式）。
+// 不设默认值；main 每一轮读，worker 派生时从可用模型里定下来。
 import { join } from 'node:path';
 import { z } from 'zod';
 import { cachedStateFile, isProviderModelEnabled, modelAgentCapability, type Provider, type Providers } from './ai-provider.ts';
 import { ensurePrivateDir, writePrivate } from './state.ts';
 
 const refSchema = z.string().refine(value => value.trim().length > 0);
-const configSchema = z.strictObject({ chat: refSchema.optional(), main: refSchema.optional(), worker: z.union([refSchema, z.array(refSchema).min(1)]).optional() })
+const configSchema = z.strictObject({ main: refSchema.optional(), worker: z.union([refSchema, z.array(refSchema).min(1)]).optional() })
   .transform(({ worker, ...rest }) => ({ ...rest, ...(worker === undefined ? {} : { worker: typeof worker === 'string' ? [worker] : worker }) }));
-export type SingleRole = 'chat' | 'main';
+export type SingleRole = 'main';
+
+function stripLegacyChat(raw: unknown): unknown {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw) || !('chat' in raw)) return raw;
+  const { chat: _legacy, ...rest } = raw as Record<string, unknown>;
+  return rest;
+}
 
 export function openAgentModels(dir: string, providers: Pick<Providers, 'repository'>) {
   const file = join(dir, 'agent-models.json');
-  const cached = cachedStateFile(file, text => configSchema.parse(JSON.parse(text)), () => ({}));
+  const cached = cachedStateFile(file, text => configSchema.parse(stripLegacyChat(JSON.parse(text))), () => ({}));
   const read = () => structuredClone(cached.read());
   function write(config: ReturnType<typeof read>) {
     ensurePrivateDir(dir);

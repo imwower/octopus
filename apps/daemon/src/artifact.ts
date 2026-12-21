@@ -319,7 +319,7 @@ export function registerArtifactCmds(add: Register, store: Store, root: string, 
     name: 'artifact.get',
     description: '按引用读取一个产物。Agent 限本项目和频道；界面须给 project。\n默认按 UTF-8 文本返回；不是文本时用 encoding: base64。',
     schema: z.strictObject({ ref: text, project: text.optional(), encoding: encoding.optional() }),
-    roles: ['user', 'main', 'chat'], risk: 'read',
+    roles: ['user', 'main'], risk: 'read',
     execute({ ref, project, encoding = 'utf8' }, { caller }) {
       const cv = parseCanvas(caller);
       const artifact = owned(ref, projectOf(caller, project));

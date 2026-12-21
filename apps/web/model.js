@@ -35,7 +35,7 @@ export function loginError(status, code, retryAfter) {
   return '暂时无法登录，请重试';
 }
 
-// 消息表里时间线上能看到的三种：用户的消息、chat 的回复、daemon 的系统通知（ui.md 第 3.2 节）。
+// 消息表里时间线上能看到的三种：用户的消息、main（含历史 chat）的回复、daemon 的系统通知（ui.md 第 3.2 节）。
 // 只进 inbox 的系统事件 channel 为空，channel.read 读不到；执行记录和 Agent 之间的消息不上时间线。
 export function timelineKind(row) {
   if (row.kind === 'report') return row.channel ? 'notice' : null;

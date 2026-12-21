@@ -144,7 +144,7 @@ async function setupEnv(t: import('node:test').TestContext, opts?: { denyChannel
   const loginRes = await auth.login('admin', 'secret-pass-123');
   assert.ok('session' in loginRes);
   const cookie = `octopus_session=${loginRes.session}`;
-  const chatToken = daemon.agents.issue(agentAddress('chat', 'ch1'));
+  const chatToken = daemon.agents.issue(agentAddress('main', 'ch1'));
 
   const httpRequest = (method: string, path: string, body?: unknown, headers: Record<string, string> = {}) =>
     new Promise<{ status: number; headers: Record<string, string | string[] | undefined>; body: string; json: () => any }>((resolve, reject) => {
@@ -180,7 +180,7 @@ async function setupEnv(t: import('node:test').TestContext, opts?: { denyChannel
 test('canvas.create / update / list / get / rollback 全生命周期与幂等回滚', async t => {
   const env = await setupEnv(t);
   {
-    const chat = agentAddress('chat', 'ch1');
+    const chat = agentAddress('main', 'ch1');
     const user = 'user:admin';
 
     // 1. Agent 创建画布：故意传入外部 project/channel，应被忽略并自动绑定自身所在 (p1, ch1)
@@ -299,8 +299,8 @@ test('canvas.create / update / list / get / rollback 全生命周期与幂等回
 test('canvas 权限隔离、大小上限与参数校验', async t => {
   const env = await setupEnv(t);
   {
-    const chatCh1 = agentAddress('chat', 'ch1');
-    const chatCh2 = agentAddress('chat', 'ch2');
+    const chatCh1 = agentAddress('main', 'ch1');
+    const chatCh2 = agentAddress('main', 'ch2');
     const user = 'user:admin';
 
     // 超 256 KiB 返回 INVALID_ARGUMENTS
@@ -358,8 +358,8 @@ test('canvas 权限隔离、大小上限与参数校验', async t => {
 test('GET /canvas/sandbox 与 GET /canvas/download 鉴权、CSP、桥接注入与隔离校验', async t => {
   const env = await setupEnv(t, { denyChannelForUser: 'ch2' });
   {
-    const chatCh1 = agentAddress('chat', 'ch1');
-    const chatCh2 = agentAddress('chat', 'ch2');
+    const chatCh1 = agentAddress('main', 'ch1');
+    const chatCh2 = agentAddress('main', 'ch2');
 
     const htmlRes = await env.daemon.catalog.execute({
       name: 'canvas.create',
@@ -469,8 +469,8 @@ test('channel.post 画布卡片引用校验、canvas.updated WS 广播与审批�
   const ws = await connectWs(env.port, env.cookie);
   t.after(() => ws.close());
   {
-    const chatCh1 = agentAddress('chat', 'ch1');
-    const chatCh2 = agentAddress('chat', 'ch2');
+    const chatCh1 = agentAddress('main', 'ch1');
+    const chatCh2 = agentAddress('main', 'ch2');
     const user = 'user:admin';
 
     const nextOfType = async (type: string) => {
@@ -683,15 +683,15 @@ test('POST /api/canvas/call：单源桥接、显式只读白名单、永久 403 
     denyChannelForUser: 'ch2',
     extraReadOnly: ['demo.read_ok', 'demo.read_private', 'demo.host_only', 'log.read', 'system.alerts', 'credential.list'],
   });
-  const chatCh1 = agentAddress('chat', 'ch1');
-  const chatCh2 = agentAddress('chat', 'ch2');
+  const chatCh1 = agentAddress('main', 'ch1');
+  const chatCh2 = agentAddress('main', 'ch2');
 
   // 注册测试命令：只读显式放行、只读未放行、高危 interrupt、hostOnly、以及敏感只读命令
   env.daemon.register({
     name: 'demo.read_ok',
     description: '允许画布只读查询',
     schema: z.strictObject({ q: z.string().optional(), project: z.string().optional(), channel: z.string().optional() }),
-    roles: ['chat', 'user'],
+    roles: ['main', 'user'],
     risk: 'read',
     canvasReadable: true,
     execute(args, { caller }) {
@@ -702,7 +702,7 @@ test('POST /api/canvas/call：单源桥接、显式只读白名单、永久 403 
     name: 'demo.read_private',
     description: '未声明 canvasReadable 的只读命令',
     schema: z.strictObject({ q: z.string().optional() }),
-    roles: ['chat', 'user'],
+    roles: ['main', 'user'],
     risk: 'read',
     execute(args) {
       return { secret: args.q ?? 'x' };
@@ -854,7 +854,7 @@ test('POST /api/canvas/call：单源桥接、显式只读白名单、永久 403 
 
 test('canvas_grants：once 规范化哈希与原子并发消费、canvas_version 复用/版本升级失效/撤销、external 禁版本授权', async t => {
   const env = await setupEnv(t);
-  const chatCh1 = agentAddress('chat', 'ch1');
+  const chatCh1 = agentAddress('main', 'ch1');
   const user = 'user:admin';
 
   // canonicalArgsHash 键序无关、值敏感
@@ -870,7 +870,7 @@ test('canvas_grants：once 规范化哈希与原子并发消费、canvas_version
     name: 'demo.write',
     description: '内部写操作',
     schema: z.strictObject({ target: z.string(), payload: z.record(z.string(), z.unknown()).optional() }),
-    roles: ['chat', 'user'],
+    roles: ['main', 'user'],
     risk: 'internal',
     async execute(args) {
       // 在异步执行期间开启独立 SQLite 事务：若外层仍持有事务，此处会立即抛出 cannot start a transaction within a transaction
@@ -885,7 +885,7 @@ test('canvas_grants：once 规范化哈希与原子并发消费、canvas_version
     name: 'demo.ext',
     description: '外联写操作',
     schema: z.strictObject({ url: z.string() }),
-    roles: ['chat', 'user'],
+    roles: ['main', 'user'],
     risk: 'external',
     execute(args) {
       extCount += 1;
@@ -1064,7 +1064,7 @@ test('canvas_grants：once 规范化哈希与原子并发消费、canvas_version
 
 test('callBatch 上限 5 条、批量合并审批卡等待回传与单画布并发上限 6', async t => {
   const env = await setupEnv(t, { extraReadOnly: ['demo.slow_read'] });
-  const chatCh1 = agentAddress('chat', 'ch1');
+  const chatCh1 = agentAddress('main', 'ch1');
   const user = 'user:admin';
 
   let slowRelease: (() => void)[] = [];
@@ -1072,7 +1072,7 @@ test('callBatch 上限 5 条、批量合并审批卡等待回传与单画布并�
     name: 'demo.slow_read',
     description: '慢查询',
     schema: z.strictObject({ idx: z.number() }),
-    roles: ['chat', 'user'],
+    roles: ['main', 'user'],
     risk: 'read',
     canvasReadable: true,
     async execute(args) {
@@ -1084,7 +1084,7 @@ test('callBatch 上限 5 条、批量合并审批卡等待回传与单画布并�
     name: 'demo.batch_write',
     description: '批量写操作',
     schema: z.strictObject({ n: z.number() }),
-    roles: ['chat', 'user'],
+    roles: ['main', 'user'],
     risk: 'internal',
     execute(args) {
       return { done: args.n * 10 };
@@ -1167,7 +1167,7 @@ test('callBatch 上限 5 条、批量合并审批卡等待回传与单画布并�
 
 test('P0-1 回归：混合批次 once_candidate 批准后原子消费防双花、并发消费冲突 409 回滚、同批重复单次项绑定不同 once', async t => {
   const env = await setupEnv(t);
-  const chatCh1 = agentAddress('chat', 'ch1');
+  const chatCh1 = agentAddress('main', 'ch1');
   const user = 'user:admin';
   const executed: string[] = [];
 
@@ -1175,7 +1175,7 @@ test('P0-1 回归：混合批次 once_candidate 批准后原子消费防双花�
     name: 'demo.op_a',
     description: '单次操作 A',
     schema: z.strictObject({ k: z.number() }),
-    roles: ['chat', 'user'],
+    roles: ['main', 'user'],
     risk: 'external',
     execute(args) {
       executed.push(`a:${args.k}`);
@@ -1186,7 +1186,7 @@ test('P0-1 回归：混合批次 once_candidate 批准后原子消费防双花�
     name: 'demo.op_b',
     description: '单次操作 B',
     schema: z.strictObject({ k: z.number() }),
-    roles: ['chat', 'user'],
+    roles: ['main', 'user'],
     risk: 'external',
     execute(args) {
       executed.push(`b:${args.k}`);
@@ -1328,7 +1328,7 @@ test('P0-1 回归：混合批次 once_candidate 批准后原子消费防双花�
 
 test('P0-2 回归：高危跨项目与写删命令硬 403 拒绝（browsers.* / browser.* / artifact.save / artifact.delete / asset.* / fs.* / shell.* / target.*）', async t => {
   const env = await setupEnv(t);
-  const chatCh1 = agentAddress('chat', 'ch1');
+  const chatCh1 = agentAddress('main', 'ch1');
   const created = await env.daemon.catalog.execute({
     name: 'canvas.create',
     arguments: { title: '黑名单校验', html: '<div>deny</div>' },
@@ -1372,8 +1372,8 @@ test('P0-2 回归：高危跨项目与写删命令硬 403 拒绝（browsers.* / 
 
 test('Batch 3A：canvas.pin 权限、项目级 pinned_only 列表与 origin=canvas 永久禁止', async t => {
   const env = await setupEnv(t, { denyChannelForUser: 'ch2' });
-  const chatCh1 = agentAddress('chat', 'ch1');
-  const chatCh2 = agentAddress('chat', 'ch2');
+  const chatCh1 = agentAddress('main', 'ch1');
+  const chatCh2 = agentAddress('main', 'ch2');
   const user = 'user:admin';
 
   const c1Res = await env.daemon.catalog.execute({
@@ -1507,7 +1507,7 @@ test('Batch 3A：旧库缺少 canvases.pinned 列时幂等补齐且保留已有�
 
 test('P0-3 回归：服务端审批等待有界超时与 AbortSignal 取消立即释放配额', async t => {
   const env = await setupEnv(t);
-  const chatCh1 = agentAddress('chat', 'ch1');
+  const chatCh1 = agentAddress('main', 'ch1');
   const user = 'user:admin';
   const created = await env.daemon.catalog.execute({
     name: 'canvas.create',
@@ -1554,7 +1554,7 @@ test('P0-3 回归：服务端审批等待有界超时与 AbortSignal 取消立�
 
 test('P1-4 回归：禁止 chat 经 bindUi 伪造 canvas.approve 卡片且直调 /execute 拒 canvas.approve', async t => {
   const env = await setupEnv(t);
-  const chatCh1 = agentAddress('chat', 'ch1');
+  const chatCh1 = agentAddress('main', 'ch1');
   const user = 'user:admin';
 
   // 先建立用户发言，确保 lastChannelUser 存在
@@ -1590,7 +1590,7 @@ test('P1-4 回归：禁止 chat 经 bindUi 伪造 canvas.approve 卡片且直调
     name: 'demo.guarded',
     description: '需审批命令',
     schema: z.strictObject({}),
-    roles: ['chat', 'user'],
+    roles: ['main', 'user'],
     risk: 'internal',
     execute: () => ({ ok: true }),
   });
@@ -1620,7 +1620,7 @@ test('P1-4 回归：禁止 chat 经 bindUi 伪造 canvas.approve 卡片且直调
 
 test('P1-5 回归：画布调用 artifact.get/list 与 schedule.get/list 严格隔离在所属频道内', async t => {
   const env = await setupEnv(t);
-  const chatCh1 = agentAddress('chat', 'ch1');
+  const chatCh1 = agentAddress('main', 'ch1');
   const user = 'user:admin';
 
   // 注册真实 artifact 与 schedule 命令
@@ -1636,7 +1636,7 @@ test('P1-5 回归：画布调用 artifact.get/list 与 schedule.get/list 严格�
   writeFileSync(join(artifactRoot, '0000000000000001'), 'secret-ch1', 'utf8');
   writeFileSync(join(artifactRoot, '0000000000000002'), 'secret-ch2', 'utf8');
   env.store.addArtifact({ ref: 'art_ch1', project: 'p1', channel: 'ch1', name: 'a1.txt', file: '0000000000000001', size: 10, saved_by: chatCh1, saved_at: '2026-12-06T10:00:00Z' });
-  env.store.addArtifact({ ref: 'art_ch2', project: 'p1', channel: 'ch2', name: 'a2.txt', file: '0000000000000002', size: 10, saved_by: agentAddress('chat', 'ch2'), saved_at: '2026-12-06T10:01:00Z' });
+  env.store.addArtifact({ ref: 'art_ch2', project: 'p1', channel: 'ch2', name: 'a2.txt', file: '0000000000000002', size: 10, saved_by: agentAddress('main', 'ch2'), saved_at: '2026-12-06T10:01:00Z' });
 
   // 在同项目 p1 下的 ch1 与 ch2 各创建一条 schedule
   const sch1Res = await env.daemon.catalog.execute({
@@ -1725,8 +1725,8 @@ test('P1 #4：已归档频道的画布拒绝创建、更新、回滚与固定，
 
 test('Live Control：canvas.create 与 canvas.update 实时广播 ui.presence 遥测且不被宿主接管阻塞', async t => {
   const env = await setupEnv(t, { denyChannelForUser: 'ch2' });
-  const chatCh1 = agentAddress('chat', 'ch1');
-  const chatCh2 = agentAddress('chat', 'ch2');
+  const chatCh1 = agentAddress('main', 'ch1');
+  const chatCh2 = agentAddress('main', 'ch2');
   const adminFrames: Record<string, unknown>[] = [];
   env.uiBridge.onConnect('conn-admin', 'user:admin', text => { adminFrames.push(JSON.parse(text)); return true; });
   env.uiBridge.onMessage('conn-admin', JSON.stringify({ type: 'ui.hello', session_id: 'sess-canvas', route: '#channel/ch1', rev: 1, focused: true }));
@@ -1753,7 +1753,7 @@ test('Live Control：canvas.create 与 canvas.update 实时广播 ui.presence �
   assert.equal(createPresence.label, '销售大盘');
   assert.equal(createPresence.channel_id, 'ch1');
   assert.equal(createPresence.agent, chatCh1);
-  assert.equal(createPresence.role, 'chat');
+  assert.equal(createPresence.role, 'main');
   assert.equal(typeof createPresence.at, 'string');
   adminFrames.length = 0;
 

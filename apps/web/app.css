@@ -1901,7 +1901,7 @@ button.conn:active:not(:disabled) { transform: scale(0.99); }
 
 /* 2. 增强虚拟光标与动作气泡 */
 .copilot-cursor {
-  --cursor-color: var(--agent-chat);
+  --cursor-color: var(--agent-main);
   position: absolute;
   top: 0;
   left: 0;
@@ -1912,7 +1912,6 @@ button.conn:active:not(:disabled) { transform: scale(0.99); }
 }
 .copilot-cursor.is-entering { animation: copilot-cursor-in var(--t-mid) var(--ease-decel) both; }
 .copilot-cursor.is-leaving { opacity: 0; }
-.copilot-cursor.is-chat { --cursor-color: var(--agent-chat); }
 .copilot-cursor.is-main { --cursor-color: var(--agent-main); }
 .copilot-cursor.is-worker { --cursor-color: var(--agent-worker); }
 .copilot-cursor.is-w1 { --cursor-color: var(--agent-w1); }
@@ -2088,7 +2087,7 @@ button.conn:active:not(:disabled) { transform: scale(0.99); }
   transform: translateY(-2px);
 }
 .copilot-target, .ai-target-pulse {
-  --pulse-color: var(--agent-chat);
+  --pulse-color: var(--agent-main);
   outline: 1.5px solid color-mix(in oklch, var(--pulse-color) 66%, transparent);
   outline-offset: 1px;
   box-shadow: 0 0 0 3px color-mix(in oklch, var(--pulse-color) 20%, transparent), 0 0 14px 2px color-mix(in oklch, var(--pulse-color) 28%, transparent);

@@ -11,15 +11,14 @@
 | 概念 | 说明 |
 | --- | --- |
 | 项目 / 频道 | 项目下多个频道；项目分内部、用户、外部三类（第 1.1 节）；用户项目和频道只能由用户创建；每个项目有 `default` 频道 |
-| chat agent | 每频道一个，只负责聊天。接用户和本频道 main 的消息，把请求与原消息引用转给 main，把 main 的进展、提问和结果逐次转述给用户；不拆解或执行工作，不替 main 承诺结果，读不到 worker 与 main 的内部调度消息 |
-| main agent | 每频道一个，只负责思考、拆解、派活与判断。接 chat、系统和 worker 的消息，可多次给 chat 汇报；按需读取、搜索本项目历史，无事可处理时 sleep；不直接回复用户，不执行具体工作，没有 desktop，不能创建频道 |
-| worker agent | 由 main 派生，执行具体工作，结束后回收 |
-| Agent | chat、main、worker 的统称。模型由宿主 CLI 调用，业务工具走 daemon 的 cmd，不持有外部业务凭证（第 6.6、8 节） |
-| desktop（工作台） | 执行命令的工作环境，和 Agent 相互独立：带常用软件包，`shell.*` 在这里运行；没有 AI key、凭证和 Agent 令牌，不挂宿主机目录，可联网，能访问宿主和 daemon（第 8 节），长期存在。只有 worker 有，每个一个，chat 和 main 没有；desktop 之间不共享文件。工作区可回收，要留下的提交并推送 Git 或用 `artifact.save` 保存（第 8 节）；英文复数为 desktops |
+| main agent | 每频道一个，负责直接面向用户对话、思考规划、任务拆解与 worker 统筹调度。接用户消息、计划与事件唤醒（一跳直达）以及 worker 回报；常规回复直接流式输出并自动脱敏落库，带附件、`ui` 交互块、`reply_to` 或单轮多条消息时用 `channel.post`；按需读取、搜索本项目历史，无事可处理时 `agent.sleep`；不执行具体命令或操作容器，没有 desktop，不能创建频道；跨节点协作通过 `peer.delegate` / `peer.complete` 完成 |
+| worker agent | 由 main 派生，在独立 desktop 中执行具体工作（`shell.*`、`fs.*`、`browser.*`、`artifact.save`、连接器应用与绑定凭证），结果经 `outbox.send` 发回 main，结束后回收 |
+| Agent | main、worker 的统称。模型由宿主 CLI 或 daemon 原生工具循环调用，业务工具走 daemon 的 cmd，不持有外部业务凭证（第 6.6、8 节） |
+| desktop（工作台） | 执行命令的工作环境，和 Agent 相互独立：带常用软件包，`shell.*` 在这里运行；没有 AI key、凭证和 Agent 令牌，不挂宿主机目录，可联网，能访问宿主和 daemon（第 8 节），长期存在。只有 worker 有，每个一个，main 没有；desktop 之间不共享文件。工作区可回收，要留下的提交并推送 Git 或用 `artifact.save` 保存（第 8 节）；英文复数为 desktops |
 | cmd | 功能的唯一形式，可以理解为改版的 REST 接口（第 4 节） |
 | 信箱 | 每个 Agent 一对 inbox/outbox，是同一条逻辑消息的收发视图，承载 Agent 之间的 cmd（第 5 节） |
 | 事件 | 核心模块，与凭证、应用、连接器并列：记录“发生了什么”，由模块代码发布，订阅者按各自的进度处理；和业务消息、执行记录是三种模型，互相引用但不等同（第 5.5 节） |
-| 节点 | 一个 Octopus 实例。节点之间按出站与入站能力对等互联（不区分客户端/服务端产品形态）；来访节点凭令牌认证，认证主体是令牌，不是用户，也不是第四种 Agent 角色（第 3.1、6.8 节）。界面统一叫 Octopus，代码里残留的 conductor 命名待改 |
+| 节点 | 一个 Octopus 实例。节点之间按出站与入站能力对等互联（不区分客户端/服务端产品形态）；来访节点凭令牌认证，认证主体是令牌，不是用户，也不是第三种 Agent 角色（第 3.1、6.8 节）。界面统一叫 Octopus，代码里残留的 conductor 命名待改 |
 | 凭证（credential） | 节点内复用的认证钥匙串（4 类纯认证材料：`token`、`password`、`key`、`headers`），不含业务 API 地址或范围，只给 worker 经应用使用，由 daemon 的凭证模块统一管理（第 6 节） |
 | 应用（app） | Agent 可调用的能力实例，分「已添加」（基于已安装连接器或内置 `peer`，配置凭证、业务选项与功能开关）与「内置」（`browser`、`fetch`、`artifact`、`daemon`、`ui`，不可删除）；每个应用是独立的授权与调用目标 `app:<name>`（内置浏览器为 `browser:<engine>`）（第 6.2.4 节） |
 | AI provider（AI 提供商） | AI 提供商（OpenAI、Anthropic、智谱等）及其接入方式，供 Agent 和调用 API 的能力引用，不是 Agent 的目标（第 6.7 节） |
@@ -35,8 +34,8 @@
 
 | `kind` | 是什么 | 规则 |
 | --- | --- | --- |
-| `internal`（内部） | 系统项目，只有 octopus 一个（见下） | 由系统创建，不能删除，也不能改分类；有 `default` 频道、chat 和 main，worker 按需派生；权限规则和其他项目一样 |
-| `user`（用户） | 用户创建的普通项目，默认分类 | 只能由用户创建；创建时填名称（同一 host 下不重名），同一个弹窗里可选服务、自定义三个角色（ui.md 第 2.2 节；`project.create` 的 `services`，第 6.2.4 节），建出来都是这一类，并自动建一个名为 `default` 的频道（频道名只需在项目内不重名，第 3 节）。不做重命名，支持受保护的删除（第 6.7.1 节） |
+| `internal`（内部） | 系统项目，只有 octopus 一个（见下） | 由系统创建，不能删除，也不能改分类；有 `default` 频道和 `main`，`worker` 按需派生；权限规则和其他项目一样 |
+| `user`（用户） | 用户创建的普通项目，默认分类 | 只能由用户创建；创建时填名称（同一 host 下不重名），同一个弹窗里可选服务、自定义两个角色（ui.md 第 2.2 节；`project.create` 的 `services`，第 6.2.4 节），建出来都是这一类，并自动建一个名为 `default` 的频道（频道名只需在项目内不重名，第 3 节）。不做重命名，支持受保护的删除（第 6.7.1 节） |
 | `external`（外部） | 其他节点上的项目（第 3.1 节） | M1 之后再做；节点间不浏览对方项目，远端同名项目不映射成本地项目（第 3.1 节），是否需要这一类待定 |
 
 界面上内部项目不隐藏：项目切换面板把它列在分隔线下，带“内部”标签（ui.md 第 2 节）。分类不是权限，cmd 调用不受影响。
@@ -44,18 +43,18 @@
 内部项目只有 octopus 一个（已实现）：
 
 - **octopus**：Octopus 初始化时创建，用于自身维护和自我改进（第 8.1 节）。只有它能用宿主权限（第 7 节），自动执行默认打开，可以用 `project.update` 关掉。第 2、4.5、7、8.1 节写的宿主权限、`docker.*` 可见范围和自动执行默认值都只指它。
-- 节点互联不建内部项目，没有专属的 chat、main、worker，也不换个名字另建接待项目（第 6.8 节，目标）。
+- 节点互联不建内部项目，没有专属的 main 或 worker，也不换个名字另建接待项目（第 6.8 节）。
 - 升级和重启复用已有项目。
 - 实现（最小版）：项目表 `projects(id, name, kind, auto_run, created_at)`，`kind` 只有 `user`、`internal`。内部项目靠固定名称区分；名称 `octopus`、`conductor` 是保留名，用户建项目时拒绝（`conductor` 是代码里遗留的保留名，不建这个项目）；宿主权限要求项目名是 `octopus` 且 `kind` 为 `internal`。本期名称就是项目 id（channels 表的 `project` 列），不改名。
 - 旧库没有项目表：打开库时把频道表里出现过的项目按 `user`、自动执行关闭补记录，建立时间取它最早的频道，已有记录的不动。
 - daemon 启动时幂等创建 octopus：没有就建（`internal`、自动执行打开、带 `default` 频道，频道 id 规则同第 3 节），已有内部项目不动。旧库里已有名为 `octopus` 的 `user` 项目时不改它的分类，拒绝启动并写明处理方法：备份库文件后用 `OCTOPUS_DB` 指定新库启动。`pnpm admin project-create` 不建内部项目。
 - 项目设置支持自动执行和服务开关（第 6.2.4 节）。
 
-### 1.2 角色与多轮交互（目标）
+### 1.2 角色与多轮交互
 
-- 三角色分工：chat 只聊天，main 只思考与派活，worker 只干活。不新增第四种 Agent 角色。
-- main 的用户可见内容（进展、问题、结果）逐次由 chat 转述到频道；main 不直接在频道发言。chat 与 main 分别运行，用户可以在 worker 执行期间继续发言；一轮模型运行或一次回复结束，不等于工作完成。
-- main 按需查本项目的频道历史、搜索记录，不靠 chat 每次传全量。chat 转交当前请求和原消息引用，既有项目范围权限不变（第 5.1 节），跨节点连接不开放本项目历史。
+- 双角色分工：`main` 负责直接与用户对话、思考规划、任务拆解与 worker 统筹调度；`worker` 负责隔离执行。不新增第三种 Agent 角色。
+- `main` 的常规文字回复直接在频道实时流式展示并自动脱敏落库（带附件、交互块 `ui`、`reply_to` 或单轮多条消息时用 `channel.post`）。`main` 与 `worker` 异步解耦运行，用户可以在 worker 执行期间继续发言；一轮模型运行或一次回复结束，不等于后台工作完成。
+- `main` 按需读取、搜索本项目的频道历史与记录，既有项目范围权限不变（第 5.1 节），跨节点连接不开放本项目历史。
 - 协作由多条普通消息推进：接受、追问、拒绝、回报、完成都是普通消息，靠回复引用关联。不设独立任务或流程模块，不设协作状态机，不引入新的协作实体。投递确认、关联回复与业务完成分开（第 5.2 节）。
 
 ## 2. 三层
@@ -97,7 +96,7 @@
 - 频道有 id 和名称两个标识。id 由 daemon 生成，本机唯一（如 `ch7`），建好后不变，Agent 地址和 cmd 参数都用它；名称由用户起，同一项目内不重名，不同项目可以重名（每个项目都有 `default`）。界面显示频道名称，Agent 地址出现在系统页的 Agents 列表和频道动态面板。名称存在 channels 表的 `name` 列，`(project, name)` 唯一。
 - 建项目只有一条路径：`project.create` 和可信入口 `pnpm admin project-create <名称>` 都按 ui.md 第 2.2 节的名称规则建一个 user 项目和它的 `default` 频道，频道 id 取 `ch<本库已有的最大编号 + 1>`。项目名就是项目 id，存在项目表（第 1.1 节），频道表的 `project` 列引用它。
 - 其他频道由 user 调 `channel.create({project, name})` 建，id 规则同上。名称规则同 ui.md 第 2 节的新建频道：去掉首尾空格、转成小写，空格换成 `-`，最长 64 个字符，不能含控制字符，此外不限字符；为空、超长、项目不存在、同一项目内重名都是 `INVALID_ARGUMENTS`。项目名同样最长 64 个字符。内部项目和其他项目一样可以建（第 1.1 节“权限规则和其他项目一样”）。执行记录记到这个项目，频道为空。
-- Agent 地址为 `<名称>.<频道 id>.<host>`：`chat.ch1.local`、`main.ch1.local`、`w1.ch1.local`。名称 `chat`、`main` 是频道固定的两个 Agent，其他名称都是 worker；角色只由地址解析得出。目标为 `<名称>.<host>`：`web1.local`。
+- Agent 地址为 `<名称>.<频道 id>.<host>`：`main.ch1.local`、`w1.ch1.local`。名称 `main` 是频道固定的主控 Agent，其余名称（不含历史保留名 `chat`）都是 worker；角色只由地址解析得出。目标为 `<名称>.<host>`：`web1.local`。
 - 界面的调用者不是地址，记为 `user:<账号>`（当前只有 `user:admin`），角色为 user，所以不会和 Agent 地址或目标重名。
 - 第一版只有 `local`。跨节点不靠把 host 换成主机名寻址：远端资源是节点服务发现到的、节点限定的不透明引用，不按名称匹配，也不直接写对方的 Agent 地址（第 3.1 节，目标）。
 - 调用者身份由 daemon 根据 Agent 绑定，不从参数读取；HTTP 上用户凭登录会话、Agent 凭 daemon 签发的令牌（第 4.2.1 节）。
@@ -147,7 +146,7 @@
 - 入口为 `POST /discover`、`POST /describe`、`POST /execute`、`POST /execute_batch`、`POST /login`、`POST /logout`。除 `/logout` 外请求须为 `Content-Type: application/json` 的 JSON 对象，响应为 JSON。cmd 入口的输入与第 4.2 节一致，成功响应直接返回目录结果，不增加包装。Agent 的 CLI 另走 `POST /mcp`，内容还是这四个入口，见第 8.2 节。
 - **界面页面**：`pnpm start` 带界面目录 `apps/web`（唯一前端源码，无构建步骤，脚本是同源的 ES 模块），其他路径的 `GET`、`HEAD` 提供目录里的 `.html`、`.css`、`.js`、`.png` 文件（`/` 即 `index.html`），不用登录：页面里没有数据，数据都经 cmd 入口。路径解码后逐段检查，含 `..`、点开头的段、反斜杠、空字节或解码失败的一律 404；再按真实路径确认还在目录内，指到目录外的符号链接也是 404。响应带 `Content-Security-Policy`（脚本、图片和连接只许同源，样式和字体另许 Google Fonts，不许被嵌入）、`X-Content-Type-Options: nosniff`、`Cache-Control: no-cache`。
 - **健康检查**：`GET /healthz` 不用登录，只返回 200 `{"status":"ok"}`，不带版本和任何内部信息，HTTP 监听就绪后可用，给 bootloader 用（第 2.1 节）。其他方法按未知路径处理。
-- **推送**：`GET /ws` 升级为 WebSocket，只给登录的 user：只认会话 cookie，带 `Authorization` 头或没有有效会话时 401，路径不对 404，带 `Origin` 时须与 `Host` 一致，否则 403（WebSocket 不受 CORS 约束），协议版本不是 13 时 426。频道时间线上的新消息（user 的消息、chat 的回复、daemon 的系统通知，第 5 节），帧为 `{type: "message", message}`，`message` 与 `channel.read` 返回的一条相同，只推给能 `channel.read` 这个频道的调用者；新建的项目推 `{type: "project", project}`，`project` 与 `project.create` 的返回相同（含 `default` 频道，频道与 `channel.create` 的返回同形，`unread` 为 0）；新建的频道推 `{type: "channel", channel}`，`channel` 与 `channel.create` 的返回、user 调 `channel.list` 的一项相同；两种都在提交后推给所有连接（`/ws` 只接受 user，user 看得到全部项目），同一 `request_id` 重试拿回原结果时不再推，`pnpm admin project-create` 不经 daemon，也不推。确认请求的状态变化推 `{type: "approval", approval: {id, state, project, channel}}`（`state` 为 `waiting`、`executing`、`approved`（daemon 重启前发起的请求已同意、等发起者重试，第 7 节）、`rejected`、`expired`），只有这几项，界面据此重读 `approval.list`（第 7 节）；非只读的执行记录有了结果（成功、失败、结果不明）时推 `{type: "record", project, channel}`，项目级记录的 `channel` 为 `null`，界面据此刷新项目或频道记录；只读的不推，否则界面每次重读又多一条记录；用户上传、Agent 保存产物或截图时推 `{type: "asset", channel}`；chat 角色常规文本回复流式生成期间按与 `message` 相同的 `channel.read` 频道权限校验推送暂态流帧：`{type: "stream.delta", project, channel, stream_id, seq, delta}`（增量正文，仅限 chat 角色，`main` 与 `worker` 不推流，且绝不转发 `thinking`/`agent_thought_chunk`/`reasoning`）、`{type: "stream.reset", project, channel, stream_id}`（工具调用边界或本轮成功调用 `channel.post` 时清空暂态预览）、`{type: "stream.end", project, channel, stream_id, message_id}`（回合正常自动落库时带正式 `message_id` 供前端原子替换，否则 `message_id` 为 `null` 清理暂态预览），以及 `/ws` 建连或重连完成鉴权后为当前有权查看的在途流补发一次 `{type: "stream.snapshot", project, channel, stream_id, seq, text, from}`；程序版本变化本期不推。客户端仅能发送第 5.7.1 节允许的 UI Bridge 帧，业务调用仍经 cmd。每 30 秒 ping 一次并检查会话：会话到期或登出（`/logout` 时立即检查）的连接以 4401 关闭，上次 ping 没有回应的连接断开，客户端读得太慢（待发超过 8 MiB）时断开；daemon 退出时以 1001 关闭全部连接，关闭帧 1 秒内发不出去（客户端不读）的连接直接断开，不拖住退出。断线后界面按 `channel.read` 的位置补齐，不轮询。
+- **推送**：`GET /ws` 升级为 WebSocket，只给登录的 user：只认会话 cookie，带 `Authorization` 头或没有有效会话时 401，路径不对 404，带 `Origin` 时须与 `Host` 一致，否则 403（WebSocket 不受 CORS 约束），协议版本不是 13 时 426。频道时间线上的新消息（user 的消息、main 的回复、daemon 的系统通知，第 5 节），帧为 `{type: "message", message}`，`message` 与 `channel.read` 返回的一条相同，只推给能 `channel.read` 这个频道的调用者；新建的项目推 `{type: "project", project}`，`project` 与 `project.create` 的返回相同（含 `default` 频道，频道与 `channel.create` 的返回同形，`unread` 为 0）；新建的频道推 `{type: "channel", channel}`，`channel` 与 `channel.create` 的返回、user 调 `channel.list` 的一项相同；两种都在提交后推给所有连接（`/ws` 只接受 user，user 看得到全部项目），同一 `request_id` 重试拿回原结果时不再推，`pnpm admin project-create` 不经 daemon，也不推。确认请求的状态变化推 `{type: "approval", approval: {id, state, project, channel}}`（`state` 为 `waiting`、`executing`、`approved`（daemon 重启前发起的请求已同意、等发起者重试，第 7 节）、`rejected`、`expired`），只有这几项，界面据此重读 `approval.list`（第 7 节）；非只读的执行记录有了结果（成功、失败、结果不明）时推 `{type: "record", project, channel}`，项目级记录的 `channel` 为 `null`，界面据此刷新项目或频道记录；只读的不推，否则界面每次重读又多一条记录；用户上传、Agent 保存产物或截图时推 `{type: "asset", channel}`；非跨节点协作频道（`source.kind !== 'peer'`）中 `main` 常规文本回复流式生成期间按与 `message` 相同的 `channel.read` 频道权限校验推送暂态流帧：`{type: "stream.delta", project, channel, stream_id, seq, delta}`（增量正文，仅限普通频道的 `main`，`worker` 与跨节点协作频道不推流，且绝不转发 `thinking`/`agent_thought_chunk`/`reasoning`）、`{type: "stream.reset", project, channel, stream_id}`（工具调用边界或本轮成功调用 `channel.post` 时清空暂态预览）、`{type: "stream.end", project, channel, stream_id, message_id}`（回合正常自动落库时带正式 `message_id` 供前端原子替换，否则 `message_id` 为 `null` 清理暂态预览），以及 `/ws` 建连或重连完成鉴权后为当前有权查看的在途流补发一次 `{type: "stream.snapshot", project, channel, stream_id, seq, text, from}`；程序版本变化本期不推。客户端仅能发送第 5.7.1 节允许的 UI Bridge 帧，业务调用仍经 cmd。每 30 秒 ping 一次并检查会话：会话到期或登出（`/logout` 时立即检查）的连接以 4401 关闭，上次 ping 没有回应的连接断开，客户端读得太慢（待发超过 8 MiB）时断开；daemon 退出时以 1001 关闭全部连接，关闭帧 1 秒内发不出去（客户端不读）的连接直接断开，不拖住退出。断线后界面按 `channel.read` 的位置补齐，不轮询。
 - discover 的字段均可省略，默认 `query=""`、`limit=20`、`offset=0`；limit 为正安全整数，offset 为非负安全整数。describe 的 name、execute 的 name 须为非空字符串，describe 的 host 如提供须为非空字符串，execute 必须提供 arguments，request_id 如提供须为非空字符串。具体 cmd 参数继续由 catalog 的 schema 校验。
 - **身份**：三个 cmd 入口都要先认证，否则返回 401 `UNAUTHENTICATED`。带 `Authorization` 头时只认 Agent 令牌（`Bearer <令牌>`），不再看 cookie；否则看会话 cookie。请求体里的身份字段和其他请求头都不作为身份来源。处理器以第二个参数 `{ caller }` 读调用者：Agent 为地址，用户为 `user:admin`。一个 daemon 实例服务所有调用者，幂等键为调用者 × cmd × `request_id`，执行中的调用也按调用者区分。Peer 节点令牌仅用于独立的 `/node/v1/*` 接口（第 6.8 节），不用于通用 cmd 入口或 `/ws`。
 - **管理员登录**（用户，角色 user）：
@@ -155,12 +154,12 @@
   - `POST /login` 输入 `{account, password}`。成功返回 200 `{account, expires_at}` 和 `Set-Cookie: octopus_session=<会话>; Path=/; HttpOnly; SameSite=Strict; Max-Age=43200`；请求带 `X-Forwarded-Proto: https`（经 HTTPS 反向代理）时再加 `Secure`，本机 http 不加。会话为 32 字节随机值，内存里只存哈希，12 小时到期，daemon 重启后要重新登录。
   - 密码还是默认值（包括改回 `admin`）时，`/login` 一律返回 403 `FORBIDDEN`，提示先运行 `pnpm admin set-password`，正确和错误的密码都一样，不下发会话，也不计入失败次数：desktop 能访问本机端口，只监听回环地址挡不住它用默认密码登录成 user。
   - 账号或密码错误返回 401 `LOGIN_FAILED`，账号不对也照样算一次哈希。连续 5 次失败锁定 60 秒，锁定期间一律返回 429 `TOO_MANY_ATTEMPTS` 和 `Retry-After`，正确密码也不放行；登录逐个处理，并发的猜测也逐次计数；成功登录清零。系统只有一个账号，计数是全局的。
-  - 登录后以 `user.set_password` 修改密码，参数 `{current_password, new_password}`，返回 `{account: "admin", changed: true}`；仅 user 可发现和调用，chat、main、worker 均不可见。新密码不能为空且不能为 `admin`；不合规返回 `INVALID_ARGUMENTS`，当前密码错误返回 `CURRENT_PASSWORD_INCORRECT`，共用登录的连续失败计数、串行队列和锁定（`TOO_MANY_ATTEMPTS`）。复用登录校验和 CLI 的 scrypt 写入路径，已登录会话保持有效。
+  - 登录后以 `user.set_password` 修改密码，参数 `{current_password, new_password}`，返回 `{account: "admin", changed: true}`；仅 user 可发现和调用，main、worker 均不可见。新密码不能为空且不能为 `admin`；不合规返回 `INVALID_ARGUMENTS`，当前密码错误返回 `CURRENT_PASSWORD_INCORRECT`，共用登录的连续失败计数、串行队列和锁定（`TOO_MANY_ATTEMPTS`）。复用登录校验和 CLI 的 scrypt 写入路径，已登录会话保持有效。
   - 密码调用的整个参数只以本机密钥生成的 HMAC 指纹记入执行记录，供同一 `request_id` 的参数比对；明文及 scrypt 哈希不进入参数、结果、回放、日志、错误或 WebSocket。成功和失败都按第 5 节返回原结果，同 ID 换参数仍为 `IDEMPOTENCY_CONFLICT`；不另开 HTTP 入口。权限按第 7 节执行，不授予 Agent。
   - `POST /logout` 删除当前会话并清除 cookie，总是返回 200 `{logged_out: true}`。
   - 安全底线：监听地址不是回环地址（`127.0.0.0/8`、`::1`、`localhost`），而密码仍是 `admin`（包括改回 `admin`）时，拒绝启动，提示先运行 `pnpm admin set-password` 或只监听 `127.0.0.1`，退出码 1。
   - 防跨站请求：cookie 为 `SameSite=Strict`，入口只收 `application/json`，daemon 不发 CORS 头。
-- **Agent 令牌**（chat、main、worker）：
+- **Agent 令牌**（main、worker）：
   - 由 daemon 签发，每个 Agent 地址一个。只由可信代码在 daemon 进程内调用 `daemon.agents.issue(address)` 签发，每一轮开始时签发并交给这一轮的宿主 CLI，这一轮结束时作废（第 8.2 节）；没有 HTTP 申请入口。非 Agent 地址不能签发。
   - 令牌为 32 字节随机值，内存里只存哈希。重新签发即作废旧令牌，`daemon.agents.revoke(address)` 作废；daemon 重启后全部作废。
   - 令牌只交给对应宿主 CLI 轮次。desktop 仅接收运行标记，没有 Agent 令牌或管理员密码。
@@ -186,8 +185,8 @@
 | 前缀 | cmd | program |
 | --- | --- | --- |
 | `project` | `list`（可按 `kind` 筛选）/ `get` / `create`（名称，同一 host 下不重名；可同时带各角色的覆盖 `roles`，见第 8.2 节；建出来是 `user` 类，并自动建名为 `default` 的频道，频道 id 另外生成，见第 3 节）/ `update`（含项目级自动执行开关，第 7 节） | daemon |
-| `channel` | `list` / `read` / `create`（`{project, name}`，同一项目内不重名；daemon 生成频道 id，这个频道的 chat 和 main 第一次被唤醒时登记，见第 3 节）/ `archive`；`post`（在频道发消息：user 从界面发，chat 回复用户，只能发到自己所在频道）；`mark_read`（user 记下已读位置，第 5.3 节） | daemon |
-| `agent` | `list`（可按角色筛选）/ `get`，返回角色名、状态、模型及暂停字段；`interrupt({channel, mode?: 'chat' \| 'emergency'})` 暂停、`resume({report?, channel?})` 恢复，两个控制 cmd 仅供 user（第 8.2.1 节） | daemon |
+| `channel` | `list` / `read` / `create`（`{project, name}`，同一项目内不重名；daemon 生成频道 id，这个频道的 main 第一次被唤醒时登记，见第 3 节）/ `archive`；`post`（在频道发消息：user 从界面发，main 回复用户，只能发到自己所在频道）；`mark_read`（user 记下已读位置，第 5.3 节） | daemon |
+| `agent` | `list`（可按角色筛选）/ `get`，返回角色名、状态、模型及暂停字段；`interrupt({channel, mode?: 'main' \| 'emergency'})` 暂停（兼容旧别名 `'chat'`）、`resume({report?, channel?})` 恢复（`agent.resume` 对本频道 worker 的有限恢复见第 7、8.2.1 节） | daemon |
 | `worker` | `spawn`（授予 cmd 前缀，可指定模型，第 6.6、8.2 节）/ `stop`（清理它的宿主机工作目录与 desktop，结束它在各浏览器服务里打开的页面，第 8.2 节） | daemon |
 | `role` | `get({project?})` / `update({project?, role, model?, prompt?})`，系统默认或项目逐字段覆盖，均为 user 专用；schema、来源和生效时点见第 8.2 节 | daemon |
 | `desktop` | `list` / `get` / `restart` / `recycle` | daemon。容器只由可信控制面管理 |
@@ -241,14 +240,13 @@
 
 - 一张消息表承载全部 inbox/outbox：`id, from, to, kind, body, status, request_id, chain_id, hops, created_at, claimed_at`，另有 `project, channel` 用于按项目和频道查询。`kind` 为 `message`（Agent 之间的消息）、`call`（执行记录）、`report`（daemon 的系统通知）。执行记录另有 `cmd, target, state, authorization, credential_id, credential_version, outcome, finished_at` 几列，参数、结果或错误放在 `body`，不记版本（第 4.3 节）。
 - 投递就是 `outbox.send`，由 daemon 写表；有新消息时 daemon 唤醒对应 Agent，运行一轮（第 8.2 节）。
-- 频道对话也在这张表里，`kind` 为 `message`、`hops` 为 0，由 `channel.post`、自动回帖或 `outbox.send` 的 `receipt`/`passthrough` 写入：user 的消息 `from` 为 `user:admin`、`to` 为本频道的 chat，状态 queued，进 chat 的 inbox，并开启一条新链路（daemon 生成 `chain_id`），chat 转给 main 时带上它；chat 发往频道的回复 `to` 为 `channel`，状态 done，按单链/显式/引用规则写入 `chain_id`（混链或无链时为空），不进任何 inbox。界面时间线只显示这两种消息和 daemon 的系统通知。
+- 频道对话也在这张表里，`kind` 为 `message`、`hops` 为 0，由 `channel.post` 或 `main` 自动落库的最终回复写入：user 的消息 `from` 为 `user:admin`、`to` 为本频道的 `main`，状态 queued，进 `main` 的 inbox，并开启一条新链路（daemon 生成 `chain_id`）；`main` 发往频道的回复 `to` 为 `channel`，状态 done、`origin` 为 `main`（旧库遗留的 `origin = 'chat'` 消息在启动打开数据库时自动迁移为 `origin = 'main'`），按单链/显式/引用规则写入 `chain_id`（混链或无链时为空），不进任何 inbox。界面时间线只显示对话消息和 daemon 的系统通知。
 - 信箱至少送达一次，状态为 queued → claimed → done。默认纯内部信件合并 20ms，含用户信件的批次合并 30ms（启动时可配置覆盖）。内部窗口收到首封用户信件时，改为从该信件起等用户合并窗口，后续信件不推迟截止时间。每轮优先处理已领取信件，再按 ID 领取排队信件，每批最多 20 封，积压在轮末接续。整批消息总 UTF-8 字节 ≤ 16 KiB 时，轮次提示直接内联完整正文与附件并自动调用 `turns.markRead`，Agent 无需先调 `inbox.read` 即可处理；超出 16 KiB 或轮内新到达的信件不内联（提示标 `truncated: true`），回退由 `inbox.read({ ids?: number[] })` 批量拉取；`inbox.read` 保持幂等。`inbox.ack({ ids: number[] })` 在轮内外均可显式结单。`inbox.claim({})` 供轮外手工领取。
-- **消息路线**：用户 ↔ chat ↔ main ↔ worker。chat 接用户和 main；main 接 chat 和 worker；worker 接 main。
-  - chat 的 inbox 收用户消息和本频道 main 的消息，只能 `outbox.send` 给本频道 main，用 `channel.post` 回复用户。chat 轮次提示附带本频道只读状态摘要（活跃 worker 数量、状态及最近产物），供用户询问进度/状态/产物时零跳直答。chat 直接回复寒暄、澄清、模型身份、无需执行的内置能力与用法说明，以及只读状态摘要已覆盖的进度/活跃任务/近期产物问题；将实际执行、摘要未覆盖的实时排查、文件/代码/界面修改或多步工作立即用 `outbox.send` 原样转交 main，并优先附带可选 `receipt` 参数在同事务一步写频道回执并转发 main（不增跳数；频道回执写入本链 `chain_id`，并在发给 main 的信件上记录 `receipt_id`，向 main 暴露 `receipt_sent: true` 避免重复空确认）。转给 main 时带上原消息引用（`reply_to`，第 5.2 节），main 需要用户原话或更多上下文时用 `channel.read`、`history.search` 查。chat 自动落库的最终回复在本轮已领信件共享单一非空 `chain_id` 时继承该 `chain_id`（混链或无链时记 `null`，不猜测）；显式 `channel.post` 支持 chat 传入可选 `chain_id`，否则依次继承 `reply_to` 消息的 `chain_id`、本轮单一非空 `chain_id`，或记 `null`。
-  - main 的 inbox 收 chat 转来的用户请求和本频道 worker 的消息；系统回调直接随轮次交给 main（第 5.5 节）。收到 `receipt_sent: true` 的信件时，main 不再向 chat 发送空确认，仅在有实质新信息（明确范围/下一步的长任务派发、关键中间发现、需要确认或受阻、长任务里程碑）时发送中间进展。main 只调度不干活：用 `worker.spawn/update/stop` 和 `outbox.send` 指挥 worker，把汇总后的结论 `outbox.send` 给 chat，没有 `channel.post`。只要最终答复完整、清晰、可独立阅读且不需要交互卡片（`ui`）、澄清追问或 chat 侧对话包装，main 向 chat 发信默认传 `passthrough: true`（无论 0 个、1 个还是多个 worker 产出，可选 `attachments`），由 daemon 对正文执行内部地址/容器/页面 ID 脱敏后，以本频道 chat 身份直达频道（写入本链 `chain_id` 与 `reply_to`，`channel.dialogue` 可见），同时将 `main -> chat` 审计记录直接标为 `done` 且不唤醒 chat。
+- **消息路线**：用户 ↔ `main` ↔ `worker`。`outbox.send` 仅用于本频道 `main` 与 `worker` 之间的双向通信（不含旧版 `receipt` / `passthrough` / `schedule_result` 字段）。
+  - `main` 的 inbox 直接收用户消息、计划与事件触发以及本频道 `worker` 的消息；系统回调直接随轮次交给 `main`（第 5.5 节）。在普通频道中，`main` 的常规文字回复直接流式展示并在轮末经内部标识（内部 Agent 地址、desktop ID、page_id）脱敏后自动落库为频道消息（单一非空链路时继承 `chain_id`，混链或无链时记 `null`）；带附件、`ui` 交互块、`reply_to` 或单轮多条消息时用 `channel.post`（支持可选 `chain_id`，否则依次继承 `reply_to` 消息的 `chain_id`、本轮单一非空 `chain_id` 或 `null`）。`main` 通过 `worker.spawn/update/stop`、`outbox.send` 指挥 `worker`，无事可处理时用 `agent.sleep` 挂起。
   - `project.get({ summary: true })` 直接基于库内状态返回项目、worker 及可见目标，跳过实时 `desktops.list`（`docker ps`）外部进程调用；查容器状态仍走 `desktop.list`。
   - `agent.sleep` 除保留 `scanMs` 兜底巡检外，额外按 `sleep_until` 注册精确 `setTimeout` 唤醒定时器（上限 `2_147_483_647`ms），在提前唤醒、`kill`、`stop` 时清理并在重启时恢复。
-  - worker 的 inbox 只收 main 的消息，结果发回 main，不能 `channel.post`。
+  - `worker` 的 inbox 只收 `main` 的消息，结果经 `outbox.send` 发回 `main`，不能 `channel.post`。
   - 收发校验见第 7 节。
 - **系统通知**：时间线投影为 `kind: report`、`from: daemon`、`origin: system`、`status: done`，带事件类型和对象，不进信箱。main 自己调用 `worker.stop` 不产生停止通知。
 - **不设流量上限**：没有跳数上限和链路轮数预算，链路也没有停止状态，只保留 worker 数上限（第 8.2 节）。`hops` 继续由 `outbox.send` 递增，只用来区分对话（0）和显示顺序，不做拦截。已知取舍：main 和 worker 直接来回，没有自动上限，由用户暂停或终止频道（第 8.2.1 节）。
@@ -259,9 +257,8 @@
 ### 5.1 查询记录
 
 - `history.search` 查询对话和执行记录，按 cmd、目标、时间、频道、Agent 筛选，返回摘要，大结果给 artifact 引用；`history.get` 按 ID 读一条。
-- 范围：worker 查本频道的对话（`hops` 为 0 的消息）和执行记录，以及自己的 inbox/outbox；main 查本项目内所有频道的对话和执行记录，以及本项目内 chat、main、worker 的 inbox/outbox（含 main 自己的）。只读，不跨项目，不返回凭证内容。chat 只查本频道的时间线（用户消息、chat 的回复、系统通知）和自己的 inbox/outbox：main 的 outbox、执行记录和 worker 的消息都读不到，main 的调度过程不给 chat 看，要了解进度就问 main：
-  - `channel.read` 现在返回频道的全部行，所以 chat 调它时也按这个范围过滤；
-  - `outbox.send` 的执行记录里 `arguments` 和 `preview` 带着正文，只给 user 和 main，chat、worker 读到的不含这两项。这一列还要留着，同一 `request_id` 换参数时靠它返回 409，所以在读取时去掉，不在写入时去掉。
+- 范围：worker 查本频道的对话（`hops` 为 0 的消息）和执行记录，以及自己的 inbox/outbox；main 查本项目内所有频道的对话和执行记录，以及本项目内全部 Agent 的 inbox/outbox（含历史记录）。只读，不跨项目，不返回凭证内容：
+  - `outbox.send` 的执行记录里 `arguments` 和 `preview` 带着正文，只给 user 和 main，worker 读到的不含这两项。这一列还要留着，同一 `request_id` 换参数时靠它返回 409，所以在读取时去掉，不在写入时去掉。
 - 查询不改变消息状态，这一点不同于 `inbox.claim`。查询类调用和其他 cmd 一样遵守 `request_id` 幂等：幂等键为调用者 × cmd × `request_id`，同一 ID 重试返回第一次的结果，换参数返回 409。
 - 结果带时间，能否直接复用由 Agent 判断；记录也用来避免重复执行有副作用的操作。`request_id` 的幂等规则不变。读到的外部内容带来源标记（第 7 节）。
 - `channel.read` 与 `history.search` 有重叠：前者按频道顺序读消息，后者跨维度查询，两个都保留。
@@ -293,7 +290,7 @@ inbox 和 outbox 是同一条逻辑消息的两个视图：本机不复制两份
 界面 tab 和频道目录的未读数（ui.md 第 3.1 节）靠它，和 Agent 的 inbox 无关。
 
 - 按读者（`user:<账号>`）和频道各存一个已读位置：读到的最后一条消息 id，只前进不后退。新表 `channel_reads (reader, channel, last_read)`，经 `store.ts` 访问；旧库启动时 `CREATE TABLE IF NOT EXISTS` 建出，没有位置的按 0 算。
-- 未读数是已读位置之后时间线上的行（`hops` 为 0 的消息和系统通知，与第 5.1 节 chat 的时间线范围相同），不含读者自己发的；执行记录和 Agent 之间的内部消息不算。
+- 未读数是已读位置之后时间线上的行（`hops` 为 0 的消息和系统通知），不含读者自己发的；执行记录和 Agent 之间的内部消息不算。
 - `channel.mark_read({channel, id})`：只给 user。`id` 须是这个频道时间线上的行，否则 400；返回 `{channel, last_read, unread}`。界面在消息实际显示后调用，传显示过的最后一条，切到频道不自动清零。它的执行记录不归属项目和频道（同第 5 节全局设置类），Agent 读不到。
 - user 调 `channel.list` 时每个频道多一个 `unread`；Agent 调用不带这一项。未读数不经 `/ws` 推送，页面收到新消息时自己加一，需要时重新调 `channel.list`。
 
@@ -309,7 +306,7 @@ inbox 和 outbox 是同一条逻辑消息的两个视图：本机不复制两份
 | 事件：模块发布的原始事件和各订阅的进度 | 按事件的 scope，可以不属于任何项目和频道（第 5.5 节） | 经 `event.*` 查询 | 事件总线 |
 
 - 系统日志为运维文本，不作事件投递。daemon 写 `daemon-log.jsonl`（目录 `0700`、文件 `0600`），每行 `{time, level, source, message, project?}`，1 MiB 滚动只留上一份。凭证、令牌、连接串和消息正文不得入日志；输出和读取历史时统一脱敏，相关对象只记 ID。已归属的 runner、计划和 UI 失败标 `project`，全局认证/启动不标。写入失败不改变业务结果，只在连续故障首次报 stderr，每次仍重试；读 daemon 日志失败则报错，不当成空数据。
-- `log.read({level?, source?, since?, until?, keyword?, limit?, offset?, project?})` 仅 user 与 main/worker 可用；内部项目 Agent 可查全局，普通 Agent 锁自身项目（不包含未标记行及 bootloader 日志），chat 不可调用。`level` 为最低级别，`source` 精确匹配，`keyword` 子串匹配，默认 20 条、最多 100。倒序返回 `{logs, total, next_offset, bootloader_unavailable, write_failure}`；不限定项目且不限定来源或来源为 `bootloader` 才合并其日志。`write_failure` 为本次 daemon 最近写失败 `{at,error}`，只在重启后清除。记录仅写分页摘要。
+- `log.read({level?, source?, since?, until?, keyword?, limit?, offset?, project?})` 仅 user 与 main/worker 可用；内部项目 Agent 可查全局，普通 Agent 锁自身项目（不包含未标记行及 bootloader 日志）。`level` 为最低级别，`source` 精确匹配，`keyword` 子串匹配，默认 20 条、最多 100。倒序返回 `{logs, total, next_offset, bootloader_unavailable, write_failure}`；不限定项目且不限定来源或来源为 `bootloader` 才合并其日志。`write_failure` 为本次 daemon 最近写失败 `{at,error}`，只在重启后清除。记录仅写分页摘要。
 - bootloader 将同形日志写进 `<配置路径>.logs/bootloader.jsonl`，来源固定 `bootloader`，512 KiB 滚动；启停前建目录（`0700`）和文件（`0600`），写失败仅报控制台，不阻断升级。daemon 通过 `OCTOPUS_BOOTLOADER_LOG` 读当前文件和 `.1`，部署须挂目录且进程有权限读。`pnpm boot logs [配置路径] [--level info|warn|error] [--limit 条数]` 可离线按正序读（默认 info、50 条），缺文件或参数错出口 3。
 - `system.health()` 仅 user，返回 `{daemon:{version, started_at}}`，直启时版本为空。daemon 的错误用 `system.alert` 提醒用户，不写内置频道；同类别每 5 分钟仅推一次，最多跟踪 200 键。`system.alerts({since?,window_ms?})` 仅 user，返回 `{count,paused_agents,recent_errors,latest_at,dismissed_at,internal_channel}`；暂停 Agent 不受时间窗限制，每项带不透明确定性事件 `key`（覆盖 Agent 身份、暂停报告及创建时间、原因与 `sweep_failed_at`，或已停止清理失败的身份与时间），服务端过滤 `meta` 中已忽略的暂停 `key` 并按可见项重算 `count` 与 `latest_at`；错误默认最近 1 小时、严格晚于 `since` 与忽略水位、按来源及消息合并，倒序最多 20 条（含时间、来源、正文、次数和可选项目）。`system.alerts_dismiss({key} | {at?, keys?})` 仅 user（`key` 与 `at`/`keys` 互斥）：传 `key` 时仅记录当前仍活跃的该暂停事件 `key` 且不推进 `alerts_dismissed_at`；传 `keys`（含空数组）时仅记录列表中当前仍活跃的暂停事件 `key`，避免吞掉并发新到达的未见暂停告警；仅传 `at` 时单调推进 `alerts_dismissed_at`（不超过当前服务端时间）而不隐式吞掉未列出的暂停告警；同时传 `keys` 与 `at` 时在同一事务中原子持久化匹配的暂停事件 `key` 并单调推进水位；传入空对象 `{}` 时记录全部当前活跃暂停事件 `key` 并推进 `alerts_dismissed_at`。忽略只写 `meta`、不修改 `agents.paused_report` 也不恢复 Agent，并自动清理已失活的旧 `key`；出现新的暂停事件、原因或 `sweep_failed_at` 时 `key` 变化会自动重新显示。忽略成功后向 user WS 客户端广播 `system.alert` 同步其他标签页。
 - user 使用 `channel.read` 查频道动态；`history.search` 按经校验 `project` 查询项目记录，未指定则只查全局；可按 cmd、目标、频道、Agent、时间、`kind` 和 `outcome` 筛选，倒序分页。Agent 不得传 `project`，范围见第 5.1 节。`history.get` 可查 user 有权的一条记录，完整回放列永不外露；不提供跨项目搜索。
@@ -321,7 +318,7 @@ inbox 和 outbox 是同一条逻辑消息的两个视图：本机不复制两份
 - `x-octopus.events` 是数组，条目可以是完整类型名字符串，也可以是 `{ name, description?, payload_schema? }`，两种格式可以混用。最多 100 项，名称唯一且最长 160 字符；描述去除首尾空白后最长 512 字符；`payload_schema` 是最多 8192 字节的 JSON Schema 对象，保存前移除 schema 关键字 `pattern` 和 `patternProperties`。`options_schema.events` 仍只存类型名，扩展信息另存为 `event_defs`。`event.types` 和 `schedule.list.event_types` 返回事件元数据；未声明结构时使用通用对象 schema。结构仅用于发现字段和配置 `filter_json`，不改变入站校验。
 - 声明 `x-octopus.ws` 的启用应用由 daemon 建立 WS 连接，可发送 `{"type":"event","event_type":"example.message.received","payload":{}}`。声明事件的 HTTP 应用可用 `event.ingest_key_issue` 签发专用令牌，再以 `Authorization: Bearer …` 请求 `POST /events/ingest`，请求体使用相同字段并省略 `type`。轮换或吊销立即生效，服务端只存令牌摘要。`app.list` 和 `app.get` 仅为声明事件的 HTTP 应用返回布尔值 `event_ingest_key_set`。
 - 自定义事件的 `payload` 是不超过 8 KiB 的 JSON 对象。相同来源应用、类型与 `dedupe_key` 只写一次。事件链最大深度为 5。自定义 payload 不传凭证，也不作为 Agent 指令。连接器处理 Agent 触发的请求时，从 WS `event_context` 或 HTTP `X-Octopus-Event-Chain`、`X-Octopus-Event-Depth` 获取父链，回送事件须带相同 `chain_id` 和递增后的 `depth`。独立外部事件省略链字段。
-- 用户可按项目、频道、类型（精确或前缀 `.*`）和 payload 顶层字段等值订阅。连接器事件要求项目有对应的启用应用。`stream` 订阅按游标读取和确认；`chat` 订阅即时显示频道系统项，并把结构化触发交给 chat，由 chat 通知频道并委派 main，后续指令照常鉴权和确认。单次投递以事件和订阅 ID 去重；chat 的频道通知和委派成功后分别记录，重试不会重复发信。
+- 用户可按项目、频道、类型（精确或前缀 `.*`）和 payload 顶层字段等值订阅。连接器事件要求项目有对应的启用应用。`stream` 订阅按游标读取和确认；`main` 订阅即时显示频道系统项，并把结构化触发一跳直达 `main`（旧库遗留的 `target_role = 'chat'` 订阅与未结 `chat.*` 投递在打开数据库时自动迁移到 `main`），后续指令照常鉴权和确认。单次投递以事件和订阅 ID 去重，重试不会重复发信。
 - `event.list` 查询事件，`event.subscriptions` 查询订阅。无项目参数的 `event.list` 同时保留旧前端使用的 `subscriptions` 字段。现有节点订阅的快照、游标和确认合同保留。计划发布的 `schedule.fired` 以计划 ID 和触发时刻去重。
 
 #### 项目计划
@@ -329,8 +326,8 @@ inbox 和 outbox 是同一条逻辑消息的两个视图：本机不复制两份
 - 计划属于一个项目及其目标频道。触发方式为五段 Cron、单次时间或事件。Cron 使用 IANA 时区（默认 `Asia/Shanghai`），日与星期均受限制时取并集。夏令时跳过不存在的本地时间，重复时段按两个实际时刻运行。停机恢复时最多补发当前保存的一个到期时刻，再从当前时间计算下一次。
 - 定时、单次和手动运行发布 `schedule.fired`。事件计划通过项目订阅匹配系统事件及本项目启用应用声明的事件，支持精确类型、前缀 `.*`、指定来源与顶层等值筛选。系统事件的项目和频道范围照常生效。应用失去访问权限时暂停运行（含手动测试），已委派 main 的任务继续收尾。自动订阅排除 `schedule.fired`，避免计划互相触发。
 - 同一个计划同一时间只有一个运行。跳过策略记录被跳过的触发；排队最新策略只保存最近一个待处理触发。单次计划的到期时刻被消费后关闭自动触发，仍可手动运行。手动运行不会改变自动运行时间。
-- 首次投递在同一事务写运行记录、显示「定时任务：… 已触发」或「系统事件：… 已触发」、唤醒 chat。时间线项目本身是触发通知，chat 用 `outbox.send` 把用户配置的任务说明交给 main，每次派发独立跟踪，连接器内容仅是数据。现有审批门禁照常生效。main 可在同一链路向 chat 发信时附 `schedule_result`（运行 ID 和完成或失败状态）记录结果摘要；轮次结算后写入终态，即使 main 没有显式汇报也会更新。等待审批或下游 Agent 消息处理期间仍记为运行中；无法继续的轮次标记失败。频道显示触发、委派和需要确认的状态；完成即汇报模式显示终态，异常汇报模式仅在失败或需要确认时提示。
-- 用户在频道与 chat 对话提出计划需求，chat 可查询本项目计划并交由 main 创建或修改。`schedule.list/get` 对 user、main、chat 开放。`schedule.create/update/delete/run_now` 对 user、main 开放，main 的调用走 `external` 确认，本项目开启自动执行或命中规则时直接放行。Agent 省略项目时使用当前项目，创建时省略目标频道则用当前频道。不允许越项目查询或变更。内置 `daemon` 应用停用时，这些命令在 Agent 的目录里标为已停用，不可执行。
+- 首次投递在同一事务写运行记录、显示「定时任务：… 已触发」或「系统事件：… 已触发」、一跳直接唤醒 `main`。时间线项目本身是触发通知，连接器内容仅是数据，现有审批门禁照常生效。`main` 按任务说明直接处理或派发 `worker`，轮次结算后写入终态（等待审批或下游 Agent 消息处理期间仍记为运行中，无法继续的轮次标记失败）。频道显示触发、委派和需要确认的状态；完成即汇报模式显示终态，异常汇报模式仅在失败或需要确认时提示。
+- 用户在频道与 `main` 对话提出计划需求。`schedule.list/get` 对 user、`main` 开放；`schedule.create/update/delete/run_now` 对 user、`main` 开放，`main` 的写操作走 `external` 确认，本项目开启自动执行或命中规则时直接放行。Agent 省略项目时使用当前项目，创建时省略目标频道则用当前频道。不允许越项目查询或变更。内置 `daemon` 应用停用时，这些命令在 Agent 的目录里标为已停用，不可执行。
 - 用户在计划页查看、处理待确认和执行启用、暂停、立即运行、删除，不在界面创建或编辑。用户调用直接运行。运行记录随计划删除，计划和历史通过 `connector_app_v1` 的增量表落库。
 
 **跨节点分发**：
@@ -343,11 +340,11 @@ inbox 和 outbox 是同一条逻辑消息的两个视图：本机不复制两份
 
 ### 5.6 聊天内声明式交互块（Gen UI）
 
-`chat` 在需要用户做选择、对比方案、填写简短参数或查看指标/图例时，可通过 `channel.post` 附带可选声明式 JSON Spec 字段 `ui`；普通纯文本/Markdown 回复仍直接流式输出。交互块不赋予任何额外业务权限：普通决策按钮或迷你表单仅以当前登录 `user` 身份向所在频道发一条正常回复消息（带可读正文摘要、`reply_to` 与结构化 `ui_response`），沿既有 `user -> chat -> main` 链路与审批边界流转。
+`main` 在需要用户做选择、对比方案、填写简短参数或查看指标/图例时，可通过 `channel.post` 附带可选声明式 JSON Spec 字段 `ui`；普通纯文本/Markdown 回复仍直接流式输出。交互块不赋予任何额外业务权限：普通决策按钮或迷你表单仅以当前登录 `user` 身份向所在频道发一条正常回复消息（带可读正文摘要、`reply_to` 与结构化 `ui_response`），沿既有 `user -> main` 链路与审批边界流转。
 
-- **存储与复用**：复用既有 `messages` 表，新增可空 JSON 列 `ui`（附着在 `chat` 消息上的声明式交互块）、`ui_answer`（附着在原交互消息上的已作答锁定记录）与 `ui_response`（附着在用户回复消息上的结构化作答载荷），不另建表。`channel.read`、`history.get`、`inbox.read` 与 `/ws` 消息体返回非空的 `ui`、`ui_answer`、`ui_response`，其中 `ui.confirm` 的服务端动作绑定不对外返回。
+- **存储与复用**：复用既有 `messages` 表，新增可空 JSON 列 `ui`（附着在 `main` 消息上的声明式交互块）、`ui_answer`（附着在原交互消息上的已作答锁定记录）与 `ui_response`（附着在用户回复消息上的结构化作答载荷），不另建表。`channel.read`、`history.get`、`inbox.read` 与 `/ws` 消息体返回非空的 `ui`、`ui_answer`、`ui_response`，其中 `ui.confirm` 的服务端动作绑定不对外返回。
 - **声明式 JSON Spec（`version: 1`）**：
-  - 根对象：`{ version?: 1, title?, blocks: [...] }`（`version` 缺省按 `1` 处理，仅接受 `1`；`blocks` 非空）。仅限 `chat` 角色在 `channel.post` 中携带 `ui`；提供 `ui` 时 `body` 可省略。
+  - 根对象：`{ version?: 1, title?, blocks: [...] }`（`version` 缺省按 `1` 处理，仅接受 `1`；`blocks` 非空）。仅限 `main` 角色在 `channel.post` 中携带 `ui`；提供 `ui` 时 `body` 可省略。
   - 白名单块类型（仅允许已知字段，严禁 CSS 字符串、JS 表达式、原始 HTML、`javascript:` URL）：
     1. `card`：`{ type: 'card', title?, badge?, blocks: [...] }`
     2. `stack`：`{ type: 'stack', direction?: 'vertical' | 'horizontal', blocks: [...] }`
@@ -357,14 +354,14 @@ inbox 和 outbox 是同一条逻辑消息的两个视图：本机不复制两份
     6. `chart`：`{ type: 'chart', kind: 'bar' | 'donut', title?, items: [{ label, value, unit?, tone?: 'accent' | 'good' | 'warn' | 'danger' | 'muted' }] }`（前端以纯内联 SVG 几何属性与语义 CSS 类渲染，无内联 `style` 与裸色值）
     7. `actions`：`{ type: 'actions', items: [{ id, label, value?, style?: 'primary' | 'default' | 'danger' }] }`（同一消息内 `action.id` 唯一）
     8. `form`：`{ type: 'form', id?, fields: [{ name, label, type: 'text' | 'textarea' | 'select' | 'radio' | 'checkbox', required?, placeholder?, options?: [{ label, value }], default? }], submit_label? }`（单条消息至多 1 个 `form`，字段 `name` 唯一，`select`/`radio` 须提供非空 `options`）
-  - **硬上限与校验**：序列化 JSON 字节数 `<= 16 KiB`；总节点数（含嵌套）`<= 40`；嵌套深度 `<= 5`；短标签/标识 `<= 200` 字符，正文/值 `<= 2000` 字符；不合法时返回 `INVALID_ARGUMENTS` 及具体原因供 `chat` 修正。
+  - **硬上限与校验**：序列化 JSON 字节数 `<= 16 KiB`；总节点数（含嵌套）`<= 40`；嵌套深度 `<= 5`；短标签/标识 `<= 200` 字符，正文/值 `<= 2000` 字符；不合法时返回 `INVALID_ARGUMENTS` 及具体原因供 `main` 修正。
 - **用户作答与防重放（`channel.ui_respond`）**：
   - 仅限 `user` 角色（`risk: 'internal'`），参数 `{ channel, message_id, action_id?, values? }`（`action_id` 与 `values` 二选一）。
   - 服务端校验目标 `message_id` 属于当前项目和频道、存在包含 `actions` 或 `form` 的 `ui`、且尚未被作答；按原消息 `ui` 校验 `action_id` 或表单字段（字段白名单、必填项、`select`/`radio` 选项合法值）并生成可读回复摘要。
-  - 在单一数据库事务内写入用户回复消息（`reply_to: message_id`、可读摘要 `body`、结构化 `ui_response`，进本频道 `chat` inbox）并原子执行 `UPDATE messages SET ui_answer = ? WHERE id = ? AND ui_answer IS NULL`；同一 `request_id` 按 Catalog 通用幂等规则返回原结果（保障断网超时安全重试），任何新的重复提交（新 `request_id`、不带 `request_id` 或跨窗口/刷新后再次提交）均回滚并返回 `CONFLICT`（HTTP 409），杜绝重复作答与重放。`ui_response` 序列化体积须 `<= 16 KiB`，超限时拒绝提交并回滚，原消息不锁。
+  - 在单一数据库事务内写入用户回复消息（`reply_to: message_id`、可读摘要 `body`、结构化 `ui_response`，进本频道 `main` inbox）并原子执行 `UPDATE messages SET ui_answer = ? WHERE id = ? AND ui_answer IS NULL`；同一 `request_id` 按 Catalog 通用幂等规则返回原结果（保障断网超时安全重试），任何新的重复提交（新 `request_id`、不带 `request_id` 或跨窗口/刷新后再次提交）均回滚并返回 `CONFLICT`（HTTP 409），杜绝重复作答与重放。`ui_response` 序列化体积须 `<= 16 KiB`，超限时拒绝提交并回滚，原消息不锁。
   - 带执行绑定的审批卡按钮仅提交 `{ channel_id, message_id, action_id }`（兼容旧 `channel` 参数）。`ui.confirm` 与 `channel.post.ui` 共用服务端执行绑定。Gen UI 在 `actions.items[].exec` 或 `form.exec` 声明 `{ cmd, args?, include_values? }`。仅表单的 `include_values: true` 会传入校验后的表单值，固定 `args` 不可被覆盖；绑定和制卡时频道发起用户一起落库，不对浏览器返回。服务端在同一事务用登录用户校验卡片归属、确认未作答、执行白名单动作并写入回复与锁定记录。发布和撤回要求草稿 ID 精确匹配，草稿已变更返回 409，版本不存在返回 404，均不锁卡或广播。提交成功后先向本人全部连接推送 `ui.version.updated`，再发布 `ui_answer` 频道回复并唤醒 Agent。
   - 回执、频道回复和卡片锁定记录携带 `execution`。`{ mode: 'reply_only' }` 只送交 Agent。`{ mode: 'executed', cmd, status: 'ok', summary, version?, version_id?, draft_id? }` 表示系统已经执行，Agent 不得再调用相应命令。白名单为 `ui.version_publish/discard/rollback/reset`、`ui.capability_decide`、`canvas.rollback`、`canvas.approve` 和 `schedule.update`；计划启停仅可启停当前频道的既有计划，回执附实际状态。审批放行、立即运行计划和频道运行控制目前不进入此事务白名单。
-  - 提交后经 `/ws` 推送新回复 `{type: "message", message}` 并唤醒 `chat`，同时推送 `{type: "message.update", message}` 更新原消息的 `ui_answer` 锁定状态，确保刷新、切频道与多窗口一致锁定。
+  - 提交后经 `/ws` 推送新回复 `{type: "message", message}` 并唤醒 `main`，同时推送 `{type: "message.update", message}` 更新原消息的 `ui_answer` 锁定状态，确保刷新、切频道与多窗口一致锁定。
 
 ### 5.7 系统 UI 共驾与千人千面版本协议（Gen UI 场景 1）
 
@@ -390,11 +387,11 @@ inbox 和 outbox 是同一条逻辑消息的两个视图：本机不复制两份
 所有 `ui.*` 命令均遵循 Catalog `模块.动作` 命名规范并归属内置 `ui` 应用：
 
 - **只读与交互原语**：
-  - `ui.manifest`（`user | chat | main | worker`，`risk: 'read'`）：按需返回 Octopus 前端开发与共驾契约（`kit.css` 真实主题 CSS 变量清单、安全壳保护选择器、站内路由、插槽、`data-ai-id` 配置锚点、只读数据源字段结构、分阶段预览提示与 `SystemUiSpec` 用法示例），平时不占 Prompt 上下文；由 Agent 调用且可唯一解析目标用户时广播 `ui.presence`（`phase: 'generating'`，`label: '读取界面结构'`，`target: 'main'`）。
-  - `ui.snapshot`（`user | chat | main | worker`，`risk: 'read'`）：读取当前活跃页面的语义快照（`route`、`rev`、`title`、`copilot_active`、`focused`、`ime_composing`、`elements`、`validation_errors`）。
-  - `ui.navigate`（`user | chat | main | worker`，`risk: 'internal'`）：校验白名单站内路由（含个人专属视图 `#view/<id>`）或弹窗，广播 `ui.presence` 导航态并切换页面，自动切入右下角悬浮共驾窗，返回新快照。
-  - `ui.act`（`user | chat | main | worker`，`risk: 'internal'`）：附带 `base_rev` 与 `action`（`focus | fill | select | toggle | click`）操作页面控件，广播 `ui.presence` 光标与目标呼吸灯高亮。前端执行 CAS 乐观锁（`base_rev !== current_rev` 返回冲突）与 Focus/IME 锁（用户正在输入或组字时不抢焦点）；服务端同步拒绝 `human-only` 高危提交目标（如 `submit`/`delete`/`publish`/`rollback`/`reset`/`approve`/`confirm`/`password`/`credential` 等或显式 `human_only` 标记），要求改走 `ui.confirm`。
-  - `ui.confirm`（`chat | main | worker`，`risk: 'internal'`）：高亮页面目标区域（广播 `ui.presence` `confirming`），并在所属频道发布一条复用 `messages.ui` 与 `channel.ui_respond` 原子防重放锁定的结构化确认卡（在右下角对话小窗实时呈现）。最终提交、固化版本、回滚或业务审批必须由真人通过 `event.isTrusted` 点击触发，Agent 无法伪造用户确认。
+  - `ui.manifest`（`user | main | worker`，`risk: 'read'`）：按需返回 Octopus 前端开发与共驾契约（`kit.css` 真实主题 CSS 变量清单、安全壳保护选择器、站内路由、插槽、`data-ai-id` 配置锚点、只读数据源字段结构、分阶段预览提示与 `SystemUiSpec` 用法示例），平时不占 Prompt 上下文；由 Agent 调用且可唯一解析目标用户时广播 `ui.presence`（`phase: 'generating'`，`label: '读取界面结构'`，`target: 'main'`）。
+  - `ui.snapshot`（`user | main | worker`，`risk: 'read'`）：读取当前活跃页面的语义快照（`route`、`rev`、`title`、`copilot_active`、`focused`、`ime_composing`、`elements`、`validation_errors`）。
+  - `ui.navigate`（`user | main | worker`，`risk: 'internal'`）：校验白名单站内路由（含个人专属视图 `#view/<id>`）或弹窗，广播 `ui.presence` 导航态并切换页面，自动切入右下角悬浮共驾窗，返回新快照。
+  - `ui.act`（`user | main | worker`，`risk: 'internal'`）：附带 `base_rev` 与 `action`（`focus | fill | select | toggle | click`）操作页面控件，广播 `ui.presence` 光标与目标呼吸灯高亮。前端执行 CAS 乐观锁（`base_rev !== current_rev` 返回冲突）与 Focus/IME 锁（用户正在输入或组字时不抢焦点）；服务端同步拒绝 `human-only` 高危提交目标（如 `submit`/`delete`/`publish`/`rollback`/`reset`/`approve`/`confirm`/`password`/`credential` 等或显式 `human_only` 标记），要求改走 `ui.confirm`。
+  - `ui.confirm`（`main | worker`，`risk: 'internal'`）：高亮页面目标区域（广播 `ui.presence` `confirming`），并在所属频道发布一条复用 `messages.ui` 与 `channel.ui_respond` 原子防重放锁定的结构化确认卡（在右下角对话小窗实时呈现）。最终提交、固化版本、回滚或业务审批必须由真人通过 `event.isTrusted` 点击触发，Agent 无法伪造用户确认。
 - **用户接管门禁（`USER_TAKEN_OVER`）**：当目标用户的活跃 UI 会话处于 `control_owner === 'user'` 时，Agent（`role !== 'user'`）发起的页面写操作 `ui.navigate`、`ui.act` 与 `ui.draft_save` 一律以 `CONFLICT`（含 `USER_TAKEN_OVER` 标识）拒绝，且不广播 `navigating`/`acting`/`generating` 存在态、不触发客户端 RPC、不落库草稿；只读原语（`ui.manifest`、`ui.snapshot`、`ui.version_list`）继续放行（`ui.manifest` 接管期间不广播生成光标），用户本人发起的 `ui.*` 命令不受限制。
 - **`user_id` 归属判定**：`user` 角色恒以自身 `caller` 为 `user_id`；Agent 角色按所在频道最近一条 `origin = 'user'` 消息的 `from` 解析目标 `user_id`（新频道无历史用户消息时仅当全站恰好有 1 位在线 `user_id` 才绑定该唯一用户，多用户并存且无法归属时返回 `FORBIDDEN`，绝不猜测或越权跨用户操作）。
 
@@ -405,7 +402,7 @@ inbox 和 outbox 是同一条逻辑消息的两个视图：本机不复制两份
   - **分阶段渐进式草稿预览（`ui.draft_save`）**：支持可选参数 `merge?: boolean`、`draft_id?: string`、`expected_rev?: number`、`stage?: string`（如 `'theme' | 'layout' | 'views' | 'shell' | 'polish'` 或短文本 `<= 40` 字）与 `target?: string`（区域提示 `'theme' | 'sidebar' | 'main' | 'shell'` 或安全 `[data-slot]`/`[data-view]` 标识）。当 `merge: true` 时强制走严格用户归属解析（多用户共享频道无单用户轮次绑定时返回 `FORBIDDEN`，不回退最近发言者），并在单事务内要求当前已存在活动草稿且匹配传入的 `draft_id`/`expected_rev`（草稿已撤回、不存在或修订号冲突均返回 `CONFLICT`，严禁回退为新建或复活旧草稿）；合并增量片段（`theme`、`layout`、`views`、`widgets`、`shell`）后经完整 `validateSystemUiSpec` 校验，原地更新草稿行（保留原 `id`、递增 `rev`、刷新 `updated_at`）。默认覆盖（非 `merge`）仍保持软丢弃旧草稿并生成新 `draft_id` 的并发保护语义。Agent 调用 `ui.draft_save` 时响应仅返回草稿元数据（不含合并后 `spec`），并广播 `ui.presence`（`phase: 'generating'`、阶段标签与 `target`）及携带 `draft_rev`/`updated_at` 的 `ui.version.updated`；`ui.manifest` 同样走严格用户归属，无法唯一归属时不广播光标。
   - **草稿修订并发保护（`(draft_id, rev)`）**：`ui.version_publish`、`ui.version_discard`、`ui.version_rollback`、`ui.version_reset` 与聊天审批卡（`ui.confirm` / `channel.ui_respond`）均支持在单事务内同时校验 `(draft_id, expected_draft_rev)`；聊天审批卡制卡时自动快照当前草稿的 `(draft_id, rev)`，旧修订审批卡绝不可发布或撤回新修订草稿，不匹配一律返回 `CONFLICT`。
   - `ui.confirm` 保留 `confirm_action`、`confirm_label`、`cancel_label`、`draft_id` 和 `version_id`。可选 `cancel_action` 支持 `none`、`ui.version_discard`、`ui.version_rollback`、`ui.version_reset`。可选 `actions` 覆盖默认按钮，共 1 至 4 项，每项为 `{ id, label, tone?, exec? }`，`tone` 为 `primary`、`danger`、`default`，`exec` 使用通用绑定结构，兼容 `draft_id` 与 `version_id` 简写。草稿按钮未给 ID 时绑定制卡时的当前草稿，回滚必须绑定目标版本。仅指定发布时默认展示「确认保存新版 UI」「撤回草稿」「暂不发布」，前两项直接执行，最后一项只记录选择，默认发布三按钮模式固定使用「暂不发布」，避免旧 `cancel_label` 把仅回复项写成「撤回」。
-  - 生命周期：每位用户最多 1 条 `draft`；`ui.draft_save`（`user | chat | main | worker`）保存/覆盖草稿并触发预览，Agent 调用时从自身认证地址自动记录 `source_project` 与 `source_channel`（绝不接受外部入参伪造，普通 `user` 直接调用为 `null`）；四条草稿丢弃路径（主动撤回 `ui.version_discard`、新草稿覆盖 `ui.draft_save`、回滚 `ui.version_rollback`、恢复默认 `ui.version_reset`）统一将旧草稿更新为 `status = 'discarded'`、记录 `discarded_at` 并清空 `spec_json = '{}'`（留状态不留大配置，不提供草稿恢复或回收站）；`ui.version_list`（`user | chat | main | worker`，`read`）按 `user_id` 隔离返回 `{ active, draft, versions, recent_discarded }`（`recent_discarded` 为最近 10 条已丢弃草稿元数据，不含 `spec_json`）：`user` 角色返回本人完整状态，Agent 角色优先绑定当前轮次触发用户（多用户并发轮次或无轮次绑定的多用户频道拒绝读取）且仅返回版本元数据（剥离 `spec` 字段）；`ui.version_publish` / `ui.version_discard` / `ui.version_rollback` / `ui.version_reset` / `ui.version_delete` **仅限登录 `user` 执行**，严禁 Agent 自行固化、回滚、重置或删除。`ui.version_delete` 接受不可变版本 `id`，严格校验归属当前用户、`status = 'published'` 且非当前生效（`active = 0`，删除生效版本返回 `CONFLICT`），删行后写入 `ui.version.deleted` 结构化事件（仅按被删版本自身来源项目/频道路由，不借用草稿或当前生效版本频道）并广播 `ui.version.updated`。`ui.version_rollback` 与 `ui.version_reset` 支持可选 `expected_draft_id`（`string | null`），在同事务内校验当前草稿 ID 与预期一致，避免并发新建草稿被静默丢弃。
+  - 生命周期：每位用户最多 1 条 `draft`；`ui.draft_save`（`user | main | worker`）保存/覆盖草稿并触发预览，Agent 调用时从自身认证地址自动记录 `source_project` 与 `source_channel`（绝不接受外部入参伪造，普通 `user` 直接调用为 `null`）；四条草稿丢弃路径（主动撤回 `ui.version_discard`、新草稿覆盖 `ui.draft_save`、回滚 `ui.version_rollback`、恢复默认 `ui.version_reset`）统一将旧草稿更新为 `status = 'discarded'`、记录 `discarded_at` 并清空 `spec_json = '{}'`（留状态不留大配置，不提供草稿恢复或回收站）；`ui.version_list`（`user | main | worker`，`read`）按 `user_id` 隔离返回 `{ active, draft, versions, recent_discarded }`（`recent_discarded` 为最近 10 条已丢弃草稿元数据，不含 `spec_json`）：`user` 角色返回本人完整状态，Agent 角色优先绑定当前轮次触发用户（多用户并发轮次或无轮次绑定的多用户频道拒绝读取）且仅返回版本元数据（剥离 `spec` 字段）；`ui.version_publish` / `ui.version_discard` / `ui.version_rollback` / `ui.version_reset` / `ui.version_delete` **仅限登录 `user` 执行**，严禁 Agent 自行固化、回滚、重置或删除。`ui.version_delete` 接受不可变版本 `id`，严格校验归属当前用户、`status = 'published'` 且非当前生效（`active = 0`，删除生效版本返回 `CONFLICT`），删行后写入 `ui.version.deleted` 结构化事件（仅按被删版本自身来源项目/频道路由，不借用草稿或当前生效版本频道）并广播 `ui.version.updated`。`ui.version_rollback` 与 `ui.version_reset` 支持可选 `expected_draft_id`（`string | null`），在同事务内校验当前草稿 ID 与预期一致，避免并发新建草稿被静默丢弃。
   - **版本变更系统事件回传（第 5.5 节）**：五条版本变更命令在状态实际变化时于同一事务写入系统事件 `ui.version.discarded`、`ui.version.published`、`ui.version.rolled_back`、`ui.version.reset`、`ui.version.deleted`（重复回滚至已生效版本且无草稿被丢弃时幂等返回 `changed: false`，不写事件、不唤醒也不推送 `ui.version.updated`）。系统事件命名空间仅保留 `ui.version.*` 子前缀，不抢占其他 `ui.*` 连接器事件。`ui.version.*` 事件按 `payload.user_id` 严格按用户隔离，`event.list`、`event.read` 与项目事件订阅仅对事件所属用户可见。路由目标优先取受影响草稿的 `(source_project, source_channel)`，无草稿时退回原 `active` 或目标版本的来源频道，并校验频道仍存在且当前最近一条用户消息仍属于操作用户；若频道已被其他用户接管、无来源频道或频道已删，则仅写用户私有 `events` 审计记录（`project: null, channel: null`），不向共享频道发通知或唤醒。页面直接按钮调用且来源频道校验通过时，经现有系统事件回调路径以 `deliver: true` 写频道通知并唤醒该频道 `main` Agent；经由 `channel.ui_respond` 审批卡触发时通过内部事务上下文标记以 `deliver: false` 仅写 `events` 审计表，避免重复频道通知与双重唤醒。
 - **`SystemUiSpec` v1（高表达力白名单，总序列化 UTF-8 `<= 64 KiB`，全树递归拒绝 `__proto__`/`constructor`/`prototype`）**：
   - `version`: `1`
@@ -449,12 +446,12 @@ inbox 和 outbox 是同一条逻辑消息的两个视图：本机不复制两份
 
 所有 `canvas.*` 严格限定在所属 `(project, channel)` 范围内，内容限制为 `html` UTF-8 体积 `<= 262,144` 字节（256 KiB，禁止空字节）、`title` 非空且 `<= 120` 字符、`summary <= 400` 字符、`kind` 为 `'html' | 'svg'`、`data_sources` 仅允许只读白名单 `['projects', 'channels', 'schedules', 'approvals', 'overview']`：
 
-- `canvas.create`（`chat | main | worker | user`，`transactional: true`）：创建画布及 `v1` 版本。Agent 恒自动绑定自身所在 `(project, channel)`（忽略外部传入的 `project`/`channel`，杜绝跨频道越权）；`user` 须传 `project`、`channel` 并校验频道存在且可读。事务提交后经 `afterCommit` 向有权读该频道的在线 `/ws` 客户端广播 `{ type: 'canvas.updated', project, channel, canvas_id, version, action: 'created', title, summary }`；由 Agent 调用时同步向有权读该频道的在线用户推送 `ui.presence`（`state: 'generating'`、`phase: 'generating'`、`action: 'canvas_create'`、`target: 'canvas'`、`canvas_id`、`rev: version`、`label: title || summary`、`channel_id`、`at`），且不受宿主页面 `USER_TAKEN_OVER` 阻塞。
-- `canvas.update`（`chat | main | worker | user`，`transactional: true`）：校验 `canvas_id` 归属调用者所在 `(project, channel)`，以 `MAX(version) + 1` 生成新版本并更新 `current_version`、`title`、`updated_at`，提交后经 `afterCommit` 广播 `canvas.updated`（`action: 'updated'`）；由 Agent 调用时同步推送 `ui.presence`（`action: 'canvas_update'`、`target: 'canvas'`、`canvas_id`、`rev: version`、`label: title || summary`、`channel_id`、`at`），不受宿主页面 `USER_TAKEN_OVER` 阻塞。
-- `canvas.list`（`chat | main | worker | user`，只读）：按 `updated_at DESC` 返回频道内画布摘要列表（不含 `html`，附 `current_version`、`pinned`、`version_count`、`kind`、`title`、`summary`、`updated_at`）。Agent 固定查所在频道，`user` 传 `channel`（可选 `project`）查询单频道，或传 `project` 与 `pinned_only: true` 查询项目下已固定画布供侧边栏渲染。
-- `canvas.get`（`chat | main | worker | user`，只读）：校验频道归属，返回画布元数据（含 `pinned`）、目标版本（默认 `current_version`）及全量版本元数据列表 `versions`（不含历史 `html`）；支持 `include_html`（默认 `true`）。
+- `canvas.create`（`main | worker | user`，`transactional: true`）：创建画布及 `v1` 版本。Agent 恒自动绑定自身所在 `(project, channel)`（忽略外部传入的 `project`/`channel`，杜绝跨频道越权）；`user` 须传 `project`、`channel` 并校验频道存在且可读。事务提交后经 `afterCommit` 向有权读该频道的在线 `/ws` 客户端广播 `{ type: 'canvas.updated', project, channel, canvas_id, version, action: 'created', title, summary }`；由 Agent 调用时同步向有权读该频道的在线用户推送 `ui.presence`（`state: 'generating'`、`phase: 'generating'`、`action: 'canvas_create'`、`target: 'canvas'`、`canvas_id`、`rev: version`、`label: title || summary`、`channel_id`、`at`），且不受宿主页面 `USER_TAKEN_OVER` 阻塞。
+- `canvas.update`（`main | worker | user`，`transactional: true`）：校验 `canvas_id` 归属调用者所在 `(project, channel)`，以 `MAX(version) + 1` 生成新版本并更新 `current_version`、`title`、`updated_at`，提交后经 `afterCommit` 广播 `canvas.updated`（`action: 'updated'`）；由 Agent 调用时同步推送 `ui.presence`（`action: 'canvas_update'`、`target: 'canvas'`、`canvas_id`、`rev: version`、`label: title || summary`、`channel_id`、`at`），不受宿主页面 `USER_TAKEN_OVER` 阻塞。
+- `canvas.list`（`main | worker | user`，只读）：按 `updated_at DESC` 返回频道内画布摘要列表（不含 `html`，附 `current_version`、`pinned`、`version_count`、`kind`、`title`、`summary`、`updated_at`）。Agent 固定查所在频道，`user` 传 `channel`（可选 `project`）查询单频道，或传 `project` 与 `pinned_only: true` 查询项目下已固定画布供侧边栏渲染。
+- `canvas.get`（`main | worker | user`，只读）：校验频道归属，返回画布元数据（含 `pinned`）、目标版本（默认 `current_version`）及全量版本元数据列表 `versions`（不含历史 `html`）；支持 `include_html`（默认 `true`）。
 - `canvas.rollback`（仅 `user`，`transactional: true`）：切换/恢复到指定历史版本 `version`；所有历史版本永久保留不删除，支持任意前后切换；目标已是当前版本时幂等返回 `{ canvas, changed: false }` 且不广播；实际变更时返回 `changed: true` 并经 `afterCommit` 广播 `canvas.updated`（`action: 'rolled_back'`）。
-- `canvas.pin`（`user | main | chat`，`transactional: true`）：接收 `{ canvas_id, pinned: boolean }`，固定或取消固定指定画布到所属项目侧栏。校验频道读写权限，永久禁止 `origin: 'canvas'` 自调用；目标状态未变时幂等返回 `{ canvas, changed: false }` 且不广播，变更时经 `afterCommit` 广播 `canvas.updated`（`action: 'pinned' | 'unpinned'`，附 `pinned`）。
+- `canvas.pin`（`user | main`，`transactional: true`）：接收 `{ canvas_id, pinned: boolean }`，固定或取消固定指定画布到所属项目侧栏。校验频道读写权限，永久禁止 `origin: 'canvas'` 自调用；目标状态未变时幂等返回 `{ canvas, changed: false }` 且不广播，变更时经 `afterCommit` 广播 `canvas.updated`（`action: 'pinned' | 'unpinned'`，附 `pinned`）。
 - **审批卡联动**：`canvas.rollback` 加入 `channel.ui_respond` 的 `UI_EXEC_ALLOWLIST`，支持在聊天审批卡里绑定当前频道的 `{ canvas_id, version }` 一键执行回滚并锁卡。
 - **聊天内嵌预览卡引用**：`channel.post` 支持可选 `canvas: { id, version? }`（与 `ui`、`attachments` 并存）。服务端校验画布归属当前 `(project, channel)` 及可选版本存在后落库精简快照并随 `message` 推送给前端。
 
@@ -742,7 +739,7 @@ daemon 从认证上下文解析调用者，不接受参数自报身份；按 `ho
 
 ### 6.8 Octopus 节点互联（Peer 单轨）
 
-**定位**：多个 Octopus 节点各自独立、对等协作，按需互相委派任务、同步事件与按需代理制品。产品层统一叫「节点 / 对等节点」，不将节点区分为“客户端”或“服务端”，底层仅按出站与入站方向分工（均可独立开关/关闭），不新增第四种 Agent 角色，不指定全局主控，不建内部接待项目。以后不再有 conductor 的概念；底层网络转发（如 `baa-conductor`，第 3.1 节）是另一回事。
+**定位**：多个 Octopus 节点各自独立、对等协作，按需互相委派任务、同步事件与按需代理制品。产品层统一叫「节点 / 对等节点」，不将节点区分为“客户端”或“服务端”，底层仅按出站与入站方向分工（均可独立开关/关闭），不新增第三种 Agent 角色，不指定全局主控，不建内部接待项目。以后不再有 conductor 的概念；底层网络转发（如 `baa-conductor`，第 3.1 节）是另一回事。
 
 **“允许其他节点连接”**（设置项）：
 
@@ -759,7 +756,7 @@ daemon 从认证上下文解析调用者，不接受参数自报身份；按 `ho
 
 节点以 `peer` 连接器为唯一协作通道，不镜像对端工具；旧 `kind: 'node'` 仅可只读列举和删除。
 
-- 仅本机 main 委派给对端协作频道 main，接收端按 `(来源节点, 来源频道)` 复用频道，不唤醒本地 chat。链路携带 `chain_id` 和递增 `hops`，来访链路不再委派。对端按令牌的 `local`（接收端审批）、`delegate`（发起端代理单次审批）、`auto`（普通外部操作自动放行）策略处理；不跳过中断及受保护的浏览器审批。出站应用不设另一套审批配置。
+- 仅本机 `main` 委派给对端协作频道 `main`（`main <-> main`，跨节点协议 `/node/v1/*` 与 `/node/v1/ws` 保持不变，支持滚动升级兼容）。接收端按 `(来源节点, 来源频道)` 复用频道，并在 `source.kind === 'peer'` 协作频道关闭时间线流式输出。链路携带 `chain_id` 和递增 `hops`，来访链路不再委派。对端按令牌的 `local`（接收端审批）、`delegate`（发起端代理单次审批）、`auto`（普通外部操作自动放行）策略处理；不跳过中断及受保护的浏览器审批。出站应用不设另一套审批配置。
 - 协作频道继续使用稳定的内部 `id`（`<目标项目>-collab-<24hex>`）与 `source_json` 完成鉴权、去重、复用与结果回传；展示名 `channels.name` 仅用于界面显示，不参与身份或权限判断。发起端在 `delegate` 请求中附带可选 `from_channel_name`，接收端将其清洗规范化（去除控制字符与不安全字符、空白折为 `-`、转小写）后与本机已认证的对等节点短别名拼为 `<from_channel_name>(<peerAlias>)`（如 `default(mini)`，`<peerAlias>` 始终取接收端本地已认证配置，不信任对端自报），总长不超过 64 字符并保留 `(<peerAlias>)` 后缀；旧版发起端省略 `from_channel_name` 或清洗后为空时回退为 `collab-<hash8>(<peerAlias>)`。同一目标项目内发生重名冲突时，在 `(<peerAlias>)` 前确定性追加 `-<hash4>`（仍冲突则追加递增序号）保证唯一。复用既有协作频道时，仅当当前 `channels.name` 仍匹配旧版 `collab-<24hex>` 格式时自动升级为可读展示名，不改动 `id`/`source_json`，其余名称（如手动改名）保持不变。
 - 连接层同一节点可配置多个地址按优先级和健康切换；本机短别名不含点，不随地址变更，不代表多机池。节点 ID 随首次验证绑定。应用总开关控制该节点连接、委派、事件与制品代理，不影响核心。
 - 制品留在产出节点，按请求流式代理，不泄露节点令牌。事件仅导出本节点产出，远端事件保留来源且不经第三方转发。协议如下。
@@ -767,7 +764,7 @@ daemon 从认证上下文解析调用者，不接受参数自报身份；按 `ho
 - `connector.list({include_builtin: true})` 可读取内置 `peer`；省略该参数保留只列已安装连接器的旧界面契约。
 - `project_options` 是按字段声明的项目级选项。字段的 `name`、`label`、`type`、`required` 与 `options_source` 定义输入及发现来源，通过 `project.update({ id, project_options: { [app]: { [key]: value } } })` 保存；值与应用绑定一起移除。`peer` 应用名即本机访问该节点的短别名，`config.endpoints` 为按优先级排列的 HTTP(S) 地址，项目选项 `target_project` 未设置时使用同名项目。`app.project_options({name, project})` 返回 `fields` 与已保存的 `values`，动态下拉项为 `{value, label, recommended?}`。`peer` 的 `options_source: "projects"` 对应 `app.get.capabilities.projects`，每项给出 `id`、`name`、启用的 `apps` 和可发现的 `events`。
 - 入站令牌以 `projects`（项目 ID 数组，`["*"]` 表示全部，含 `octopus`）及 `approval_policy`（`local`、`delegate`、`auto`，默认 `local`）授权，新签发响应以外不返回令牌原文。`auto` 只替代普通外部操作的确认，不跳过中断类动作或禁止自动放行的浏览器操作。
-- `peer.delegate({host, body, chain_id?})` 只给 `main`，以执行入口的 `request_id` 去重，返回 `{accepted, delegation_id, run_id, state}`；`peer.status({host, delegation_id})` 查询状态及终态结果，`peer.cancel({host, delegation_id})` 取消。接收端只接一跳，不能从来访链路再委派。发起端的结果回执不阻止在同一链路继续委派或重试。协作频道只允许一个活动委派，由服务端持久化可信的 `peer_run_id` 贯穿因果归因：接收委派时在投递给 `main` 的消息上写入 `peer_run_id`（即活动 `peer_run` 的 `delegation_id`），经 `main ↔ worker` 往返、审批执行记录（`messages.peer_run_id`）及休眠状态（`agent_sleep.chain_id`、`agent_sleep.peer_run_id`）持久传递；审批回调与纯定时器休眠唤醒均严格按已持久化的归因记录恢复原 `chain_id` 与 `peer_run_id`（不按频道猜测），混合批次轮次按 `outbox.send` 指定的 `chain_id` 精确映射归因。`main → chat` 仅在事务内确认消息的 `peer_run_id` 与本频道活动委派一致时才结单回传且不唤醒本机 `chat`；协作频道中无关的本地用户消息、视图操作、本地审批或已结束/已取消旧委派的迟到消息均不携带当前活动 `peer_run_id`，不会劫持、覆盖或提前完成活动委派。
+- `peer.delegate({host, body, chain_id?})` 只给 `main`，以执行入口的 `request_id` 去重，返回 `{accepted, delegation_id, run_id, state}`；`peer.status({host, delegation_id})` 查询状态及终态结果，`peer.cancel({host, delegation_id})` 取消；`peer.complete({result, attachments?})` 只给跨节点协作频道的 `main`（`risk: 'internal'`，正文截断至 64,000 字符，附件最多 10 个且须属本频道），显式结束当前活动委派并将结果与产物回传发起节点。接收端只接一跳，不能从来访链路再委派。发起端的结果回执不阻止在同一链路继续委派或重试。协作频道只允许一个活动委派，由服务端持久化可信的 `peer_run_id` 贯穿因果归因：接收委派时在投递给 `main` 的消息上写入 `peer_run_id`（即活动 `peer_run` 的 `delegation_id`），经 `main ↔ worker` 往返、审批执行记录（`messages.peer_run_id`）及休眠状态（`agent_sleep.chain_id`、`agent_sleep.peer_run_id`）持久传递；审批回调与纯定时器休眠唤醒均严格按已持久化的归因记录恢复原 `chain_id` 与 `peer_run_id`（不按频道猜测），混合批次轮次按 `outbox.send` 指定的 `chain_id` 精确映射归因。若接收端 `main` 在协作频道本轮既未调用 `peer.complete`，也未派生/派发 `worker`、未委派远端或进入 `agent.sleep`，且本轮输出了有效脱敏正文并唯一对应当前活动 `peer_run_id`，则运行器触发安全文本兜底结单并回传结果；协作频道中无关的本地用户消息、视图操作、本地审批或已结束/已取消旧委派的迟到消息均不携带当前活动 `peer_run_id`，不会劫持、覆盖或提前完成活动委派。
 - `/node/v1/discover` 用 HTTP POST 读取授权项目及能力；所有 `/node/v1/*` HTTP 入口与 `/node/v1/ws` 升级均直接路由至 `peer`。`/node/v1/ws` 使用 JSON-RPC 2.0，委派、查询、取消分别为 `delegate`、`status`、`cancel`，可使用同名 HTTP POST 路径作为首次发送前的回退。已发送但未收到确认时记为 `uncertain`，不自动重放。WS 升级使用 Bearer，`identity` 校验连接的节点身份。别名与首次验证的节点 ID 绑定，切换地址不能切换物理节点。配置 `inbound_grant` 为对方持有的本机令牌编号，可在同一条连接上用 `bind` 认证反向 RPC，使只有出站连接的一侧也能收请求。`status` 可在 `waiting_approval` 时附带审批请求，A 的现有审批队列单次同意或拒绝后用 `approval.decide` 签回；HTTP 同名 POST 是备用入口。撤销令牌关闭关联的 WebSocket（4401）并取消接收端工作。禁用或删除 `peer` 应用也中止绑定令牌的活动工作和入站制品流，本机对该节点的活动委派记为 `uncertain`。令牌范围缩小时只撤回被移除项目的活动工作、入站制品流和事件订阅。删除协作频道时取消其活动委派，之后仍可为同一来源新建协作频道。
 - 受登录会话和协作频道读取权限保护的 `GET /api/peers/:peer/artifacts/:ref?run=<delegation_id>` 仅代理该协作结果中的制品。入站 `POST /node/v1/artifact`、WS `artifact.info` / `artifact.chunk` 都验证项目范围，采用有界流式传输、安全 MIME 和 `attachment`，不落本地副本。节点离线或应用停用返回 503 `PEER_OFFLINE`。制品编号须作 URL 编码。
 - `event.emit({project?, event_type, payload, dedupe_key?})` 向本机项目发布自定义事件。`events({project, after})` 返回 `{next, events}`；WS 可用时以 `events.subscribe` 登记，并在 `events.available` 通知后按游标读取。导出记录的 `origin_node` 为 `local`。仅为选用了应用且开启事件订阅的项目拉取。远端导入在本地记录来源节点和应用，经原有项目订阅投递；所有带远端来源的导入都不再导出。游标按应用、项目及绑定保存，重新连接时先用 HTTP 补拉，再用 WS 读取新事件。
@@ -782,49 +779,50 @@ daemon 从认证上下文解析调用者，不接受参数自报身份；按 `ho
 
 - 下面的权限表列出每个 cmd 的调用者。user 是界面的调用角色：界面只是 cmd 的另一个调用方。
 
-  | 资源 | cmd | user（界面） | main | worker | chat |
-  | --- | --- | --- | --- | --- | --- |
-  | 项目 | `project.list/create/update` | 可以 | — | — | — |
-  | 计划 | `schedule.list/get`（第 5.5 节） | 可以 | 本项目 | — | 本项目 |
-  | 计划 | `schedule.create/update/delete/run_now`（第 5.5 节） | 可以 | 本项目 | — | — |
-  | 项目 | `project.get` | 可以 | 本项目 | — | — |
-  | 频道 | `channel.list` | 可以 | 本项目 | — | — |
-  | 频道 | `channel.read` | 可以 | 本项目 | — | 本频道，范围见第 5.1 节 |
-  | 频道 | `channel.dialogue`：只读用户与 chat 的纯对话历史（排除系统通知、内部信箱、执行记录及事件广播通知；`limit` 1..50 默认 20，`before` 反向翻页，按时间正序返回 `messages`、`has_more`、`next_before`，单页受 36,000 字符预算约束以保证 MCP 返回完整 JSON 与游标） | 可以（须填 `channel`） | 本项目（默认本频道） | — | 锁定本频道（跨频道返回 403） |
-  | 频道 | `channel.create/archive` | 可以 | — | — | — |
-  | 频道 | `channel.post` | 可以（界面用） | — | — | 本频道 |
-  | 频道 | `channel.mark_read`：记下自己的已读位置（第 5.3 节） | 可以（界面用） | — | — | — |
-  | Agent | `agent.list` | 可以 | 本项目 | 本频道 | — |
-  | Agent | `agent.get` | 可以 | 本项目 | 本频道 | 本频道 |
-  | worker | `worker.spawn` | — | 可以 | — | — |
-  | worker | `worker.update` | 可以 | 本频道 | — | — |
-  | Agent | `agent.resume({report?, channel?, address?})`：按暂停通知、频道或 worker 地址恢复 Agent（第 8.2.1 节） | 可以 | 本频道（仅恢复非人工、非急停、非确定性错误暂停的本频道 worker） | — | — |
-  | Agent | `agent.interrupt`：暂停当前对话或紧急急停；`agent.resume`：恢复（第 8.2.1 节） | 可以 | — | — | — |
-  | Agent | `agent.sleep`：结束这一轮，到期或来消息时唤醒（第 8.2.2 节） | — | 自己 | — | — |
-  | worker | `worker.stop` | 可以 | 本频道 | — | — |
-  | 工作台 | `desktop.list/get` | 可以 | 本项目 | — | — |
-  | 工作台 | `desktop.restart/recycle` | 可以 | 可请求，按决策表确认 | — | — |
-  | 目标 | `target.list` | — | 本项目所选服务的目标 | 派生时授予的目标 | — |
-  | 连接 | `conn.list` | 本频道活跃的 shell 运行连接（`{ channel_id }`，界面用，user 专用，只读） | — | — | — |
-  | 连接 | `conn.close` | 关闭活跃的 shell 运行连接（`{ id, channel_id? }`，界面用，user 专用，审计记到连接所在频道） | — | — | — |
-  | 信箱 | `outbox.send` | — | 本频道 chat，本频道已派生、没停止的 worker | 派生它的 main | 本频道 main |
-  | 信箱 | `inbox.read`、`inbox.ack`、`inbox.claim` | — | 可查收、确认，领取限轮外 | 同左 | 同左 |
-  | 记录 | `history.search/get` | 请求的项目的记录，以及不属于项目的全局记录（第 5.4 节） | 本项目所有频道的记录，本项目 chat、main、worker 的 inbox/outbox | 本频道的记录，自己的 inbox/outbox | 本频道的时间线，自己的 inbox/outbox |
-  | 产物 | `artifact.save` | — | — | 可以 | — |
-  | 产物 | `artifact.get` | 请求的项目（界面用，只读） | 本频道 | — | 本频道 |
-  | 产物 | `artifact.list` | 请求的项目（界面用，只读） | 本项目 | — | — |
-  | 资源 | `asset.list` | 请求的频道（界面用，只读） | — | — | — |
-  | 产物 | `artifact.delete` | — | 本项目 | — | — |
-  | 确认 | `approval.list/decide` | 可以（界面用，user 专用） | — | — | — |
-  | 规则 | `rule.list/revoke` | 可以（界面用，user 专用） | — | — | — |
-  | 功能 | `shell.*`、`ssh.*`、`fetch.*`、`docker.*`、`browser.*`、`screen.*`、`fs.*`、`git.*`、`email.*`、已安装连接器的功能等 | — | 不执行；octopus 项目的 main 能看到 `docker.*`，派生 worker 时可授予 | 派生时授予的 cmd 和目标 | — |
-  | 界面 | `ui.show` | — | 可以 | — | 可以 |
-  | 界面共驾 | `ui.manifest`、`ui.snapshot`、`ui.navigate`、`ui.act`、`ui.draft_save`、`ui.version_list`（第 5.7 节） | 可以（仅作用于本人） | 本频道所属用户 | 本频道所属用户 | 本频道所属用户 |
-  | 界面确认 | `ui.confirm`（第 5.7 节） | — | 本频道 | 本频道 | 本频道 |
-  | 界面版本 | `ui.version_publish`、`ui.version_discard`、`ui.version_rollback`、`ui.version_reset`、`ui.version_delete`（第 5.7 节） | 可以（仅本人，真人审批门禁） | 不可见 | 不可见 | 不可见 |
-  | 系统日志 | `log.read`（第 5.4 节） | 可以 | 按所属项目 | 按所属项目 | 不可见 |
-  | 设置 | `user.set_password`、`account.*`（含 `account.token_*` 与节点入站开关 `account.node_access_get/update`，第 6.8 节）、`credential.*`、`connector.*`（第 6.2 节）、`app.*`（第 6.2.4 节）、`system.alerts`、`system.health`（第 5.4 节）、`token.grant_issue/list/revoke` | 可以 | 不可见 | 不可见 | 不可见 |
-  | 事件 | `event.types/list/subscribe/unsubscribe/subscriptions/read/ack/ingest_key_issue/ingest_key_revoke`（第 5.5 节） | 可以 | 本项目范围内订阅、查看、确认与取消自己的订阅 | 不可见 | 不可见 |
+  | 资源 | cmd | user（界面） | main | worker |
+  | --- | --- | --- | --- | --- |
+  | 项目 | `project.list/create/update` | 可以 | — | — |
+  | 计划 | `schedule.list/get`（第 5.5 节） | 可以 | 本项目 | — |
+  | 计划 | `schedule.create/update/delete/run_now`（第 5.5 节） | 可以 | 本项目 | — |
+  | 项目 | `project.get` | 可以 | 本项目 | — |
+  | 频道 | `channel.list` | 可以 | 本项目 | — |
+  | 频道 | `channel.read` | 可以 | 本项目 | — |
+  | 频道 | `channel.dialogue`：只读用户与 `main` 的纯对话历史（旧库 `chat` 历史已在启动时迁移为 `main`，排除系统通知、内部信箱、执行记录及事件广播通知；`limit` 1..50 默认 20，`before` 反向翻页，按时间正序返回 `messages`、`has_more`、`next_before`，单页受 36,000 字符预算约束以保证 MCP 返回完整 JSON 与游标） | 可以（须填 `channel`） | 本项目（默认本频道） | — |
+  | 频道 | `channel.create/archive` | 可以 | — | — |
+  | 频道 | `channel.post` | 可以（界面用） | 本频道 | — |
+  | 频道 | `channel.mark_read`：记下自己的已读位置（第 5.3 节） | 可以（界面用） | — | — |
+  | Agent | `agent.list` | 可以 | 本项目 | 本频道 |
+  | Agent | `agent.get` | 可以 | 本项目 | 本频道 |
+  | worker | `worker.spawn` | — | 可以 | — |
+  | worker | `worker.update` | 可以 | 本频道 | — |
+  | Agent | `agent.resume({report?, channel?, address?})`：按暂停通知、频道或 worker 地址恢复 Agent（第 8.2.1 节） | 可以 | 本频道（仅恢复非人工、非急停、非确定性错误暂停的本频道 worker） | — |
+  | Agent | `agent.interrupt`：暂停当前对话或紧急急停；`agent.resume`：恢复（第 8.2.1 节） | 可以 | — | — |
+  | Agent | `agent.sleep`：结束这一轮，到期或来消息时唤醒（第 8.2.2 节） | — | 自己 | — |
+  | worker | `worker.stop` | 可以 | 本频道 | — |
+  | 工作台 | `desktop.list/get` | 可以 | 本项目 | — |
+  | 工作台 | `desktop.restart/recycle` | 可以 | 可请求，按决策表确认 | — |
+  | 目标 | `target.list` | — | 本项目所选服务的目标 | 派生时授予的目标 |
+  | 连接 | `conn.list` | 本频道活跃的 shell 运行连接（`{ channel_id }`，界面用，user 专用，只读） | — | — |
+  | 连接 | `conn.close` | 关闭活跃的 shell 运行连接（`{ id, channel_id? }`，界面用，user 专用，审计记到连接所在频道） | — | — |
+  | 信箱 | `outbox.send` | — | 本频道已派生、没停止的 worker | 派生它的 main |
+  | 信箱 | `inbox.read`、`inbox.ack`、`inbox.claim` | — | 可查收、确认，领取限轮外 | 同左 |
+  | 记录 | `history.search/get` | 请求的项目的记录，以及不属于项目的全局记录（第 5.4 节） | 本项目所有频道的记录与本项目全部 Agent 的 inbox/outbox（含历史记录） | 本频道的记录，自己的 inbox/outbox |
+  | 产物 | `artifact.save` | — | — | 可以 |
+  | 产物 | `artifact.get` | 请求的项目（界面用，只读） | 本频道 | — |
+  | 产物 | `artifact.list` | 请求的项目（界面用，只读） | 本项目 | — |
+  | 资源 | `asset.list` | 请求的频道（界面用，只读） | — | — |
+  | 产物 | `artifact.delete` | — | 本项目 | — |
+  | 确认 | `approval.list/decide` | 可以（界面用，user 专用） | — | — |
+  | 规则 | `rule.list/revoke` | 可以（界面用，user 专用） | — | — |
+  | 功能 | `shell.*`、`ssh.*`、`fetch.*`、`docker.*`、`browser.*`、`screen.*`、`fs.*`、`git.*`、`email.*`、已安装连接器的功能等 | — | 不执行；octopus 项目的 main 能看到 `docker.*`，派生 worker 时可授予 | 派生时授予的 cmd 和目标 |
+  | 节点协作 | `peer.delegate/status/cancel`、`peer.complete`（第 6.8 节） | — | `delegate/status/cancel` 按项目选用节点；`complete` 限跨节点协作频道 | — |
+  | 界面 | `ui.show` | — | 可以 | — |
+  | 界面共驾 | `ui.manifest`、`ui.snapshot`、`ui.navigate`、`ui.act`、`ui.draft_save`、`ui.version_list`（第 5.7 节） | 可以（仅作用于本人） | 本频道所属用户 | 本频道所属用户 |
+  | 界面确认 | `ui.confirm`（第 5.7 节） | — | 本频道 | 本频道 |
+  | 界面版本 | `ui.version_publish`、`ui.version_discard`、`ui.version_rollback`、`ui.version_reset`、`ui.version_delete`（第 5.7 节） | 可以（仅本人，真人审批门禁） | 不可见 | 不可见 |
+  | 系统日志 | `log.read`（第 5.4 节） | 可以 | 按所属项目 | 按所属项目 |
+  | 设置 | `user.set_password`、`account.*`（含 `account.token_*` 与节点入站开关 `account.node_access_get/update`，第 6.8 节）、`credential.*`、`connector.*`（第 6.2 节）、`app.*`（第 6.2.4 节）、`system.alerts`、`system.health`（第 5.4 节）、`token.grant_issue/list/revoke` | 可以 | 不可见 | 不可见 |
+  | 事件 | `event.types/list/subscribe/unsubscribe/subscriptions/read/ack/ingest_key_issue/ingest_key_revoke`（第 5.5 节） | 可以 | 本项目范围内订阅、查看、确认与取消自己的订阅 | 不可见 |
 
 - 信箱收件人规则见第 5 节；越项目和不存在返回相同错误，同项目越权返回 403。不可见的 cmd 在 `describe/execute` 中返回 404，不写执行记录；角色通过后再按项目、频道、目标、开关及授予校验。规则和自动执行只免审批，不扩大授权。
 - 只由可信控制面管理容器，拒绝 Agent 重启或回收自己链路所用容器或重启 daemon。`docker.*` 为目标中的宿主专用例外（第 2 节），获准者相当于能操作本机所有容器及宿主文件；保护仅为内部 `octopus` 的 `hostOnly` 范围和审批策略。指向本机的 SSH 凭证只配置在内部项目应用，这是管理约定，不是目标检测。Octopus 自身升级始终需要用户确认。
@@ -862,7 +860,7 @@ daemon 从认证上下文解析调用者，不接受参数自报身份；按 `ho
 
 ## 8. Agent 运行
 
-- Agent 由宿主 CLI 或 daemon 原生工具循环驱动（第 6.7 节），业务工具统一走 loopback `/mcp`。chat/main 没有 desktop，不执行 `shell.*`、`fs.*`、`browser.*` 或 `artifact.save`。只有 daemon 管理容器。Docker 或镜像不可用时报错，不退回宿主执行。
+- Agent 由宿主 CLI 或 daemon 原生工具循环驱动（第 6.7 节），业务工具统一走 loopback `/mcp`。main 没有 desktop，不执行 `shell.*`、`fs.*`、`browser.*` 或 `artifact.save`。只有 daemon 管理容器。Docker 或镜像不可用时报错，不退回宿主执行。
 - **工作台隔离**：每 worker 一个 desktop，首次使用创建并合并并发创建；重启按实例与数据库归属标签找回，不符则报错，不复用或自动删除。容器普通用户 UID/GID 1000，`--cap-drop ALL`、`no-new-privileges`，不传 daemon 环境变量、不挂宿主目录，进程数 512、内存 2 GiB、2 CPU。`images/desktop/Dockerfile`（Debian slim，无浏览器）用 `pnpm desktop-image` 构建 `octopus-desktop:1`，已有容器沿用旧镜像直到回收。不持有 AI Key、业务凭证或 Agent 令牌。
 - **卷与回收**：实例专属 `octopus-workspaces-<instanceTag>` 卷挂 worker 独立可写子目录到 `/home/desktop/workspace`（`0700`），项目级 `.shared/<projectKey>` 只读挂在 `/home/desktop/shared`（`0755`）。`/home/desktop` 仍是 shell 起点。容器用 `octopus.desktop`、`octopus.desktop.id` 和 `octopus.desktop.database` 校验实例、worker 和数据库归属；挂载不匹配先导出成果再回收。回收删除容器、工作区与 Git 元数据；项目删除另回收共享卷。可信 `pnpm admin desktop-rm <id>` 不打开数据库，能清本机遗留容器。`desktop.health` 只读，`restart` 清缓存和 fsBridge，`recycle` 拒绝有在途轮次的 worker。成果用 `git.push` 或 `artifact.save` 保留。
 - **shell**：`docker exec` 以默认用户执行，stdin 传命令，子 shell 与外层运行标记隔离；通过随机标记回传退出码和最近工作目录，不保留变量。会话仅在内存中、默认空闲 12 小时回收，容器变化时旧会话不可续；空闲回收或 `shell.close` 不删 desktop。命令最多 600 秒，输出超 20 KiB 时保留首尾及省略提示，总量仍受限。
@@ -871,7 +869,7 @@ daemon 从认证上下文解析调用者，不接受参数自报身份；按 `ho
 - **浏览器**：`browser.*` 仅 worker，`browsers.*` 仅 user。按引擎名选 `host`，页面归打开者；PNG 截图经桥返回 daemon（≤ 8 MiB）直接存为本项目产物。敏感登录用原生 VNC，不把密码作为记入执行参数的 `browser.type`。发出后超时（单操作 60 秒、导航 30 秒）、断线或不完整结果记 `uncertain`，不重放；明确错误返回脱敏原因。容器见第 8.5 节。
 ### 8.1 自我改进项目
 
-- Octopus 自身是内部项目 octopus（`kind: internal`，第 1.1 节），初始化时创建，照常有 chat、main、worker，不新增角色，权限规则和其他项目一样；只有它能用宿主权限，自动执行默认打开（第 7 节）。
+- Octopus 自身是内部项目 octopus（`kind: internal`，第 1.1 节），初始化时创建，照常有 main、worker，不新增角色，权限规则和其他项目一样；只有它能用宿主权限，自动执行默认打开（第 7 节）。
 - 重启或回收 desktop 按第 7 节：main 只能请求，没有规则时由用户在确认卡片上选择（自动执行下也一样），选过“同意项目内”或“始终同意”后不再询问，由 daemon 执行。Agent 重启或回收自己所在链路正在用的容器、重启 daemon，直接拒绝，不出卡片。
 - 升级 Octopus 本身时，main 只产出发布包或 PR，由用户确认后，等当前链路结束，再由 daemon 切换。
 
@@ -887,18 +885,18 @@ daemon 从认证上下文解析调用者，不接受参数自报身份；按 `ho
 **宿主 CLI 一轮的步骤**：
 
 1. 在一个事务里优先选取已 claimed 的信件，余量按 ID 领取 queued 信件，每轮最多 20 封，并写一条 `agent_turns`（`message_ids`、`started_at`）。在启动本轮 CLI 之前提交，所以 daemon 中途崩溃后，启动时能按这条记录判定和续跑，不会重放副作用。没有消息就不跑。同一事务里先读 `agents.stopped_at`、`paused_report`，非空也不跑；自动续跑、退避后的重试和启动时的重跑都走这一步。
-2. 解析模型和运行时，签发令牌，预检 loopback MCP，准备本轮配置并在该 Agent 的 `cwd` 启动子进程。chat 关闭宿主 CLI 内置工具，仅使用 Octopus `/mcp`。main 和 worker 保持启用宿主工具。Claude 提示走 stdin；Codex、agy 通过各自协议送出。
+2. 解析模型和运行时，签发令牌，预检 loopback MCP，准备本轮配置并在该 Agent 的 `cwd` 启动子进程。main 和 worker 均保持启用宿主 CLI 内置工具。Claude 提示走 stdin；Codex、agy 通过各自协议送出。
 3. Claude 对每角色、每提供商保存会话 UUID，稳定工作目录下首轮用 `--session-id`，后续用 `--resume`。CLI 明确报告会话不存在时才重建映射，未确认的工具副作用仍按本节恢复规则核对。Codex、agy 保存各自返回的会话 ID。首次接入时建立宿主会话，Octopus 的消息、执行记录与产物继续保留，可经 cmd 补齐上下文。
 4. 读取 Claude 退出码和结果 JSON，或 Codex、agy 的协议终态；作废令牌，清理本轮配置，在一个事务里更新 `agent_turns`、消息、失败计数和暂停状态，写系统通知。
 
 **轮次提示、工具与结单**：
 
-- 系统提示由角色职责和不可覆盖的公共规则组成，含可信地址/频道、工具、工作台、幂等及来源边界，不含凭据和令牌。轮次提示最后一行写实际的 `当前模型：<提供商 id>/<模型>`；chat 可直接回答模型问题。每次新会话附按项目、频道、`grants`/`targets` 和应用开关裁剪的应用索引（UTF-8 ≤ 8 KiB），只写用途、命令前缀/数量、目标、安全白名单配置和自定义事件，不写密钥、请求头、代理、URL 或完整 schema。
-- chat 直接流式回复寒暄、澄清、模型身份、无需执行的内置能力与用法说明，以及只读状态摘要已覆盖的当前进度/活跃任务/近期产物问题；将实际执行、摘要未覆盖的实时排查、文件/代码/界面改动或多步工作原样转交 main，优先通过 `outbox.send` 的 `receipt` 一步发回执并向 main 传递 `receipt_sent: true`。普通最终正文按第 4.2.1 节暂态推送，成功后自动落库（单一非空链路时写入 `chain_id`）；附件、显式 `reply_to`、交互块 `ui` 或多条独立消息用 `channel.post`（支持可选 `chain_id` 或按 `reply_to` / 本轮单一非空链路继承）。一轮内该 cmd 已成功，则末尾文本不再落库；工具边界清预览，空回复不落库。对用户不暴露运行标识，产物引用照原样。chat 禁用宿主内置工具。
-- main 先用 `project.get({summary: true})` 找本频道可复用的未停、未暂停且授权足够的 worker，否则派生；独立只读查询可并发。收到 `receipt_sent: true` 时不发空确认，仅在有实质进展或里程碑时中间汇报；最终答复完整清晰且无需 `ui` / 澄清 / chat 侧包装时默认 `passthrough: true` 脱敏直通交付。调度经 `worker.*`、`outbox.send`，计划经 `schedule.*`。worker 在自己的 desktop 经 `fs.*` / `shell.*` 执行，成果经 `git.push` 或 `artifact.save` 持久化，结果用 `outbox.send` 交回 main。
+- 系统提示由角色职责和不可覆盖的公共规则组成，含可信地址/频道、工具、工作台、幂等及来源边界，不含凭据和令牌。轮次提示最后一行写实际的 `当前模型：<提供商 id>/<模型>`；main 可直接回答模型问题。每次新会话附按项目、频道、`grants`/`targets` 和应用开关裁剪的应用索引（UTF-8 ≤ 8 KiB），只写用途、命令前缀/数量、目标、安全白名单配置和自定义事件，不写密钥、请求头、代理、URL 或完整 schema。
+- 普通频道（`source.kind !== 'peer'`）中，`main` 的常规最终正文按第 4.2.1 节暂态流式推送，成功后经内部标识脱敏自动落库（单一非空链路时写入 `chain_id`）；附件、显式 `reply_to`、交互块 `ui` 或多条独立消息用 `channel.post`（支持可选 `chain_id` 或按 `reply_to` / 本轮单一非空链路继承）。一轮内 `channel.post` 已成功，则末尾文本不再落库；工具边界清预览，空回复不落库。回复用户时不暴露内部 worker 地址、desktop ID、page_id，产物引用照原样。跨节点协作频道（`source.kind === 'peer'`）关闭时间线流式推送，由 `main` 通过 `peer.complete({result, attachments?})` 显式结单回传（未调用 `peer.complete`、未派发任务且未 `agent.sleep` 时，若唯一对应活动 `peer_run_id` 则以脱敏最终正文兜底结单，见第 6.8 节）。
+- `main` 先用 `project.get({summary: true})` 找本频道可复用的未停、未暂停且授权足够的 worker，否则用 `worker.spawn` 派生；独立只读查询可并发。调度经 `worker.*`、`outbox.send`、`agent.sleep`，计划经 `schedule.*`。`worker` 在自己的 desktop 经 `fs.*` / `shell.*` 执行，成果经 `git.push` 或 `artifact.save` 持久化，结果用 `outbox.send` 交回 `main`。
 - 领信、内联及回读见第 5 节；提示元数据含 `id/from/kind/chain_id/created_at/attachments_count`，事件另有 `event_type/event_object/timeline`，暂停带原因码。`inbox.read` 的 `ids` 为 1–100 个不同正整数，按 MCP 返回预算分出 `remaining_ids`，单封过大截断正文并保留附件。轮内不暴露 `inbox.claim`，`inbox.ack` 只确认本轮信件，轮外仅可确认自己的已领或已结单信件。手工领取可回收过期的领取，运行中不回收。
 - 单链路轮次 `outbox.send` 可省略 `chain_id`，多链路必填且须属本轮，无链路时可新建；不能靠漏填绕过 worker 上限或来源标记。
-- **结单与推进分离**：`inbox.ack` 只结指定信件，`outbox.send` 只结当时已读信件。chat 的 `channel.post` 或正式自动回帖、main 的 `agent.sleep` 也可结单；main 派活、worker 执行与有结果的只读工具只推进，不误结单。`inbox.read/claim`、`discover/describe`、工具错误、无实际恢复的 `agent.resume` 与重复确认不计推进。轮内新邮件在成功 MCP 响应末尾提示，`inbox.read` 可将其加入本轮已领、链路与待结单集合。
+- **结单与推进分离**：`inbox.ack` 只结指定信件，`outbox.send` 只结当时已读信件。`main` 的 `channel.post`、正式自动回帖、`peer.complete`（含协作频道安全文本兜底）或 `agent.sleep` 也可结单；`main` 派活、`worker` 执行与有结果的只读工具只推进，不误结单。`inbox.read/claim`、`discover/describe`、工具错误、无实际恢复的 `agent.resume` 与重复确认不计推进。轮内新邮件在成功 MCP 响应末尾提示，`inbox.read` 可将其加入本轮已领、链路与待结单集合。
 
 **时限与错误**：宿主 CLI 单轮最多 30 分钟；Codex app-server / Agy ACP 控制帧单项 60 秒（不含等待整轮的 `session/prompt`），连续 15 分钟无输出即静默超时。Claude 不用静默时限。超时先撤令牌再停进程；不覆盖人工中断。审批无独立时限；Codex MCP 工具等待上限 660 秒。轮次、链路总轮数和跳数不限。
 
@@ -920,17 +918,17 @@ daemon 从认证上下文解析调用者，不接受参数自报身份；按 `ho
 
 **角色配置与模型池**：
 
-- 按字段继承 `频道 → 项目 → 系统`；职责另有内置值。字段缺失才继承，显式设置失效不回退。公开规则和可信身份由代码拼入系统提示，配置请求不可覆盖。chat/main 各一个模型，每轮重新解析；worker 按频道的 `models` 池派生，过滤禁用、失效、能力不兼容和额度冷却项，唯一候选可省略 `model`，多个时必须显式选择。`describe worker.spawn/update` 返回可选 `models: [{ref, provider: {id, name}}]` 及唯一候选的 `default_model`。已派生 worker 使用保存的 `agents.model`，不随角色配置改；手动换模型见下文。
-- 模型引用按第一个 `/` 拆为 `<提供商 id>/<模型>`，写入时必须存在于提供商清单且未禁用。`model_capabilities[model].agent: false` 禁止在角色、CLI、runner 或派生中使用；`true` 只是声明，缺省公开为 `null`（未知，可运行但未验证），不按模型名推断。不为未知能力新增探测或界面。已存引用后来消失、禁用或不兼容，保留配置、提示修正，不改选提供商默认模型；未检查提供商不等于引用失效。无法解析模型不启动轮次，chat/main 暂停，派生失败不登记 worker。探测与提供商编辑见第 6.7.1 节。
-- `effort` 为 `low | medium | high | max`，按相同层级逐轮读取，系统未设时用运行器默认。职责和公共系统提示只对新 CLI 会话生效，配置保存不重置、不打断现有会话；`agent.list/get` 展示 chat/main 的下轮模型与 worker 已登记模型，不冒充实时运行值。
-- 状态目录的 `agent-models.json` 保存系统模型，`agent-prompts.json` 保存显式职责，`project-agent-config.json` 的 `projects` / `channels` 保存各层覆盖（均 `0600`，由 repository 校验读写）。worker 保存 `models[]`，兼容已有单值读法。持久配置不写 `null`，移除覆盖时清空对象也移除。`pnpm provider agent-model <角色> <引用>` 沿用这套配置，worker 设为单项列表。文件损坏报错，不视为未配置。
+- 按字段继承 `频道 → 项目 → 系统`；职责另有内置值。字段缺失才继承，显式设置失效不回退。公开规则和可信身份由代码拼入系统提示，配置请求不可覆盖。`main` 使用单个模型，每轮重新解析；`worker` 按频道的 `models` 池派生，过滤禁用、失效、能力不兼容和额度冷却项，唯一候选可省略 `model`，多个时必须显式选择。`describe worker.spawn/update` 返回可选 `models: [{ref, provider: {id, name}}]` 及唯一候选的 `default_model`。已派生 worker 使用保存的 `agents.model`，不随角色配置改；手动换模型见下文。
+- 模型引用按第一个 `/` 拆为 `<提供商 id>/<模型>`，写入时必须存在于提供商清单且未禁用。`model_capabilities[model].agent: false` 禁止在角色、CLI、runner 或派生中使用；`true` 只是声明，缺省公开为 `null`（未知，可运行但未验证），不按模型名推断。不为未知能力新增探测或界面。已存引用后来消失、禁用或不兼容，保留配置、提示修正，不改选提供商默认模型；未检查提供商不等于引用失效。无法解析模型不启动轮次，`main` 暂停，派生失败不登记 worker。探测与提供商编辑见第 6.7.1 节。
+- `effort` 为 `low | medium | high | max`，按相同层级逐轮读取，系统未设时用运行器默认。职责和公共系统提示只对新 CLI 会话生效，配置保存不重置、不打断现有会话；`agent.list/get` 展示 `main` 的下轮模型与 `worker` 已登记模型，不冒充实时运行值。
+- 状态目录的 `agent-models.json` 保存系统模型，`agent-prompts.json` 保存显式职责，`project-agent-config.json` 的 `projects` / `channels` 保存各层覆盖（均 `0600`，由 repository 校验读写）。旧版 JSON 配置中残留的 `"chat"` 键（含 `effort.chat`）在读取时自动剥离并在下次写入时落为双角色格式。worker 保存 `models[]`，兼容已有单值读法。持久配置不写 `null`，移除覆盖时清空对象也移除。`pnpm provider agent-model <角色> <引用>` 沿用这套配置，worker 设为单项列表。文件损坏报错，不视为未配置。
 
 | user 专用命令 | 输入与返回 |
 | --- | --- |
 | `role.get` | `{ project?, channel? }` → `RoleConfigView` |
 | `role.update` | `{ project?, channel?, role, model?, models?, prompt?, effort? }` → 保存后的 `RoleConfigView`；模型字段、职责、强度至少提供一项 |
 
-- `role` 为 `chat | main | worker`，chat/main 只收 `model`，worker 只收 `models`（整组替换，非空且不重复）。`prompt` 保存非空白正文，显式 `null` 表示清除该层字段，省略不改。`project` 省略时为系统范围，`channel` 必须属于所传项目。输入拒绝未知字段，先验证全部字段再写；不存在、无权或非法字段按第 4.2.1 节处理。Agent 不可发现或执行。
+- `role` 为 `main | worker`，`main` 只收 `model`，`worker` 只收 `models`（整组替换，非空且不重复）。`prompt` 保存非空白正文，显式 `null` 表示清除该层字段，省略不改。`project` 省略时为系统范围，`channel` 必须属于所传项目。输入拒绝未知字段，先验证全部字段再写；不存在、无权或非法字段按第 4.2.1 节处理。Agent 不可发现或执行。
 - `RoleConfigView = { project, channel, roles, public_rules }`，`roles` 中各角色有 `model`（worker 为 `models`）、`prompt`、`effort`；各字段返回 `configured/effective/source`。来源为 `channel/project/system`，无值为 `null`，职责另有 `builtin` 来源和内置正文。模型字段 `error` 为 `MODEL_NOT_CONFIGURED`、`MODEL_REFERENCE_INVALID`、`MODEL_CAPABILITY_INCOMPATIBLE`、`MODEL_DISABLED` 或 `null`；错误时保留原引用和来源。worker 有 `invalid` 列出不可用项和原因。禁用校验不依赖模型仍出现在探测清单里。
 - `project.create.roles` 可附同形的角色字段，不可重复角色；项目、默认频道和覆盖一起成功或撤销，覆盖文件在事务末写入，库提交失败时恢复。`role.*` 与新建项目的角色参数从执行开始只公开范围、角色和字段名；`role.*` 的结果和错误也只保留摘要。完整职责、参数及私有结果仅用于原调用或幂等回放，`request_id` 按完整参数判冲突。项目级角色变更只归属该项目，系统设置和新建项目记录不归业务项目。
 
@@ -939,15 +937,15 @@ daemon 从认证上下文解析调用者，不接受参数自报身份；按 `ho
 - `worker.spawn({grants, targets?, model?, task?, sleep_minutes?})` 仅本频道 main，返回 `{address, model, grants, targets, message_id?, chain_id?, sleep_until?}`。`wN` 按频道已用最大编号递增，不复用。`task` 在同事务内经 outbox 派首信并结单，`sleep_minutes` 可在派单后挂起 main。授予按第 7 节；`shell`、`fs` 隐含 `local`，`artifact.save` 等不需额外授予。仅含 `*`、`shell` 或 `fs` 才异步预热 desktop，前后检查停止标记。每频道活动 worker ≤ 5，同一 `chain_id` 参与收发的未停止 worker ≤ 5，超限不写消息、不停链。
 - `worker.update({address, model?, grants?, targets?})` 为 `internal`，供 user 或本频道 main；至少改一项，返回 `{address, model, grants, targets, resumed}`。仅未停止的 worker，main 跨频道返回 403。模型按可用池校验，换模型重置会话 ID；修改授权沿用派生校验并按需预热。成功换掉导致 `no_model` 暂停的模型时清暂停与失败/重试字段、推送状态，有待办信再唤醒，保留工作区。
 - `worker.stop({address})` 供 user 或本频道 main。事务先写 `stopped_at`、结单 queued/claimed 消息、使无法再认领的审批失效；仅 user 停止投系统通知。提交后撤令牌，拒绝新调用，结束轮次和 shell。等实际在途调用退出（最多 200 秒，超时不删 desktop），再关闭 worker 名下浏览器页面并回收 desktop 和宿主工作目录。后续失败说明剩余步骤，重调只续清理；全清后幂等成功。三条命令复用审计，user 的更新和停止按目标 worker 频道归属。main 按需管理 worker，不自动回收。
-- `agents` 持久化身份、频道、会话、模型、授权、停止、暂停、失败/退避与遗留清理状态。`agent_turns` 记录 `id/address/message_ids/started_at/provider_id/model/effort/ready_at/first_delta_at/first_call_at/finished_at/outcome/usage/error`，不存模型正文；所有角色均记录 `ready_at`（进程启动/会话续接完成发提示前）与 `first_delta_at`（首段非空文本增量，WebSocket 流帧仍仅限 chat），并在正常完成、`agent.sleep`、未处理、停止及失败/中断等全部轮末路径保留已观测到的 `usage`；链路由 `message_ids` 关联。`history.chain_stats({chain_id})` 只读统计 `turns/completed_turns/model_turns/input_tokens/output_tokens/duration_ms` 及按 Agent（`by_agent`）、按角色（`by_role`）与逐轮（`turn_details`，含 `provider_id/model/effort/ready_ms/first_delta_ms/first_call_ms/duration_ms/usage`）明细，缺失字段如实返回 `null`。长静默默认 30 秒推脱敏心跳，`agent.progress({summary})` 供 main/worker 上报进度。
+- `agents` 持久化身份、频道、会话、模型、授权、停止、暂停、失败/退避与遗留清理状态。`agent_turns` 记录 `id/address/message_ids/started_at/provider_id/model/effort/ready_at/first_delta_at/first_call_at/finished_at/outcome/usage/error`，不存模型正文；所有角色均记录 `ready_at`（进程启动/会话续接完成发提示前）与 `first_delta_at`（首段非空文本增量，WebSocket 流帧仅限普通频道的 `main`），并在正常完成、`agent.sleep`、未处理、停止及失败/中断等全部轮末路径保留已观测到的 `usage`；链路由 `message_ids` 关联。`history.chain_stats({chain_id})` 只读统计 `turns/completed_turns/model_turns/input_tokens/output_tokens/duration_ms` 及按 Agent（`by_agent`）、按角色（`by_role`）与逐轮（`turn_details`，含 `provider_id/model/effort/ready_ms/first_delta_ms/first_call_ms/duration_ms/usage`）明细，缺失字段如实返回 `null`。长静默默认 30 秒推脱敏心跳，`agent.progress({summary})` 供 main/worker 上报进度。
 - 门禁见第 8.3 节。假 CLI 覆盖消息和角色隔离、幂等、唤醒、超时与中断恢复；宿主 CLI 接假模型服务时另验证会话、取消、令牌失效与代理隔离。真实模型调用须事先得到用户授权。
 #### 8.2.1 运行状态和暂停入口
 
 没有自动限制，一轮里卡住或打转、main 和 worker 来回不停时，只有用户能打断，所以给一个手动入口；停掉 main，来回就断了。
 
 - **显示**：频道状态栏常驻输入框上方，显示运行角色、指令、脱敏末行输出和耗时，等待时显示唤醒时间，暂停时显示角色和原因。`agent.list`、`agent.get` 返回 `running_since`，其变化由 `/ws` 推送，运行时长由页面计算。
-- **第一层：暂停当前对话**。`agent.interrupt({channel, mode: 'chat'})` 即时暂停本频道运行中的 chat、main，也暂停正在等待唤醒的 main。省略 `mode` 沿用兼容行为，暂停正在运行或休眠的 Agent。后台 worker 继续独立运行，暂停原因记为 `manual`。
-- **第二层：紧急急停**。`agent.interrupt({channel, mode: 'emergency'})` 一键即时中断本频道运行中的 chat、main、所有 worker 及其在途命令，无需二次确认。命中的 Agent 进入可恢复暂停态，记为 `emergency_stop`。已暂停的 Agent 保留原原因。
+- **第一层：暂停当前对话**。`agent.interrupt({channel, mode: 'main'})`（兼容旧别名 `'chat'`）即时暂停本频道运行中或等待唤醒的 `main`。省略 `mode` 沿用兼容行为，暂停正在运行或休眠的 Agent。后台 worker 继续独立运行，暂停原因记为 `manual`。
+- **第二层：紧急急停**。`agent.interrupt({channel, mode: 'emergency'})` 一键即时中断本频道运行中的 `main`、所有 `worker` 及其在途命令，无需二次确认。命中的 Agent 进入可恢复暂停态，记为 `emergency_stop`。已暂停的 Agent 保留原原因。
 - 两层都仅供 user。先持久化角色与原因的暂停通知及 `paused_report`，再中断本轮执行，由运行器统一收尾。保留会话、已领取消息、worker、desktop、浏览器和卷。仅处理命中 Agent 的调用，执行中结果不明的非只读命令记 `uncertain`，等待确认的请求失效。无匹配 Agent 时返回 `{running: false}`，重复点击不新增通知，频道不存在返回 400。
 - **恢复**。状态栏调用 `agent.resume({channel})`，恢复频道内所有已暂停的 Agent。`agent.resume({report})` 仍可按暂停通知恢复。接续原会话并先核对结果不明的调用。时间线仅保留角色与原因的纯文本暂停通知。
 
@@ -957,16 +955,16 @@ daemon 从认证上下文解析调用者，不接受参数自报身份；按 `ho
 - inbox 来任意新消息，或 sleep 到期，任一条件满足就唤醒；不按来源、类型设优先级。入睡时已有的未处理消息不能漏。
 - 消息和到期同时发生只恢复一轮，消息全部保留；提前唤醒后，旧的到期不再触发。要继续等待，main 再 sleep。
 - sleep 的到期时间和状态持久保存，重启后到期的恢复、未到期的继续等待。
-- sleep 不是手动停止或暂停。暂停当前对话（`agent.interrupt` 的 `chat` 模式）时，正在 sleep 的 main 也纳入同一条停止通知的持久暂停范围（写入 `paused_report`），即使它当时没有运行中的一轮。停止通知本身进入 main 的 inbox、sleep 到期，都不能恢复它，只能由用户恢复（第 8.2.1 节）。
+- sleep 不是手动停止或暂停。暂停当前对话（`agent.interrupt` 的 `main` 模式，兼容别名 `chat`）时，正在 sleep 的 main 也纳入同一条停止通知的持久暂停范围（写入 `paused_report`），即使它当时没有运行中的一轮。停止通知本身进入 main 的 inbox、sleep 到期，都不能恢复它，只能由用户恢复（第 8.2.1 节）。
 - 独立的周期唤醒不由 sleep 扩展，规则、管理入口和授权待定。
-- **可见**：`agent.list`、`agent.get` 返回 `sleep_until`：main 真正在 sleep 时为到期时间，否则为空。正在跑一轮（含调 `agent.sleep` 的那一轮还没收尾）、到期唤醒后还没成功收尾、已暂停或已停止时都为空；chat、worker 恒为空。一轮结束时经 `/ws` 推的 `{type: 'agent', address, running_since}` 同时带上 `sleep_until`，界面据此显示“等待中 · 几点唤醒”，不轮询。
+- **可见**：`agent.list`、`agent.get` 返回 `sleep_until`：main 真正在 sleep 时为到期时间，否则为空。正在跑一轮（含调 `agent.sleep` 的那一轮还没收尾）、到期唤醒后还没成功收尾、已暂停或已停止时都为空；`worker` 恒为空。一轮结束时经 `/ws` 推的 `{type: 'agent', address, running_since}` 同时带上 `sleep_until`，界面据此显示“等待中 · 几点唤醒”，不轮询。
 
 ### 8.3 M1 门禁契约
 
-- **入口与双模式**：正式门禁为 `node scripts/gate-m1.mjs --real-model --from claude-o|claude-d`（缺 `--real-model` 拒绝调用真实模型；正式来源 `claude-d`，调试用 `claude-o`）；回归测试 `node --test scripts/gate-m1.test.mjs` 以临时 PATH 假 `claude` 与假 Docker 覆盖同一脚本，跑真实 daemon、三角色调度与 loopback MCP（含 CLI 缺失、会话续接、超时、中断、失败与清理；假模式不代替正式 M1）。
+- **入口与双模式**：正式门禁为 `node scripts/gate-m1.mjs --real-model --from claude-o|claude-d`（缺 `--real-model` 拒绝调用真实模型；正式来源 `claude-d`，调试用 `claude-o`）；回归测试 `node --test scripts/gate-m1.test.mjs` 以临时 PATH 假 `claude` 与假 Docker 覆盖同一脚本，跑真实 daemon、双角色调度与 loopback MCP（含 CLI 缺失、会话续接、超时、中断、失败与清理；假模式不代替正式 M1）。
 - **端到端验收契约**：使用独立临时 `OCTOPUS_STATE_DIR`、SQLite 与实例标签启动 daemon，预置 `browser.new_page` 项目规则，发“打开 https://example.com 截一张图，把引用发给我”，总时限 10 分钟（单次 docker 调用 60 秒）。断言：
   1. 频道先收到确认，再收到带 `artifact` 引用的结论，且 `artifact.get` 为合法可解码 PNG；
-  2. 同一 `chain_id` 贯穿 `chat` → `main` → `worker`，截图引用由同一 `worker` 打开目标页并截图产出；
+  2. 同一 `chain_id` 贯穿 `main` → `worker`，截图引用由同一 `worker` 打开目标页并截图产出；
   3. 链路上无 Agent 暂停、无 `uncertain`，已停止的 worker 其 CLI、desktop 与宿主机工作目录已回收。
 - **观测与必清理**：daemon 开启 `OCTOPUS_MCP_TRACE=1` 输出脱敏 `mcp-call` 元数据，结束时汇总 `agent_turns` 回合/token 与调用清单；无论成败、超时或 Ctrl-C，均强杀本次进程组、清理本次容器/卷及临时目录并复核，无法确认清理则门禁失败。
 
@@ -995,7 +993,7 @@ daemon 从认证上下文解析调用者，不接受参数自报身份；按 `ho
 
 ## 9. 一次完整流程
 
-用户在频道提出请求，由 `chat` 转交 `main`；`main` 按权限复用或派生 `worker`，daemon 审批、执行并记录，结果经 `main` 与 `chat` 回到用户。`chain_id` 贯穿执行链，回复以消息引用关联，不另建任务实体。见[架构 · 关键流程](architecture.md#关键流程)。
+用户在频道提出请求并直达 `main`；`main` 按需直接回复，或按权限复用/派生 `worker`，daemon 审批、执行并记录，结果经 `main` 回到用户。`chain_id` 贯穿执行链，回复以消息引用关联，不另建任务实体。见[架构 · 关键流程](architecture.md#关键流程)。
 ## 10. 动态脚本
 
 动态脚本是目标，不在 daemon 进程内执行。服务端脚本在程序容器内注册 cmd，浏览器脚本用于目标页操作，界面脚本在 iframe 或 Web Worker 沙盒内执行，不读取主界面登录态。更新按第 4.3 节通知 Agent，不重启对话；故障限于脚本所属容器或沙盒。`ui.show` 仅展示内容，不授予权限。

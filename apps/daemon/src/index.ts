@@ -381,7 +381,7 @@ function decodeSafeParam(raw: string): string | null {
 // 一个实例服务所有调用者：用户凭登录会话，Agent 凭 daemon 签发的令牌，都由服务端认定，不从请求内容读取。
 // 带 vnc 时 /browser/vnc/<id> 升级为二进制 WebSocket，和 /ws 一样只认同源的用户会话。
 export function createDaemon({ auth, mailbox, web, pingMs, turns, onMcpCall, onAgentTool, onSocketOpen, uiBridge, uiStore, log, peer, dynamic, enabled, disabledReason, visible = () => true, discoverScope, version = () => BUILTIN_VERSION, modelProxy, vnc, assets, maxUploadBytes, revealCredential }: {
-  auth: Auth; mailbox?: Mailbox; web?: string; pingMs?: number; turns?: Pick<Turns, 'allows' | 'listed' | 'called' | 'handled'> & Partial<Pick<Turns, 'channelPosted' | 'settle' | 'settleOutbox' | 'markProgressed' | 'markWaitingApproval' | 'newQueued' | 'isSleeping'>>; onMcpCall?: (call: McpCall) => void; log?: Pick<Log, 'write'>; modelProxy?: ModelProxy;
+  auth: Auth; mailbox?: Mailbox; web?: string; pingMs?: number; turns?: Pick<Turns, 'allows' | 'listed' | 'called' | 'handled'> & Partial<Pick<Turns, 'channelPosted' | 'markPeerCompleted' | 'markDispatchedWork' | 'settle' | 'settleChannelPost' | 'settleOutbox' | 'markProgressed' | 'markWaitingApproval' | 'newQueued' | 'isSleeping'>>; onMcpCall?: (call: McpCall) => void; log?: Pick<Log, 'write'>; modelProxy?: ModelProxy;
   assets?: { store: Store; root: string };
   maxUploadBytes?: () => number;
   revealCredential?: (id: string) => RevealedCredential | null;
@@ -460,10 +460,6 @@ export function createDaemon({ auth, mailbox, web, pingMs, turns, onMcpCall, onA
       return 'error' in described ? described : { ...described, risk: policyOf(name)?.risk, ...permitted.get(name)?.details?.(caller) };
     },
     execute(request, caller, signal) {
-      // 保持目录不可见，但日志的显式越权调用按接口契约返回 FORBIDDEN。
-      if (request.name === 'log.read' && permitted.has(request.name) && roleOf(caller) === 'chat') {
-        return Promise.resolve<ExecuteResult>({ error: { code: 'FORBIDDEN', message: '不能读取系统日志' } });
-      }
       const call = base.execute(request.name === 'inbox.read' ? { ...request, request_id: undefined } : request, caller, signal);
       const calls = running.get(caller) ?? new Set();
       running.set(caller, calls);
@@ -680,8 +676,7 @@ export function createDaemon({ auth, mailbox, web, pingMs, turns, onMcpCall, onA
   // 三个 cmd 入口共用：HTTP 的 /discover 等和 /mcp 的工具（第 8.2 节）输入和结果都一样。
   function isSettlementAction(name: string, role: ReturnType<typeof roleOf>) {
     return name === 'outbox.send'
-      || (role === 'chat' && name === 'channel.post')
-      || (role === 'main' && name === 'agent.sleep');
+      || (role === 'main' && (name === 'channel.post' || name === 'agent.sleep' || name === 'peer.complete'));
   }
 
   // 信箱读取/领取只是接单动作，不视作业务推进；inbox.ack 只在真把 claimed 改成 done 时由信箱记推进，重复 ack 不算。
@@ -693,6 +688,8 @@ export function createDaemon({ auth, mailbox, web, pingMs, turns, onMcpCall, onA
     if (isSettlementAction(name, role)) {
       if (name === 'outbox.send' && isObject(result) && typeof result.id === 'number' && turns?.settleOutbox) {
         turns.settleOutbox(caller, result.id);
+      } else if (role === 'main' && name === 'channel.post' && turns?.settleChannelPost) {
+        turns.settleChannelPost(caller);
       } else if (turns?.settle) {
         turns.settle(caller);
       } else {
@@ -701,7 +698,9 @@ export function createDaemon({ auth, mailbox, web, pingMs, turns, onMcpCall, onA
     } else if (!NON_PROGRESS_CMDS.has(name) && (name !== 'agent.resume' || (isObject(result) && result.resumed === true))) {
       turns?.markProgressed?.(caller);
     }
-    if (role === 'chat' && name === 'channel.post') turns?.channelPosted?.(caller);
+    if (role === 'main' && name === 'channel.post') turns?.channelPosted?.(caller);
+    if (role === 'main' && name === 'peer.complete') turns?.markPeerCompleted?.(caller);
+    if (role === 'main' && (name === 'worker.spawn' || name === 'peer.delegate')) turns?.markDispatchedWork?.(caller);
   }
 
   async function executeWithWaitingDetach(

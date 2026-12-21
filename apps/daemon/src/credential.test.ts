@@ -407,8 +407,8 @@ test('POST /api/credentials/:id/reveal：仅管理员会话可调、防 Agent/�
   });
   assert.equal(crossOrigin.status, 403);
 
-  // Agent 令牌（worker / main / chat）-> 403，且即便同时带了 cookie 也不放行
-  for (const agent of [W1, MAIN, CHAT]) {
+  // Agent 令牌（worker / main）-> 403，且即便同时带了 cookie 也不放行
+  for (const agent of [W1, MAIN]) {
     const agentToken = w.daemon.agents.issue(agent);
     const res = await fetch(`${base}/api/credentials/${tok.id}/reveal`, {
       method: 'POST',

@@ -144,10 +144,10 @@ test('worker.spawn：地址由 daemon 生成且不复用；grants 必填；模�
   assert.deepEqual(agent.parse(ok(await w.main('agent.get', { address: 'w1.ch1.local' }))), { address: 'w1.ch1.local', role: 'worker', model: REF, grants: ['shell'], stopped_at: null });
   const all = z.object({ agents: z.array(agent.extend({ model: z.string().nullable() })) }).parse(ok(await w.user('agent.list', { channel: 'ch1', role: 'worker' }))).agents;
   assert.deepEqual(all.map(a => [a.address, a.stopped_at === null]), [['w1.ch1.local', true], ['w2.ch1.local', false], ['w3.ch1.local', true]]);
-  // chat、main 的模型按配置读
+  // main 的模型按配置读；worker 只能查本频道的 Agent
   w.models.set('main', 'prov/m2');
-  assert.equal(z.object({ model: z.string() }).parse(ok(await w.as('chat.ch1.local')('agent.get', { address: 'main.ch1.local' }))).model, 'prov/m2');
-  assert.equal(failed(await w.as('chat.ch1.local')('agent.get', { address: 'main.ch2.local' })).code, 'INVALID_ARGUMENTS');
+  assert.equal(z.object({ model: z.string() }).parse(ok(await w.as('w1.ch1.local')('agent.get', { address: 'main.ch1.local' }))).model, 'prov/m2');
+  assert.equal(failed(await w.as('w1.ch1.local')('agent.get', { address: 'main.ch2.local' })).code, 'INVALID_ARGUMENTS');
 });
 
 test('worker.spawn 可授予程序名前缀和目标：目标按 main 可见的目标名解析，存记录 ID', async t => {
@@ -233,8 +233,8 @@ test('上限：同一频道运行中的 worker 超过 5 个时派生报错，停
   assert.match(over.message, /上限 5/);
   // 别的频道不受影响
   ok(await w.as('main.ch2.local')('worker.spawn', { grants: [] }));
-  const { chain_id } = z.object({ chain_id: z.string() }).parse(ok(await w.as('chat.ch1.local')('outbox.send', { to: 'main.ch1.local', body: '分头做' })));
-  for (let i = 1; i <= 5; i++) ok(await w.main('outbox.send', { to: `w${i}.ch1.local`, body: 'x', chain_id }));
+  const { chain_id } = z.object({ chain_id: z.string() }).parse(ok(await w.main('outbox.send', { to: 'w1.ch1.local', body: '分头做' })));
+  for (let i = 2; i <= 5; i++) ok(await w.main('outbox.send', { to: `w${i}.ch1.local`, body: 'x', chain_id }));
   ok(await w.main('worker.stop', { address: 'w5.ch1.local' }));
   assert.equal((await w.spawnWorker()).address, 'w6.ch1.local');
   // 停掉 w5 后活跃 worker 数降为 4，同链路允许继续向新派生的 w6 发信
@@ -243,18 +243,17 @@ test('上限：同一频道运行中的 worker 超过 5 个时派生报错，停
   assert.equal(w.reports().length, 0);
 });
 
-test('chat 的范围：只读时间线和自己的信箱；查不到 main 发给 worker 的消息、worker 的消息和执行记录', async t => {
+test('worker 与 main 的历史可见范围：worker 只看自己收发的消息且执行记录去掉 outbox 正文；user/main 读全部', async t => {
   const w = world(t);
   await w.spawnWorker();
-  const chat = w.as('chat.ch1.local');
+  await w.spawnWorker();
   const worker = w.as('w1.ch1.local');
+  const worker2 = w.as('w2.ch1.local');
   const sent = z.object({ id: z.number() });
   const asked = sent.parse(ok(await w.user('channel.post', { channel: 'ch1', body: '截一张图' })));
-  const ack = sent.parse(ok(await chat('channel.post', { channel: 'ch1', body: '收到' })));
-  const fromChat = sent.parse(ok(await chat('outbox.send', { to: 'main.ch1.local', body: '用户要截图' })));
+  const ack = sent.parse(ok(await w.main('channel.post', { channel: 'ch1', body: '收到' })));
   const dispatched = sent.parse(ok(await w.main('outbox.send', { to: 'w1.ch1.local', body: 'MAIN派活' }, 'r-main')));
   const result = sent.parse(ok(await worker('outbox.send', { to: 'main.ch1.local', body: 'WORKER原始结果' }, 'r-worker')));
-  const answer = sent.parse(ok(await w.main('outbox.send', { to: 'chat.ch1.local', body: '结论' })));
   const other = sent.parse(ok(await w.user('channel.post', { channel: 'ch2', body: '别的频道' })));
   const record = (caller: string, request_id: string) => {
     const row = w.store.findCall(caller, 'outbox.send', request_id);
@@ -262,14 +261,14 @@ test('chat 的范围：只读时间线和自己的信箱；查不到 main 发给
     return row.id;
   };
 
-  const searched = summaries.parse(ok(await chat('history.search', { limit: 100 }))).messages;
-  assert.deepEqual(searched.map(m => m.id), [answer.id, fromChat.id, ack.id, asked.id]);
-  for (const id of [dispatched.id, result.id, other.id, record('main.ch1.local', 'r-main'), record('w1.ch1.local', 'r-worker')]) {
-    assert.equal(failed(await chat('history.get', { id })).code, 'INVALID_ARGUMENTS', String(id));
+  // w2 读不到发给 w1 的消息、w1 发出的消息以及别的频道（时间线消息 asked/ack 同频道可读）
+  for (const id of [dispatched.id, result.id, other.id]) {
+    assert.equal(failed(await worker2('history.get', { id })).code, 'INVALID_ARGUMENTS', String(id));
   }
-  const read = z.object({ messages: z.array(z.object({ id: z.number(), kind: z.string() })) }).parse(ok(await chat('channel.read', { channel: 'ch1', limit: 100 }))).messages;
-  assert.ok(read.every(m => m.kind !== 'call'));
-  for (const text of [JSON.stringify(searched), JSON.stringify(read)]) for (const body of ['MAIN派活', 'WORKER原始结果']) assert.ok(!text.includes(body), body);
+  assert.equal(z.object({ id: z.number() }).parse(ok(await worker2('history.get', { id: asked.id }))).id, asked.id);
+  assert.equal(z.object({ id: z.number() }).parse(ok(await worker2('history.get', { id: ack.id }))).id, ack.id);
+  const w2Search = JSON.stringify(ok(await worker2('history.search', { limit: 100 })));
+  for (const body of ['MAIN派活', 'WORKER原始结果']) assert.ok(!w2Search.includes(body), body);
 
   // user 和 main 读得到全部；worker 读本频道的执行记录，outbox.send 的正文去掉
   assert.match(JSON.stringify(ok(await w.main('history.get', { id: record('w1.ch1.local', 'r-worker') }))), /WORKER原始结果/);
@@ -282,9 +281,9 @@ test('chat 的范围：只读时间线和自己的信箱；查不到 main 发给
   // 同一 request_id 换参数仍返回 409：这一列还在
   assert.equal(failed(await worker('outbox.send', { to: 'main.ch1.local', body: '换了' }, 'r-worker')).code, 'IDEMPOTENCY_CONFLICT');
 
-  // 系统通知在时间线上，chat 读得到
+  // 系统通知在时间线上，main 读得到
   ok(await w.user('worker.stop', { address: 'w1.ch1.local' }));
-  assert.deepEqual(summaries.parse(ok(await chat('history.search', { kind: 'report' }))).messages.map(m => m.body ?? m.preview), ['已停止']);
+  assert.deepEqual(summaries.parse(ok(await w.main('history.search', { kind: 'report' }))).messages.map(m => m.body ?? m.preview), ['已停止']);
 });
 
 test('worker.stop：拒绝新调用、等卡在 desktops.ensure 的调用结束后才删 desktop，命令没有执行，desktop 不会被重新建出来', async t => {
@@ -434,11 +433,11 @@ test('worker.stop：无本库 desktop 时仍回收本库工作区，保留其他
 
 test('agent-models：引用须存在，文件 600，改了立即生效', async t => {
   const w = world(t);
-  assert.throws(() => w.models.set('chat', 'prov/none'), /模型引用不存在：prov\/none；可选：prov\/m1、prov\/m2/);
-  assert.throws(() => w.models.set('chat', 'noslash'), /模型引用不存在/);
-  assert.equal(w.models.get('chat'), undefined);
-  w.models.set('chat', 'prov/m2');
-  assert.equal(w.models.get('chat'), 'prov/m2');
+  assert.throws(() => w.models.set('main', 'prov/none'), /模型引用不存在：prov\/none；可选：prov\/m1、prov\/m2/);
+  assert.throws(() => w.models.set('main', 'noslash'), /模型引用不存在/);
+  assert.equal(w.models.get('main'), undefined);
+  w.models.set('main', 'prov/m2');
+  assert.equal(w.models.get('main'), 'prov/m2');
   assert.equal(w.models.resolve('prov/m2')?.model, 'm2');
   assert.equal(w.models.resolve('none/m2'), undefined);
   assert.equal(statSync(join(w.dir, 'agent-models.json')).mode & 0o777, 0o600);
@@ -446,8 +445,8 @@ test('agent-models：引用须存在，文件 600，改了立即生效', async t
 
 test('项目 worker 模型按显式、项目、系统解析；旧 worker 固定且管理视图按项目展示', async t => {
   const w = world(t);
-  w.config.update({ role: 'chat', model: REF });
-  w.config.update({ project: 'p1', role: 'chat', model: 'prov/m2' });
+  w.config.update({ role: 'main', model: REF });
+  w.config.update({ project: 'p1', role: 'main', model: 'prov/m2' });
   w.config.update({ project: 'p1', role: 'worker', models: ['prov/m2'] });
   const old = await w.spawnWorker();
   assert.equal(old.model, 'prov/m2');
@@ -459,9 +458,9 @@ test('项目 worker 模型按显式、项目、系统解析；旧 worker 固定�
   assert.equal((await w.spawnWorker()).model, REF);
   assert.equal(w.store.getAgent(old.address)?.model, 'prov/m2');
   const view = z.object({ model: z.string().nullable() });
-  assert.equal(view.parse(ok(await w.user('agent.get', { address: 'chat.ch1.local' }))).model, 'prov/m2');
-  assert.equal(view.parse(ok(await w.user('agent.get', { address: 'chat.ch2.local' }))).model, 'prov/m2');
-  assert.equal(view.parse(ok(await w.user('agent.get', { address: 'chat.cx.local' }))).model, REF);
+  assert.equal(view.parse(ok(await w.user('agent.get', { address: 'main.ch1.local' }))).model, 'prov/m2');
+  assert.equal(view.parse(ok(await w.user('agent.get', { address: 'main.ch2.local' }))).model, 'prov/m2');
+  assert.equal(view.parse(ok(await w.user('agent.get', { address: 'main.cx.local' }))).model, REF);
   assert.equal(view.parse(ok(await w.user('agent.get', { address: old.address }))).model, 'prov/m2');
   w.config.update({ project: 'p1', role: 'worker', models: ['prov/m2'] });
   const provider = w.providers.repository.get('prov');

@@ -576,7 +576,7 @@ export function registerConnectors(add: Register, { connectors, apps, store, mai
       ...store.listConnectors().filter(entry => !managed?.isManaged(entry.name)).map(view),
       ...(include_builtin && cmds().some(cmd => cmd.name === 'peer.delegate') ? [{
         name: PEER_CONNECTOR, label: '节点', builtin: true, protocol: 'peer', options_schema: { ...builtinAppSchemas.peer, events: [...systemTypes] }, used_by: usedBy(PEER_CONNECTOR),
-        cmds: cmds().filter(cmd => cmd.name.startsWith('peer.')),
+        cmds: cmds().filter(cmd => (peerCommands as readonly string[]).includes(cmd.name)),
       }] : []),
       ...(include_builtin && managed ? managed.listViews() : []),
     ] }),
