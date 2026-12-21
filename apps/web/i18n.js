@@ -355,7 +355,7 @@ window.OCTO_I18N = (() => {
     ['接入方式', 'Connection', '接続方式'], ['网络：开启', 'Network: On', 'ネットワーク：オン'], ['API 密钥不对', 'The API key is not valid', 'API キーが正しくありません'], ['值', 'Value', '値'], ['删除模型', 'Remove model', 'モデルを削除'], ['可用模型', 'Available models', '利用できるモデル'], ['恢复内置职责', 'Restore built-in duty', '組み込みの役割に戻す'],
     ['项目', 'Projects', 'プロジェクト'], ['工作台', 'Desktops', 'デスクトップ'],
     ['这个模型已不可用，请重新选择', 'This model is no longer available. Choose another.', 'このモデルは利用できなくなりました。選び直してください'],
-    ['重新选择', 'Choose again', '選び直す'], ['继承系统默认', 'Use system default', 'システム既定を使う'], ['覆盖', 'Override', '上書き'],
+    ['重新选择', 'Choose again', '選び直す'], ['继承系统默认', 'Use system default', 'システム既定を使う'], ['覆盖', 'Override', '上書き'], ['选择模型', 'Select models', 'モデルを選択'],
     ['执行 main 派来的具体工作，只用获准的指令和目标，完成后把结果发给 main。', 'Does the concrete work main assigns, using only granted commands and targets, and sends the result to main when done.', 'main から割り当てられた具体的な作業を、許可された cmd と対象だけで実行し、完了したら結果を main に送ります。'],
 
     // 设置 · 账号
@@ -1044,6 +1044,9 @@ window.OCTO_I18N = (() => {
     [/^最近升级 (.+)$/, 'Last upgrade $1', '最終アップグレード $1'],
     [/^展开其余 (\d+) 个模型$/, 'Show $1 more models', '残り $1 件のモデルを表示'],
     [/^已启用 (\d+) \/ (\d+)$/, '$1 / $2 enabled', '$1 / $2 有効'], [/^(.+) · 已禁用$/, '$1 · Disabled', '$1 · 無効'],
+    [/^(继承项目|继承系统默认)（(默认|低|中|高|最高|未设置)）$/, '$t1 ($t2)', '$t1（$t2）'],
+    [/^(继承项目|继承系统默认)（(.+) · 已禁用）$/, '$t1 ($2 · Disabled)', '$t1（$2 · 無効）'],
+    [/^(继承项目|继承系统默认)（(.+)）$/, '$t1 ($2)', '$t1（$2）'],
     [/^(\S+) 的模型$/, 'Model for $1', '$1 のモデル'], [/^(\S+) 的可用模型$/, 'Available models for $1', '$1 が使えるモデル'], [/^(\S+) 的职责提示词$/, 'Duty prompt for $1', '$1 の役割プロンプト'],
     [/^(\d+) 个运行中$/, '$1 running', '実行中 $1 件'], [/^清空 (.+) 的登录态？$/, 'Clear sign-in state of $1?', '$1 のログイン状態を消去しますか？'],
     [/^启用 (.+)$/, 'Enable $1', '$1 を有効にする'],

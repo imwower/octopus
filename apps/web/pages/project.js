@@ -1,8 +1,8 @@
 // 新建项目（应用、角色）、项目管理（自动执行、频道、应用、资源、角色覆盖、动态）和频道设置（应用开关、角色覆盖），docs/ui.md 第 2.2、2.3、3.8 节。
 // 用到的 cmd：project.create/update、channel.update/archive/unarchive、asset.list、app.list、role.get/update（带 project、channel）、account.list（模型候选）、history.search/get（记录）。
 import { normName, projectNameError, channelNameError, RECORD_RESULT, recordResult, recordSource, peerSource } from '../model.js';
-import { esc, I, opt, ask, field, RESOURCE_KINDS, renderResourceRow, modelDisabled, disabledModelTag, modelName, modelOptions, modelLabel, modelChecks, toggleModel, dutyHtml, EFFORT, effortSelect, appFieldLabel, recordResultPill, recordResultError } from '../ui.js';
-import { ROLES, BAD_MODEL, roleModelSelect, roleDutyDraft, roleDraftActions, rolePromptChange } from './role-editor.js';
+import { esc, I, opt, ask, field, RESOURCE_KINDS, renderResourceRow, modelDisabled, modelName, modelOptions, modelLabel, modelChecks, toggleModel, dutyHtml, appFieldLabel, recordResultPill, recordResultError } from '../ui.js';
+import { ROLES, BAD_MODEL, roleModelSelect, inheritModelOption, roleEffortOverrideSelect, modelWarnTag, roleDutyDraft, roleDraftActions, rolePromptChange } from './role-editor.js';
 import { recordWithPeerResult, recordCallLabel, recordRuleTag, runRecordRow } from './run-record.js';
 const KIND = { all: '全部', call: '指令执行', report: '系统事件' };
 const SRC = { channel: '频道覆盖', project: '项目覆盖', system: '系统默认', builtin: '内置职责' };
@@ -18,7 +18,8 @@ export const canDeleteProject = p => p && p.kind !== 'internal' && !['octopus', 
 
 export function projectPages(ctx) {
   const st = () => ctx.state('project', () => ({
-    tab: 'ch', busy: false, err: null, revokingCapId: null, edit: null, draft: '', restore: false, model: '', models: [],
+    tab: 'ch', busy: false, err: null, revokingCapId: null,
+    promptEdit: null, promptErr: null, promptOpen: new Set(), modelsOpen: new Set(), workerDraft: {}, saving: {}, roleErr: {},
     rename: null, chErr: null,
     res: { kind: 'all', q: '', query: '', timer: null, copied: null, copyFailed: false, append: false, pages: 1, generation: 0, value: null },
     rec: { ch: 'all', kind: 'all', result: 'all' }, open: new Set(), help: false,
@@ -335,61 +336,104 @@ export function projectPages(ctx) {
     ctx.render();
   }
 
-  // 角色覆盖：逐字段显示有效值和来源，可覆盖、修改或继承系统默认（ui.md 第 2.3 节）。worker 是可用模型多选，先改草稿、保存才生效。
-  // 频道设置共用：频道覆盖在项目覆盖之上，继承按钮写“继承项目”（ui.md 第 3.8 节）。
+  // 角色覆盖：main 模型与 main/worker 思考强度用直接下拉，职责提示词默认折叠；项目设置即时保存，频道设置统一随底部保存提交（ui.md 第 2.3、3.8 节）。
   function rolesCard(p, channel) {
-    return `<section class="card"><div class="card-head"><h2>角色</h2></div>${st().err === 'role' ? '<div class="pad-s"><span class="field-err" role="alert">无法保存，请重试。</span></div>' : ''}${roleRows(p, channel)}</section>`;
+    return `<section class="card"><div class="card-head"><h2>角色</h2></div>${roleRows(p, channel)}</section>`;
   }
   function roleRows(p, channel, modal) {
     const key = channel ? `roles:${p.id}:${channel}` : `roles:${p.id}`, mine = channel ? 'channel' : 'project', inherit = channel ? '继承项目' : '继承系统默认';
     const got = ctx.need(key, channel ? `roles:${p.id}` : 'roles', 'providers');
     if (got.block) return `<div class="pad-s">${got.block}</div>`;
-    const [cfg, parent, providers] = got.values, S = st(), busy = modal ? modal.busy : S.busy;
-    if (modal) modal.original ??= Object.fromEntries(ROLES.map(role => [role,
-      Object.fromEntries(Object.entries(cfg.roles[role]).map(([field, value]) => [field, value.configured]))]));
-    const editing = !modal && S.edit?.key === key ? S.edit : null;
-    const save = (act, disabled = S.busy) => modal ? '' : roleDraftActions(act, 'ps-cancel', disabled);
-    const btn = (r, f, act, label) => `<button class="btn sm" data-act="${act}" data-role="${r}" data-f="${f}" ${busy ? 'disabled' : ''}>${label}</button>`;
-    const editButton = (r, field, own, bad = false) => btn(r, field, 'ps-edit', modal ? '修改' : bad ? '重新选择' : own ? '修改' : '覆盖')
-      + (!modal && own ? btn(r, field, 'ps-inherit', inherit) : '');
+    const [cfg, parent, providers] = got.values, S = st();
+    if (modal) {
+      if (!modal.original || !Object.keys(modal.draft).length) {
+        modal.original = Object.fromEntries(ROLES.map(role => [role,
+          Object.fromEntries(Object.entries(cfg.roles[role]).map(([field, value]) => [field, value.configured]))]));
+      }
+      modal.open ??= { prompt: new Set(), models: false };
+    }
+    const ownBadge = `<span class="tag">${SRC[mine]}</span>`;
     const rows = ROLES.map(r => {
+      const saveKey = `${key}:${r}`;
+      const roleBusy = modal ? modal.busy : Boolean(S.saving[saveKey]);
       const { model, models, prompt, effort } = effectiveRole(cfg, parent, r, modal?.draft[r]);
+      const parentRole = parent.roles[r];
       const edits = modal?.edits[r];
-      const inputId = field => `ps-${field}${modal ? `-${r}` : ''}`;
-      const effortEd = edits?.effort || (editing?.role === r && editing.field === 'effort');
-      const effortV = effortEd ? `${effortSelect(inputId('effort'), r, modal ? edits.effort.value : S.effort, `data-ps-effort="${modal ? r : '1'}"${modal?.busy ? ' disabled' : ''}`)}${save('ps-effort-save')}`
-        : `<span>${EFFORT[effort.effective ?? '']}</span><div class="row"><span class="tag">${SRC[effort.source] ?? '系统默认'}</span>${editButton(r, 'effort', effort.source === mine)}</div>`;
-      const modelEd = edits?.model || edits?.models || (editing?.role === r && (editing.field === 'model' || editing.field === 'models')), promptEd = edits?.prompt || (editing?.role === r && editing.field === 'prompt');
-      // worker 是可用模型多选，整组覆盖（design.md 第 8.2 节）。
-      const workerV = () => {
-        const ownList = models.source === mine, badList = ownList && models.invalid.some(i => BAD_MODEL.includes(i.error));
-        const picked = modal ? edits?.models?.value : S.models;
-        if (modelEd) {
-          const mode = modal ? `<select id="ps-models-worker" class="sel" data-ps-models-mode${busy ? ' disabled' : ''} aria-label="worker 的可用模型">${opt('', '默认', picked === null ? '' : 'custom')}${opt('custom', '自定义', picked === null ? '' : 'custom')}</select>` : '';
-          const pool = picked === null ? '' : `<div class="role-pool" role="group" aria-label="worker 的可用模型">${modelChecks(providers, picked, 'data-ps-models', busy, edits?.models?.invalid ?? models.invalid, !modal)}</div>`;
-          return `${mode}${pool}${modal ? runModelHint(edits.models, providers) : save('ps-models-save', S.busy || !S.models.length || S.models.some(ref => modelDisabled(providers, ref, models.invalid)))}`;
-        }
-        const list = models.effective.length ? `<ul class="role-models" role="list">${models.effective.map(ref => `<li><code translate="no">${esc(modelLabel(ref, providers))}</code>${disabledModelTag(modelDisabled(providers, ref, models.invalid))}</li>`).join('')}</ul>` : '—';
-        return `${list}${badList ? '<span class="field-err">这个模型已不可用，请重新选择</span>' : models.effective.length ? '' : '<span class="field-err">请选择模型</span>'}
-          <div class="row">${models.effective.length ? `<span class="tag">${SRC[models.source]}</span>` : ''}${editButton(r, 'models', ownList, badList)}</div>`;
-      };
-      const own = model?.source === mine, bad = own && BAD_MODEL.includes(model.error);
-      const selected = modal ? edits?.model?.value : S.model;
-      const modelV = r === 'worker' ? workerV() : modelEd
-        ? `${roleModelSelect(r, inputId('model'), `data-ps-model="${modal ? r : '1'}"${modal?.busy ? ' disabled' : ''}`, modal ? opt('', '默认', selected ?? '') : selected ? '' : '<option value="" selected>—</option>', providers, selected, selected === edits?.model?.disabled ? 'MODEL_DISABLED' : selected === model.effective ? model.error : null)}${modal ? runModelHint(edits.model, providers) : save('ps-model-save', S.busy || !S.model || S.model === S.disabledModel || modelDisabled(providers, S.model))}`
-        : `${model.effective ? `<code translate="no">${esc(model.error === 'MODEL_DISABLED' ? modelName(model.effective) : modelLabel(model.effective, providers))}</code>${disabledModelTag(model.error === 'MODEL_DISABLED')}` : '—'}${bad ? '<span class="field-err">这个模型已不可用，请重新选择</span>' : model.effective ? '' : '<span class="field-err">请选择模型</span>'}
-          <div class="row">${model.effective ? `<span class="tag">${SRC[model.source]}</span>` : ''}${editButton(r, 'model', own, bad)}</div>`;
+
+      const effortOwn = effort.source === mine;
+      const effortVal = effortOwn ? effort.configured : null;
+      const effortHtml = `<div class="role-ctrl role-ctrl-effort">
+        <label class="role-ctrl-head" for="ps-effort-${r}"><span class="cfg-k">思考强度</span>${effortOwn ? ownBadge : ''}</label>
+        ${roleEffortOverrideSelect(`ps-effort-${r}`, r, effortVal, `data-ps-effort="${r}"${roleBusy ? ' disabled' : ''}`, channel, parentRole.effort)}
+      </div>`;
+
+      let modelCtrlHtml = '';
+      let workerPoolHtml = '';
+      if (r === 'worker') {
+        const modelsOwn = models.source === mine;
+        const modelsOpen = modal ? Boolean(modal.open.models) : S.modelsOpen.has(key);
+        const workerDraft = !modal ? S.workerDraft[key] : null;
+        const picked = modal ? (edits?.models ? edits.models.value : models.effective) : (workerDraft ?? models.effective);
+        const activeInvalid = modal ? (edits?.models?.invalid ?? models.invalid) : models.invalid;
+        const list = models.effective.length
+          ? `<ul class="role-models" role="list">${models.effective.map(ref => {
+            const refDisabled = modelDisabled(providers, ref, models.invalid);
+            const refErr = models.invalid.find(i => i.ref === ref)?.error ?? null;
+            const warn = modelWarnTag(refErr, refDisabled);
+            return `<li><code translate="no">${esc(refDisabled ? modelName(ref) : modelLabel(ref, providers))}</code>${warn ? ` ${warn}` : ''}</li>`;
+          }).join('')}</ul>`
+          : '<span class="muted">—</span>';
+        const badList = models.effective.some(ref => modelDisabled(providers, ref, models.invalid) || models.invalid.some(i => i.ref === ref && BAD_MODEL.includes(i.error)));
+        const modalModelsHint = modal && edits?.models ? runModelHint(edits.models, providers) : '';
+        const modelsErr = modalModelsHint || (modelsOpen && workerDraft ? '' : badList ? '<span class="field-err">这个模型已不可用，请重新选择</span>' : !models.effective.length ? '<span class="field-err">请选择模型</span>' : '');
+        const draftHint = !modal && workerDraft
+          ? `<div class="row"><span class="field-err">${workerDraft.length ? '取消勾选已禁用模型后保存' : '请选择模型'}</span><button type="button" class="btn sm" data-act="ps-pool-cancel">取消</button></div>`
+          : '';
+        modelCtrlHtml = `<div class="role-ctrl role-ctrl-models">
+          <div class="role-ctrl-head"><span class="cfg-k" id="ps-models-label-worker">可用模型</span>${modelsOwn ? ownBadge : ''}</div>
+          <div class="role-worker-bar">${list}<div class="role-worker-acts"><button type="button" class="btn sm" id="ps-models-toggle" data-act="ps-models-toggle" aria-expanded="${modelsOpen}" aria-controls="ps-models-pool-worker"${roleBusy ? ' disabled' : ''}>${modelsOpen ? '收起' : '选择模型'}</button>${modelsOwn ? `<button type="button" class="btn sm" data-act="ps-inherit" data-role="worker" data-f="models"${roleBusy ? ' disabled' : ''}>${inherit}</button>` : ''}</div></div>
+          ${modelsErr}
+        </div>`;
+        workerPoolHtml = modelsOpen
+          ? `<div class="role-pool" id="ps-models-pool-worker" role="group" aria-labelledby="ps-models-label-worker">${modelChecks(providers, picked, 'data-ps-models', roleBusy, activeInvalid, true)}${draftHint}</div>`
+          : '';
+      } else {
+        const modelOwn = model.source === mine;
+        const modelVal = modelOwn ? model.configured : null;
+        const modelIsDisabled = Boolean(model.effective && (model.error === 'MODEL_DISABLED' || modelDisabled(providers, model.effective)));
+        const modelBad = Boolean(model.effective && (modelIsDisabled || BAD_MODEL.includes(model.error)));
+        const warn = modelWarnTag(model.error, modelIsDisabled);
+        const selectHtml = roleModelSelect(r, `ps-model-${r}`, `data-ps-model="${r}"${roleBusy ? ' disabled' : ''}`, inheritModelOption(channel, parentRole.model, providers, modelVal), providers, modelVal, modelOwn ? model.error : null);
+        const modelErr = modelBad ? '<span class="field-err">这个模型已不可用，请重新选择</span>' : !model.effective ? '<span class="field-err">请选择模型</span>' : '';
+        modelCtrlHtml = `<div class="role-ctrl role-ctrl-model">
+          <label class="role-ctrl-head" for="ps-model-${r}"><span class="cfg-k">模型</span>${modelOwn ? ownBadge : ''}${warn}</label>
+          ${selectHtml}${modelErr}
+        </div>`;
+      }
+
+      const promptOwn = prompt.source === mine;
+      const promptEd = modal ? Boolean(edits?.prompt) : (S.promptEdit?.key === key && S.promptEdit.role === r);
+      const promptOpen = promptEd || (modal ? modal.open.prompt.has(r) : S.promptOpen.has(saveKey));
       const promptEmpty = modal && promptEd && !edits.prompt.inherit && !edits.prompt.value.trim();
-      const promptV = promptEd
+      const promptBody = promptEd
         ? (modal
-            ? `${roleDutyDraft(r, inputId('prompt'), `data-ps-prompt="${r}"${busy ? ' disabled' : ''}`, edits.prompt.value, ' cs-prompt-area')}<span class="field-err" id="ps-prompt-err-${r}" role="alert"${promptEmpty ? '' : ' hidden'}>${promptEmpty ? '请填写职责提示词' : ''}</span><div class="row">${btn(r, 'prompt', 'ps-unprompt', inherit)}</div>`
-            : `${roleDutyDraft(r, 'role-edit', 'data-draft="ps-role"', S.draft)}${S.err === 'prompt' ? '<span class="field-err" role="alert">请填写职责提示词</span>' : ''}${save('ps-prompt-save')}`)
-        : `${dutyHtml(prompt)}<div class="row"><span class="tag">${SRC[prompt.source]}</span>
-          ${prompt.source === mine ? btn(r, 'prompt', 'ps-edit', '修改') + btn(r, 'prompt', 'ps-unprompt', inherit) : btn(r, 'prompt', 'ps-edit', modal ? '修改' : '覆盖')}</div>`;
-      return `<li class="role-cfg role-fields${r === 'worker' && modelEd ? ' role-pool-open' : ''}"><h3>${r}</h3>
-        <div class="cfg-row cfg-model"><span class="cfg-k">模型</span><div class="cfg-v">${modelV}</div></div>
-        <div class="cfg-row cfg-effort"><span class="cfg-k">思考强度</span><div class="cfg-v">${effortV}</div></div>
-        <div class="cfg-row cfg-prompt"><span class="cfg-k">职责提示词</span><div class="cfg-v">${promptV}</div></div></li>`;
+            ? `${roleDutyDraft(r, `ps-prompt-${r}`, `data-ps-prompt="${r}"${roleBusy ? ' disabled' : ''}`, edits.prompt.value, ' cs-prompt-area')}<span class="field-err" id="ps-prompt-err-${r}" role="alert"${promptEmpty ? '' : ' hidden'}>${promptEmpty ? '请填写职责提示词' : ''}</span><div class="row"><button type="button" class="btn sm" data-act="ps-unprompt" data-role="${r}"${roleBusy ? ' disabled' : ''}>${inherit}</button></div>`
+            : `${roleDutyDraft(r, 'role-edit', 'data-draft="ps-role"', S.promptEdit.draft)}${S.promptErr === r ? '<span class="field-err" role="alert">请填写职责提示词</span>' : ''}${roleDraftActions('ps-prompt-save', 'ps-cancel', roleBusy)}`)
+        : `${dutyHtml(prompt)}<div class="row"><button type="button" class="btn sm" id="ps-prompt-edit-${r}" data-act="ps-edit" data-role="${r}" data-f="prompt"${roleBusy ? ' disabled' : ''}>${promptOwn ? '修改' : '覆盖'}</button>${promptOwn ? `<button type="button" class="btn sm" data-act="ps-unprompt" data-role="${r}"${roleBusy ? ' disabled' : ''}>${inherit}</button>` : ''}</div>`;
+      const saveErr = !modal && S.roleErr[saveKey] ? `<span class="field-err" role="alert">${S.roleErr[saveKey]}</span>` : '';
+
+      return `<li class="role-cfg role-override" data-role="${r}">
+        <div class="role-override-head">
+          <h3>${r}</h3>
+          <div class="role-override-prompt-bar">
+            ${promptOwn ? ownBadge : ''}
+            <button type="button" class="link role-toggle" id="ps-prompt-toggle-${r}" data-act="ps-prompt-toggle" data-role="${r}" aria-expanded="${promptOpen}" aria-controls="ps-duty-${r}"${promptEd ? ' disabled' : ''}><span class="role-caret" aria-hidden="true"></span>职责提示词</button>
+          </div>
+        </div>
+        <div class="role-override-controls">${modelCtrlHtml}${effortHtml}</div>
+        ${workerPoolHtml}${saveErr}
+        <div class="role-duty" id="ps-duty-${r}"${promptOpen ? '' : ' hidden'}>${promptBody}</div>
+      </li>`;
     }).join('');
     return `<ul class="role-list${modal ? ' cs-roles' : ''}">${rows}</ul>`;
   }
@@ -398,26 +442,26 @@ export function projectPages(ctx) {
     if (!draft) return fields;
     const rendered = { ...fields };
     for (const [key, value] of Object.entries(draft)) {
-      rendered[key] = value === null ? parent.roles[role][key]
-        : { ...fields[key], configured: value, effective: value, source: 'channel', error: null, invalid: [] };
+      if (value === null) {
+        rendered[key] = parent.roles[role][key];
+      } else if (key === 'models') {
+        const knownInvalid = [...(fields.models?.invalid ?? []), ...(parent.roles[role]?.models?.invalid ?? [])];
+        const invalid = knownInvalid.filter((item, idx, arr) => value.includes(item.ref) && arr.findIndex(x => x.ref === item.ref) === idx);
+        rendered[key] = { ...fields[key], configured: value, effective: value, source: 'channel', error: value.length ? null : 'MODEL_NOT_CONFIGURED', invalid };
+      } else {
+        rendered[key] = { ...fields[key], configured: value, effective: value, source: 'channel', error: null, invalid: [] };
+      }
     }
     return rendered;
   }
   function editableModel(providers, ref, invalid) {
     return !modelDisabled(providers, ref, invalid) && modelOptions(providers).some(option => option.ref === ref);
   }
-  function roleModelEdit(cfg, field, providers) {
-    const model = cfg.model;
-    if (field === 'models') return { value: [...cfg.models.effective], invalid: cfg.models.invalid };
-    const disabled = model.error === 'MODEL_DISABLED' ? model.effective : null;
-    const value = disabled || (!BAD_MODEL.includes(model.error) && editableModel(providers, model.effective) ? model.effective : '');
-    return { value, disabled };
-  }
   function runModelHint(edit, providers) {
     if (edit.value === null) return '';
     const refs = Array.isArray(edit.value) ? edit.value : [edit.value].filter(Boolean);
     if (!refs.length) return '<span class="field-err">请选择模型</span>';
-    if (refs.some(ref => ref === edit.disabled || !editableModel(providers, ref, edit.invalid))) {
+    if (refs.some(ref => !editableModel(providers, ref, edit.invalid))) {
       return '<span class="field-err">这个模型已不可用，请重新选择</span>';
     }
     return '';
@@ -426,8 +470,15 @@ export function projectPages(ctx) {
     const providers = ctx.data('providers').value ?? [];
     if (m.busy) return false;
     if (!Object.keys(m.draft).length && !appsChanged(m)) return false;
+    for (const [role, change] of Object.entries(m.draft)) {
+      if ('model' in change && change.model !== null && !editableModel(providers, change.model)) return false;
+      if ('models' in change && change.models !== null) {
+        const invalid = m.edits[role]?.models?.invalid ?? [];
+        if (!change.models.length || change.models.some(ref => !editableModel(providers, ref, invalid))) return false;
+      }
+    }
     return Object.values(m.edits).every(edits =>
-      ['model', 'models'].every(field => !edits[field] || !runModelHint(edits[field], providers))
+      (!edits.models || !runModelHint(edits.models, providers))
       && (!edits.prompt || edits.prompt.inherit || edits.prompt.value.trim().length > 0));
   }
   function updateRunDraft(m, role, field, value) {
@@ -501,20 +552,26 @@ export function projectPages(ctx) {
       }
     }
   }
-  async function saveRole(role, change) {
-    const S = st(), page = ctx.P, id = pid(), channel = cid(), key = roleKey();
-    S.busy = true; S.err = null;
+  async function saveRole(role, change, after) {
+    const S = st(), page = ctx.P, id = pid(), channel = cid(), key = roleKey(), saveKey = `${key}:${role}`;
+    delete S.roleErr[saveKey];
+    S.saving[saveKey] = true;
     ctx.render();
     try {
-      await ctx.write(`role:${id}:${channel ?? ''}:${role}`, 'role.update', { project: id, ...(channel ? { channel } : {}), role, ...change });
+      const updated = await ctx.write(`role:${id}:${channel ?? ''}:${role}`, 'role.update', { project: id, ...(channel ? { channel } : {}), role, ...change });
       if (page !== ctx.P) return;
-      S.edit = null;
+      if (updated?.roles) {
+        const cached = ctx.data(key);
+        cached.value = updated;
+        cached.failed = false;
+      }
+      after?.();
     } catch (error) {
       if (ctx.gone(error, page)) return;
       console.error(error);
-      S.err = 'role';
+      S.roleErr[saveKey] = error.code === 'INVALID_ARGUMENTS' && /模型/.test(error.detail) ? '这个模型已不可用，请重新选择' : '无法保存，请重试。';
     } finally {
-      if (page === ctx.P) S.busy = false;
+      if (page === ctx.P) delete S.saving[saveKey];
     }
     await ctx.refreshRoles(key);
   }
@@ -618,8 +675,8 @@ export function projectPages(ctx) {
         if (!c) return;
         const origApps = { ...(c.apps ?? {}) };
         const tab = el?.dataset?.tab === 'app' ? 'app' : 'role';
-        ctx.openModal({ kind: 'channel-settings', cid: channelId, tab, draft: {}, edits: {}, origApps, appsDraft: { ...origApps } }, el);
-        ctx.refresh(`roles:${c.project}:${channelId}`);
+        ctx.openModal({ kind: 'channel-settings', cid: channelId, tab, draft: {}, edits: {}, open: { prompt: new Set(), models: false }, origApps, appsDraft: { ...origApps } }, el);
+        ctx.refresh(`roles:${c.project}:${channelId}`, `roles:${c.project}`);
       },
       'scope-delete': openDelete,
       'scope-delete-ok': () => { void confirmDelete(); return false; },
@@ -645,9 +702,9 @@ export function projectPages(ctx) {
       'ps-back': () => ctx.go({ view: ctx.P.back === 'project-settings' ? 'channel' : ctx.P.back }),
       'ps-tab': el => {
         const S = st();
-        Object.assign(S, { tab: el.dataset.v, edit: null, err: null, rename: null, chErr: null });
+        Object.assign(S, { tab: el.dataset.v, promptEdit: null, promptErr: null, err: null, roleErr: {}, workerDraft: {}, rename: null, chErr: null });
         if (el.dataset.v === 'res') ctx.refresh(`projectAssets:${pid()}`);
-        if (el.dataset.v === 'role') ctx.refresh(roleKey());
+        if (el.dataset.v === 'role') ctx.refresh(roleKey(), 'roles');
         if (el.dataset.v === 'rec') ctx.refresh(`records:${pid()}`);
         ctx.S.focus = `[data-act="ps-tab"][data-v="${el.dataset.v}"]`;
       },
@@ -821,7 +878,7 @@ export function projectPages(ctx) {
         const m = csModal();
         if (!m || m.busy) return false;
         m.tab = el.dataset.v === 'app' ? 'app' : 'role';
-        if (m.tab === 'role') ctx.refresh(roleKey());
+        if (m.tab === 'role') ctx.refresh(roleKey(), parentKey());
         ctx.S.focus = `.modal [data-act="cs-tab"][data-v="${m.tab}"]`;
       },
       'cs-project-settings': el => {
@@ -844,30 +901,58 @@ export function projectPages(ctx) {
         delete m.appsDraft[v];
         ctx.S.focus = `.modal [data-act="cs-toggle"][data-v="${CSS.escape(v)}"]`;
       },
-      // 模型不自动选：当前没有可用的模型时下拉停在“—”，要用户自己选（design.md 第 8.2 节）。
-      'ps-edit': el => {
-        const S = st(), r = el.dataset.role, f = el.dataset.f;
-        const modal = csModal(), providers = ctx.data('providers').value ?? [];
-        const cfg = effectiveRole(ctx.data(roleKey()).value, ctx.data(parentKey()).value, r, modal?.draft[r]);
-        const modelEdit = () => roleModelEdit(cfg, r === 'worker' ? 'models' : 'model', providers);
+      'ps-prompt-toggle': el => {
+        const r = el.dataset.role, modal = csModal();
         if (modal) {
-          if (f === 'prompt') {
-            (modal.edits[r] ??= {}).prompt = { value: cfg.prompt.effective, inherit: false };
-            ctx.S.focus = `#ps-prompt-${r}`;
-            return;
-          }
-          const value = cfg[f].source === 'channel' ? cfg[f].configured : null;
-          (modal.edits[r] ??= {})[f] = f === 'effort' ? { value } : { ...modelEdit(), value };
-          ctx.S.focus = `#ps-${f}-${r}`;
+          if (modal.edits[r]?.prompt) return false;
+          modal.open ??= { prompt: new Set(), models: false };
+          if (modal.open.prompt.has(r)) modal.open.prompt.delete(r); else modal.open.prompt.add(r);
+          ctx.S.focus = `#ps-prompt-toggle-${r}`;
           return;
         }
-        const edit = modelEdit();
-        Object.assign(S, { edit: { key: roleKey(), role: r, field: f }, err: null, draft: cfg.prompt.effective, restore: false,
-          effort: cfg.effort.effective, model: r === 'worker' ? '' : edit.value, disabledModel: edit.disabled,
-          invalidModels: edit.invalid, models: r === 'worker' ? edit.value : [] });
-        ctx.S.focus = f === 'model' ? '#ps-model' : f === 'models' ? '[data-ps-models]' : f === 'effort' ? '#ps-effort' : '#role-edit';
+        const S = st(), key = roleKey(), k = `${key}:${r}`;
+        if (S.promptEdit?.key === key && S.promptEdit.role === r) return false;
+        if (S.promptOpen.has(k)) S.promptOpen.delete(k); else S.promptOpen.add(k);
+        ctx.S.focus = `#ps-prompt-toggle-${r}`;
       },
-      // 职责的“继承”只在草稿里标记取消覆盖，填进上一层（项目或系统）的正文，保存时才发 prompt: null。模型的直接生效。
+      'ps-models-toggle': () => {
+        const modal = csModal();
+        if (modal) {
+          modal.open ??= { prompt: new Set(), models: false };
+          modal.open.models = !modal.open.models;
+          ctx.S.focus = '#ps-models-toggle';
+          return;
+        }
+        const S = st(), key = roleKey();
+        if (S.modelsOpen.has(key)) {
+          S.modelsOpen.delete(key);
+          delete S.workerDraft[key];
+        } else {
+          S.modelsOpen.add(key);
+        }
+        ctx.S.focus = '#ps-models-toggle';
+      },
+      'ps-pool-cancel': () => {
+        delete st().workerDraft[roleKey()];
+        ctx.S.focus = '#ps-models-toggle';
+      },
+      'ps-edit': el => {
+        const S = st(), r = el.dataset.role, modal = csModal();
+        const cfg = effectiveRole(ctx.data(roleKey()).value, ctx.data(parentKey()).value, r, modal?.draft[r]);
+        if (modal) {
+          if (modal.busy) return false;
+          (modal.edits[r] ??= {}).prompt = { value: cfg.prompt.effective, inherit: false };
+          (modal.open ??= { prompt: new Set(), models: false }).prompt.add(r);
+          ctx.S.focus = `#ps-prompt-${r}`;
+          return;
+        }
+        const key = roleKey();
+        if (S.saving[`${key}:${r}`]) return false;
+        Object.assign(S, { promptEdit: { key, role: r, draft: cfg.prompt.effective }, promptErr: null });
+        S.promptOpen.add(`${key}:${r}`);
+        ctx.S.focus = '#role-edit';
+      },
+      // 职责继承：项目设置直接清除覆盖，频道设置写入草稿由底部“保存”统一提交。
       'ps-unprompt': el => {
         const r = el.dataset.role, modal = csModal();
         if (modal) {
@@ -877,38 +962,54 @@ export function projectPages(ctx) {
             delete modal.edits[r].prompt;
             if (!Object.keys(modal.edits[r]).length) delete modal.edits[r];
           }
-          ctx.S.focus = `.modal [data-act="ps-edit"][data-role="${r}"][data-f="prompt"]`;
+          (modal.open ??= { prompt: new Set(), models: false }).prompt.add(r);
+          ctx.S.focus = `#ps-prompt-edit-${r}`;
           return;
         }
-        const S = st();
-        Object.assign(S, { edit: { key: roleKey(), role: r, field: 'prompt' }, err: null, draft: ctx.data(parentKey()).value.roles[r].prompt.effective, restore: true });
-        ctx.S.focus = '#role-edit';
+        const S = st(), key = roleKey();
+        if (S.saving[`${key}:${r}`]) return false;
+        ctx.S.focus = `#ps-prompt-edit-${r}`;
+        saveRole(r, { prompt: null }, () => {
+          if (S.promptEdit?.key === key && S.promptEdit.role === r) S.promptEdit = null;
+          S.promptErr = null;
+        });
+        return false;
       },
-      'ps-cancel': () => { st().edit = null; },
-      'ps-effort-save': () => { const S = st(); saveRole(S.edit.role, { effort: S.effort || null }); return false; },
+      'ps-cancel': () => {
+        const S = st(), r = S.promptEdit?.role;
+        S.promptEdit = null;
+        S.promptErr = null;
+        if (r) ctx.S.focus = `#ps-prompt-edit-${r}`;
+      },
       'ps-inherit': el => {
-        const { role, f } = el.dataset;
+        const { role, f } = el.dataset, modal = csModal();
+        if (modal) {
+          if (modal.busy) return false;
+          updateRunDraft(modal, role, f, null);
+          if (modal.edits[role]) {
+            delete modal.edits[role][f];
+            if (!Object.keys(modal.edits[role]).length) delete modal.edits[role];
+          }
+          ctx.S.focus = '#ps-models-toggle';
+          return;
+        }
+        const S = st(), key = roleKey();
+        if (S.saving[`${key}:${role}`]) return false;
+        delete S.workerDraft[key];
+        ctx.S.focus = '#ps-models-toggle';
         saveRole(role, { [f]: null });
         return false;
       },
-      'ps-model-save': () => {
-        const S = st();
-        if (!S.model) return false;
-        if (S.model === S.disabledModel || modelDisabled(ctx.data('providers').value ?? [], S.model)) return false;
-        saveRole(S.edit.role, { model: S.model });
-        return false;
-      },
-      'ps-models-save': () => {
-        const S = st();
-        const providers = ctx.data('providers').value ?? [];
-        if (!S.models.length || S.models.some(ref => modelDisabled(providers, ref, S.invalidModels))) return false;
-        saveRole('worker', { models: S.models });
-        return false;
-      },
       'ps-prompt-save': () => {
-        const S = st(), change = rolePromptChange(S.draft, S.restore);
-        if (!change) { S.err = 'prompt'; ctx.S.focus = '#role-edit'; return; }
-        saveRole(S.edit.role, change);
+        const S = st();
+        if (!S.promptEdit || S.saving[`${S.promptEdit.key}:${S.promptEdit.role}`]) return false;
+        const r = S.promptEdit.role, change = rolePromptChange(S.promptEdit.draft, false);
+        if (!change) { S.promptErr = r; ctx.S.focus = '#role-edit'; return; }
+        S.promptErr = null;
+        ctx.S.focus = `#ps-prompt-edit-${r}`;
+        saveRole(r, change, () => {
+          if (S.promptEdit?.role === r) S.promptEdit = null;
+        });
         return false;
       },
       'rec-kind': el => {
@@ -954,7 +1055,6 @@ export function projectPages(ctx) {
         return true;
       }
       const modal = csModal();
-      const modelsMode = 'psModelsMode' in ds;
       if (modal && ds.psPrompt) {
         if (modal.busy) return false;
         const r = ds.psPrompt, edit = modal.edits[r]?.prompt;
@@ -976,30 +1076,72 @@ export function projectPages(ctx) {
         if (saveBtn) saveBtn.disabled = !canSaveChannelSettings(modal);
         return false;
       }
-      if (modal && (ds.psEffort || ds.psModel || ds.psModels || modelsMode)) {
+      if (modal && (ds.psEffort || ds.psModel || ds.psModels)) {
         if (modal.busy) return false;
-        const field = ds.psModels || modelsMode ? 'models' : ds.psModel ? 'model' : 'effort';
-        const role = field === 'models' ? 'worker' : ds.psModel || ds.psEffort;
-        const edit = modal.edits[role][field];
-        if (modelsMode) {
-          const inherited = ctx.data(parentKey()).value.roles.worker.models;
-          Object.assign(edit, { value: e.target.value ? [...inherited.effective] : null, invalid: inherited.invalid });
-        } else edit.value = ds.psModels
-          ? toggleModel(ctx.data('providers').value ?? [], edit.value, ds.psModels, e.target.checked, edit.invalid)
-          : e.target.value || null;
-        updateRunDraft(modal, role, field, edit.value);
-        ctx.S.focus = ds.psModels ? `[data-ps-models="${CSS.escape(ds.psModels)}"]` : `#ps-${field}-${role}`;
+        const providers = ctx.data('providers').value ?? [];
+        if (ds.psModels) {
+          const pick = ds.psModels;
+          const cfg = effectiveRole(ctx.data(roleKey()).value, ctx.data(parentKey()).value, 'worker', modal.draft.worker);
+          const cur = modal.edits.worker?.models?.value ?? cfg.models.effective;
+          const invalid = modal.edits.worker?.models?.invalid ?? cfg.models.invalid;
+          const next = toggleModel(providers, cur, pick, e.target.checked, invalid);
+          updateRunDraft(modal, 'worker', 'models', next);
+          if (modal.draft.worker && 'models' in modal.draft.worker) {
+            (modal.edits.worker ??= {}).models = { value: next, invalid };
+          } else if (modal.edits.worker) {
+            delete modal.edits.worker.models;
+            if (!Object.keys(modal.edits.worker).length) delete modal.edits.worker;
+          }
+          ctx.S.focus = `[data-ps-models="${CSS.escape(pick)}"]`;
+          return true;
+        }
+        const field = ds.psModel ? 'model' : 'effort';
+        const role = ds.psModel || ds.psEffort;
+        const value = e.target.value || null;
+        if (field === 'model' && value !== null && value !== modal.original[role]?.model && !editableModel(providers, value)) return true;
+        updateRunDraft(modal, role, field, value);
+        ctx.S.focus = `#ps-${field}-${role}`;
         return true;
       }
-      if (ds.psEffort) { st().effort = e.target.value; return false; }
-      if (ds.psModel) { st().model = e.target.value; return false; }
+      if (ds.psEffort) {
+        const r = ds.psEffort, key = roleKey();
+        if (st().saving[`${key}:${r}`]) return false;
+        ctx.S.focus = `#ps-effort-${r}`;
+        saveRole(r, { effort: e.target.value || null });
+        return false;
+      }
+      if (ds.psModel) {
+        const r = ds.psModel, key = roleKey(), value = e.target.value || null;
+        if (st().saving[`${key}:${r}`]) return false;
+        const providers = ctx.data('providers').value ?? [];
+        if (value !== null && !editableModel(providers, value)) return true;
+        ctx.S.focus = `#ps-model-${r}`;
+        saveRole(r, { model: value });
+        return false;
+      }
       if (ds.psModels) {
-        const S = st();
-        S.models = toggleModel(ctx.data('providers').value ?? [], S.models, ds.psModels, e.target.checked, S.invalidModels);
-        ctx.S.focus = `[data-ps-models="${CSS.escape(ds.psModels)}"]`;
-        return true;
+        const pick = ds.psModels, S = st(), key = roleKey();
+        if (S.saving[`${key}:worker`]) return false;
+        const { effective, invalid } = ctx.data(key).value.roles.worker.models;
+        const providers = ctx.data('providers').value ?? [];
+        const next = toggleModel(providers, S.workerDraft[key] ?? effective, pick, e.target.checked, invalid);
+        ctx.S.focus = `[data-ps-models="${CSS.escape(pick)}"]`;
+        if (!next.length || next.some(ref => !editableModel(providers, ref, invalid))) {
+          S.workerDraft[key] = next;
+          return true;
+        }
+        delete S.workerDraft[key];
+        saveRole('worker', { models: next });
+        return false;
       }
-      if (ds.draft === 'ps-role') { Object.assign(st(), { draft: e.target.value, restore: false }); return false; }
+      if (ds.draft === 'ps-role') {
+        const S = st();
+        if (S.promptEdit) {
+          S.promptEdit.draft = e.target.value;
+          if (S.promptErr) S.promptErr = null;
+        }
+        return false;
+      }
       // 新建项目的角色字段：只改这一行的标签，不重新渲染，保留焦点、光标和输入法组字。
       const rf = ctx.P.modal?.kind === 'newproj' && ds.field?.match(/^(main|worker)(Model|Prompt)$/);
       if (rf) {
@@ -1012,7 +1154,13 @@ export function projectPages(ctx) {
     },
     escape() {
       const S = st();
-      if (S.edit) { S.edit = null; return true; }
+      if (S.promptEdit) {
+        const r = S.promptEdit.role;
+        S.promptEdit = null;
+        S.promptErr = null;
+        ctx.S.focus = `#ps-prompt-edit-${r}`;
+        return true;
+      }
       return false;
     },
   };

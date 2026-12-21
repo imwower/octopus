@@ -179,7 +179,7 @@ export const modelDisabled = (providers, ref, invalid = []) => Boolean(ref) && (
   invalid.some(i => i.ref === ref && i.error === 'MODEL_DISABLED')
   || providers.some(p => (p.enabled === false && String(ref).startsWith(`${p.id}/`)) || p.disabled_models?.some(m => `${p.id}/${m}` === ref))
 );
-export const disabledModelTag = disabled => disabled ? ' <span class="tag">已禁用</span>' : '';
+export const disabledModelTag = disabled => disabled ? ' <span class="tag warn">已禁用</span>' : '';
 export const modelName = ref => ref.slice(ref.indexOf('/') + 1);
 const agentModels = p => p.enabled === false ? [] : enabledModels(p).filter(m => p.model_capabilities?.[m]?.agent !== false);
 export const modelOptions = providers => providers.flatMap(p => agentModels(p).map(m => ({ ref: `${p.id}/${m}`, label: `${m} · ${p.name}` })));
@@ -196,11 +196,15 @@ export const groupedModelOptions = (providers, selected, error) => {
 // 已不可用的引用照样列出、勾着，好让用户取消它。
 export function modelChecks(providers, cur, attr, disabled = false, invalid = [], keepOne = true) {
   const isDisabled = ref => modelDisabled(providers, ref, invalid);
+  const isInvalid = ref => !isDisabled(ref) && invalid.some(i => i.ref === ref && (i.error === 'MODEL_REFERENCE_INVALID' || i.error === 'MODEL_CAPABILITY_INCOMPATIBLE'));
   const options = modelOptions(providers), known = new Set(options.map(o => o.ref));
   const rows = [...options, ...cur.filter(ref => !known.has(ref)).map(ref => ({ ref, label: ref }))];
   return `<ul class="pool-list model-pool">${rows.map(({ ref, label }) => {
     const on = cur.includes(ref);
-    return `<li><label><input type="checkbox" ${attr}="${esc(ref)}"${on ? ' checked' : ''}${disabled || (keepOne && on && cur.length === 1 && !isDisabled(ref)) ? ' disabled' : ''}><span class="pool-model"><code translate="no">${esc(isDisabled(ref) ? modelName(ref) : label)}</code>${disabledModelTag(isDisabled(ref))}</span></label></li>`;
+    const refDisabled = isDisabled(ref);
+    const refInvalid = isInvalid(ref);
+    const warnTag = refDisabled ? disabledModelTag(true) : refInvalid ? ' <span class="tag warn">不可用</span>' : '';
+    return `<li><label><input type="checkbox" ${attr}="${esc(ref)}"${on ? ' checked' : ''}${disabled || (keepOne && on && cur.length === 1 && !refDisabled && !refInvalid) ? ' disabled' : ''}><span class="pool-model"><code translate="no">${esc(refDisabled ? modelName(ref) : label)}</code>${warnTag}</span></label></li>`;
   }).join('')}</ul>`;
 }
 // 勾选列表点了一项后的新列表：按候选的顺序排。已不可用的引用 daemon 不收，有能用的就去掉它们，

@@ -516,7 +516,7 @@ test('模型页：简化右上角添加按钮、6 列启用开关、禁用态渲
   assert.match(grouped, /value="deepseek\/ds-chat" selected>ds-chat · 已禁用<\/option>/);
   assert.doesNotMatch(grouped, /<optgroup label="DeepSeek"/);
   const checks = modelChecks(providers, ['deepseek/ds-chat', 'claude/sonnet'], 'data-pool-pick');
-  assert.match(checks, /data-pool-pick="deepseek\/ds-chat" checked>[^]*<span class="tag">已禁用<\/span>/);
+  assert.match(checks, /data-pool-pick="deepseek\/ds-chat" checked>[^]*<span class="tag warn">已禁用<\/span>/);
 
   // configPages 渲染与 prov-toggle 交互（含提交中禁用、成功刷新与失败回滚报错）
   const state = {};
@@ -1455,4 +1455,286 @@ test('官方托管连接器状态标签与多语言文案：starting / stopped /
   assert.equal(tr('启动中…', 'ja'), '起動中…');
   assert.equal(tr('未启动', 'en'), 'Not started');
   assert.equal(tr('未启动', 'ja'), '未起動');
+});
+
+test('角色配置 UX：继承首项解析、警告标签与项目/频道交互（含三语翻译）', async () => {
+  const { inheritModelOption, roleEffortOverrideSelect, modelWarnTag } = await import('./pages/role-editor.js');
+  const { projectPages } = await import('./pages/project.js');
+
+  const providers = [
+    { id: 'zhipu', name: '智谱', enabled: true, models: ['glm-4.6', 'glm-4.5-air'], disabled_models: [] },
+    { id: 'broken', name: 'Broken', enabled: false, models: ['old-m'], disabled_models: [] },
+  ];
+
+  // 1. role-editor helpers：继承首项始终显示实际解析后的上层值，且已禁用/失效返回 .tag.warn
+  assert.equal(
+    inheritModelOption(null, { effective: 'zhipu/glm-4.5-air', source: 'system', error: null }, providers, null),
+    '<option value="" selected>继承系统默认（glm-4.5-air · 智谱）</option>',
+  );
+  assert.equal(
+    inheritModelOption('ch1', { effective: 'zhipu/glm-4.6', source: 'project', error: null }, providers, 'zhipu/glm-4.5-air'),
+    '<option value="" >继承项目（glm-4.6 · 智谱）</option>',
+  );
+  assert.equal(
+    inheritModelOption('ch1', { effective: 'broken/old-m', source: 'system', error: 'MODEL_DISABLED' }, providers, null),
+    '<option value="" selected>继承系统默认（old-m · 已禁用）</option>',
+  );
+  assert.equal(
+    inheritModelOption(null, { effective: null, source: null, error: 'MODEL_NOT_CONFIGURED' }, providers, null),
+    '<option value="" selected>继承系统默认（未设置）</option>',
+  );
+  const effortSel = roleEffortOverrideSelect('ps-effort-main', 'main', 'high', 'data-ps-effort="main"', 'ch1', { effective: 'medium', source: 'project' });
+  assert.match(effortSel, /^<select class="sel" id="ps-effort-main"[^>]*><option value="" >继承项目（中）<\/option>/);
+  assert.match(effortSel, /<option value="high" selected>高<\/option>/);
+  assert.equal(modelWarnTag('MODEL_DISABLED', false), '<span class="tag warn">已禁用</span>');
+  assert.equal(modelWarnTag('MODEL_REFERENCE_INVALID', false), '<span class="tag warn">不可用</span>');
+  assert.equal(modelWarnTag('MODEL_CAPABILITY_INCOMPATIBLE', false), '<span class="tag warn">不可用</span>');
+  assert.equal(modelWarnTag('MODEL_NOT_CONFIGURED', false), '');
+
+  // 2. i18n 三语覆盖（含中文提供商名不触发缺少文案）
+  const i18nSrc = readFileSync(new URL('./i18n.js', import.meta.url), 'utf8');
+  const sandbox = { window: {}, document: { documentElement: { lang: 'zh' } }, navigator: { language: 'zh-CN' } };
+  vm.runInNewContext(i18nSrc, sandbox);
+  const { tr } = sandbox.window.OCTO_I18N;
+  assert.equal(tr('选择模型', 'en'), 'Select models');
+  assert.equal(tr('选择模型', 'ja'), 'モデルを選択');
+  assert.equal(tr('继承系统默认（默认）', 'en'), 'Use system default (Default)');
+  assert.equal(tr('继承系统默认（默认）', 'ja'), 'システム既定を使う（デフォルト）');
+  assert.equal(tr('继承项目（中）', 'en'), 'Use project setting (Medium)');
+  assert.equal(tr('继承项目（中）', 'ja'), 'プロジェクトの設定を使う（中）');
+  assert.equal(tr('继承系统默认（未设置）', 'en'), 'Use system default (Not set)');
+  assert.equal(tr('继承系统默认（old-m · 已禁用）', 'en'), 'Use system default (old-m · Disabled)');
+  assert.equal(tr('继承系统默认（old-m · 已禁用）', 'ja'), 'システム既定を使う（old-m · 無効）');
+  assert.equal(tr('继承项目（glm-4.6 · 智谱）', 'en'), 'Use project setting (glm-4.6 · 智谱)');
+  assert.equal(tr('继承项目（glm-4.6 · 智谱）', 'ja'), 'プロジェクトの設定を使う（glm-4.6 · 智谱）');
+
+  // 3. projectPages 行为：项目设置即时按角色自动保存、提示词默认折叠且一键继承、频道设置无嵌套保存与空提示词校验
+  const sysRoles = {
+    roles: {
+      main: {
+        model: { configured: 'zhipu/glm-4.5-air', effective: 'zhipu/glm-4.5-air', source: 'system', error: null },
+        effort: { configured: 'low', effective: 'low', source: 'system' },
+        prompt: { configured: null, effective: '内置主控职责', builtin: '内置主控职责', source: 'builtin' },
+      },
+      worker: {
+        models: { configured: ['zhipu/glm-4.5-air'], effective: ['zhipu/glm-4.5-air'], source: 'system', error: null, invalid: [] },
+        effort: { configured: null, effective: null, source: null },
+        prompt: { configured: null, effective: '内置工作职责', builtin: '内置工作职责', source: 'builtin' },
+      },
+    },
+  };
+  const projRoles = structuredClone(sysRoles);
+  projRoles.roles.main.prompt = { configured: '项目自定义职责', effective: '项目自定义职责', builtin: '内置主控职责', source: 'project' };
+  const chRoles = structuredClone(projRoles);
+
+  const state = {};
+  const dataMap = {
+    providers: { value: providers },
+    roles: { value: sysRoles },
+    'roles:p1': { value: projRoles },
+    'roles:p1:c1': { value: chRoles },
+  };
+  const P = { view: 'project-settings', psProject: 'p1', projectId: 'p1', modal: null, busy: {}, projects: [{ id: 'p1', name: 'Demo', auto_run: false, apps: [] }] };
+  const writes = [];
+  let pendingResolve = null;
+  const ctx = {
+    S: { focus: null, lang: 'zh' },
+    P,
+    state: (k, init) => (state[k] ??= init()),
+    data: k => dataMap[k],
+    need: (...keys) => ({ values: keys.map(k => dataMap[k].value) }),
+    projectOf: () => P.projects[0],
+    channelOf: () => ({ id: 'c1', project: 'p1', name: 'default', apps: {} }),
+    channelsOf: () => [{ id: 'c1', project: 'p1', name: 'default', apps: {} }],
+    hasProviderPause: () => false,
+    render: () => {},
+    refresh: () => {},
+    refreshRoles: async () => {},
+    gone: () => false,
+    openModal: m => { P.modal = m; },
+    closeModal: () => { P.modal = null; },
+    write: (_key, cmd, args) => {
+      writes.push({ cmd, args });
+      return new Promise(resolve => { pendingResolve = resolve; });
+    },
+  };
+
+  const pages = projectPages(ctx);
+  state.project = undefined;
+  pages.acts['ps-tab']({ dataset: { v: 'role' } });
+
+  // 默认态：职责折叠、无冗余“系统默认”标签、存在直接下拉和选择模型按钮、提示词有项目覆盖标记
+  const htmlDefault = pages.views['project-settings']();
+  assert.match(htmlDefault, /id="ps-prompt-toggle-main"[^>]*aria-expanded="false"/);
+  assert.match(htmlDefault, /id="ps-duty-main" hidden>/);
+  assert.match(htmlDefault, /id="ps-model-main"[^>]*><option value="" selected>继承系统默认（glm-4\.5-air · 智谱）<\/option>/);
+  assert.match(htmlDefault, /id="ps-effort-main"[^>]*><option value="" selected>继承系统默认（低）<\/option>/);
+  assert.match(htmlDefault, /id="ps-models-toggle"[^>]*aria-expanded="false"[^>]*>选择模型<\/button>/);
+  assert.doesNotMatch(htmlDefault, /<span class="tag">系统默认<\/span>/);
+  assert.doesNotMatch(htmlDefault, /data-act="ps-(?:model|effort|models)-save"/);
+
+  // 项目设置修改 main 模型即时自动保存，仅锁定 main，不阻塞 worker
+  pages.onInput({ target: { dataset: { psModel: 'main' }, value: 'zhipu/glm-4.6' } });
+  assert.deepEqual(writes[0], { cmd: 'role.update', args: { project: 'p1', role: 'main', model: 'zhipu/glm-4.6' } });
+  const htmlSaving = pages.views['project-settings']();
+  assert.match(htmlSaving, /id="ps-model-main"[^>]*disabled/);
+  assert.match(htmlSaving, /id="ps-effort-main"[^>]*disabled/);
+  assert.doesNotMatch(htmlSaving, /id="ps-effort-worker"[^>]*disabled/);
+  pendingResolve(null);
+  await Promise.resolve();
+
+  // 项目设置展开职责后点“继承系统默认”直接发 { prompt: null }，不弹 textarea 也不需二次保存
+  pages.acts['ps-prompt-toggle']({ dataset: { role: 'main' } });
+  assert.match(pages.views['project-settings'](), /id="ps-duty-main">/);
+  pages.acts['ps-unprompt']({ dataset: { role: 'main' } });
+  assert.deepEqual(writes[1], { cmd: 'role.update', args: { project: 'p1', role: 'main', prompt: null } });
+  assert.doesNotMatch(pages.views['project-settings'](), /id="role-edit"/);
+  pendingResolve(null);
+  await Promise.resolve();
+
+  // 频道设置弹窗：职责默认折叠、无 默认/自定义 下拉、选择模型与空提示词校验
+  pages.acts['run-model']({ dataset: { cid: 'c1', tab: 'role' } });
+  const modalHtml = pages.modals['channel-settings'](P.modal).body;
+  assert.match(modalHtml, /id="ps-prompt-toggle-main"[^>]*aria-expanded="false"/);
+  assert.match(modalHtml, /id="ps-duty-main" hidden>/);
+  assert.doesNotMatch(modalHtml, /data-ps-models-mode/);
+  assert.match(pages.modals['channel-settings'](P.modal).actions, /data-act="cs-save" disabled>保存/);
+
+  // 频道设置编辑空提示词阻止保存，恢复继承后可保存
+  pages.acts['ps-edit']({ dataset: { role: 'main', f: 'prompt' } });
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  globalThis.window = { OCTO_I18N: { tr: s => s } };
+  globalThis.document = { getElementById: () => null, querySelector: () => null };
+  try {
+    pages.onInput({ target: { dataset: { psPrompt: 'main' }, value: '   ' } });
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
+  }
+  assert.match(pages.modals['channel-settings'](P.modal).actions, /data-act="cs-save" disabled>保存/);
+  pages.acts['ps-edit']({ dataset: { role: 'main', f: 'prompt' } });
+  pages.onInput({ target: { dataset: { psModel: 'main' }, value: 'zhipu/glm-4.6' } });
+  assert.match(pages.modals['channel-settings'](P.modal).actions, /data-act="cs-save" >保存/);
+  assert.match(pages.modals['channel-settings'](P.modal).body, /<span class="tag">频道覆盖<\/span>/);
+
+  // roleEffortOverrideSelect 未知或缺失思考强度兜底转义
+  assert.match(roleEffortOverrideSelect('ps-effort-main', 'main', null, '', null, { effective: '<custom>', source: 'system' }), /继承系统默认（&lt;custom&gt;）/);
+  assert.match(roleEffortOverrideSelect('ps-effort-main', 'main', null, '', null, null), /继承系统默认（默认）/);
+});
+
+test('角色配置 UX 回归：禁用模型回退不锁死频道保存，项目收起模型池清除草稿并保留错误', async t => {
+  const prevCSS = globalThis.CSS;
+  globalThis.CSS = { escape: s => String(s) };
+  t.after(() => { globalThis.CSS = prevCSS; });
+  const { projectPages } = await import('./pages/project.js');
+  const providers = [
+    { id: 'zhipu', name: '智谱', models: ['glm-4.6', 'glm-4.5-air'] },
+    { id: 'old', name: '旧厂商', models: ['legacy-m'], disabled_models: ['legacy-m'] },
+  ];
+  const sysRoles = {
+    roles: {
+      main: {
+        model: { configured: 'zhipu/glm-4.5-air', effective: 'zhipu/glm-4.5-air', source: 'system', error: null },
+        effort: { configured: 'low', effective: 'low', source: 'system' },
+        prompt: { configured: null, effective: '内置主控职责', builtin: '内置主控职责', source: 'builtin' },
+      },
+      worker: {
+        models: { configured: ['zhipu/glm-4.5-air'], effective: ['zhipu/glm-4.5-air'], source: 'system', error: null, invalid: [] },
+        effort: { configured: null, effective: null, source: null },
+        prompt: { configured: null, effective: '内置工作职责', builtin: '内置工作职责', source: 'builtin' },
+      },
+    },
+  };
+  const projRoles = structuredClone(sysRoles);
+  projRoles.roles.worker.models = {
+    configured: ['old/legacy-m', 'zhipu/glm-4.5-air'],
+    effective: ['old/legacy-m', 'zhipu/glm-4.5-air'],
+    source: 'project',
+    error: 'MODEL_DISABLED',
+    invalid: [{ ref: 'old/legacy-m', error: 'MODEL_DISABLED' }],
+  };
+  const chRoles = structuredClone(projRoles);
+  chRoles.roles.worker.models = {
+    configured: ['old/legacy-m', 'zhipu/glm-4.5-air'],
+    effective: ['old/legacy-m', 'zhipu/glm-4.5-air'],
+    source: 'channel',
+    error: 'MODEL_DISABLED',
+    invalid: [{ ref: 'old/legacy-m', error: 'MODEL_DISABLED' }],
+  };
+
+  const state = {};
+  const refreshes = [];
+  const writes = [];
+  const dataMap = {
+    providers: { value: providers },
+    roles: { value: sysRoles },
+    'roles:p1': { value: projRoles },
+    'roles:p1:c1': { value: chRoles },
+  };
+  const P = { view: 'project-settings', psProject: 'p1', projectId: 'p1', modal: null, busy: {}, projects: [{ id: 'p1', name: 'Demo', auto_run: false, apps: [] }] };
+  const ctx = {
+    S: { focus: null, lang: 'zh' },
+    P,
+    state: (k, init) => (state[k] ??= init()),
+    data: k => dataMap[k],
+    need: (...keys) => ({ values: keys.map(k => dataMap[k].value) }),
+    projectOf: () => P.projects[0],
+    channelOf: () => ({ id: 'c1', project: 'p1', name: 'default', apps: {} }),
+    channelsOf: () => [{ id: 'c1', project: 'p1', name: 'default', apps: {} }],
+    hasProviderPause: () => false,
+    render: () => {},
+    refresh: (...keys) => { refreshes.push(keys); },
+    refreshRoles: async () => {},
+    gone: () => false,
+    openModal: m => { P.modal = m; },
+    closeModal: () => { P.modal = null; },
+    write: async (_key, cmd, args) => {
+      writes.push({ cmd, args });
+      return null;
+    },
+  };
+
+  const pages = projectPages(ctx);
+  pages.acts['ps-tab']({ dataset: { v: 'role' } });
+
+  // Must-fix 2：项目设置存在已禁用 worker 模型 -> 展开池 -> 勾选进入 workerDraft -> 点收起 -> 草稿清空且错误提示可见
+  assert.match(pages.views['project-settings'](), /这个模型已不可用，请重新选择/);
+  pages.acts['ps-models-toggle']();
+  pages.onInput({ target: { dataset: { psModels: 'zhipu/glm-4.6' }, checked: true } });
+  assert.ok(state.project.workerDraft['roles:p1']);
+  const openHtml = pages.views['project-settings']();
+  assert.match(openHtml, /取消勾选已禁用模型后保存/);
+  assert.doesNotMatch(openHtml, /这个模型已不可用，请重新选择/);
+  pages.acts['ps-models-toggle']();
+  assert.equal(state.project.workerDraft['roles:p1'], undefined);
+  assert.match(pages.views['project-settings'](), /这个模型已不可用，请重新选择/);
+
+  // 拒绝不可用模型下拉选择时返回 true，驱动视图回弹到真实值
+  assert.equal(pages.onInput({ target: { dataset: { psModel: 'main' }, value: 'old/legacy-m' } }), true);
+
+  // Must-fix 1：频道设置已有含已禁用模型的 worker.models 覆盖 -> 修改 main.effort -> 勾上再取消 worker 模型 -> 保存仍可用并仅提交 main.effort
+  pages.acts['run-model']({ dataset: { cid: 'c1', tab: 'role' } });
+  pages.modals['channel-settings'](P.modal);
+  // 切换 tab 到 role 同时刷新 parentKey；draft 为空时同步最新 original
+  pages.acts['cs-tab']({ dataset: { v: 'role' } });
+  assert.deepEqual(refreshes.at(-1), ['roles:p1:c1', 'roles:p1']);
+
+  assert.equal(pages.onInput({ target: { dataset: { psModel: 'main' }, value: 'old/legacy-m' } }), true);
+  pages.onInput({ target: { dataset: { psEffort: 'main' }, value: 'high' } });
+  assert.match(pages.modals['channel-settings'](P.modal).actions, /data-act="cs-save" >保存/);
+
+  pages.acts['ps-models-toggle']();
+  pages.onInput({ target: { dataset: { psModels: 'zhipu/glm-4.6' }, checked: true } });
+  assert.match(pages.modals['channel-settings'](P.modal).actions, /data-act="cs-save" disabled>保存/);
+
+  pages.onInput({ target: { dataset: { psModels: 'zhipu/glm-4.6' }, checked: false } });
+  assert.equal(P.modal.draft.worker, undefined);
+  assert.equal(P.modal.edits.worker, undefined);
+  assert.match(pages.modals['channel-settings'](P.modal).actions, /data-act="cs-save" >保存/);
+
+  pages.acts['cs-save']();
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.deepEqual(writes, [{ cmd: 'role.update', args: { project: 'p1', channel: 'c1', role: 'main', effort: 'high' } }]);
+  assert.equal(P.modal, null);
 });

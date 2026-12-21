@@ -786,27 +786,28 @@ test('频道状态栏：角色强度、活动推送、暂停恢复和急停', { 
   assert.match(b.html(), /id="run-model" data-act="run-model" aria-label="频道设置"/);
   assert.match(b.html(), /id="run-emergency" data-act="run-emergency" aria-label="紧急急停" disabled><svg/);
   b.act('run-model');
-  await b.until(/class="modal modal-md modal-fixed"[^]*频道设置[^]*思考强度[^]*项目覆盖/, '频道设置弹窗');
-  assert.doesNotMatch(b.html(), /data-role="chat"|ps-model-chat|<h3>chat<\/h3>/);
+  await b.until(/class="modal modal-md modal-fixed"[^]*频道设置[^]*继承项目（glm-4\.5-air · Zhipu）[^]*思考强度/, '频道设置弹窗');
+  assert.doesNotMatch(b.html(), /data-role="chat"|ps-model-chat|<h3>chat<\/h3>|data-ps-models-mode/);
   assert.match(b.html(), /aria-selected="true" data-act="cs-tab" data-v="role"/);
+  assert.match(b.html(), /id="ps-prompt-toggle-main"[^>]*aria-expanded="false"/);
+  assert.match(b.html(), /id="ps-duty-main" hidden>/);
+  assert.match(b.html(), /id="ps-model-main"[^>]*><option value="" selected>继承项目（glm-4\.5-air · Zhipu）<\/option>/);
+  assert.match(b.html(), /id="ps-effort-main"[^>]*><option value="" selected>继承项目（中）<\/option>/);
   assert.match(b.html(), /data-act="cs-save" disabled>保存/);
-  clickScrim();
-  assert.doesNotMatch(b.html(), /id="m-title"/);
-  b.act('run-model');
-  b.act('ps-edit', { role: 'main', f: 'model' });
-  assert.match(b.html(), /id="ps-model-main"[^>]*><option value="" selected>默认/);
-  assert.match(b.html(), /data-act="cs-save" disabled>保存/);
+  // 仅展开/收起折叠面板不弄脏草稿，点遮罩仍可关闭
+  b.act('ps-prompt-toggle', { role: 'main' });
+  assert.match(b.html(), /id="ps-prompt-toggle-main"[^>]*aria-expanded="true"/);
+  b.act('ps-models-toggle');
+  assert.match(b.html(), /id="ps-models-pool-worker"/);
   clickScrim();
   assert.doesNotMatch(b.html(), /id="m-title"/);
   assert.equal((await other('role.get', { project: 'acme-web', channel })).roles.main.model.configured, null);
   b.act('run-model');
-  b.act('ps-edit', { role: 'main', f: 'model' });
   const select = assertGroupedModels(b.html(), 'ps-model-main', 'Zhipu', 'zhipu/glm-4.6', 'glm-4.6');
-  assert.match(select, /^<option value="" selected>默认<\/option>/);
+  assert.match(select, /^<option value="" selected>继承项目（glm-4\.5-air · Zhipu）<\/option>/);
   b.input({ psModel: 'main' }, 'zhipu/glm-4.6');
-  b.act('ps-edit', { role: 'main', f: 'effort' });
   b.input({ psEffort: 'main' }, 'high');
-  assert.doesNotMatch(b.html(), /data-act="ps-(?:model|effort)-save"/);
+  assert.doesNotMatch(b.html(), /data-act="ps-(?:model|effort|models)-save"/);
   assert.equal((await other('role.get', { project: 'acme-web', channel })).roles.main.effort.configured, null);
   b.act('cs-save');
   await b.until(/^(?![\s\S]*id="m-title")/, '模型配置保存并关闭弹窗');
@@ -815,14 +816,16 @@ test('频道状态栏：角色强度、活动推送、暂停恢复和急停', { 
   assert.equal(roles.main.effort.configured, 'high');
   b.act('run-model');
   await b.until(/modal-md modal-fixed[^]*频道覆盖/, '弹窗刷新频道覆盖');
-  b.act('ps-edit', { role: 'main', f: 'effort' });
+  // 即使当前层已覆盖，第一项仍显示实际解析后的上层继承值
+  assert.match(b.html(), /id="ps-model-main"[^>]*><option value="" >继承项目（glm-4\.5-air · Zhipu）<\/option>/);
+  assert.match(b.html(), /id="ps-effort-main"[^>]*><option value="" >继承项目（中）<\/option>/);
   b.input({ psEffort: 'main' }, '');
   clickScrim();
   assert.match(b.html(), /id="m-title"/);
-  b.act('ps-edit', { role: 'main', f: 'model' });
   b.input({ psModel: 'main' }, '');
-  b.act('ps-edit', { role: 'worker', f: 'models' });
-  b.input({ psModelsMode: '' }, 'custom');
+  b.act('ps-models-toggle');
+  assert.match(b.html(), /data-ps-models="zhipu\/glm-4\.5-air" checked disabled/);
+  b.check({ psModels: 'zhipu/glm-4.6' }, true);
   b.act('cs-save');
   await b.until(/^(?![\s\S]*id="m-title")/, '模型配置保存并关闭弹窗');
   const locked = (await other('role.get', { project: 'acme-web', channel })).roles;
@@ -830,15 +833,14 @@ test('频道状态栏：角色强度、活动推送、暂停恢复和急停', { 
   assert.equal(locked.main.effort.effective, 'medium');
   assert.equal(locked.main.model.configured, null);
   assert.equal(locked.main.model.effective, 'zhipu/glm-4.5-air');
-  assert.deepEqual(locked.worker.models.configured, ['zhipu/glm-4.5-air']);
+  assert.deepEqual(locked.worker.models.configured, ['zhipu/glm-4.6', 'zhipu/glm-4.5-air']);
   b.act('run-model');
-  b.act('ps-edit', { role: 'worker', f: 'models' });
-  b.input({ psModelsMode: '' }, '');
+  await b.until(/data-act="ps-inherit" data-role="worker" data-f="models"/, 'worker 模型频道覆盖重置按钮');
+  b.act('ps-inherit', { role: 'worker', f: 'models' });
   b.act('cs-save');
   await b.until(/^(?![\s\S]*id="m-title")/, 'worker 模型恢复默认');
   assert.equal((await other('role.get', { project: 'acme-web', channel })).roles.worker.models.configured, null);
   b.act('run-model');
-  b.act('ps-edit', { role: 'main', f: 'effort' });
   b.input({ psEffort: 'main' }, 'high');
   b.input({ psEffort: 'main' }, '');
   clickScrim();
@@ -2371,36 +2373,41 @@ describe('设置各页和项目设置都走真实的 cmd 入口', () => {
     b.act('go', { view: 'project-settings' });
     await b.until(/acme-web<\/span> · 管理/, '回到项目管理');
     b.act('ps-tab', { v: 'role' });
-    await b.until(/<span class="cfg-k">职责提示词<\/span>/, '角色 tab');
-    assert.doesNotMatch(b.html(), /data-role="chat"|<h3>chat<\/h3>/);
+    await b.until(/id="ps-prompt-toggle-main"[^>]*aria-expanded="false"/, '角色 tab');
+    assert.doesNotMatch(b.html(), /data-role="chat"|<h3>chat<\/h3>|<span class="tag">系统默认<\/span>/);
+    assert.match(b.html(), /id="ps-duty-main" hidden>/);
+    b.act('ps-prompt-toggle', { role: 'main' });
+    assert.match(b.html(), /id="ps-prompt-toggle-main"[^>]*aria-expanded="true"/);
     b.act('ps-edit', { role: 'main', f: 'prompt' });
     b.input({ draft: 'ps-role' }, '回复用中文');
     b.act('ps-prompt-save');
-    await b.until(/回复用中文<\/p><div class="row"><span class="tag">项目覆盖<\/span>/, '项目覆盖');
-    // 职责的继承系统默认：先进草稿，保存才清除覆盖
+    await b.until(/项目覆盖<\/span>[^]*回复用中文<\/p>/, '项目覆盖');
+    // 职责的继承系统默认：直接清除覆盖，不强制二次保存
     b.act('ps-unprompt', { role: 'main' });
-    assert.match(b.html(), /id="role-edit"/);
-    assert.equal((await other('role.get', { project: 'acme-web' })).roles.main.prompt.configured, '回复用中文');
-    b.act('ps-prompt-save');
     await b.until(/^(?![^]*项目覆盖)/, '继承系统默认');
+    assert.doesNotMatch(b.html(), /id="role-edit"/);
     assert.equal((await other('role.get', { project: 'acme-web' })).roles.main.prompt.configured, null);
-    // 模型覆盖：系统默认是 glm-4.5-air，项目里改成 glm-4.6，再继承回去
-    assert.match(b.html(), /<code translate="no">glm-4\.5-air · Zhipu<\/code>[^]*<span class="tag">系统默认<\/span>/);
-    b.act('ps-edit', { role: 'main', f: 'model' });
-    assertGroupedModels(b.html(), 'ps-model', 'Zhipu', 'zhipu/glm-4.6', 'glm-4.6');
-    b.input({ psModel: '1' }, 'zhipu/glm-4.6');
-    b.act('ps-model-save');
-    await b.until(/<code translate="no">glm-4\.6 · Zhipu<\/code>[^]*<span class="tag">项目覆盖<\/span>/, '模型覆盖');
+    // 模型直接下拉覆盖：系统默认是 glm-4.5-air，项目里改成 glm-4.6 即时保存，再选继承系统默认恢复
+    const projModelSel = assertGroupedModels(b.html(), 'ps-model-main', 'Zhipu', 'zhipu/glm-4.6', 'glm-4.6');
+    assert.match(projModelSel, /^<option value="" selected>继承系统默认（glm-4\.5-air · Zhipu）<\/option>/);
+    b.input({ psModel: 'main' }, 'zhipu/glm-4.6');
+    await b.until(/<span class="tag">项目覆盖<\/span>[^]*id="ps-model-main"/, '模型覆盖');
     assert.equal((await other('role.get', { project: 'acme-web' })).roles.main.model.configured, 'zhipu/glm-4.6');
-    b.act('ps-inherit', { role: 'main', f: 'model' });
+    b.input({ psModel: 'main' }, '');
     await b.until(/^(?![^]*项目覆盖)/, '模型继承');
-    // worker 的可用模型：项目整组覆盖（勾选只改草稿，保存才生效），再继承系统默认
-    b.act('ps-edit', { role: 'worker', f: 'models' });
+    assert.equal((await other('role.get', { project: 'acme-web' })).roles.main.model.configured, null);
+    // 思考强度直接下拉覆盖并即时保存
+    b.input({ psEffort: 'main' }, 'high');
+    await b.until(/<span class="tag">项目覆盖<\/span>[^]*id="ps-effort-main"/, '思考强度覆盖');
+    assert.equal((await other('role.get', { project: 'acme-web' })).roles.main.effort.configured, 'high');
+    b.input({ psEffort: 'main' }, '');
+    await b.until(/^(?![^]*项目覆盖)/, '思考强度继承');
+    assert.equal((await other('role.get', { project: 'acme-web' })).roles.main.effort.configured, null);
+    // worker 的可用模型：展开选择模型后勾选即时保存，再继承系统默认
+    b.act('ps-models-toggle');
     assert.match(b.html(), /data-ps-models="zhipu\/glm-4\.6" checked disabled/);
     b.check({ psModels: 'zhipu/glm-4.5-air' }, true);
-    assert.equal((await other('role.get', { project: 'acme-web' })).roles.worker.models.configured, null);
-    b.act('ps-models-save');
-    await b.until(/<ul class="role-models" role="list"><li><code translate="no">glm-4\.6 · Zhipu<\/code><\/li><li><code translate="no">glm-4\.5-air · Zhipu<\/code><\/li><\/ul>[^]*<span class="tag">项目覆盖<\/span>/, '可用模型覆盖');
+    await b.until(/<span class="tag">项目覆盖<\/span>[^]*<ul class="role-models" role="list"><li><code translate="no">glm-4\.6 · Zhipu<\/code><\/li><li><code translate="no">glm-4\.5-air · Zhipu<\/code><\/li><\/ul>/, '可用模型覆盖');
     assert.deepEqual((await other('role.get', { project: 'acme-web' })).roles.worker.models.configured, ['zhipu/glm-4.6', 'zhipu/glm-4.5-air']);
     b.act('ps-inherit', { role: 'worker', f: 'models' });
     await b.until(/^(?![^]*项目覆盖)/, '可用模型继承');
@@ -2452,10 +2459,10 @@ describe('设置各页和项目设置都走真实的 cmd 入口', () => {
     await b.until(/id="run-model" data-act="run-model" aria-label="频道设置"/, '状态栏频道设置入口');
     assert.doesNotMatch(b.html(), /data-view="channel-settings"/);
     b.act('run-model');
-    await b.until(/class="modal modal-md modal-fixed"[^]*<h2 id="m-title">频道设置<\/h2>[^]*<span class="cfg-k">职责提示词<\/span>/, '频道设置弹窗');
+    await b.until(/class="modal modal-md modal-fixed"[^]*<h2 id="m-title">频道设置<\/h2>[^]*id="ps-prompt-toggle-main"/, '频道设置弹窗');
     assert.match(b.html(), /aria-selected="true" data-act="cs-tab" data-v="role"/);
-    b.act('ps-edit', { role: 'main', f: 'model' });
     assertGroupedModels(b.html(), 'ps-model-main', 'Zhipu', 'zhipu/glm-4.6', 'glm-4.6');
+    b.act('ps-prompt-toggle', { role: 'main' });
     b.act('ps-edit', { role: 'main', f: 'prompt' });
     b.input({ psPrompt: 'main' }, '未保存的草稿职责');
     b.act('cs-tab', { v: 'app' });
@@ -2474,6 +2481,7 @@ describe('设置各页和项目设置都走真实的 cmd 入口', () => {
     // 重新打开：同时改角色职责和禁用应用，点保存后统一提交
     b.act('run-model');
     await b.until(/id="m-title">频道设置<\/h2>/, '再次打开频道设置弹窗');
+    b.act('ps-prompt-toggle', { role: 'main' });
     b.act('ps-edit', { role: 'main', f: 'prompt' });
     b.input({ psPrompt: 'main' }, '只在这个频道用英文');
     b.act('cs-tab', { v: 'app' });
@@ -2493,9 +2501,11 @@ describe('设置各页和项目设置都走真实的 cmd 入口', () => {
     b.act('cs-save');
     await b.until(/^(?![\s\S]*id="m-title")/, '保存沿用项目');
     assert.deepEqual((await other('channel.list', {})).channels.find(c => c.id === ch.id).apps, {});
-    // 兼容历史 hash：#channel-settings/<proj>/<ch> 默认打开角色页并恢复继承项目
+    // 兼容历史 hash：#channel-settings/<proj>/<ch> 默认打开角色页，展开后恢复继承项目
     b.hash(`#channel-settings/acme-web/${ch.id}`);
-    await b.until(/只在这个频道用英文<\/p><div class="row"><span class="tag">频道覆盖<\/span>/, '历史链接打开角色页');
+    await b.until(/<span class="tag">频道覆盖<\/span>[^]*id="ps-prompt-toggle-main"/, '历史链接打开角色页');
+    b.act('ps-prompt-toggle', { role: 'main' });
+    assert.match(b.html(), /只在这个频道用英文<\/p>/);
     b.act('ps-unprompt', { role: 'main' });
     b.act('cs-save');
     await b.until(/^(?![\s\S]*id="m-title")/, '保存继承项目');
@@ -2795,7 +2805,7 @@ test('提供商：模型启停、筛选及历史禁用引用', { timeout: 30000 
   b.hash('#roles');
   await b.until(/selected>model-alpha · 已禁用<\/option>/, '所选模型回显');
   assert.doesNotMatch(b.html(), /<optgroup label="Test provider"/);
-  assert.match(b.html(), /data-pool-pick="test-provider\/model-alpha" checked>[^]*<span class="tag">已禁用<\/span>/);
+  assert.match(b.html(), /data-pool-pick="test-provider\/model-alpha" checked>[^]*<span class="tag warn">已禁用<\/span>/);
   b.inputId('sys-effort-main', 'high', { roleEffort: 'main' });
   await b.until(/id="sys-effort-main"[^>]*>[^<]*(?:<option[^>]*>[^<]*<\/option>)*<option value="high" selected/, '仅保存思考强度');
   const cfg = (await other('role.get', {})).roles.main;
@@ -2811,40 +2821,31 @@ test('提供商：模型启停、筛选及历史禁用引用', { timeout: 30000 
   assert.match(b.html(), /data-pool-pick="test-provider\/model-alpha" checked/);
 
   b.hash('#project-settings/acme-web/role');
-  await b.until(/data-act="ps-edit" data-role="main" data-f="model"/, '项目角色');
-  b.act('ps-edit', { role: 'main', f: 'model' });
-  assert.match(b.html(), /id="ps-model"[^]*selected>model-alpha · 已禁用<\/option>/);
-  assert.match(b.html(), /data-act="ps-model-save" disabled/);
-  b.act('ps-model-save');
+  await b.until(/id="ps-model-main"[^>]*><option value="" selected>继承系统默认（model-alpha · 已禁用）<\/option>/, '项目角色');
+  assert.match(b.html(), /<span class="tag warn">已禁用<\/span>/);
   assert.equal((await other('role.get', { project: 'acme-web' })).roles.main.model.configured, null);
-  b.act('ps-cancel');
   simulateMissing = true;
   b.hash('#config');
   b.hash('#project-settings/acme-web/role');
-  await b.until(/data-act="ps-edit" data-role="main" data-f="model"[^>]*>重新选择/, '失效模型引用提示');
-  b.act('ps-edit', { role: 'main', f: 'model' });
-  assert.match(b.html(), /id="ps-model"[^>]*><option value="" selected>—<\/option>/);
-  assert.match(b.html(), /data-act="ps-model-save" disabled/);
-  assert.doesNotMatch(b.html(), /<option[^>]*test-provider\/missing/);
+  await b.until(/<span class="tag warn">不可用<\/span>[^]*id="ps-model-main"[^]*<option value="test-provider\/missing" selected translate="no">test-provider\/missing<\/option>/, '失效模型引用提示');
+  assert.match(b.html(), /<option value="" >继承系统默认（model-alpha · 已禁用）<\/option>/);
+  assert.match(b.html(), /这个模型已不可用，请重新选择/);
   simulateMissing = false;
   const { channels } = await other('channel.list', {});
   const channel = channels.find(c => c.project === 'acme-web').id;
   b.hash(`#ch/${channel}`);
   await b.until(/id="run-model"/, '频道状态栏');
   b.act('run-model');
-  await b.until(/data-act="ps-edit" data-role="main" data-f="model"/, '状态栏模型弹窗');
-  b.act('ps-edit', { role: 'main', f: 'effort' });
+  await b.until(/id="ps-model-main"[^>]*><option value="" selected>继承系统默认（model-alpha · 已禁用）<\/option>/, '状态栏模型弹窗');
+  assert.match(b.html(), /<span class="tag warn">已禁用<\/span>/);
   b.input({ psEffort: 'main' }, 'medium');
-  b.act('ps-edit', { role: 'main', f: 'model' });
-  assert.match(b.html(), /id="ps-model-main"[^>]*><option value="" selected>默认/);
   assert.match(b.html(), /data-act="cs-save" >/);
-  b.act('ps-edit', { role: 'worker', f: 'models' });
-  b.input({ psModelsMode: '' }, 'custom');
+  b.act('ps-models-toggle');
   for (const model of (await other('role.get', { project: 'acme-web', channel })).roles.worker.models.effective) {
     b.check({ psModels: model }, false);
   }
   assert.match(b.html(), /data-act="cs-save" disabled/);
-  b.input({ psModelsMode: '' }, '');
+  b.act('ps-inherit', { role: 'worker', f: 'models' });
   b.act('cs-save');
   await b.until(/^(?![\s\S]*id="m-title")/, '模型配置保存并关闭弹窗');
   const channelRole = (await other('role.get', { project: 'acme-web', channel })).roles.main;
@@ -2858,8 +2859,7 @@ test('提供商：模型启停、筛选及历史禁用引用', { timeout: 30000 
   await b.until(/model-alpha<\/code><code class="tag"[^>]*>model-beta/, '重新启用模型');
   b.hash(`#channel/${channel}`);
   b.act('run-model');
-  await b.until(/data-act="ps-edit" data-role="main" data-f="model"/, '重新打开频道模型');
-  b.act('ps-edit', { role: 'main', f: 'model' });
+  await b.until(/id="ps-model-main"/, '重新打开频道模型');
   b.input({ psModel: 'main' }, ref);
   await b.until(/data-act="cs-save" >/, '已启用模型可保存');
   assert.doesNotMatch(b.html(), /selected>model-alpha · 已禁用/);
@@ -2873,9 +2873,8 @@ test('提供商：模型启停、筛选及历史禁用引用', { timeout: 30000 
   ]) {
     b.hash(hash);
     if (dataset === 'psModels') {
-      await b.until(/data-act="ps-edit" data-role="worker" data-f="models"/, hash);
-      b.act('ps-edit', { role: 'worker', f: 'models' });
-      if (hash.startsWith('#channel-settings/')) b.input({ psModelsMode: '' }, 'custom');
+      await b.until(/id="ps-models-toggle"/, hash);
+      b.act('ps-models-toggle');
     }
     assert.ok(b.html().includes(`${attr}="test-provider/other&quot;\\4"`), hash);
     const selector = `[${attr}="${escapedRef}"]`;
@@ -2883,7 +2882,6 @@ test('提供商：模型启停、筛选及历史禁用引用', { timeout: 30000 
     b.seen.focused = null;
     b.check({ [dataset]: specialRef }, true);
     assert.equal(b.seen.focused, selector, hash);
-    if (dataset === 'psModels') b.act('ps-cancel');
   }
   assert.deepEqual(b.problems, []);
 });
@@ -3543,7 +3541,8 @@ test('频道设置弹窗：切频道自动关闭、busy 禁关、部分失败保
 
   // 2) & 3) busy 期间禁止关闭弹窗；role.update 成功 + channel.update 失败 + role.get 失败时展示新角色值且重试不重发 role.update
   b.act('run-model');
-  await b.until(/<span class="cfg-k">职责提示词<\/span>/, 'ch1 频道设置角色页');
+  await b.until(/id="ps-prompt-toggle-main"/, 'ch1 频道设置角色页');
+  b.act('ps-prompt-toggle', { role: 'main' });
   b.act('ps-edit', { role: 'main', f: 'prompt' });
   b.input({ psPrompt: 'main' }, '新角色职责-仅本频道');
   b.act('cs-tab', { v: 'app' });
@@ -3574,7 +3573,8 @@ test('频道设置弹窗：切频道自动关闭、busy 禁关、部分失败保
 
   // 切回角色页：即使 role.get 失败，仍应展示刚保存成功的新职责（而非旧缓存）
   b.act('cs-tab', { v: 'role' });
-  assert.match(b.html(), /新角色职责-仅本频道<\/p><div class="row"><span class="tag">频道覆盖<\/span>/);
+  assert.match(b.html(), /<span class="tag">频道覆盖<\/span>[^]*id="ps-prompt-toggle-main"/);
+  assert.match(b.html(), /新角色职责-仅本频道<\/p>/);
 
   // 恢复 channel.update 与 role.get，再次点保存：只重试 channel.update，不重发已成功的 role.update
   failChannelUpdate = false;
