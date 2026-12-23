@@ -1515,9 +1515,10 @@ describe('设置各页和项目设置都走真实的 cmd 入口', () => {
     assert.match(b.html(), /github\.com\/imwower\/octopus/);
     // 页面的 CSP 不允许行内 style
     assert.doesNotMatch(b.html(), /\sstyle\s*=/);
-    // 3 组 9 项设置导航（新增用户页签）
+    // 3 组 9 项设置导航（基础含常规/用户/访问令牌）
     assert.deepEqual([...b.html().matchAll(/class="nav-grp-title[^"]*"[^>]*>([^<]+)</g)].map(m => m[1]), ['基础', '工作空间', '能力与安全']);
-    assert.deepEqual([...b.html().matchAll(/id="setting-tab-(\w+)"/g)].map(m => m[1]), ['general', 'projects', 'providers', 'roles', 'users', 'apps', 'connectors', 'credentials', 'tokens']);
+    assert.deepEqual([...b.html().matchAll(/id="setting-tab-(\w+)"/g)].map(m => m[1]), ['general', 'users', 'tokens', 'projects', 'providers', 'roles', 'apps', 'connectors', 'credentials']);
+    assert.match(b.html(), /id="setting-tab-tokens"[^>]*>访问令牌<\/button>/);
 
     // 旧路由平滑回退到常规 / 凭证 / 令牌
     for (const legacy of ['system', 'about', 'account', 'accounts', 'agents', 'logs']) {
@@ -3616,7 +3617,7 @@ test('聊天真流式渲染：stream.delta 局部更新、正式 message 原子�
       return null;
     },
     append(el) {
-      if (el.className === 'msg tl-stream') {
+      if (el.className === 'msg bot tl-stream') {
         const md = { innerHTML: '' };
         streamEl = Object.assign(el, {
           dataset: {},
@@ -3649,6 +3650,8 @@ test('聊天真流式渲染：stream.delta 局部更新、正式 message 原子�
   assert.equal(b.html(), htmlBeforeDelta);
   assert.ok(streamEl, '应创建暂态流气泡');
   assert.equal(streamEl.dataset.streamId, 'turn_1');
+  assert.match(streamEl.innerHTML, /class="msg-bot-av"[^>]*><img src="assets\/logo-small\.png"/);
+  assert.doesNotMatch(streamEl.innerHTML, /msg-sender/);
   assert.match(streamEl.querySelector('.md').innerHTML, /你好，<strong>世界<\/strong>/);
 
   // 2. 收到正式 main message + stream.end(message_id)：原子替换，无重复气泡
@@ -3659,7 +3662,8 @@ test('聊天真流式渲染：stream.delta 局部更新、正式 message 原子�
   b.push({ type: 'stream.end', project: 'acme-web', channel, stream_id: 'turn_1', message_id: 9999 });
   b.flushFrame();
   assert.equal(streamEl, null, '正式消息到达后暂态气泡应被清除');
-  assert.match(b.html(), /data-mark="9999"[^]*你好，<strong>世界<\/strong>/);
+  assert.match(b.html(), /class="msg bot" data-mark="9999"[^>]*><span class="msg-bot-av"[^>]*><img src="assets\/logo-small\.png"[^]*你好，<strong>世界<\/strong>/);
+  assert.doesNotMatch(b.html(), /class="msg bot" data-mark="9999"[\s\S]*?msg-sender/);
   assert.equal((b.html().match(/你好，<strong>世界<\/strong>/g) ?? []).length, 1);
 
   // 2b. 启动迁移后的历史回复（from 保留旧地址，origin 已统一为 main）与新回复在同一时间线正常共存渲染
@@ -3668,8 +3672,8 @@ test('聊天真流式渲染：stream.delta 局部更新、正式 message 原子�
     message: { id: 9998, project: 'acme-web', channel, from: `chat.${channel}.local`, to: 'channel', kind: 'message', hops: 0, body: '历史对话回复', origin: 'main', created_at: new Date().toISOString() },
   });
   b.flushFrame();
-  assert.match(b.html(), /<div class="msg" data-mark="9998"[^]*历史对话回复/);
-  assert.match(b.html(), /<div class="msg" data-mark="9999"[^]*你好，<strong>世界<\/strong>/);
+  assert.match(b.html(), /<div class="msg bot" data-mark="9998"[^]*历史对话回复/);
+  assert.match(b.html(), /<div class="msg bot" data-mark="9999"[^]*你好，<strong>世界<\/strong>/);
 
   // 3. stream.end(null) 清理暂态气泡
   b.push({ type: 'stream.delta', project: 'acme-web', channel, stream_id: 'turn_2', seq: 1, delta: '将被取消' });
@@ -3797,7 +3801,7 @@ test('IME 回归：切频道草稿归属、发送清空防回写、同文件重�
       return null;
     },
     append(el) {
-      if (el.className === 'msg tl-stream') {
+      if (el.className === 'msg bot tl-stream') {
         const md = { innerHTML: '' };
         streamEl = Object.assign(el, {
           dataset: {},
@@ -7058,41 +7062,111 @@ test('全局用户、多人群聊与统一预授权/审批端到端烟测', { ti
   ownerUi.input({ field: 'uDisplayName' }, '爱丽丝');
   ownerUi.input({ field: 'uPassword' }, 'alice-pass-123');
   ownerUi.act('ucpg-toggle');
-  await ownerUi.until(/data-act="ucpg-mode" data-app="fetch" data-v="read"/, '展开预授权选择器');
-  ownerUi.act('ucpg-mode', { app: 'fetch', v: 'read' });
+  await ownerUi.until(/id="ucpg-app-fetch"[^>]*data-pg-app="fetch"/, '展开自定义单项权限');
+  assert.match(ownerUi.html(), /id="ucpg-preset-approval"[^>]*aria-checked="true"/);
+  assert.doesNotMatch(ownerUi.html(), /未授权|自选命令|特殊能力/);
+  ownerUi.inputId('ucpg-app-fetch', 'read', { pgSelect: 'ucpg', pgApp: 'fetch' });
   ownerUi.act('user-create-ok');
   await ownerUi.until(/data-user-id="alice"[^]*爱丽丝[^]*@alice[^]*1 条授权/, 'alice 创建成功并带 1 条预授权');
 
-  // 2. owner 打开 acme-web 默认频道设置 -> 成员页签拉入 alice（附加 channel.create 预授权）-> 切换 trigger_mode
+  // 2. owner 打开 acme-web 默认频道设置 -> 成员页签添加 alice -> 进入 alice 项目权限子视图授权并撤销 -> 全员已在频道时仍可进入新建账号子视图并添加
   const { channels } = await other('channel.list');
   const acmeCh = channels.find(c => c.project === 'acme-web');
   ownerUi.act('open', { id: acmeCh.id });
   await ownerUi.until(/id="composer"/, 'owner 打开 acme-web 频道');
   ownerUi.act('run-model', { cid: acmeCh.id, tab: 'members' });
   await ownerUi.until(/id="cs-member-pick"[^]*爱丽丝/, '频道设置成员页签加载候选成员');
-  ownerUi.act('cmspg-toggle');
-  ownerUi.act('cmspg-cap', { v: 'channel.create' });
+  assert.doesNotMatch(ownerUi.html(), /id="cs-trigger-mode"|触发模式/);
+  assert.match(ownerUi.html(), /<h3 class="sub-h">当前成员<\/h3>/);
+  assert.match(ownerUi.html(), /<h3 class="sub-h">添加成员<\/h3>/);
+  assert.match(ownerUi.html(), /id="cs-member-new"[^>]*>\+ 新建账号<\/button>/);
+  assert.match(ownerUi.html(), /data-act="modal-close">关闭<\/button>/);
+  assert.doesNotMatch(ownerUi.html(), /data-act="cs-save"/);
   ownerUi.act('cs-member-add');
   await ownerUi.until(/data-act="cs-member-remove" data-uid="alice"/, 'alice 已加入频道');
-  ownerUi.inputId('cs-trigger-mode', 'muted');
-  assert.match(ownerUi.html(), /data-act="cs-save" >保存<\/button>/);
-  ownerUi.act('cs-save');
-  await ownerUi.until(() => ownerCmds.some(([n, a]) => n === 'channel.update' && a?.trigger_mode === 'muted'), '提交 trigger_mode=muted');
+  // 进入 alice 项目权限子视图（方案 A 单一真源）：授予 channel.create（本项目）保存并自动返回成员列表
+  ownerUi.act('cs-member-grants', { uid: 'alice' });
+  await ownerUi.until(/id="csmgpg-preset-approval"[^>]*aria-checked="true"/, '进入 alice 项目权限子视图');
+  assert.doesNotMatch(ownerUi.html(), /当前已生效的本项目授权|新增 \/ 调整本项目预授权|<code[^>]*>channel\.create<\/code>|└/);
+  ownerUi.act('csmgpg-toggle');
+  await ownerUi.until(/id="csmgpg-special-channel-create"/, '展开项目权限微调区');
+  ownerUi.inputId('csmgpg-special-channel-create', 'on', { pgSelect: 'csmgpg', pgSpecial: 'channel.create' });
+  ownerUi.act('cs-grant-save');
+  await ownerUi.until(/class="tag pg-member-tag">自定义<\/span>/, '保存权限后返回成员列表并展示权限标签');
+  // 此时所有已有账号均在频道内（candidates=0），仍展示「暂无其他已有账号」与「+ 新建账号并添加」
+  await ownerUi.until(/暂无其他已有账号[^]*id="cs-member-new"[^>]*>\+ 新建账号并添加<\/button>/, '无候选已有账号时仍可新建账号并添加');
+  ownerUi.act('cs-member-new');
+  await ownerUi.until(/id="f-qcAccount"/, '进入新建账号并添加子视图');
+  ownerUi.input({ field: 'qcAccount' }, 'bob');
+  ownerUi.input({ field: 'qcDisplayName' }, '鲍勃');
+  ownerUi.input({ field: 'qcPassword' }, 'bob-pass-123');
+  ownerUi.act('cs-qc-submit');
+  await ownerUi.until(/data-act="cs-member-remove" data-uid="bob"/, 'bob 新建并立即加入频道');
+  ownerUi.act('cs-member-remove', { uid: 'bob' });
+  await ownerUi.until(/^(?![^]*data-uid="bob")/, '移除临时成员 bob 以保持后续 2 人群聊断言');
+  ownerUi.act('modal-close');
+  // 后端 trigger_mode 保留（默认 normal；服务端切 muted 时界面仍展示静音提示，恢复 normal 后不显示群聊提示条且无固定 @机器人 按钮）
+  const mutedCh = await other('channel.update', { id: acmeCh.id, trigger_mode: 'muted' });
+  ownerUi.push({ type: 'channel.updated', channel: mutedCh });
   await ownerUi.until(/助手已静音（人工接管中）/, '频道切换静音并显示提示');
-  ownerUi.act('run-model', { cid: acmeCh.id, tab: 'members' });
-  await ownerUi.until(/id="cs-trigger-mode"/, '再次打开成员页签');
-  ownerUi.inputId('cs-trigger-mode', 'normal');
-  ownerUi.act('cs-save');
-  await ownerUi.until(/群聊：直接发送仅成员可见，@机器人 唤醒助手/, '恢复正常群聊模式并显示提示与 @机器人 按钮');
-  assert.match(ownerUi.html(), /data-act="mention-bot"[^>]*>@机器人<\/button>/);
+  const normalCh = await other('channel.update', { id: acmeCh.id, trigger_mode: 'normal' });
+  ownerUi.push({ type: 'channel.updated', channel: normalCh });
+  await ownerUi.until(/^(?![^]*助手已静音（人工接管中）)/, '恢复正常群聊模式');
+  assert.doesNotMatch(ownerUi.html(), /composer-group-bar|直接发送仅成员可见|composer-mention|data-act="mention-bot"/, '正常群聊不显示提示行且已移除固定 @机器人 按钮');
   assert.match(ownerUi.html(), /class="ch-badge"[^>]*>2人<\/span>/);
 
-  // owner 在群里先发一条消息，供 alice 视角验证 .msg.other
-  await other('channel.post', { channel: acmeCh.id, body: '欢迎加入群聊' });
+  // 右侧抽屉「成员」页签：多人频道排首位并展示机器人/成员/管理按钮；单人频道不渲染成员页签并回退状态
+  ownerUi.act('panel');
+  await ownerUi.until(/id="activity-tab-members"[^>]*data-pl>成员<\/button>[^]*id="activity-tab-status"/, '多人频道右侧抽屉首位显示成员页签');
+  ownerUi.act('activity-tab', { tab: 'members' });
+  await ownerUi.until(/<h3 class="group-h">成员（2）<\/h3>[^]*data-act="run-model" data-cid="[^"]+" data-tab="members">管理<\/button>[^]*class="member-row is-bot"[^]*assets\/logo-small\.png[^]*机器人[^]*助手[^]*Admin[^]*所有者[^]*我[^]*爱丽丝[^]*@alice/, 'owner 抽屉成员页签展示机器人、成员与管理按钮');
+  ownerUi.act('panel');
 
-  // 3. 普通成员 alice 登录 -> 验证受限设置导航、账号卡片、我的授权、仅见已加入频道、多人气泡与 @机器人 发送
+  // 单人频道 billing：无成员页签，发消息时 owner 自己的气泡也展示发送者名称
+  const billingCh = channels.find(c => c.project === 'billing');
+  await other('channel.post', { channel: billingCh.id, body: '单人频道自发消息' });
+  ownerUi.act('open', { id: billingCh.id });
+  await ownerUi.until(/class="msg me"[^]*class="msg-sender"[^>]*>Admin<\/strong>[^]*单人频道自发消息/, '单人频道自己消息同样显示发送者名称');
+  ownerUi.act('panel');
+  await ownerUi.until(/id="activity-tab-status"[^>]*aria-selected="true"/, '单人频道抽屉默认状态页签');
+  assert.doesNotMatch(ownerUi.html(), /id="activity-tab-members"/, '单人频道不显示成员页签');
+  ownerUi.act('panel');
+  ownerUi.act('open', { id: acmeCh.id });
+  await ownerUi.until(/id="composer" data-cid="[^"]*"/, '切回 acme-web 多人频道');
+
+  // owner 在群里先发一条消息，供 alice 视角验证 .msg.other，同时注入一条机器人回复验证左侧 logo 头像且无文字名
+  const welcomePost = await other('channel.post', { channel: acmeCh.id, body: '欢迎加入群聊' });
+  const botMsgId = Math.max(1, welcomePost.id - 1);
+
+  // 3. 普通成员 alice 登录 -> 验证受限设置导航、账号卡片、我的授权、仅见已加入频道、抽屉成员页签、多人气泡与实时 @ 提及补全浮层
   const sentPosts = [];
+  const mentionPopEl = {
+    hidden: true,
+    innerHTML: '',
+    querySelector: () => null,
+    querySelectorAll: () => [],
+  };
+  const composerMock = {
+    id: 'composer',
+    value: '',
+    selectionStart: 0,
+    selectionEnd: 0,
+    dataset: { cid: acmeCh.id },
+    attrs: {},
+    style: { height: '' },
+    scrollHeight: 34,
+    focus() {},
+    setSelectionRange(s, e) { this.selectionStart = s; this.selectionEnd = e; },
+    setAttribute(k, v) { this.attrs[k] = v; },
+    removeAttribute(k) { delete this.attrs[k]; },
+    closest: sel => (sel === '.composer-box' ? {} : null),
+  };
   const memberUi = boot(base, {
+    querySelector(sel) {
+      if (sel === '#mention-pop') return mentionPopEl;
+      if (sel === '#composer') return composerMock;
+      return null;
+    },
     intercept(name, response, args) {
       if (name === 'channel.post') sentPosts.push(args);
       return response;
@@ -7103,16 +7177,77 @@ test('全局用户、多人群聊与统一预授权/审批端到端烟测', { ti
   memberUi.fields['#login-pass'] = 'alice-pass-123';
   memberUi.act('login');
   await memberUi.until(/id="composer"/, 'member 进入默认已加入频道');
+  assert.doesNotMatch(memberUi.html(), /composer-mention|data-act="mention-bot"/, 'member 视图同样无固定 @机器人 按钮');
   // 仅见已加入的 acme-web，看不到 billing 或 octopus
   assert.doesNotMatch(memberUi.html(), /translate="no">billing<|translate="no">octopus</);
-  // 多人时间线：admin 消息渲染为 .msg.other + Owner 标签
-  await memberUi.until(/class="msg other"[^]*class="msg-sender"[^>]*>Admin<\/strong><span class="tag msg-role">Owner<\/span>[^]*欢迎加入群聊/, 'member 看到 admin 消息为左侧 other 气泡');
-  // 点击 @机器人 插入并发送 mentions: ['main']
-  memberUi.act('mention-bot');
-  memberUi.fields['#composer'] = '@机器人 帮我看下进展';
+  // 多人时间线：admin 消息渲染为 .msg.other + 所有者标签；机器人回复渲染 .msg.bot + logo 头像且无 msg-sender
+  await memberUi.until(/class="msg other"[^]*class="msg-sender"[^>]*>Admin<\/strong><span class="tag msg-role">所有者<\/span>[^]*欢迎加入群聊/, 'member 看到 admin 消息为左侧 other 气泡');
+  memberUi.push({
+    type: 'message',
+    message: { id: botMsgId, project: 'acme-web', channel: acmeCh.id, from: `main.${acmeCh.id}.local`, to: 'channel', kind: 'message', hops: 0, body: '机器人已就位', origin: 'main', created_at: new Date().toISOString() },
+  });
+  await memberUi.until(new RegExp(`class="msg bot" data-mark="${botMsgId}"[^>]*><span class="msg-bot-av"[^>]*><img src="assets\\/logo-small\\.png"[^]*机器人已就位`), '机器人消息渲染左侧章鱼头像');
+  const botMsgChunk = memberUi.html().match(new RegExp(`<div class="msg bot" data-mark="${botMsgId}">[\\s\\S]*?<\\/div><\\/div><\\/div><\\/div>`))?.[0] ?? '';
+  assert.ok(botMsgChunk.includes('机器人已就位'), '定位机器人消息块');
+  assert.doesNotMatch(botMsgChunk, /msg-sender/, '机器人消息不渲染文字名称');
+  assert.doesNotMatch(memberUi.html(), /composer-group-bar|直接发送仅成员可见/, 'member 正常群聊同样不显示提示行');
+
+  // member 打开抽屉成员页签：看到机器人与成员列表，看不到「管理」按钮，且「我」标签落在爱丽丝身上
+  memberUi.act('panel');
+  memberUi.act('activity-tab', { tab: 'members' });
+  await memberUi.until(/<h3 class="group-h">成员（2）<\/h3>[^]*爱丽丝<\/span><span class="tag">我<\/span>/, 'member 抽屉成员页签渲染正确');
+  assert.doesNotMatch(memberUi.html(), /data-act="run-model"[^>]*>管理<\/button>/, '非 owner 不显示管理按钮');
+
+  // 实时 @ 提及补全浮层：邮箱不触发；输入 @ 命令式打开（不整页重绘），顺序为 所有人 (1) -> 机器人 -> Admin
+  const typeComposer = (val, caret = val.length) => {
+    composerMock.value = val;
+    composerMock.selectionStart = caret;
+    composerMock.selectionEnd = caret;
+    memberUi.root.on.input({ target: composerMock, isComposing: false });
+  };
+  typeComposer('a@b');
+  assert.equal(mentionPopEl.hidden, true, '邮箱样式 a@b 不应触发 @ 浮层');
+  const htmlBeforeAt = memberUi.html();
+  typeComposer('@');
+  assert.equal(memberUi.html(), htmlBeforeAt, '输入 @ 仅命令式更新浮层，不触发整页 render');
+  assert.equal(mentionPopEl.hidden, false, '输入 @ 打开提及补全浮层');
+  assert.match(mentionPopEl.innerHTML, /data-mention-idx="0"[^]*class="mention-all-av"[^>]*>@<\/span>[^]*所有人 \(1\)[^]*data-mention-idx="1"[^]*assets\/logo-small\.png[^]*机器人[^]*data-mention-idx="2"[^]*Admin[^]*@admin[^]*所有者/);
+  assert.doesNotMatch(mentionPopEl.innerHTML, /@alice/, '提及浮层排除当前用户自身');
+
+  // Escape 只关浮层，不关右侧抽屉
+  let escPrevented = false;
+  memberUi.root.on.keydown({ target: composerMock, key: 'Escape', preventDefault() { escPrevented = true; }, stopPropagation() {} });
+  assert.equal(escPrevented, true);
+  assert.equal(mentionPopEl.hidden, true, 'Escape 关闭提及浮层');
+  assert.match(memberUi.html(), /id="activity-body"/, 'Escape 关闭浮层时不应关闭右侧抽屉');
+
+  // 重新输入 @，按 ArrowDown 选到「机器人」再按 Enter 插入 @机器人 （不提交消息）
+  typeComposer('@');
+  assert.equal(mentionPopEl.hidden, false);
+  memberUi.root.on.keydown({ target: composerMock, key: 'ArrowDown', preventDefault() {} });
+  let enterPrevented = false;
+  memberUi.root.on.keydown({ target: composerMock, key: 'Enter', preventDefault() { enterPrevented = true; } });
+  assert.equal(enterPrevented, true);
+  assert.equal(composerMock.value, '@机器人 ');
+  assert.equal(composerMock.selectionStart, '@机器人 '.length);
+  assert.equal(mentionPopEl.hidden, true);
+  assert.equal(sentPosts.length, 0, '选定 @ 补全项不应直接发送消息');
+
+  // 发送 @所有人 广播消息：mentions 仅含 ['all']，不含 'main'
+  typeComposer('@');
+  memberUi.root.on.keydown({ target: composerMock, key: 'Enter', preventDefault() {} });
+  assert.equal(composerMock.value, '@所有人 ');
+  typeComposer('@所有人 同步一下进展');
   memberUi.act('send');
-  await memberUi.until(/class="msg me"[^]*@机器人 帮我看下进展/, 'member 自己的消息渲染在右侧 me 气泡');
-  assert.deepEqual(sentPosts.at(-1)?.mentions, ['main']);
+  await memberUi.until(/class="msg me"[^]*class="msg-sender"[^>]*>爱丽丝<\/strong>[^]*@所有人 同步一下进展/, 'member 自己的消息在右侧显示爱丽丝');
+  assert.deepEqual(sentPosts.at(-1)?.mentions, ['all']);
+
+  // 发送 @机器人 @Admin 组合提及：mentions 同时包含 ['main', 'admin']
+  typeComposer('@机器人 @Admin 帮我看下进展');
+  memberUi.act('send');
+  await memberUi.until(/class="msg me"[^]*@机器人 @Admin 帮我看下进展/, '组合提及消息发送成功');
+  assert.deepEqual(sentPosts.at(-1)?.mentions, ['main', 'admin']);
+  memberUi.act('panel');
 
   // member 打开设置页：仅见「常规」，不显示 owner 专属页签与上传上限，显示「我的授权」与真实显示名
   memberUi.act('go', { view: 'settings', set: 'general' });
@@ -7125,11 +7260,11 @@ test('全局用户、多人群聊与统一预授权/审批端到端烟测', { ti
   await memberUi.until(/id="m-title">申请创建项目<\/h2>/, '无建项目权限弹出按需申请弹窗');
   memberUi.input({ field: 'grantReason' }, '需要建立新协作项目');
   memberUi.act('request-grant-ok');
-  await memberUi.until(/已提交申请，等待 Owner 审批/, '提交按需申请后显示确认提示');
+  await memberUi.until(/已提交申请，等待所有者审批/, '提交按需申请后显示确认提示');
 
   // member 查看待审批页：待审批卡片只读，无审批/拒绝按钮
   memberUi.act('go', { view: 'approvals' });
-  await memberUi.until(/等待 Owner 审批…/, 'member 审批卡片为只读状态');
+  await memberUi.until(/等待所有者审批…/, 'member 审批卡片为只读状态');
   assert.doesNotMatch(memberUi.html(), /data-act="appr-(once|grant-user|grant-channel|deny)"/);
 
   // 5. owner 打开待审批页 -> 看到爱丽丝的申请与「同意并授权」（无「同意这次」）-> 批准 -> 在规则页看到并撤销
@@ -7156,7 +7291,7 @@ test('全局用户、多人群聊与统一预授权/审批端到端烟测', { ti
   memberUi.act('newproj');
   await memberUi.until(/id="m-title">申请创建项目<\/h2>/, '再次弹出申请弹窗');
   memberUi.act('request-grant-ok');
-  await memberUi.until(/^(?![^]*id="m-title")[^]*已提交申请，等待 Owner 审批/, '提交第二条申请');
+  await memberUi.until(/^(?![^]*id="m-title")[^]*已提交申请，等待所有者审批/, '提交第二条申请');
   ownerUi.act('go', { view: 'approvals', tab: 'pending' });
   await ownerUi.until(() => {
     const ids = [...ownerUi.html().matchAll(/id="appr-i-(\d+)"/g)].map(m => m[1]);
@@ -7196,8 +7331,10 @@ test('Batch B 端到端回归：预授权过滤、退登清 hash、member 路由
   ownerUi.act('user-add');
   await ownerUi.until(/id="ucpg-toggle"/, '开通账号弹窗');
   ownerUi.act('ucpg-toggle');
-  await ownerUi.until(/data-act="ucpg-mode" data-app="fetch"/, '预授权列表加载真实 app.list');
-  assert.doesNotMatch(ownerUi.html(), /data-app="(daemon|schedules|credential|user|rule|approval|system)"/, '真实 app.list 预授权选择器必须排除系统/管理应用');
+  await ownerUi.until(/id="ucpg-app-fetch"[^>]*data-pg-app="fetch"/, '预授权列表加载真实 app.list');
+  assert.match(ownerUi.html(), /id="ucpg-app-shell"[^>]*><option value="off" selected>需审批<\/option><option value="all"\s*>全部<\/option><\/select>/, '真实 app.list 下 shell 为纯写应用');
+  assert.match(ownerUi.html(), /id="ucpg-app-fs"[^>]*><option value="off" selected>需审批<\/option><option value="read"\s*>仅查看<\/option><option value="all"\s*>全部<\/option><\/select>/, '真实 app.list 下 fs 支持三态');
+  assert.doesNotMatch(ownerUi.html(), /data-pg-app="(daemon|schedules|credential|user|rule|approval|system)"/, '真实 app.list 预授权选择器必须排除系统/管理应用');
   ownerUi.act('modal-close');
   ownerUi.hash('#project-settings/acme-web');
   await ownerUi.until(/data-act="ps-tab"/, 'owner 进入项目设置');
@@ -7235,7 +7372,7 @@ test('Batch B 端到端回归：预授权过滤、退登清 hash、member 路由
   memberUi.act('newproj');
   await memberUi.until(/id="m-title">申请创建项目<\/h2>/, '未授权时弹出申请创建项目');
   memberUi.act('request-grant-ok');
-  await memberUi.until(/已提交申请，等待 Owner 审批/, '提交建项目申请');
+  await memberUi.until(/已提交申请，等待所有者审批/, '提交建项目申请');
   const { approvals } = await other('approval.list');
   const req = approvals.find(a => a.cmd === 'project.create' && a.requested_by === 'alice');
   assert.ok(req, 'approval.list 包含 alice 的 project.create 申请');

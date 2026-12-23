@@ -522,7 +522,13 @@ export function createDaemon({ auth, mailbox, web, pingMs, turns, onMcpCall, onA
     permitted.set(cmd.name, { roles: cmd.roles, ownerOnly: cmd.ownerOnly ?? false, grantable: cmd.grantable ?? false, hostOnly: cmd.hostOnly ?? false, risk: cmd.risk, reason: cmd.reason, canvasReadable: cmd.canvasReadable ?? false, summary: cmd.description.split('\n')[0], details: cmd.details });
   }
   // 注册的全部 cmd：app.list 按前缀归到各内置服务名下，connector.list 按程序名前缀取程序的命令。
-  const cmds = () => [...permitted].map(([name, { summary, risk, ownerOnly, hostOnly }]) => ({ name, summary, risk, ownerOnly: ownerOnly || hostOnly }));
+  const cmds = () => [...permitted].map(([name, { summary, risk, ownerOnly, hostOnly, roles }]) => ({
+    name,
+    summary,
+    risk,
+    ownerOnly: ownerOnly || hostOnly,
+    userOnly: !roles.some(r => r !== 'user'),
+  }));
   function hasEnabledCmd(prefix: string, caller: string): boolean {
     if (roleOf(caller) === undefined) return false;
     const scope = callerScope(caller);

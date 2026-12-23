@@ -124,7 +124,7 @@ export function approvalPages(ctx) {
     const busy = ctx.P.busy[`decide:${a.id}`] ? 'disabled' : '';
     let foot, actions = '';
     if (outcome === 'pending' && !owner) {
-      foot = '<div class="outcome appr-readonly"><span class="pill s-sleeping">待确认</span><span>等待 Owner 审批…</span></div>';
+      foot = '<div class="outcome appr-readonly"><span class="pill s-sleeping">待确认</span><span>等待所有者审批…</span></div>';
     } else if (where === 'schedules') {
       foot = `<div class="appr-actions"><button class="btn primary" data-act="appr-once" data-id="${a.id}" ${busy}>批准</button><button class="btn danger" data-act="schedule-reject" data-id="${a.id}" ${busy}>拒绝</button>${err}</div>`;
     } else if (outcome === 'pending') {
@@ -283,7 +283,7 @@ export function approvalPages(ctx) {
         ? `<span>用户：</span><span translate="no">${esc(r.grantee_name ?? r.grantee_id ?? '')}</span>`
         : r.grantee_type === 'channel'
           ? `<span>频道：</span><span translate="no">#${esc(r.grantee_name ?? r.grantee_id ?? '')}</span>`
-          : 'Owner';
+          : '所有者';
       const sourceText = r.source === 'pregrant' ? '预授权' : (fromCh ? `<span translate="no">#${esc(fromCh.name)}</span>` : '审批授权');
       const cmdCell = r.app ? `<code translate="no">${esc(r.app)}</code> · <code>${esc(r.cmd)}</code>` : `<code>${esc(r.cmd)}</code>`;
       const expiryHtml = r.expires_at ? ` · 有效期至 ${time(r.expires_at)}` : '';

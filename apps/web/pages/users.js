@@ -3,8 +3,42 @@
 import { userAccountError, isOwner } from '../model.js';
 import { esc, field, opt, ask } from '../ui.js';
 
-const USER_ROLES = [['member', '成员'], ['owner', 'Owner']];
-const PREGRANT_MODES = [['none', '未授权'], ['read', '应用只读'], ['all', '整个应用'], ['custom', '自选命令']];
+export const BUILTIN_APP_LABELS = {
+  artifact: '产出物',
+  ui: '界面',
+  canvas: '画布',
+  fs: '文件',
+  shell: '命令行',
+  browser: '浏览器',
+  fetch: '网络请求',
+};
+
+function appDisplayParts(appOrName) {
+  const isObj = appOrName && typeof appOrName === 'object';
+  const id = String(isObj ? (appOrName.name ?? appOrName.id ?? '') : (appOrName ?? ''));
+  const builtin = BUILTIN_APP_LABELS[id.toLowerCase()];
+  if (builtin) return { title: builtin, id, translated: true };
+  const rawName = isObj ? String(appOrName.name || appOrName.id || '') : id;
+  return { title: rawName, id: rawName === id ? '' : id, translated: false };
+}
+const isActiveProjectCreateRule = (r, userId, nowMs = Date.now()) => Boolean(
+  r
+  && r.grantee_type === 'user'
+  && r.grantee_id === userId
+  && r.cmd === 'project.create'
+  && r.scope === 'all'
+  && (!r.expires_at || Date.parse(r.expires_at) > nowMs),
+);
+const activeProjectCreateRulesFor = (rulesList, userId, nowMs = Date.now()) =>
+  (rulesList ?? []).filter(r =>
+    r
+    && r.grantee_type === 'user'
+    && r.grantee_id === userId
+    && r.cmd === 'project.create'
+    && (!r.expires_at || Date.parse(r.expires_at) > nowMs),
+  );
+const hasActiveProjectCreateRule = (rulesList, userId, nowMs = Date.now()) =>
+  (rulesList ?? []).some(r => isActiveProjectCreateRule(r, userId, nowMs));
 export const FORBIDDEN_PREGRANT_APPS = new Set([
   'daemon', 'schedule', 'schedules', 'credential', 'user', 'rule', 'approval',
   'account', 'app', 'connector', 'browsers', 'role', 'event', 'log',
@@ -23,125 +57,363 @@ export function isGrantableApp(app) {
 
 export function grantableAppCmds(app) {
   const cmds = Array.isArray(app?.cmds) ? app.cmds : [];
-  return cmds.filter(c => c && c.owner_only !== true && c.ownerOnly !== true && c.grantable !== false);
+  return cmds.filter(c => c
+    && c.owner_only !== true
+    && c.ownerOnly !== true
+    && c.user_only !== true
+    && c.userOnly !== true
+    && c.grantable !== false
+    && c.supported !== false
+    && c.enabled !== false);
 }
 
-function removePregrantItem(pg, item) {
-  if (!pg || !item) return;
-  if (!item.app && (item.cmd === 'project.create' || item.cmd === 'channel.create')) {
-    pg.caps = (pg.caps ?? []).filter(c => c !== item.cmd);
-    return;
-  }
-  if (item.app && pg.apps?.[item.app]) {
-    const cur = pg.apps[item.app];
-    if (item.cmd === '*:read' || item.cmd === '*') {
-      pg.apps = { ...pg.apps, [item.app]: { mode: 'none', cmds: [] } };
-    } else if (cur.mode === 'custom') {
-      const cmds = (cur.cmds ?? []).filter(c => c !== item.cmd);
-      pg.apps = { ...pg.apps, [item.app]: cmds.length ? { mode: 'custom', cmds } : { mode: 'none', cmds: [] } };
+export function appGrantProfile(app) {
+  const cmds = grantableAppCmds(app);
+  const withFlag = cmds.filter(c =>
+    typeof c.read_only === 'boolean'
+    || typeof c.readOnly === 'boolean'
+    || typeof c.side_effect === 'string'
+    || typeof c.sideEffect === 'string');
+  if (withFlag.length) {
+    let hasRead = false;
+    let hasWrite = false;
+    for (const c of withFlag) {
+      const isRead = typeof c.read_only === 'boolean'
+        ? c.read_only
+        : typeof c.readOnly === 'boolean'
+          ? c.readOnly
+          : (c.side_effect ?? c.sideEffect) === 'read';
+      if (isRead) hasRead = true;
+      else hasWrite = true;
     }
+    if (hasRead && hasWrite) return 'both';
+    if (hasRead) return 'read-only';
+    return 'write-only';
   }
+  const name = String(app?.name ?? '').toLowerCase();
+  if (name === 'shell') return 'write-only';
+  if (name === 'fetch') return 'read-only';
+  return 'both';
+}
+
+export function classifyApp(app) {
+  const profile = appGrantProfile(app);
+  return {
+    profile,
+    hasRead: profile === 'both' || profile === 'read-only',
+    hasWrite: profile === 'both' || profile === 'write-only',
+  };
+}
+
+export const PREGRANT_PRESETS = ['approval', 'readonly', 'collab', 'full'];
+
+const PRESET_LABELS = {
+  approval: '按需审批',
+  readonly: '仅查看',
+  collab: '协作编辑',
+  full: '全部放行',
+  custom: '自定义',
+};
+
+export function pregrantPresetLabel(preset) {
+  return PRESET_LABELS[preset] ?? PRESET_LABELS.custom;
+}
+
+function normalizeAppMode(app, mode) {
+  const { hasRead, hasWrite } = classifyApp(app);
+  if (mode === 'all') return hasWrite ? 'all' : hasRead ? 'read' : 'off';
+  if (mode === 'read') return hasRead ? 'read' : 'off';
+  return 'off';
 }
 
 export function createPregrantState(open = false) {
-  return { open, project: '', caps: [], apps: {} };
+  return { open: Boolean(open), apps: {}, special: { 'channel.create': false } };
 }
 
-export function pregrantCount(pg) {
+export function presetStateFor(preset, apps = []) {
+  const enabledApps = (apps ?? []).filter(isGrantableApp);
+  const nextApps = {};
+  for (const app of enabledApps) {
+    const { hasRead, hasWrite } = classifyApp(app);
+    const isShell = String(app.name ?? '').toLowerCase() === 'shell';
+    if (preset === 'approval') nextApps[app.name] = 'off';
+    else if (preset === 'readonly') nextApps[app.name] = hasRead ? 'read' : 'off';
+    else if (preset === 'collab') nextApps[app.name] = isShell ? 'off' : hasWrite ? 'all' : hasRead ? 'read' : 'off';
+    else if (preset === 'full') nextApps[app.name] = hasWrite ? 'all' : hasRead ? 'read' : 'off';
+    else nextApps[app.name] = 'off';
+  }
+  return {
+    apps: nextApps,
+    special: { 'channel.create': preset === 'full' },
+  };
+}
+
+export function detectPregrantPreset(state, apps = [], _scope = 'all') {
+  const enabledApps = (apps ?? []).filter(isGrantableApp);
+  const allowed = new Set(enabledApps.map(a => a.name));
+  for (const [name, mode] of Object.entries(state?.apps ?? {})) {
+    if ((mode === 'read' || mode === 'all') && !allowed.has(name)) return 'custom';
+  }
+  const chCreate = Boolean(state?.special?.['channel.create']);
+  for (const preset of PREGRANT_PRESETS) {
+    const target = presetStateFor(preset, enabledApps);
+    if (chCreate !== target.special['channel.create']) continue;
+    let same = true;
+    for (const app of enabledApps) {
+      if (normalizeAppMode(app, state?.apps?.[app.name]) !== target.apps[app.name]) {
+        same = false;
+        break;
+      }
+    }
+    if (same) return preset;
+  }
+  return 'custom';
+}
+
+export function pregrantCount(pg, apps) {
   if (!pg) return 0;
-  let n = pg.caps?.length ?? 0;
-  for (const cfg of Object.values(pg.apps ?? {})) {
-    if (cfg?.mode === 'read' || cfg?.mode === 'all') n += 1;
-    else if (cfg?.mode === 'custom') n += (cfg.cmds?.length ?? 0);
+  let n = pg.special?.['channel.create'] ? 1 : 0;
+  if (Array.isArray(apps)) {
+    for (const app of apps.filter(isGrantableApp)) {
+      const m = normalizeAppMode(app, pg.apps?.[app.name]);
+      if (m === 'read' || m === 'all') n += 1;
+    }
+  } else {
+    for (const v of Object.values(pg.apps ?? {})) {
+      if (v === 'read' || v === 'all') n += 1;
+    }
   }
   return n;
 }
 
-export function collectPregrants(pg, { mode = 'user' } = {}) {
+export function collectPregrants(pg, scopeOrOpts = 'all', project = null, apps = null) {
   if (!pg) return [];
-  const out = [];
-  const scope = mode === 'channel' ? 'project' : (pg.project ? 'project' : 'all');
-  const projectPart = mode === 'user' && pg.project ? { project: pg.project } : {};
-  for (const cap of pg.caps ?? []) {
-    if (cap === 'project.create') {
-      out.push({ scope: 'all', cmd: 'project.create' });
-    } else if (cap === 'channel.create') {
-      out.push({ scope, ...projectPart, cmd: 'channel.create' });
-    }
+  let scope = scopeOrOpts;
+  let proj = project;
+  let appList = apps;
+  if (scopeOrOpts && typeof scopeOrOpts === 'object') {
+    scope = scopeOrOpts.scope ?? (scopeOrOpts.mode === 'channel' ? 'project' : 'all');
+    proj = scopeOrOpts.project ?? null;
+    appList = scopeOrOpts.apps ?? null;
   }
-  for (const [appName, cfg] of Object.entries(pg.apps ?? {})) {
-    if (!cfg || cfg.mode === 'none') continue;
-    if (cfg.mode === 'read') out.push({ scope, ...projectPart, app: appName, cmd: '*:read' });
-    else if (cfg.mode === 'all') out.push({ scope, ...projectPart, app: appName, cmd: '*' });
-    else if (cfg.mode === 'custom') {
-      for (const cmdName of cfg.cmds ?? []) {
-        out.push({ scope, ...projectPart, app: appName, cmd: cmdName });
-      }
-    }
+  const effScope = scope === 'project' ? 'project' : 'all';
+  const projectPart = effScope === 'project' && proj ? { project: proj } : {};
+  const out = [];
+  if (pg.special?.['channel.create']) {
+    out.push({ scope: effScope, ...projectPart, cmd: 'channel.create' });
+  }
+  const appMap = Array.isArray(appList)
+    ? new Map(appList.filter(isGrantableApp).map(a => [a.name, a]))
+    : null;
+  const entries = appMap
+    ? [...appMap.entries()].map(([name, app]) => [name, normalizeAppMode(app, pg.apps?.[name])])
+    : Object.entries(pg.apps ?? {});
+  for (const [appName, mode] of entries) {
+    if (mode === 'read') out.push({ scope: effScope, ...projectPart, app: appName, cmd: '*:read' });
+    else if (mode === 'all') out.push({ scope: effScope, ...projectPart, app: appName, cmd: '*' });
   }
   return out;
 }
 
-export function applyPregrantAction(pg, kind, { v, app, cmd }) {
+function activeScopedRules(rules, scope, project, nowMs = Date.now()) {
+  const effScope = scope === 'project' ? 'project' : 'all';
+  return (rules ?? []).filter(r =>
+    r
+    && (!r.expires_at || Date.parse(r.expires_at) > nowMs)
+    && r.scope === effScope
+    && (effScope === 'all' || !project || r.project === project)
+    && !(r.cmd === 'project.create' && (!r.app || r.app === 'project')),
+  );
+}
+
+export function stateFromRules(rules, apps = [], scope = 'all', project = null, nowMs = Date.now()) {
+  const enabledApps = (apps ?? []).filter(isGrantableApp);
+  const appMap = new Map(enabledApps.map(a => [a.name, a]));
+  const state = createPregrantState(false);
+  for (const app of enabledApps) state.apps[app.name] = 'off';
+  const extraRules = [];
+  for (const r of activeScopedRules(rules, scope, project, nowMs)) {
+    if (!r.target_id && (!r.app || r.app === 'channel') && r.cmd === 'channel.create') {
+      state.special['channel.create'] = true;
+      continue;
+    }
+    if (!r.target_id && r.app && appMap.has(r.app) && (r.cmd === '*' || r.cmd === '*:read')) {
+      const app = appMap.get(r.app);
+      const { hasRead, hasWrite } = classifyApp(app);
+      if (r.cmd === '*') {
+        state.apps[r.app] = hasWrite ? 'all' : hasRead ? 'read' : 'off';
+      } else if (r.cmd === '*:read' && state.apps[r.app] !== 'all' && hasRead) {
+        state.apps[r.app] = 'read';
+      }
+      continue;
+    }
+    extraRules.push(r);
+  }
+  return { state, extraRules };
+}
+
+export function diffPregrantRules(initialRules, nextState, apps = [], scope = 'all', project = null, nowMs = Date.now()) {
+  const enabledApps = (apps ?? []).filter(isGrantableApp);
+  const appMap = new Map(enabledApps.map(a => [a.name, a]));
+  const effScope = scope === 'project' ? 'project' : 'all';
+  const projectPart = effScope === 'project' && project ? { project } : {};
+  const channelRules = [];
+  const appRules = new Map();
+  for (const r of activeScopedRules(initialRules, effScope, project, nowMs)) {
+    if (r.target_id) continue;
+    if ((!r.app || r.app === 'channel') && r.cmd === 'channel.create') {
+      channelRules.push(r);
+    } else if (r.app && appMap.has(r.app) && (r.cmd === '*' || r.cmd === '*:read')) {
+      const list = appRules.get(r.app) ?? [];
+      list.push(r);
+      appRules.set(r.app, list);
+    }
+  }
+  const toGrant = [];
+  const toRevoke = [];
+  const wantChannel = Boolean(nextState?.special?.['channel.create']);
+  if (wantChannel && !channelRules.length) {
+    toGrant.push({ scope: effScope, ...projectPart, cmd: 'channel.create' });
+  } else if (!wantChannel && channelRules.length) {
+    toRevoke.push(...channelRules.map(r => r.id));
+  }
+  for (const app of enabledApps) {
+    const desiredMode = normalizeAppMode(app, nextState?.apps?.[app.name]);
+    const desiredCmd = desiredMode === 'all' ? '*' : desiredMode === 'read' ? '*:read' : null;
+    const existing = appRules.get(app.name) ?? [];
+    if (!desiredCmd) {
+      toRevoke.push(...existing.map(r => r.id));
+      continue;
+    }
+    const { hasWrite } = classifyApp(app);
+    const hasMatch = existing.some(r => r.cmd === desiredCmd || (!hasWrite && desiredCmd === '*:read' && r.cmd === '*'));
+    if (desiredCmd === '*:read') {
+      for (const r of existing) {
+        if (r.cmd === '*' && hasWrite) toRevoke.push(r.id);
+      }
+    } else if (desiredCmd === '*') {
+      for (const r of existing) {
+        if (r.cmd === '*:read' && !hasMatch) toRevoke.push(r.id);
+      }
+    }
+    if (!hasMatch) {
+      toGrant.push({ scope: effScope, ...projectPart, app: app.name, cmd: desiredCmd });
+    }
+  }
+  return { toGrant, toRevoke };
+}
+
+export function applyPregrantAction(pg, kind, { preset, app, key, v, apps } = {}) {
   if (!pg) return false;
   if (kind === 'toggle') {
     pg.open = !pg.open;
     return true;
   }
-  if (kind === 'cap') {
-    pg.caps = pg.caps.includes(v) ? pg.caps.filter(x => x !== v) : [...pg.caps, v];
+  if (kind === 'preset') {
+    const next = presetStateFor(preset ?? v, apps);
+    pg.apps = next.apps;
+    pg.special = next.special;
     return true;
   }
-  if (kind === 'mode' && app) {
-    const prev = pg.apps[app] ?? { mode: 'none', cmds: [] };
-    pg.apps = { ...pg.apps, [app]: { mode: v, cmds: v === 'custom' ? (prev.cmds ?? []) : [] } };
+  if (kind === 'app' && app) {
+    const nextMode = v === 'read' || v === 'all' ? v : 'off';
+    const prevMode = pg.apps?.[app] ?? 'off';
+    if (prevMode === nextMode) return false;
+    pg.apps = { ...(pg.apps ?? {}), [app]: nextMode };
     return true;
   }
-  if (kind === 'cmd' && app && cmd) {
-    const prev = pg.apps[app] ?? { mode: 'custom', cmds: [] };
-    const cmds = prev.cmds.includes(cmd) ? prev.cmds.filter(x => x !== cmd) : [...prev.cmds, cmd];
-    pg.apps = { ...pg.apps, [app]: { mode: 'custom', cmds } };
+  if (kind === 'special') {
+    const k = key ?? 'channel.create';
+    const nextOn = v === 'on' || v === true;
+    const prevOn = Boolean(pg.special?.[k]);
+    if (prevOn === nextOn) return false;
+    pg.special = { ...(pg.special ?? {}), [k]: nextOn };
     return true;
   }
   return false;
 }
 
-export function renderPregrantPicker(pg, { prefix, title, apps = [], projects = [], mode = 'user', disabled = false } = {}) {
-  const count = pregrantCount(pg);
+export function renderPregrantPicker(pg, { prefix, label = '', apps = [], scope = 'all', disabled = false } = {}) {
   const dis = disabled ? ' disabled' : '';
-  const enabledApps = apps.filter(isGrantableApp);
-  const scopeSelect = mode === 'user'
-    ? `<label class="field"><span>适用范围</span><select class="sel" id="${esc(prefix)}-scope" data-pg-scope="${esc(prefix)}"${dis}>${opt('', '所有项目', pg.project ?? '')}${projects.filter(p => p.kind !== 'internal').map(p => opt(p.id, esc(p.name), pg.project ?? '', true)).join('')}</select></label>`
+  const enabledApps = (apps ?? []).filter(isGrantableApp);
+  const effScope = scope === 'project' ? 'project' : 'all';
+  const activePreset = detectPregrantPreset(pg, enabledApps, effScope);
+  const count = pregrantCount(pg, enabledApps);
+  const isOpen = Boolean(pg?.open);
+  const presetCards = [
+    ['approval', '按需审批', '每次使用工具前发给你确认', true],
+    ['readonly', '仅查看', '自动放行查看类工具，修改/执行仍需审批', false],
+    ['collab', '协作编辑', '放行日常读写工具，命令行等高危操作仍需审批', false],
+    ['full', '全部放行', effScope === 'project' ? '本项目所有工具与创建频道均直接放行' : '所有工具与创建频道均直接放行', false],
+  ].map(([id, name, desc, isDefault]) => {
+    const active = activePreset === id;
+    return `<button type="button" class="pg-preset${active ? ' is-active' : ''}" id="${esc(prefix)}-preset-${id}" role="radio" aria-checked="${active}" data-act="${esc(prefix)}-preset" data-v="${id}"${dis}>
+      <span class="pg-preset-top"><span class="pg-radio" aria-hidden="true"></span><span class="pg-preset-title">${name}</span>${isDefault ? '<span class="tag pg-default-tag">默认</span>' : ''}</span>
+      <span class="pg-preset-desc">${desc}</span>
+    </button>`;
+  }).join('');
+  const badgeHtml = activePreset === 'custom'
+    ? `<span class="tag pg-custom-pill">自定义 · 已开 ${count} 项</span>`
+    : count > 0
+      ? `<span class="muted small pg-custom-count">已开 ${count} 项</span>`
+      : '';
+  const chOn = Boolean(pg?.special?.['channel.create']) ? 'on' : 'off';
+  const appCells = enabledApps.map(app => {
+    const { hasRead, hasWrite } = classifyApp(app);
+    const mode = normalizeAppMode(app, pg?.apps?.[app.name]);
+    const parts = appDisplayParts(app);
+    const nameHtml = parts.translated
+      ? `<span class="pg-cell-name">${parts.title}</span>`
+      : `<span class="pg-cell-name" translate="no">${esc(parts.title)}</span>`;
+    const opts = [
+      opt('off', '需审批', mode),
+      ...(hasRead ? [opt('read', '仅查看', mode)] : []),
+      ...(hasWrite ? [opt('all', '全部', mode)] : []),
+    ].join('');
+    return `<label class="pg-cell" title="${esc(app.name)}">${nameHtml}<select class="sel pg-cell-sel is-${mode}" id="${esc(prefix)}-app-${esc(app.name)}" data-pg-select="${esc(prefix)}" data-pg-app="${esc(app.name)}"${dis}>${opts}</select></label>`;
+  });
+  const channelCell = `<label class="pg-cell pg-cell-special"><span class="pg-cell-name">${effScope === 'project' ? '允许在本项目创建频道' : '允许创建频道'}</span><select class="sel pg-cell-sel ${chOn === 'on' ? 'is-all' : 'is-off'}" id="${esc(prefix)}-special-channel-create" data-pg-select="${esc(prefix)}" data-pg-special="channel.create"${dis}>${opt('off', '需审批', chOn)}${opt('on', '开启', chOn)}</select></label>`;
+  const gridHtml = isOpen
+    ? `<div class="pg-custom-grid" id="${esc(prefix)}-grid">${appCells.join('')}${channelCell}</div>`
     : '';
-  const caps = mode === 'channel'
-    ? [['channel.create', '允许在本项目创建频道']]
-    : [['project.create', '允许创建项目'], ['channel.create', '允许创建频道']];
-  const capChecks = `<fieldset class="field checks pg-caps"><legend>特殊能力</legend>${caps.map(([cmdName, label]) => `<label><input type="checkbox" data-act="${esc(prefix)}-cap" data-v="${esc(cmdName)}"${pg.caps.includes(cmdName) ? ' checked' : ''}${dis}><span>${label}</span><code translate="no">${esc(cmdName)}</code></label>`).join('')}</fieldset>`;
-  const appRows = enabledApps.length
-    ? `<div class="pg-apps"><ul class="list pg-app-list">${enabledApps.map(app => {
-        const cur = pg.apps[app.name] ?? { mode: 'none', cmds: [] };
-        const cmds = grantableAppCmds(app);
-        const choices = cmds.length ? PREGRANT_MODES : PREGRANT_MODES.filter(([k]) => k !== 'custom');
-        const customBox = cur.mode === 'custom' && cmds.length
-          ? `<div class="pg-custom-cmds">${cmds.map(c => `<label class="pg-cmd-check"><input type="checkbox" data-act="${esc(prefix)}-cmd" data-app="${esc(app.name)}" data-cmd="${esc(c.name)}"${cur.cmds.includes(c.name) ? ' checked' : ''}${dis}><code translate="no">${esc(c.name)}</code></label>`).join('')}</div>`
-          : '';
-        return `<li class="pg-app-row"><div class="pg-app-head"><code class="pg-app-name" translate="no">${esc(app.name)}</code><div class="seg pg-mode-seg" role="group" aria-label="${esc(app.name)}">${choices.map(([k, label]) => `<button type="button" data-act="${esc(prefix)}-mode" data-app="${esc(app.name)}" data-v="${k}" aria-pressed="${cur.mode === k}"${dis}>${label}</button>`).join('')}</div></div>${customBox}</li>`;
-      }).join('')}</ul></div>`
-    : '<p class="muted small">当前没有可预授权的应用</p>';
-  return `<div class="pregrant-box">
-    <button type="button" class="link pregrant-toggle" id="${esc(prefix)}-toggle" data-act="${esc(prefix)}-toggle" aria-expanded="${Boolean(pg.open)}"${dis}><span class="role-caret" aria-hidden="true"></span><span>${title}</span>${count ? `<span class="tag">${count}</span>` : ''}</button>
-    <div class="pregrant-body"${pg.open ? '' : ' hidden'}>${pg.open ? `${scopeSelect}${capChecks}${appRows}` : ''}</div>
+  const headHtml = label ? `<div class="pg-picker-head"><span class="pg-picker-title">${label}</span></div>` : '';
+  return `<div class="pg-picker">
+    ${headHtml}
+    <div class="pg-presets" role="radiogroup"${label ? ` aria-label="${label}"` : ''}>${presetCards}</div>
+    <div class="pg-custom-box${isOpen ? ' is-open' : ''}">
+      <button type="button" class="pg-custom-toggle" id="${esc(prefix)}-toggle" data-act="${esc(prefix)}-toggle" aria-expanded="${isOpen}"${dis}><span class="pg-chevron" aria-hidden="true">${isOpen ? '▾' : '▸'}</span><span class="pg-custom-label">自定义单项权限</span>${badgeHtml}</button>
+      ${gridHtml}
+    </div>
   </div>`;
 }
 
-export function renderGrantSummaryRow(r, { projectName, time, canRevoke = false, busy = false } = {}) {
+export function renderGrantSummaryRow(r, { projectName, time, canRevoke = false, busy = false, revokeAct = 'user-grant-revoke', showScope = true } = {}) {
   const scope = r.scope === 'all' ? '所有项目' : `<span translate="no">${esc(projectName(r.project))}</span>`;
-  const target = r.app ? `<code translate="no">${esc(r.app)}</code> · <code translate="no">${esc(r.cmd)}</code>` : `<code translate="no">${esc(r.cmd)}</code>`;
+  let target;
+  if ((!r.app || r.app === 'channel') && r.cmd === 'channel.create') {
+    target = r.scope === 'project' ? '允许在本项目创建频道' : '允许创建频道';
+  } else if ((!r.app || r.app === 'project') && r.cmd === 'project.create') {
+    target = '允许创建项目';
+  } else if (r.app) {
+    const parts = appDisplayParts(r.app);
+    const appHtml = parts.translated
+      ? `<span>${parts.title}</span> <code class="muted small" translate="no">${esc(parts.id)}</code>`
+      : `<code translate="no">${esc(r.app)}</code>`;
+    const cmdHtml = r.cmd === '*:read'
+      ? '<span class="tag">仅查看</span>'
+      : r.cmd === '*'
+        ? '<span class="tag">全部</span>'
+        : `<code translate="no">${esc(r.cmd)}</code>`;
+    target = `${appHtml} · ${cmdHtml}`;
+  } else {
+    target = `<code translate="no">${esc(r.cmd)}</code>`;
+  }
   const source = r.source === 'pregrant' ? '预授权' : '审批授权';
   const exp = r.expires_at ? `<span class="muted small">有效期至 ${time(r.expires_at)}</span>` : '';
+  const meta = [showScope ? scope : '', source, exp].filter(Boolean).join(' · ');
   return `<li class="grant-row"><div class="item-row">
-    <span class="item-main"><span class="grant-cmd">${target}</span><span class="muted small">${scope} · ${source}${exp ? ` · ${exp}` : ''}</span></span>
-    ${canRevoke ? `<button type="button" class="btn sm danger" data-act="user-grant-revoke" data-id="${r.id}"${busy ? ' disabled' : ''}>撤销</button>` : ''}
+    <span class="item-main"><span class="grant-cmd">${target}</span><span class="muted small">${meta}</span></span>
+    ${canRevoke ? `<button type="button" class="btn sm danger" data-act="${esc(revokeAct)}" data-id="${r.id}"${busy ? ' disabled' : ''}>撤销</button>` : ''}
   </div></li>`;
 }
 
@@ -164,7 +436,7 @@ export function userPages(ctx) {
         <span class="item-main">
           <span class="user-title"><span class="item-name" translate="no">${esc(u.display_name)}</span> <code class="muted small" translate="no">@${esc(u.account)}</code></span>
           <span class="user-tags">
-            <span class="tag">${u.role === 'owner' ? 'Owner' : '成员'}</span>
+            <span class="tag">${u.role === 'owner' ? '所有者' : '成员'}</span>
             ${disabled ? '<span class="tag warn">已禁用</span>' : ''}
             ${u.has_password === false ? '<span class="tag">无 Web 密码</span>' : ''}
             ${grantCount ? `<span class="muted small">${grantCount} 条授权</span>` : ''}
@@ -183,7 +455,7 @@ export function userPages(ctx) {
   }
 
   function usersView() {
-    if (!isOwner(ctx.P)) return '<div class="head"><h1 data-pl>用户</h1></div><div class="scroll"><div class="pad"><div class="card-empty"><span>仅 Owner 可管理用户</span></div></div></div>';
+    if (!isOwner(ctx.P)) return '<div class="head"><h1 data-pl>用户</h1></div><div class="scroll"><div class="pad"><div class="card-empty"><span>仅所有者可管理用户</span></div></div></div>';
     const S = st();
     const got = ctx.need('users');
     const head = '<div class="head"><h1 data-pl>用户</h1><button class="btn primary sm" id="user-add-btn" data-act="user-add">开通账号</button></div>';
@@ -199,18 +471,44 @@ export function userPages(ctx) {
     </div></div>`;
   }
 
+  function renderSystemPerms({ prefix, isOwnerChecked, allowCreateProject, busy = false, ownerDisabled = false, ownerLockReason = '' }) {
+    const createProjRow = isOwnerChecked
+      ? ''
+      : `<label class="user-perm-row${busy ? ' is-disabled' : ''}">
+          <input type="checkbox" id="f-${prefix}AllowCreateProject" data-act="${prefix}-toggle-create-project"${allowCreateProject ? ' checked' : ''}${busy ? ' disabled' : ''}>
+          <span class="user-perm-copy">
+            <span class="user-perm-title">允许自己创建项目</span>
+            <span class="muted small user-perm-desc">可自行新建项目并管理其中的频道与成员，无法访问系统设置或他人项目</span>
+          </span>
+        </label>`;
+    const ownerDis = busy || ownerDisabled;
+    const ownerRow = `<label class="user-perm-row${ownerDis ? ' is-disabled' : ''}">
+      <input type="checkbox" id="f-${prefix}IsOwner" data-act="${prefix}-toggle-owner"${isOwnerChecked ? ' checked' : ''}${ownerDis ? ' disabled' : ''}>
+      <span class="user-perm-copy">
+        <span class="user-perm-title">设为系统所有者</span>
+        <span class="muted small user-perm-desc">拥有整台 Octopus 全部管理权（用户、凭证、模型、应用与所有项目）</span>
+        ${ownerLockReason ? `<span class="muted small user-perm-lock">${ownerLockReason}</span>` : ''}
+      </span>
+    </label>`;
+    return `<fieldset class="field user-perms">
+      <legend>系统权限</legend>
+      <p class="muted small user-perms-hint">默认不勾选：仅访问被拉入的频道</p>
+      <div class="user-perm-list">${createProjRow}${ownerRow}</div>
+    </fieldset>`;
+  }
+
   // ---------- 开通账号弹窗 ----------
   function createModal(m) {
-    const role = m.form.uRole || 'member';
+    const isOwnerChecked = Boolean(m.isOwner);
+    const allowCreateProject = !isOwnerChecked && Boolean(m.allowCreateProject);
     const apps = ctx.data('apps').value ?? [];
-    const pregrantHtml = role === 'member'
-      ? renderPregrantPicker(m.pg, { prefix: 'ucpg', title: '预授权应用与功能', apps, projects: ctx.P.projects, mode: 'user', disabled: m.busy })
-      : '';
-    const body = field('uAccount', '账号', { req: true, ph: '例如 alice' }, m)
-      + field('uDisplayName', '显示名', { req: true }, m)
-      + `<label class="field"><span>身份</span><select class="sel" id="f-uRole" data-field="uRole"${m.busy ? ' disabled' : ''}>${USER_ROLES.map(([v, l]) => opt(v, l, role)).join('')}</select></label>`
-      + field('uPassword', '初始密码', { type: 'password', secret: true, ac: 'new-password', ph: '留空表示仅外部身份，稍后可重置密码' }, m)
-      + field('uDingtalkId', '钉钉 Staff ID（可选）', { ph: '用于映射钉钉外部账号' }, m)
+    const pregrantHtml = isOwnerChecked
+      ? '<p class="muted small user-owner-note">所有者默认拥有全部系统权限，无需单独预授权</p>'
+      : renderPregrantPicker(m.pg, { prefix: 'ucpg', label: '默认工具权限', apps, scope: 'all', disabled: m.busy });
+    const body = field('uAccount', '账号', { req: true, hint: '例如 alice', disabled: m.busy }, m)
+      + field('uDisplayName', '显示名', { req: true, disabled: m.busy }, m)
+      + field('uPassword', '初始密码', { type: 'password', secret: true, ac: 'new-password', hint: '留空则暂不设密码，稍后可重置', disabled: m.busy }, m)
+      + renderSystemPerms({ prefix: 'uc', isOwnerChecked, allowCreateProject, busy: m.busy })
       + pregrantHtml;
     return {
       title: '开通账号',
@@ -227,22 +525,25 @@ export function userPages(ctx) {
     ctx.readModal();
     const account = (m.form.uAccount ?? '').trim().toLowerCase();
     const display_name = (m.form.uDisplayName ?? '').trim();
-    const role = m.form.uRole || 'member';
+    const isOwnerChecked = Boolean(m.isOwner);
+    const role = isOwnerChecked ? 'owner' : 'member';
     const password = m.form.uPassword ?? '';
-    const dingtalk = (m.form.uDingtalkId ?? '').trim();
     const errs = {};
     const accErr = userAccountError(account);
     if (accErr) errs.uAccount = accErr;
     if (!display_name) errs.uDisplayName = '请填写显示名';
     if (password && password === 'admin') errs.uPassword = '不能用默认密码';
     if (Object.keys(errs).length) { ctx.failModal(errs); ctx.render(); return; }
-    const pregrants = role === 'member' ? collectPregrants(m.pg, { mode: 'user' }) : [];
+    const apps = ctx.data('apps').value ?? [];
+    const pregrants = role === 'member' ? collectPregrants(m.pg, 'all', null, apps) : [];
+    if (role === 'member' && m.allowCreateProject && !pregrants.some(g => g.cmd === 'project.create' && g.scope === 'all')) {
+      pregrants.unshift({ app: 'project', cmd: 'project.create', scope: 'all' });
+    }
     const args = {
       account,
       display_name,
       role,
       ...(password ? { password } : {}),
-      ...(dingtalk ? { external_ids: { dingtalk_staff_id: dingtalk } } : {}),
       ...(pregrants.length ? { pregrants } : {}),
     };
     await ctx.submit(m, 'user:create', 'user.create', args, {
@@ -297,37 +598,61 @@ export function userPages(ctx) {
   }
 
   // ---------- 用户详情与授权弹窗 ----------
+  function userActiveRules(u, nowMs = Date.now()) {
+    const raw = Array.isArray(ctx.P.rules)
+      ? ctx.P.rules.filter(r => r.grantee_type === 'user' && r.grantee_id === u.id)
+      : (u.grants ?? []);
+    return raw.filter(r => r && (!r.expires_at || Date.parse(r.expires_at) > nowMs));
+  }
+
   function detailModal(m) {
     const u = users().find(x => x.id === m.uid);
     if (!u) return { title: '用户详情', modalClass: 'modal-md', body: '<p class="muted">用户不存在</p>', actions: '' };
+    const isSelf = ctx.P.me?.id === u.id;
     const lastOwner = u.role === 'owner' && u.status === 'active' && activeOwnerCount() <= 1;
-    const role = m.form.udRole || u.role;
+    const ownerLocked = u.role === 'owner' && (isSelf || lastOwner);
+    const ownerLockReason = !ownerLocked
+      ? ''
+      : lastOwner
+        ? '不能取消系统最后一个活跃所有者的管理权'
+        : '不能取消当前登录账号的所有者权限';
+    const isOwnerChecked = m.isOwner === undefined ? u.role === 'owner' : Boolean(m.isOwner);
     const apps = ctx.data('apps').value ?? [];
-    const rulesSource = Array.isArray(ctx.P.rules)
-      ? ctx.P.rules.filter(r => r.grantee_type === 'user' && r.grantee_id === u.id)
-      : (u.grants ?? []);
-    const grantsHtml = rulesSource.length
-      ? `<ul class="list grant-list">${rulesSource.map(r => renderGrantSummaryRow(r, { projectName, time: ctx.time, canRevoke: true, busy: m.busy || m.grantBusy })).join('')}</ul>`
-      : '<div class="card-empty"><span>暂无生效授权</span></div>';
-    const addGrantHtml = u.role === 'member'
-      ? `<div class="user-grant-add">
-          ${renderPregrantPicker(m.pg, { prefix: 'udpg', title: '+ 添加预授权', apps, projects: ctx.P.projects, mode: 'user', disabled: m.busy || m.grantBusy })}
-          ${m.pg.open ? `<div class="row user-grant-add-acts"><button type="button" class="btn primary sm" data-act="user-grant-add-ok"${m.busy || m.grantBusy || !pregrantCount(m.pg) ? ' disabled' : ''}>添加授权</button></div>` : ''}
-        </div>`
-      : '<p class="muted small">Owner 默认拥有全局管理与审批权限。</p>';
+    const nowMs = Date.now();
+    const rulesSource = userActiveRules(u, nowMs);
+    if (!m.allowCreateProjectTouched) m.allowCreateProject = hasActiveProjectCreateRule(rulesSource, u.id, nowMs);
+    const allowCreateProject = !isOwnerChecked && Boolean(m.allowCreateProject);
+    const hydrated = stateFromRules(rulesSource, apps, 'all', null, nowMs);
+    if (!m.pgTouched) {
+      const open = m.pgOpenTouched ? Boolean(m.pg?.open) : detectPregrantPreset(hydrated.state, apps, 'all') === 'custom';
+      m.pg = { ...hydrated.state, open };
+    }
+    const otherRules = [
+      ...hydrated.extraRules,
+      ...rulesSource.filter(r => r.scope !== 'all' && !(r.cmd === 'project.create' && (!r.app || r.app === 'project'))),
+    ];
+    const busy = Boolean(m.busy || m.grantBusy);
+    const globalPermsHtml = !isOwnerChecked
+      ? `<section class="user-detail-sec">
+          ${renderPregrantPicker(m.pg, { prefix: 'udpg', label: '全局工具权限', apps, scope: 'all', disabled: busy })}
+        </section>`
+      : '<section class="user-detail-sec"><p class="muted small user-owner-note">所有者默认拥有全部系统权限，无需单独预授权</p></section>';
+    const otherGrantsHtml = otherRules.length
+      ? `<section class="user-detail-sec">
+          <h3 class="sub-h">项目与其他授权</h3>
+          ${m.grantErr ? `<p class="field-err" role="alert">${esc(m.grantErr)}</p>` : ''}
+          <div class="card"><ul class="list grant-list">${otherRules.map(r => renderGrantSummaryRow(r, { projectName, time: ctx.time, canRevoke: true, busy })).join('')}</ul></div>
+        </section>`
+      : m.grantErr
+        ? `<section class="user-detail-sec"><p class="field-err" role="alert">${esc(m.grantErr)}</p></section>`
+        : '';
     const body = `<section class="user-detail-sec">
-        <div class="user-detail-meta"><strong translate="no">${esc(u.display_name)}</strong> <code translate="no">@${esc(u.account)}</code> <span class="tag">${u.status === 'disabled' ? '已禁用' : '已启用'}</span></div>
-        ${field('udDisplayName', '显示名', { req: true }, m)}
-        <label class="field"><span>身份</span><select class="sel" id="f-udRole" data-field="udRole"${m.busy || lastOwner ? ' disabled' : ''}>${USER_ROLES.map(([v, l]) => opt(v, l, role)).join('')}</select></label>
-        ${field('udDingtalkId', '钉钉 Staff ID（可选）', {}, m)}
-        <div class="row"><button type="button" class="btn sm primary" data-act="user-update-ok"${m.busy ? ' disabled' : ''}>保存信息</button>${m.infoSaved ? '<span class="muted small" role="status">已保存</span>' : ''}</div>
+        <div class="user-detail-meta"><strong translate="no">${esc(u.display_name)}</strong> <code translate="no">@${esc(u.account)}</code> <span class="tag">${u.status === 'disabled' ? '已禁用' : '已启用'}</span>${m.infoSaved ? '<span class="muted small user-saved-note" role="status">已保存</span>' : ''}</div>
+        ${field('udDisplayName', '显示名', { req: true, disabled: busy }, m)}
+        ${renderSystemPerms({ prefix: 'ud', isOwnerChecked, allowCreateProject, busy, ownerDisabled: ownerLocked, ownerLockReason })}
       </section>
-      <section class="user-detail-sec">
-        <h3 class="sub-h">生效授权</h3>
-        ${m.grantErr ? `<p class="field-err" role="alert">${esc(m.grantErr)}</p>` : ''}
-        <div class="card">${grantsHtml}</div>
-        ${addGrantHtml}
-      </section>`;
+      ${globalPermsHtml}
+      ${otherGrantsHtml}`;
     return {
       title: '用户详情与授权',
       modalClass: 'modal-md',
@@ -335,83 +660,113 @@ export function userPages(ctx) {
       close: true,
       cancel: false,
       body,
-      actions: '<button class="btn" data-act="modal-close">关闭</button>',
+      actions: `<button type="button" class="btn" data-act="modal-close"${busy ? ' disabled' : ''}>关闭</button><button type="button" class="btn primary" data-act="user-update-ok"${busy ? ' disabled' : ''}>保存</button>`,
     };
   }
 
   async function saveUserInfo() {
     const m = ctx.P.modal, page = ctx.P;
-    if (!m || m.kind !== 'user-detail' || m.busy) return;
+    if (!m || m.kind !== 'user-detail' || m.busy || m.grantBusy) return;
     ctx.readModal();
     const u = users().find(x => x.id === m.uid);
     if (!u) return;
     const display_name = (m.form.udDisplayName ?? '').trim();
-    const role = m.form.udRole || u.role;
-    const dingtalk = (m.form.udDingtalkId ?? '').trim();
+    const isOwnerChecked = m.isOwner === undefined ? u.role === 'owner' : Boolean(m.isOwner);
+    const role = isOwnerChecked ? 'owner' : 'member';
     if (!display_name) { ctx.failModal({ udDisplayName: '请填写显示名' }); ctx.render(); return; }
-    const external_ids = { ...(u.external_ids ?? {}) };
-    if (dingtalk) external_ids.dingtalk_staff_id = dingtalk;
-    else delete external_ids.dingtalk_staff_id;
+    const isSelf = ctx.P.me?.id === u.id;
+    const lastOwner = u.role === 'owner' && u.status === 'active' && activeOwnerCount() <= 1;
+    if (u.role === 'owner' && role === 'member' && (isSelf || lastOwner)) {
+      ctx.failModal({ _: lastOwner ? '不能降级系统最后一个活跃所有者' : '不能取消当前登录账号的所有者权限' });
+      ctx.render();
+      return;
+    }
+    const apps = ctx.data('apps').value ?? [];
+    const rulesSource = userActiveRules(u);
+    const activeProjRules = activeProjectCreateRulesFor(rulesSource, u.id);
+    const hadCreateProject = hasActiveProjectCreateRule(rulesSource, u.id);
+    const wantCreateProject = role === 'member' && Boolean(m.allowCreateProject);
+    const infoChanged = display_name !== u.display_name || role !== u.role;
+    const grantChanged = role === 'member' && wantCreateProject !== hadCreateProject;
+    const globalDiff = role === 'member'
+      ? diffPregrantRules(rulesSource, m.pg, apps, 'all')
+      : { toGrant: [], toRevoke: [] };
+    const hasGlobalDiff = globalDiff.toGrant.length > 0 || globalDiff.toRevoke.length > 0;
     m.busy = true;
     m.errs = {};
+    m.grantErr = '';
     m.infoSaved = false;
     ctx.render();
+    let wrote = false;
     try {
-      await ctx.write(`user:update:${u.id}`, 'user.update', { id: u.id, display_name, role, external_ids });
-      if (page !== ctx.P) return;
+      if (infoChanged || (!grantChanged && !hasGlobalDiff)) {
+        await ctx.write(`user:update:${u.id}`, 'user.update', { id: u.id, display_name, role });
+        if (page !== ctx.P) return;
+        wrote = true;
+      }
+      if (role === 'member' && wantCreateProject && !hadCreateProject) {
+        const res = await ctx.write(`grant:proj-create:${u.id}:${Date.now()}`, 'rule.grant', {
+          grantee_type: 'user',
+          grantee_id: u.id,
+          app: 'project',
+          cmd: 'project.create',
+          scope: 'all',
+        });
+        if (page !== ctx.P) return;
+        wrote = true;
+        if (res?.rule && Array.isArray(ctx.P.rules) && !ctx.P.rules.some(x => x.id === res.rule.id)) {
+          ctx.P.rules = [...ctx.P.rules, res.rule];
+        }
+      } else if (role === 'member' && !wantCreateProject && activeProjRules.length) {
+        for (const r of activeProjRules) {
+          await ctx.write(`revoke:${r.id}`, 'rule.revoke', { id: Number(r.id) });
+          if (page !== ctx.P) return;
+          wrote = true;
+          if (Array.isArray(ctx.P.rules)) ctx.P.rules = ctx.P.rules.filter(x => x.id !== Number(r.id));
+        }
+      }
+      if (role === 'member' && hasGlobalDiff) {
+        for (const ruleId of globalDiff.toRevoke) {
+          await ctx.write(`revoke:${ruleId}`, 'rule.revoke', { id: Number(ruleId) });
+          if (page !== ctx.P) return;
+          wrote = true;
+          if (Array.isArray(ctx.P.rules)) ctx.P.rules = ctx.P.rules.filter(x => x.id !== Number(ruleId));
+        }
+        for (let i = 0; i < globalDiff.toGrant.length; i++) {
+          const item = globalDiff.toGrant[i];
+          const res = await ctx.write(`grant:${u.id}:all:${i}:${Date.now()}`, 'rule.grant', {
+            grantee_type: 'user',
+            grantee_id: u.id,
+            scope: 'all',
+            ...(item.app ? { app: item.app } : {}),
+            cmd: item.cmd,
+          });
+          if (page !== ctx.P) return;
+          wrote = true;
+          if (res?.rule && Array.isArray(ctx.P.rules) && !ctx.P.rules.some(x => x.id === res.rule.id)) {
+            ctx.P.rules = [...ctx.P.rules, res.rule];
+          }
+        }
+      }
       m.infoSaved = true;
-      await ctx.refresh('users', 'userDirectory');
+      m.allowCreateProjectTouched = false;
+      m.pgTouched = false;
+      await Promise.all([ctx.refresh('users', 'userDirectory'), ctx.refreshRules()]);
     } catch (error) {
       if (ctx.gone(error, page)) return;
       console.error(error);
-      m.errs = { _: error?.code === 'CONFLICT' ? '不能降级系统最后一个活跃 Owner' : '无法保存，请重试。' };
+      const detail = (error?.code === 'FORBIDDEN' || error?.code === 'INVALID_ARGUMENTS') && error?.detail ? error.detail : '';
+      m.errs = { _: error?.code === 'CONFLICT' ? '不能降级系统最后一个活跃所有者' : (detail || '无法保存，请重试。') };
+      if (wrote) await Promise.all([ctx.refresh('users', 'userDirectory'), ctx.refreshRules()]);
     } finally {
       m.busy = false;
       if (page === ctx.P) ctx.render();
     }
   }
 
-  async function addUserGrants() {
-    const m = ctx.P.modal, page = ctx.P;
-    if (!m || m.kind !== 'user-detail' || m.grantBusy) return;
-    const items = collectPregrants(m.pg, { mode: 'user' });
-    if (!items.length) return;
-    m.grantBusy = true;
-    m.grantErr = '';
-    ctx.render();
-    let written = 0;
-    try {
-      for (let i = 0; i < items.length; i++) {
-        const item = items[i];
-        await ctx.write(`grant:${m.uid}:${i}:${Date.now()}`, 'rule.grant', {
-          grantee_type: 'user',
-          grantee_id: m.uid,
-          scope: item.scope,
-          ...(item.project ? { project: item.project } : {}),
-          ...(item.app ? { app: item.app } : {}),
-          cmd: item.cmd,
-        });
-        if (page !== ctx.P) return;
-        written++;
-        removePregrantItem(m.pg, item);
-      }
-      m.pg = createPregrantState(false);
-      await Promise.all([ctx.refresh('users'), ctx.refreshRules()]);
-    } catch (error) {
-      if (ctx.gone(error, page)) return;
-      console.error(error);
-      const detail = (error?.code === 'FORBIDDEN' || error?.code === 'INVALID_ARGUMENTS') && error?.detail ? error.detail : '';
-      m.grantErr = detail || '无法添加授权，请重试。';
-      if (written > 0) await Promise.all([ctx.refresh('users'), ctx.refreshRules()]);
-    } finally {
-      m.grantBusy = false;
-      if (page === ctx.P) ctx.render();
-    }
-  }
-
   async function revokeUserGrant(ruleId) {
     const m = ctx.P.modal, page = ctx.P;
-    if (!m || m.kind !== 'user-detail' || m.grantBusy) return;
+    if (!m || m.kind !== 'user-detail' || m.grantBusy || m.busy) return;
     m.grantBusy = true;
     m.grantErr = '';
     ctx.render();
@@ -419,6 +774,7 @@ export function userPages(ctx) {
       await ctx.write(`revoke:${ruleId}`, 'rule.revoke', { id: Number(ruleId) });
       if (page !== ctx.P) return;
       ctx.P.rules = (ctx.P.rules ?? []).filter(r => r.id !== Number(ruleId));
+      m.allowCreateProjectTouched = false;
       await Promise.all([ctx.refresh('users'), ctx.refreshRules()]);
     } catch (error) {
       if (ctx.gone(error, page)) return;
@@ -456,28 +812,23 @@ export function userPages(ctx) {
     return {
       [`${prefix}-toggle`]: () => {
         const m = ctx.P.modal;
-        if (m?.kind !== modalKind) return false;
+        if (m?.kind !== modalKind || m.busy || m.grantBusy) return false;
         ctx.readModal();
         applyPregrantAction(m.pg, 'toggle', {});
+        if (modalKind === 'user-detail') m.pgOpenTouched = true;
         ctx.S.focus = `#${prefix}-toggle`;
       },
-      [`${prefix}-cap`]: el => {
+      [`${prefix}-preset`]: el => {
         const m = ctx.P.modal;
-        if (m?.kind !== modalKind) return false;
+        if (m?.kind !== modalKind || m.busy || m.grantBusy) return false;
         ctx.readModal();
-        applyPregrantAction(m.pg, 'cap', { v: el.dataset.v });
-      },
-      [`${prefix}-mode`]: el => {
-        const m = ctx.P.modal;
-        if (m?.kind !== modalKind) return false;
-        ctx.readModal();
-        applyPregrantAction(m.pg, 'mode', { app: el.dataset.app, v: el.dataset.v });
-      },
-      [`${prefix}-cmd`]: el => {
-        const m = ctx.P.modal;
-        if (m?.kind !== modalKind) return false;
-        ctx.readModal();
-        applyPregrantAction(m.pg, 'cmd', { app: el.dataset.app, cmd: el.dataset.cmd });
+        const apps = ctx.data('apps').value ?? [];
+        applyPregrantAction(m.pg, 'preset', { preset: el.dataset.v, apps });
+        if (modalKind === 'user-detail') {
+          m.pgTouched = true;
+          m.infoSaved = false;
+        }
+        ctx.S.focus = `#${prefix}-preset-${el.dataset.v}`;
       },
     };
   }
@@ -492,8 +843,22 @@ export function userPages(ctx) {
         st().notice = '';
         st().err = '';
         ctx.data('apps');
-        ctx.openModal({ kind: 'user-create', form: { uRole: 'member' }, pg: createPregrantState(false) }, el);
+        ctx.openModal({ kind: 'user-create', isOwner: false, allowCreateProject: false, form: {}, pg: createPregrantState(false) }, el);
         ctx.S.focus = '#f-uAccount';
+      },
+      'uc-toggle-owner': () => {
+        const m = ctx.P.modal;
+        if (m?.kind !== 'user-create' || m.busy) return false;
+        ctx.readModal();
+        m.isOwner = !m.isOwner;
+        ctx.S.focus = '#f-ucIsOwner';
+      },
+      'uc-toggle-create-project': () => {
+        const m = ctx.P.modal;
+        if (m?.kind !== 'user-create' || m.busy) return false;
+        ctx.readModal();
+        m.allowCreateProject = !m.allowCreateProject;
+        ctx.S.focus = '#f-ucAllowCreateProject';
       },
       'user-create-ok': () => { submitCreate(); return false; },
       'user-reset-pw': el => {
@@ -507,18 +872,48 @@ export function userPages(ctx) {
         if (!u) return false;
         ctx.data('apps');
         ctx.refreshRules();
+        const apps = ctx.data('apps').value ?? [];
+        const initialRules = userActiveRules(u);
+        const hydrated = stateFromRules(initialRules, apps, 'all');
+        const pg = { ...hydrated.state, open: detectPregrantPreset(hydrated.state, apps, 'all') === 'custom' };
         ctx.openModal({
           kind: 'user-detail',
           uid: u.id,
-          form: { udDisplayName: u.display_name, udRole: u.role, udDingtalkId: u.external_ids?.dingtalk_staff_id ?? '' },
-          pg: createPregrantState(false),
+          isOwner: u.role === 'owner',
+          allowCreateProject: hasActiveProjectCreateRule(initialRules, u.id),
+          allowCreateProjectTouched: false,
+          form: { udDisplayName: u.display_name },
+          pg,
+          pgTouched: false,
+          pgOpenTouched: false,
           grantBusy: false,
           grantErr: '',
           infoSaved: false,
         }, el);
       },
+      'ud-toggle-owner': () => {
+        const m = ctx.P.modal;
+        if (m?.kind !== 'user-detail' || m.busy) return false;
+        const u = users().find(x => x.id === m.uid);
+        if (!u) return false;
+        const isSelf = ctx.P.me?.id === u.id;
+        const lastOwner = u.role === 'owner' && u.status === 'active' && activeOwnerCount() <= 1;
+        if (u.role === 'owner' && (isSelf || lastOwner)) return false;
+        ctx.readModal();
+        m.isOwner = !m.isOwner;
+        m.infoSaved = false;
+        ctx.S.focus = '#f-udIsOwner';
+      },
+      'ud-toggle-create-project': () => {
+        const m = ctx.P.modal;
+        if (m?.kind !== 'user-detail' || m.busy) return false;
+        ctx.readModal();
+        m.allowCreateProject = !m.allowCreateProject;
+        m.allowCreateProjectTouched = true;
+        m.infoSaved = false;
+        ctx.S.focus = '#f-udAllowCreateProject';
+      },
       'user-update-ok': () => { saveUserInfo(); return false; },
-      'user-grant-add-ok': () => { addUserGrants(); return false; },
       'user-grant-revoke': el => { revokeUserGrant(el.dataset.id); return false; },
       'user-disable': el => {
         ctx.P.confirm = { kind: 'user-disable', id: el.dataset.id, ret: `#user-toggle-${el.dataset.id}` };
@@ -532,16 +927,22 @@ export function userPages(ctx) {
     },
     onInput(e) {
       const m = ctx.P.modal;
-      if (!m) return false;
-      if (e.target.id === 'f-uRole' && m.kind === 'user-create') {
-        m.form.uRole = e.target.value;
-        ctx.S.focus = '#f-uRole';
-        return true;
-      }
-      const pgScope = e.target.dataset?.pgScope;
-      if ((pgScope === 'ucpg' && m.kind === 'user-create') || (pgScope === 'udpg' && m.kind === 'user-detail')) {
-        m.pg.project = e.target.value;
-        ctx.S.focus = `#${pgScope}-scope`;
+      if (!m || m.busy || m.grantBusy) return false;
+      const ds = e.target?.dataset ?? {};
+      const prefix = ds.pgSelect;
+      if ((prefix === 'ucpg' && m.kind === 'user-create') || (prefix === 'udpg' && m.kind === 'user-detail')) {
+        ctx.readModal();
+        const changed = ds.pgApp
+          ? applyPregrantAction(m.pg, 'app', { app: ds.pgApp, v: e.target.value })
+          : ds.pgSpecial
+            ? applyPregrantAction(m.pg, 'special', { key: ds.pgSpecial, v: e.target.value })
+            : false;
+        if (!changed) return false;
+        if (m.kind === 'user-detail') {
+          m.pgTouched = true;
+          m.infoSaved = false;
+        }
+        if (e.target.id) ctx.S.focus = `#${e.target.id}`;
         return true;
       }
       return false;

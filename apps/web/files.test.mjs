@@ -71,18 +71,28 @@ test('界面文字：静态文案和动态文案在 en、ja 下都有翻译', ()
     ['添加', 'Add', '追加'], ['检查超时，请重试。', 'Check timed out. Try again.', '確認がタイムアウトしました。再試行してください。'],
     ['启用 Ollama GLM', 'Enable Ollama GLM', 'Ollama GLM を有効にする'],
     ['模型', 'Model', 'モデル'], ['模型名称', 'Model name', 'モデル名'],
+    ['访问令牌', 'Access Tokens', 'アクセストークン'],
+    ['系统权限', 'System permissions', 'システム権限'],
+    ['允许自己创建项目', 'Allow creating projects', '自分でプロジェクトを作成可能'],
+    ['设为系统所有者', 'Set as system Owner', 'システムオーナーに設定'],
+    ['+ 新建账号并添加', '+ Create account & add', '+ アカウントを作成して追加'],
+    ['新建并添加', 'Create & add', '作成して追加'],
+    ['当前成员', 'Current members', '現在のメンバー'],
+    ['添加成员', 'Add members', 'メンバーを追加'],
+    ['暂无其他已有账号', 'No other existing accounts', '追加できる既存アカウントがありません'],
+    ['暂无消息', 'No messages yet', 'メッセージはまだありません'],
     ['刷新', 'Refresh', '更新'], ['刷新中…', 'Refreshing…', '更新中…'],
   ]) assert.deepEqual(['zh', 'en', 'ja'].map(lang => tr(zh, lang)), [zh, en, ja]);
-  // 表头「启用」/「模型」及 data-pl 容器里的「模型」/「令牌」在 en 下用复数/状态词，角色单选标签「模型」保持单数 Model
+  // 表头「启用」/「模型」及 data-pl 容器里的「模型」/「令牌」/「成员」在 en 下用复数/状态词，角色单选标签「模型」与角色徽章「成员」保持单数
   const makeNode = (text, ctxSel = '') => ({
     nodeValue: text,
     parentElement: {
       closest: sel => (sel === ctxSel ? {} : null),
     },
   });
-  for (const [lang, expectedCol, expectedBtn, expectedModelCol, expectedModelPl, expectedTokenPl, expectedModelSg] of [
-    ['en', 'Enabled', 'Enable', 'Models', 'Models', 'Tokens', 'Model'],
-    ['ja', '有効', '有効にする', 'モデル', 'モデル', 'トークン', 'モデル'],
+  for (const [lang, expectedCol, expectedBtn, expectedModelCol, expectedModelPl, expectedTokenPl, expectedModelSg, expectedMemberPl, expectedMemberSg] of [
+    ['en', 'Enabled', 'Enable', 'Models', 'Models', 'Tokens', 'Model', 'Members', 'Member'],
+    ['ja', '有効', '有効にする', 'モデル', 'モデル', 'トークン', 'モデル', 'メンバー', 'メンバー'],
   ]) {
     const colNode = makeNode('启用', '[role="columnheader"]');
     const btnNode = makeNode('启用', 'button');
@@ -90,8 +100,10 @@ test('界面文字：静态文案和动态文案在 en、ja 下都有翻译', ()
     const modelPlNode = makeNode('模型', '[data-pl]');
     const tokenPlNode = makeNode('令牌', '[data-pl]');
     const modelSgNode = makeNode('模型');
+    const memberPlNode = makeNode('成员', '[data-pl]');
+    const memberSgNode = makeNode('成员');
     let idx = 0;
-    const nodes = [colNode, btnNode, modelColNode, modelPlNode, tokenPlNode, modelSgNode];
+    const nodes = [colNode, btnNode, modelColNode, modelPlNode, tokenPlNode, modelSgNode, memberPlNode, memberSgNode];
     const applyCtx = {
       window: {}, console,
       NodeFilter: { SHOW_TEXT: 4 },
@@ -108,6 +120,8 @@ test('界面文字：静态文案和动态文案在 en、ja 下都有翻译', ()
     assert.equal(modelPlNode.nodeValue, expectedModelPl);
     assert.equal(tokenPlNode.nodeValue, expectedTokenPl);
     assert.equal(modelSgNode.nodeValue, expectedModelSg);
+    assert.equal(memberPlNode.nodeValue, expectedMemberPl);
+    assert.equal(memberSgNode.nodeValue, expectedMemberSg);
   }
   const code = ['app.js', 'model.js', 'ui.js', 'capture.js', ...readdirSync(new URL('pages/', here)).map(f => `pages/${f}`)].map(f => read(f).toString()).join('\n').split('\n').filter(l => !l.trim().startsWith('//')).join('\n');
   const cjk = /[㐀-鿿]/;
@@ -5740,25 +5754,58 @@ test('全局用户、多人群聊与按需授权：三语文案覆盖且 EN/JA �
   const samples = [
     ['用户', 'User', 'ユーザー'],
     ['开通账号', 'Create account', 'アカウント作成'],
-    ['预授权应用与功能', 'Pre-grant apps & commands', 'アプリとコマンドを事前許可'],
-    ['预授权此成员的项目应用与功能', 'Pre-grant project apps and capabilities for this member', 'このメンバーにプロジェクトのアプリと機能を事前許可'],
+    ['默认工具权限', 'Default tool permissions', '既定のツール権限'],
+    ['全局工具权限', 'Global tool permissions', 'グローバルツール権限'],
+    ['本项目权限', 'Project permissions', 'プロジェクト権限'],
+    ['按需审批', 'Ask each time', '都度確認'],
+    ['每次使用工具前发给你确认', 'Ask for your confirmation before each tool call', 'ツールを使用するたびに確認を求めます'],
+    ['仅查看', 'Read only', '閲覧のみ'],
+    ['自动放行查看类工具，修改/执行仍需审批', 'Auto-allow read tools; edits and execution still require approval', '閲覧系ツールを自動許可し、変更・実行は承認を求めます'],
+    ['协作编辑', 'Collaborate', '共同編集'],
+    ['放行日常读写工具，命令行等高危操作仍需审批', 'Allow everyday read/write tools; high-risk actions like Shell still require approval', '日常の読み書きツールを許可し、シェル等の高リスク操作は承認を求めます'],
+    ['全部放行', 'Full access', 'すべて許可'],
+    ['本项目所有工具与创建频道均直接放行', 'Allow all tools and channel creation in this project', 'このプロジェクトの全ツールとチャンネル作成を直接許可します'],
+    ['所有工具与创建频道均直接放行', 'Allow all tools and channel creation across projects', 'すべてのツールとチャンネル作成を直接許可します'],
+    ['自定义单项权限', 'Customize individual permissions', '個別権限をカスタマイズ'],
+    ['自定义 · 已开 2 项', 'Custom · 2 enabled', 'カスタム · 2 件有効'],
+    ['已开 3 项', '3 enabled', '3 件有効'],
+    ['需审批', 'Ask', '要承認'],
+    ['开启', 'On', 'オン'],
+    ['其他单独放行的命令', 'Other individually allowed commands', 'その他の個別許可コマンド'],
+    ['项目与其他授权', 'Project & other grants', 'プロジェクト・その他の権限'],
     ['我的授权', 'My grants', '自分の権限'],
-    ['触发模式', 'Trigger mode', 'トリガーモード'],
-    ['正常（单人直接回复 / 多人需 @机器人）', 'Normal (direct in 1:1 / @bot in group)', '通常（1対1は直接応答／グループは @bot で応答）'],
-    ['静音（人工接管，暂停回复）', 'Muted (human takeover, assistant paused)', 'ミュート（手動対応中・応答停止）'],
+    ['当前成员', 'Current members', '現在のメンバー'],
+    ['添加成员', 'Add members', 'メンバーを追加'],
+    ['暂无其他已有账号', 'No other existing accounts', '追加できる既存アカウントがありません'],
+    ['+ 新建账号', '+ New account', '+ 新規アカウント'],
+    ['+ 新建账号并添加', '+ Create account & add', '+ アカウントを作成して追加'],
+    ['新建并添加', 'Create & add', '作成して追加'],
+    ['← 返回成员列表', '← Back to members', '← メンバー一覧に戻る'],
+    ['新建账号并添加到本频道', 'Create account & add to channel', 'アカウントを作成してこのチャンネルに追加'],
+    ['（本项目权限）', ' (Project permissions)', '（このプロジェクトの権限）'],
+    ['权限', 'Permissions', '権限'],
+    ['保存权限', 'Save permissions', '権限を保存'],
+    ['成员', 'Member', 'メンバー'],
     ['助手已静音（人工接管中）', 'Assistant muted (human takeover)', 'アシスタントはミュート中（手動対応中）'],
-    ['群聊：直接发送仅成员可见，@机器人 唤醒助手', 'Group chat: messages are visible to members; use @bot to wake the assistant', 'グループチャット：そのまま送信するとメンバーのみに表示され、@bot でアシスタントを起動します'],
     ['有效期至', 'Expires', '有効期限'],
     ['尚无已获批的授权规则', 'No approved permission rules yet', '承認済みの権限ルールはまだありません'],
-    ['@机器人', '@bot', '@bot'],
+    ['机器人', 'Bot', 'ボット'],
+    ['助手', 'Assistant', 'アシスタント'],
+    ['已静音', 'Muted', 'ミュート中'],
+    ['我', 'Me', '自分'],
+    ['管理', 'Manage', '管理'],
+    ['暂无成员', 'No members', 'メンバーはいません'],
+    ['提及成员', 'Mention member', 'メンバーをメンション'],
+    ['成员（2）', 'Members (2)', 'メンバー（2）'],
+    ['所有人 (4)', 'All (4)', '全員 (4)'],
     ['申请创建项目', 'Request project creation', 'プロジェクト作成を申請'],
     ['申请创建频道', 'Request channel creation', 'チャンネル作成を申請'],
-    ['Owner', 'Owner', 'Owner'],
+    ['所有者', 'Owner', 'オーナー'],
     ['审批授权', 'Approved', '承認済み'],
-    ['仅 Owner 可管理用户', 'Only owners can manage users', 'ユーザー管理は Owner のみ可能です'],
-    ['仅 Owner 可管理项目', 'Only owners can manage projects', 'プロジェクト管理は Owner のみ可能です'],
-    ['已提交申请，等待 Owner 审批', 'Request submitted. Waiting for owner approval.', '申請を送信しました。Owner の承認をお待ちください。'],
-    ['等待 Owner 审批…', 'Waiting for owner approval…', 'Owner の承認待ち…'],
+    ['仅所有者可管理用户', 'Only owners can manage users', 'ユーザー管理はオーナーのみ可能です'],
+    ['仅所有者可管理项目', 'Only owners can manage projects', 'プロジェクト管理はオーナーのみ可能です'],
+    ['已提交申请，等待所有者审批', 'Request submitted. Waiting for owner approval.', '申請を送信しました。オーナーの承認をお待ちください。'],
+    ['等待所有者审批…', 'Waiting for owner approval…', 'オーナーの承認待ち…'],
     ['同意并授权', 'Approve & grant', '承認して許可'],
     ['授权给此人', 'Grant to user', 'このユーザーに許可'],
     ['授权给本频道', 'Grant to channel', 'このチャンネルに許可'],
@@ -5768,10 +5815,28 @@ test('全局用户、多人群聊与按需授权：三语文案覆盖且 EN/JA �
     ['Alice 申请创建项目权限', 'Alice requests permission to create projects', 'Alice がプロジェクト作成権限を申請しています'],
     ['Alice 申请创建频道权限', 'Alice requests permission to create channels', 'Alice がチャンネル作成権限を申請しています'],
     ['Alice 申请 shop 的 http.get 权限', 'Alice requests http.get permission on shop', 'Alice が shop の http.get 権限を申請しています'],
+    ['全部', 'All', 'すべて'],
+    ['产出物', 'Artifacts', '成果物'],
+    ['界面', 'Interface', 'インターフェース'],
+    ['画布', 'Canvas', 'キャンバス'],
+    ['文件', 'Files', 'ファイル'],
+    ['命令行', 'Shell', 'シェル'],
+    ['浏览器', 'Browser', 'ブラウザー'],
+    ['网络请求', 'Network', 'ネットワーク'],
   ];
   for (const [zh, en, ja] of samples) {
     assert.equal(L.tr(zh, 'en'), en, `en: ${zh}`);
     assert.equal(L.tr(zh, 'ja'), ja, `ja: ${zh}`);
     assert.doesNotMatch(L.tr(zh, 'en'), /[㐀-鿿]/, `en 中文残留: ${zh}`);
   }
+  const usersSrc = read('pages/users.js').toString();
+  const projectSrc = read('pages/project.js').toString();
+  const appJsSrc = read('app.js').toString();
+  const appCssSrc = read('app.css').toString();
+  assert.doesNotMatch(usersSrc, /└/, 'pregrant toggle 不得使用树线前缀 └');
+  assert.doesNotMatch(projectSrc, /└/, '频道设置成员区不得使用树线前缀 └');
+  assert.doesNotMatch(usersSrc, /未授权|自选命令|特殊能力/, '方案 A 权限选择器不应包含旧词');
+  assert.doesNotMatch(projectSrc, /当前已生效的本项目授权|新增 \/ 调整本项目预授权/, '成员项目权限页应为单一真源编辑器');
+  assert.doesNotMatch(appJsSrc, /composer-mention|data-act="mention-bot"|'mention-bot':/, '固定 @机器人 按钮及动作应已移除');
+  assert.doesNotMatch(appCssSrc, /composer-mention/, 'composer-mention 废弃样式应已清理');
 });

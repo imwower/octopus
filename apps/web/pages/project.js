@@ -1,10 +1,10 @@
 // 新建项目（应用、角色）、项目管理（自动执行、频道、应用、资源、角色覆盖、动态）和频道设置（应用开关、角色覆盖），docs/ui.md 第 2.2、2.3、3.8 节。
 // 用到的 cmd：project.create/update、channel.update/archive/unarchive、asset.list、app.list、role.get/update（带 project、channel）、account.list（模型候选）、history.search/get（记录）。
-import { isOwner, canCreateProject, normName, projectNameError, channelNameError, RECORD_RESULT, recordResult, recordSource, peerSource } from '../model.js';
+import { isOwner, canCreateProject, normName, projectNameError, channelNameError, userAccountError, RECORD_RESULT, recordResult, recordSource, peerSource } from '../model.js';
 import { esc, I, opt, ask, field, RESOURCE_KINDS, renderResourceRow, modelDisabled, modelName, modelOptions, modelLabel, modelChecks, toggleModel, dutyHtml, appFieldLabel, recordResultPill, recordResultError } from '../ui.js';
 import { ROLES, BAD_MODEL, roleModelSelect, inheritModelOption, roleEffortOverrideSelect, modelWarnTag, roleDutyDraft, roleDraftActions, rolePromptChange } from './role-editor.js';
 import { recordWithPeerResult, recordCallLabel, recordRuleTag, runRecordRow } from './run-record.js';
-import { createPregrantState, renderPregrantPicker, collectPregrants, applyPregrantAction, isGrantableApp } from './users.js';
+import { createPregrantState, detectPregrantPreset, pregrantPresetLabel, stateFromRules, diffPregrantRules, renderPregrantPicker, renderGrantSummaryRow, collectPregrants, applyPregrantAction, isGrantableApp } from './users.js';
 const KIND = { all: '全部', call: '指令执行', report: '系统事件' };
 const SRC = { channel: '频道覆盖', project: '项目覆盖', system: '系统默认', builtin: '内置职责' };
 const internal = p => (p.kind === 'internal' ? ' <span class="tag">内部</span>' : '');
@@ -91,7 +91,7 @@ export function projectPages(ctx) {
 
   // ---------- 项目管理 ----------
   function settingsView() {
-    if (!isOwner(ctx.P)) return '<div class="scroll"><div class="pad"><div class="card-empty"><span>仅 Owner 可管理项目</span></div></div></div>';
+    if (!isOwner(ctx.P)) return '<div class="scroll"><div class="pad"><div class="card-empty"><span>仅所有者可管理项目</span></div></div></div>';
     const p = ctx.projectOf(pid());
     if (!p) return `<div class="scroll"><div class="pad">${ctx.skeleton()}</div></div>`;
     const S = st();
@@ -476,30 +476,22 @@ export function projectPages(ctx) {
     }
     return '';
   }
-  const triggerModeChanged = m => Boolean(m && m.triggerModeDraft !== m.origTriggerMode);
   function canSaveChannelSettings(m) {
-    const owner = isOwner(ctx.P);
-    const c = ctx.channelOf(m.cid), p = c && ctx.projectOf(c.project);
-    const canManageMembers = owner || p?.created_by === ctx.P.me?.id;
-    if (m.busy || m.memberBusy) return false;
-    const hasRoleDraft = owner && Object.keys(m.draft).length > 0;
-    const hasAppDraft = owner && appsChanged(m);
-    const hasTriggerDraft = canManageMembers && triggerModeChanged(m);
-    if (!hasRoleDraft && !hasAppDraft && !hasTriggerDraft) return false;
-    if (owner) {
-      const providers = ctx.data('providers').value ?? [];
-      for (const [role, change] of Object.entries(m.draft)) {
-        if ('model' in change && change.model !== null && !editableModel(providers, change.model)) return false;
-        if ('models' in change && change.models !== null) {
-          const invalid = m.edits[role]?.models?.invalid ?? [];
-          if (!change.models.length || change.models.some(ref => !editableModel(providers, ref, invalid))) return false;
-        }
+    if (!isOwner(ctx.P) || m.busy || m.memberBusy) return false;
+    const hasRoleDraft = Object.keys(m.draft).length > 0;
+    const hasAppDraft = appsChanged(m);
+    if (!hasRoleDraft && !hasAppDraft) return false;
+    const providers = ctx.data('providers').value ?? [];
+    for (const [role, change] of Object.entries(m.draft)) {
+      if ('model' in change && change.model !== null && !editableModel(providers, change.model)) return false;
+      if ('models' in change && change.models !== null) {
+        const invalid = m.edits[role]?.models?.invalid ?? [];
+        if (!change.models.length || change.models.some(ref => !editableModel(providers, ref, invalid))) return false;
       }
-      return Object.values(m.edits).every(edits =>
-        (!edits.models || !runModelHint(edits.models, providers))
-        && (!edits.prompt || edits.prompt.inherit || edits.prompt.value.trim().length > 0));
     }
-    return true;
+    return Object.values(m.edits).every(edits =>
+      (!edits.models || !runModelHint(edits.models, providers))
+      && (!edits.prompt || edits.prompt.inherit || edits.prompt.value.trim().length > 0));
   }
   function updateRunDraft(m, role, field, value) {
     const original = m.original[role][field];
@@ -509,80 +501,328 @@ export function projectPages(ctx) {
     if (same) delete change[field]; else change[field] = value;
     if (!Object.keys(change).length) delete m.draft[role];
   }
-  function channelEnabledApps(c, p) {
+  function projectGrantableApps(p) {
     const allApps = ctx.data('apps').value ?? [];
     const projApps = new Set(p?.apps ?? []);
     const projOff = new Set(p?.disabled_apps ?? []);
-    const chApps = c?.apps ?? {};
-    return allApps.filter(a => {
-      if (!isGrantableApp(a)) return false;
-      if (!a.builtin && !projApps.has(a.name)) return false;
-      if (Object.hasOwn(chApps, a.name)) return chApps[a.name] !== false;
-      return !projOff.has(a.name);
+    return allApps.filter(a => isGrantableApp(a) && (a.builtin || projApps.has(a.name)) && !projOff.has(a.name));
+  }
+  function canSubmitQuickCreate(m) {
+    if (!m || m.quickCreateBusy || m.memberBusy || m.busy) return false;
+    return Boolean((m.form?.qcAccount ?? '').trim()) && Boolean((m.form?.qcDisplayName ?? '').trim());
+  }
+  function memberDisplayName(c, userId) {
+    const members = ctx.data(`channelMembers:${c.id}`).value?.members ?? [];
+    const inCh = members.find(u => u.user_id === userId);
+    if (inCh?.display_name) return inCh.display_name;
+    const dir = ctx.data('userDirectory').value ?? [];
+    const inDir = dir.find(u => u.id === userId);
+    if (inDir?.display_name) return inDir.display_name;
+    const allUsers = ctx.data('users').value ?? [];
+    return allUsers.find(u => u.id === userId)?.display_name ?? userId;
+  }
+  function activeMemberProjectRules(userId, projId, nowMs = Date.now()) {
+    return (ctx.P.rules ?? []).filter(r =>
+      r
+      && r.grantee_type === 'user'
+      && r.grantee_id === userId
+      && r.scope === 'project'
+      && r.project === projId
+      && (!r.expires_at || Date.parse(r.expires_at) > nowMs),
+    );
+  }
+  function ensureMemberGrants(m, userId, p) {
+    const apps = projectGrantableApps(p);
+    const rules = activeMemberProjectRules(userId, p.id);
+    const hydrated = stateFromRules(rules, apps, 'project', p.id);
+    if (!m.memberGrants || m.memberGrants.userId !== userId || !m.memberGrants.touched) {
+      const keepOpen = m.memberGrants?.userId === userId && m.memberGrants.openTouched;
+      const open = keepOpen ? Boolean(m.memberGrants.state?.open) : detectPregrantPreset(hydrated.state, apps, 'project') === 'custom';
+      m.memberGrants = {
+        userId,
+        state: { ...hydrated.state, open },
+        touched: false,
+        openTouched: keepOpen,
+      };
+    }
+    return { apps, rules, extraRules: hydrated.extraRules };
+  }
+  function memberProjectPermTag(userId, p) {
+    const apps = projectGrantableApps(p);
+    const rules = activeMemberProjectRules(userId, p.id);
+    if (!rules.length) return '';
+    const hydrated = stateFromRules(rules, apps, 'project', p.id);
+    const preset = detectPregrantPreset(hydrated.state, apps, 'project');
+    const label = preset === 'approval' && hydrated.extraRules.length
+      ? pregrantPresetLabel('custom')
+      : preset !== 'approval'
+        ? pregrantPresetLabel(preset)
+        : '';
+    return label ? ` <span class="tag pg-member-tag">${label}</span>` : '';
+  }
+  function channelMembersCreateSubView(p, m) {
+    m.form ??= {};
+    m.errs ??= {};
+    m.quickCreatePg ??= createPregrantState(false);
+    const qcBusy = Boolean(m.quickCreateBusy || m.memberBusy || m.busy);
+    const pregrantHtml = renderPregrantPicker(m.quickCreatePg, {
+      prefix: 'csqcpg',
+      label: '本项目权限',
+      apps: projectGrantableApps(p),
+      scope: 'project',
+      disabled: qcBusy,
     });
+    return `<div class="cs-members-pane cs-subview">
+      <div class="cs-subview-head">
+        <button type="button" class="btn ghost sm cs-subview-back" id="cs-subview-back" data-act="cs-members-back"${qcBusy ? ' disabled' : ''}>← 返回成员列表</button>
+        <h3 class="cs-subview-title">新建账号并添加到本频道</h3>
+      </div>
+      <div class="cs-field-pair">
+        ${field('qcAccount', '账号', { req: true, hint: '例如 alice', disabled: qcBusy }, m)}
+        ${field('qcDisplayName', '显示名', { req: true, disabled: qcBusy }, m)}
+      </div>
+      ${field('qcPassword', '初始密码', { type: 'password', secret: true, ac: 'new-password', hint: '留空则暂不设密码，稍后可重置', disabled: qcBusy }, m)}
+      ${pregrantHtml}
+      ${m.quickCreateErr ? `<p class="field-err" role="alert">${esc(m.quickCreateErr)}</p>` : ''}
+    </div>`;
+  }
+  function channelMembersGrantsSubView(c, p, m) {
+    const userId = m.membersSubView?.userId;
+    const grantBusy = Boolean(m.grantBusy || m.busy);
+    const { apps, extraRules } = ensureMemberGrants(m, userId, p);
+    const projectName = id => ctx.projectOf(id)?.name ?? id ?? '';
+    const pickerHtml = renderPregrantPicker(m.memberGrants.state, {
+      prefix: 'csmgpg',
+      apps,
+      scope: 'project',
+      disabled: grantBusy,
+    });
+    const extraHtml = extraRules.length
+      ? `<section class="cs-grant-sec">
+          <h3 class="sub-h">其他单独放行的命令</h3>
+          <div class="card"><ul class="list grant-list">${extraRules.map(r => renderGrantSummaryRow(r, { projectName, time: ctx.time, canRevoke: true, busy: grantBusy, revokeAct: 'cs-grant-revoke', showScope: false })).join('')}</ul></div>
+        </section>`
+      : '';
+    return `<div class="cs-members-pane cs-subview">
+      <div class="cs-subview-head">
+        <button type="button" class="btn ghost sm cs-subview-back" id="cs-subview-back" data-act="cs-members-back"${grantBusy ? ' disabled' : ''}>← 返回成员列表</button>
+        <h3 class="cs-subview-title"><span translate="no">${esc(memberDisplayName(c, userId))}</span><span>（本项目权限）</span></h3>
+      </div>
+      ${m.grantErr ? `<p class="field-err" role="alert">${esc(m.grantErr)}</p>` : ''}
+      ${pickerHtml}
+      ${extraHtml}
+    </div>`;
   }
   function channelMembersPane(c, p, m) {
     const owner = isOwner(ctx.P);
     const canManage = owner || p?.created_by === ctx.P.me?.id;
     const isInternal = p?.kind === 'internal';
+    if (owner && !isInternal && m.membersSubView?.mode === 'create') return channelMembersCreateSubView(p, m);
+    if (owner && !isInternal && m.membersSubView?.mode === 'grants') return channelMembersGrantsSubView(c, p, m);
     const memData = ctx.data(`channelMembers:${c.id}`);
     const dirData = canManage ? ctx.data('userDirectory') : null;
     if (memData.value === undefined) return memData.failed ? ctx.failBlock('data-retry') : ctx.skeleton();
     const members = memData.value.members ?? [];
-    const curMode = m.triggerModeDraft ?? memData.value.trigger_mode ?? c.trigger_mode ?? 'normal';
-    const modeHtml = canManage
-      ? `<label class="field cs-trigger-field"><span>触发模式</span><select class="sel" id="cs-trigger-mode" data-cs-trigger-mode="1"${m.busy ? ' disabled' : ''}>
-          ${opt('normal', '正常（单人直接回复 / 多人需 @机器人）', curMode)}
-          ${opt('muted', '静音（人工接管，暂停回复）', curMode)}
-        </select></label>`
-      : `<div class="cs-trigger-readonly"><span class="muted small">触发模式</span><span class="pill ${curMode === 'muted' ? 's-idle' : 's-ok'}">${curMode === 'muted' ? '静音（人工接管，暂停回复）' : '正常（单人直接回复 / 多人需 @机器人）'}</span></div>`;
-    const internalBanner = isInternal ? '<div class="banner">内部项目频道仅限 Owner 访问，不能添加普通成员。</div>' : '';
+    const internalBanner = isInternal ? '<div class="banner">内部项目频道仅限所有者访问，不能添加普通成员。</div>' : '';
     const memberRows = members.length
       ? `<ul class="list cs-member-list">${members.map(u => {
-          const isSelf = ctx.P.me?.id === u.user_id;
+          const uid = u.user_id ?? u.id;
+          const isSelf = ctx.P.me?.id === uid;
+          const canGrants = owner && !isInternal && u.role !== 'owner';
           const canRemove = canManage && !(isSelf && members.length <= 1);
+          const actsHtml = (canGrants || canRemove)
+            ? `<div class="item-actions cs-member-acts">${canGrants ? `<button type="button" class="btn ghost sm" id="cs-member-grants-${esc(uid)}" data-act="cs-member-grants" data-uid="${esc(uid)}"${m.memberBusy || m.busy ? ' disabled' : ''}>权限</button>` : ''}${canRemove ? `<button type="button" class="btn sm danger" data-act="cs-member-remove" data-uid="${esc(uid)}"${m.memberBusy || m.busy ? ' disabled' : ''}>移除</button>` : ''}</div>`
+            : '';
+          const permTagHtml = canGrants ? memberProjectPermTag(uid, p) : '';
           return `<li class="cs-member-row"><div class="item-row">
-            <span class="item-main"><span class="user-title"><span class="item-name" translate="no">${esc(u.display_name)}</span> <code class="muted small" translate="no">@${esc(u.account)}</code> <span class="tag">${u.role === 'owner' ? 'Owner' : '成员'}</span></span></span>
-            ${canRemove ? `<button type="button" class="btn sm danger" data-act="cs-member-remove" data-uid="${esc(u.user_id)}"${m.memberBusy || m.busy ? ' disabled' : ''}>移除</button>` : ''}
+            <span class="item-main"><span class="user-title"><span class="item-name" translate="no">${esc(u.display_name)}</span> <code class="muted small" translate="no">@${esc(u.account)}</code> <span class="tag">${u.role === 'owner' ? '所有者' : '成员'}</span>${permTagHtml}</span></span>
+            ${actsHtml}
           </div></li>`;
         }).join('')}</ul>`
       : '<div class="card-empty"><span>暂无频道成员</span></div>';
     let addHtml = '';
     if (canManage) {
-      const existingIds = new Set(members.map(u => u.user_id));
+      const existingIds = new Set(members.map(u => u.user_id ?? u.id));
       const candidates = (dirData?.value ?? []).filter(u => !existingIds.has(u.id) && (!isInternal || u.role === 'owner'));
       const selectedId = candidates.some(u => u.id === m.memberPick) ? m.memberPick : (candidates[0]?.id ?? '');
       m.memberPick = selectedId;
-      const selectedUser = candidates.find(u => u.id === selectedId) ?? null;
-      const showPregrant = owner && !isInternal && selectedUser?.role === 'member';
-      const pregrantHtml = showPregrant
-        ? renderPregrantPicker(m.memberPg, { prefix: 'cmspg', title: '预授权此成员的项目应用与功能', apps: channelEnabledApps(c, p), mode: 'channel', disabled: m.memberBusy || m.busy })
-        : '';
+      const busy = Boolean(m.memberBusy || m.busy);
+      const canCreateUser = owner && !isInternal;
+      const addBody = candidates.length
+        ? `<div class="cs-member-add-row"><select class="sel" id="cs-member-pick" data-cs-member-pick="1"${busy ? ' disabled' : ''}>${candidates.map(u => opt(u.id, `${esc(u.display_name)} (@${esc(u.account)})`, selectedId, true)).join('')}</select><button type="button" class="btn primary" data-act="cs-member-add"${busy || !selectedId ? ' disabled' : ''}>添加</button>${canCreateUser ? `<button type="button" class="btn ghost" id="cs-member-new" data-act="cs-member-new"${busy ? ' disabled' : ''}>+ 新建账号</button>` : ''}</div>`
+        : `<div class="cs-member-add-empty"><span class="muted small">暂无其他已有账号</span>${canCreateUser ? `<button type="button" class="btn ghost" id="cs-member-new" data-act="cs-member-new"${busy ? ' disabled' : ''}>+ 新建账号并添加</button>` : ''}</div>`;
       addHtml = `<section class="cs-member-add">
-        <h3 class="sub-h">拉人进频道</h3>
-        ${candidates.length
-          ? `<div class="cs-member-add-row"><select class="sel" id="cs-member-pick" data-cs-member-pick="1"${m.memberBusy || m.busy ? ' disabled' : ''}>${candidates.map(u => opt(u.id, `${esc(u.display_name)} (@${esc(u.account)})`, selectedId, true)).join('')}</select><button type="button" class="btn primary sm" data-act="cs-member-add"${m.memberBusy || m.busy || !selectedId ? ' disabled' : ''}>添加成员</button></div>${pregrantHtml}`
-          : '<p class="muted small">没有可添加的活跃成员</p>'}
+        <h3 class="sub-h">添加成员</h3>
+        ${addBody}
       </section>`;
     }
     return `<div class="cs-members-pane">
       ${internalBanner}
-      ${modeHtml}
       ${m.memberErr ? `<p class="field-err" role="alert">${esc(m.memberErr)}</p>` : ''}
-      <section class="cs-member-sec"><h3 class="sub-h">频道成员</h3><div class="card">${memberRows}</div></section>
+      <section class="cs-member-sec"><h3 class="sub-h">当前成员</h3><div class="card">${memberRows}</div></section>
       ${addHtml}
     </div>`;
+  }
+  async function quickCreateAndAddMember() {
+    const m = csModal(), page = ctx.P;
+    if (!m || m.quickCreateBusy || m.memberBusy || m.busy) return;
+    const c = ctx.channelOf(m.cid), p = c && ctx.projectOf(c.project);
+    if (!c || !isOwner(ctx.P) || p?.kind === 'internal') return;
+    m.form ??= {};
+    m.errs ??= {};
+    m.quickCreatePg ??= createPregrantState(false);
+    ctx.readModal();
+    const account = (m.form.qcAccount ?? '').trim().toLowerCase();
+    const display_name = (m.form.qcDisplayName ?? '').trim();
+    const password = m.form.qcPassword ?? '';
+    delete m.errs.qcAccount;
+    delete m.errs.qcDisplayName;
+    delete m.errs.qcPassword;
+    m.quickCreateErr = '';
+    const errs = {};
+    const accErr = userAccountError(account);
+    if (accErr) errs.qcAccount = accErr;
+    if (!display_name) errs.qcDisplayName = '请填写显示名';
+    if (password && password === 'admin') errs.qcPassword = '不能用默认密码';
+    if (Object.keys(errs).length) {
+      Object.assign(m.errs, errs);
+      ctx.S.focus = `#f-${Object.keys(errs)[0]}`;
+      ctx.render();
+      return;
+    }
+    const pregrants = collectPregrants(m.quickCreatePg, 'project', c.project, projectGrantableApps(p));
+    m.quickCreateBusy = true;
+    ctx.render();
+    let createdId = null;
+    try {
+      const createRes = await ctx.write(`user:create:${account}`, 'user.create', {
+        account,
+        display_name,
+        role: 'member',
+        ...(password ? { password } : {}),
+        ...(pregrants.length ? { pregrants } : {}),
+      });
+      if (page !== ctx.P) return;
+      createdId = createRes?.user?.id ?? createRes?.id ?? account;
+      const addRes = await ctx.write(`ch-member-add:${m.cid}:${createdId}`, 'channel.member_add', {
+        channel: m.cid,
+        user_id: createdId,
+      });
+      if (page !== ctx.P) return;
+      if (c && typeof addRes?.member_count === 'number') c.member_count = addRes.member_count;
+      m.form.qcAccount = '';
+      m.form.qcDisplayName = '';
+      m.form.qcPassword = '';
+      delete m.errs.qcAccount;
+      delete m.errs.qcDisplayName;
+      delete m.errs.qcPassword;
+      m.quickCreateErr = '';
+      m.quickCreatePg = createPregrantState(false);
+      m.membersSubView = null;
+      ctx.S.focus = '#cs-member-new';
+      await Promise.all([
+        ctx.refresh('users', 'userDirectory', `channelMembers:${m.cid}`),
+        ctx.refreshRules?.(),
+      ]);
+    } catch (error) {
+      if (ctx.gone(error, page)) return;
+      console.error(error);
+      if (!createdId) {
+        if (error?.code === 'CONFLICT') {
+          m.errs.qcAccount = '该账号已存在';
+          ctx.S.focus = '#f-qcAccount';
+        } else {
+          const detail = (error?.code === 'FORBIDDEN' || error?.code === 'INVALID_ARGUMENTS') && error?.detail ? error.detail : '';
+          m.quickCreateErr = detail || '无法开通账号，请重试。';
+        }
+      } else {
+        m.quickCreateErr = '账号已创建，但无法添加到频道，请返回成员列表添加。';
+        await Promise.all([
+          ctx.refresh('users', 'userDirectory'),
+          ...(pregrants.length ? [ctx.refreshRules?.()] : []),
+        ]);
+      }
+    } finally {
+      m.quickCreateBusy = false;
+      if (page === ctx.P) ctx.render();
+    }
+  }
+  async function saveMemberProjectGrants() {
+    const m = csModal(), page = ctx.P;
+    if (!m || m.membersSubView?.mode !== 'grants' || m.grantBusy || m.busy) return;
+    const userId = m.membersSubView.userId;
+    const c = ctx.channelOf(m.cid), p = c && ctx.projectOf(c.project);
+    if (!userId || !p || !isOwner(ctx.P) || p.kind === 'internal') return;
+    const { apps, rules } = ensureMemberGrants(m, userId, p);
+    const diff = diffPregrantRules(rules, m.memberGrants.state, apps, 'project', p.id);
+    if (!diff.toGrant.length && !diff.toRevoke.length) return;
+    m.grantBusy = true;
+    m.grantErr = '';
+    ctx.render();
+    let written = 0;
+    try {
+      for (const ruleId of diff.toRevoke) {
+        await ctx.write(`revoke:${ruleId}`, 'rule.revoke', { id: Number(ruleId) });
+        if (page !== ctx.P) return;
+        written++;
+        if (Array.isArray(ctx.P.rules)) ctx.P.rules = ctx.P.rules.filter(r => r.id !== Number(ruleId));
+      }
+      for (let i = 0; i < diff.toGrant.length; i++) {
+        const item = diff.toGrant[i];
+        const res = await ctx.write(`grant:${userId}:${p.id}:${i}:${Date.now()}`, 'rule.grant', {
+          grantee_type: 'user',
+          grantee_id: userId,
+          scope: 'project',
+          project: p.id,
+          ...(item.app ? { app: item.app } : {}),
+          cmd: item.cmd,
+        });
+        if (page !== ctx.P) return;
+        written++;
+        if (res?.rule && Array.isArray(ctx.P.rules) && !ctx.P.rules.some(r => r.id === res.rule.id)) {
+          ctx.P.rules = [...ctx.P.rules, res.rule];
+        }
+      }
+      await Promise.all([ctx.refreshRules?.(), ctx.refresh('users')]);
+      if (page !== ctx.P) return;
+      m.memberGrants = null;
+      m.membersSubView = null;
+      ctx.S.focus = `#cs-member-grants-${userId}`;
+    } catch (error) {
+      if (ctx.gone(error, page)) return;
+      console.error(error);
+      const detail = (error?.code === 'FORBIDDEN' || error?.code === 'INVALID_ARGUMENTS') && error?.detail ? error.detail : '';
+      m.grantErr = detail || '无法保存权限，请重试。';
+      if (written > 0) await Promise.all([ctx.refreshRules?.(), ctx.refresh('users')]);
+    } finally {
+      m.grantBusy = false;
+      if (page === ctx.P) ctx.render();
+    }
+  }
+  async function revokeMemberProjectGrant(ruleId) {
+    const m = csModal(), page = ctx.P;
+    if (!m || m.membersSubView?.mode !== 'grants' || m.grantBusy || m.busy || !ruleId) return;
+    m.grantBusy = true;
+    m.grantErr = '';
+    ctx.render();
+    try {
+      await ctx.write(`revoke:${ruleId}`, 'rule.revoke', { id: Number(ruleId) });
+      if (page !== ctx.P) return;
+      if (Array.isArray(ctx.P.rules)) ctx.P.rules = ctx.P.rules.filter(r => r.id !== Number(ruleId));
+      await Promise.all([ctx.refreshRules?.(), ctx.refresh('users')]);
+    } catch (error) {
+      if (ctx.gone(error, page)) return;
+      console.error(error);
+      m.grantErr = '无法撤销授权，请重试。';
+    } finally {
+      m.grantBusy = false;
+      if (page === ctx.P) ctx.render();
+    }
   }
   async function addChannelMember() {
     const m = csModal(), page = ctx.P;
     if (!m || m.memberBusy || m.busy || !m.memberPick) return;
-    const c = ctx.channelOf(m.cid), p = c && ctx.projectOf(c.project);
-    const owner = isOwner(ctx.P);
-    const dir = ctx.data('userDirectory').value ?? [];
-    const target = dir.find(u => u.id === m.memberPick);
-    const pregrants = owner && p?.kind !== 'internal' && target?.role === 'member'
-      ? collectPregrants(m.memberPg, { mode: 'channel' })
-      : [];
+    const c = ctx.channelOf(m.cid);
     m.memberBusy = true;
     m.memberErr = '';
     ctx.render();
@@ -590,15 +830,12 @@ export function projectPages(ctx) {
       const res = await ctx.write(`ch-member-add:${m.cid}:${m.memberPick}`, 'channel.member_add', {
         channel: m.cid,
         user_id: m.memberPick,
-        ...(pregrants.length ? { pregrants } : {}),
       });
       if (page !== ctx.P) return;
       if (c && typeof res?.member_count === 'number') c.member_count = res.member_count;
       m.memberPick = '';
-      m.memberPg = createPregrantState(false);
       m.memberBusy = false;
       await ctx.refresh(`channelMembers:${m.cid}`);
-      if (pregrants.length) ctx.refreshRules();
     } catch (error) {
       if (ctx.gone(error, page)) return;
       console.error(error);
@@ -633,21 +870,38 @@ export function projectPages(ctx) {
   function channelSettingsModal(m) {
     const c = ctx.channelOf(m.cid), p = ctx.projectOf(c.project);
     const owner = isOwner(ctx.P);
-    const canManage = owner || p?.created_by === ctx.P.me?.id;
     const tabList = owner ? [['role', '角色'], ['members', '成员'], ['app', '应用']] : [['members', '成员']];
     const activeTab = tabList.some(([v]) => v === m.tab) ? m.tab : tabList[0][0];
     m.tab = activeTab;
-    const tabs = `<div class="seg-tabs pg-tabs ps-tabs cs-modal-tabs" role="tablist">${tabList.map(([v, l]) => `<button type="button" role="tab" aria-selected="${activeTab === v}" data-act="cs-tab" data-v="${v}">${l}</button>`).join('')}</div>`;
+    const tabs = `<div class="seg-tabs pg-tabs ps-tabs cs-modal-tabs" role="tablist">${tabList.map(([v, l]) => `<button type="button" role="tab" aria-selected="${activeTab === v}" data-act="cs-tab" data-v="${v}"${v === 'members' ? ' data-pl' : ''}>${l}</button>`).join('')}</div>`;
     const content = activeTab === 'app' ? channelAppsPane(p, m) : activeTab === 'members' ? channelMembersPane(c, p, m) : roleRows(p, m.cid, m);
-    const actions = canManage
-      ? `${owner && ctx.hasProviderPause(m.cid) ? `<button class="btn" data-act="run-provider-settings"${m.busy ? ' disabled' : ''}>AI 提供商设置</button>` : ''}<button class="btn primary" data-ai-id="channel.settings.save" data-ai-human-only="true" data-act="cs-save" ${!canSaveChannelSettings(m) ? 'disabled' : ''}>保存</button>`
-      : '<button class="btn" data-act="modal-close">关闭</button>';
+    const isMembersTab = activeTab === 'members';
+    const subView = isMembersTab && owner && p?.kind !== 'internal' ? m.membersSubView : null;
+    let actions = '';
+    let cancel = false;
+    let close = true;
+    if (!owner || (isMembersTab && !subView)) {
+      actions = '<button class="btn" data-act="modal-close">关闭</button>';
+    } else if (subView?.mode === 'create') {
+      const qcBusy = Boolean(m.quickCreateBusy || m.memberBusy || m.busy);
+      actions = `<button type="button" class="btn" data-act="cs-members-back"${qcBusy ? ' disabled' : ''}>返回</button><button type="button" class="btn primary" id="cs-qc-submit" data-act="cs-qc-submit"${!canSubmitQuickCreate(m) ? ' disabled' : ''}>新建并添加</button>`;
+    } else if (subView?.mode === 'grants') {
+      const gBusy = Boolean(m.grantBusy || m.busy);
+      const { apps, rules } = ensureMemberGrants(m, subView.userId, p);
+      const diff = diffPregrantRules(rules, m.memberGrants?.state, apps, 'project', p.id);
+      const hasChanges = diff.toGrant.length > 0 || diff.toRevoke.length > 0;
+      actions = `<button type="button" class="btn" data-act="cs-members-back"${gBusy ? ' disabled' : ''}>返回</button><button type="button" class="btn primary" id="cs-grant-save" data-act="cs-grant-save"${gBusy || !hasChanges ? ' disabled' : ''}>保存权限</button>`;
+    } else {
+      cancel = true;
+      close = false;
+      actions = `${ctx.hasProviderPause(m.cid) ? `<button class="btn" data-act="run-provider-settings"${m.busy ? ' disabled' : ''}>AI 提供商设置</button>` : ''}<button class="btn primary" data-ai-id="channel.settings.save" data-ai-human-only="true" data-act="cs-save" ${!canSaveChannelSettings(m) ? 'disabled' : ''}>保存</button>`;
+    }
     return {
       title: '频道设置',
       modalClass: 'modal-md',
       fixed: true,
-      cancel: canManage,
-      close: !canManage,
+      cancel,
+      close,
       body: `<div data-ai-id="channel.settings.modal">${tabs}${content}</div>`,
       actions,
     };
@@ -687,17 +941,13 @@ export function projectPages(ctx) {
       }
       const patch = {};
       if (owner && csModal() === m && appsChanged(m)) patch.apps = { ...m.appsDraft };
-      if (csModal() === m && triggerModeChanged(m)) patch.trigger_mode = m.triggerModeDraft;
       if (Object.keys(patch).length) {
         const { expired_requests, ...view } = await ctx.write(`channel:${channel}`, 'channel.update', { id: channel, ...patch });
         if (page !== ctx.P) return;
         Object.assign(ctx.channelOf(channel), view);
         m.origApps = { ...(ctx.channelOf(channel).apps ?? {}) };
         m.appsDraft = { ...m.origApps };
-        m.origTriggerMode = ctx.channelOf(channel).trigger_mode ?? 'normal';
-        m.triggerModeDraft = m.origTriggerMode;
         if (patch.apps) ctx.refreshApprovals();
-        if (patch.trigger_mode) ctx.refresh(`channelMembers:${channel}`);
       }
       if (csModal() === m) ctx.closeModal();
     } catch (error) {
@@ -827,7 +1077,7 @@ export function projectPages(ctx) {
     views: { 'project-settings': settingsView },
     keys: { 'project-settings': () => (isOwner(ctx.P) ? ['apps', 'providers', 'roles', `roles:${pid()}`, `records:${pid()}`, `uiCaps:${pid()}`] : []) },
     modals: { newproj: newprojModal, auto: autoModal, psvc: psvcModal, 'project-options': projectOptionsModal, 'channel-settings': channelSettingsModal, 'scope-delete': deleteModal },
-    enter: { 'f-projname': 'newproj-ok', 'pm-rename-input': 'ch-rename-save' },
+    enter: { 'f-projname': 'newproj-ok', 'pm-rename-input': 'ch-rename-save', 'f-qcAccount': 'cs-qc-submit', 'f-qcDisplayName': 'cs-qc-submit', 'f-qcPassword': 'cs-qc-submit' },
     acts: {
       'run-model': el => {
         const channelId = el?.dataset?.cid ?? ctx.P.active;
@@ -837,7 +1087,6 @@ export function projectPages(ctx) {
         const owner = isOwner(ctx.P);
         const canManage = owner || p?.created_by === ctx.P.me?.id;
         const origApps = { ...(c.apps ?? {}) };
-        const origTriggerMode = c.trigger_mode ?? 'normal';
         const tab = owner ? (['app', 'members'].includes(el?.dataset?.tab) ? el.dataset.tab : 'role') : 'members';
         ctx.openModal({
           kind: 'channel-settings',
@@ -848,12 +1097,16 @@ export function projectPages(ctx) {
           open: { prompt: new Set(), models: false },
           origApps,
           appsDraft: { ...origApps },
-          origTriggerMode,
-          triggerModeDraft: origTriggerMode,
+          membersSubView: null,
           memberPick: '',
-          memberPg: createPregrantState(false),
           memberBusy: false,
           memberErr: '',
+          quickCreatePg: createPregrantState(false),
+          quickCreateBusy: false,
+          quickCreateErr: '',
+          memberGrants: null,
+          grantBusy: false,
+          grantErr: '',
         }, el);
         if (owner) {
           ctx.data('apps');
@@ -1067,8 +1320,11 @@ export function projectPages(ctx) {
       },
       'cs-tab': el => {
         const m = csModal();
-        if (!m || m.busy) return false;
+        if (!m || m.busy || m.memberBusy || m.quickCreateBusy || m.grantBusy) return false;
         m.tab = ['app', 'members'].includes(el.dataset.v) ? el.dataset.v : 'role';
+        m.membersSubView = null;
+        m.quickCreateErr = '';
+        m.grantErr = '';
         if (m.tab === 'role' && isOwner(ctx.P)) ctx.refresh(roleKey(), parentKey());
         if (m.tab === 'members') {
           ctx.refresh(`channelMembers:${m.cid}`);
@@ -1078,10 +1334,86 @@ export function projectPages(ctx) {
       },
       'cs-member-add': () => { void addChannelMember(); return false; },
       'cs-member-remove': el => { void removeChannelMember(el.dataset.uid); return false; },
-      'cmspg-toggle': () => { const m = csModal(); if (!m) return false; applyPregrantAction(m.memberPg, 'toggle', {}); ctx.S.focus = '#cmspg-toggle'; },
-      'cmspg-cap': el => { const m = csModal(); if (!m) return false; applyPregrantAction(m.memberPg, 'cap', { v: el.dataset.v }); },
-      'cmspg-mode': el => { const m = csModal(); if (!m) return false; applyPregrantAction(m.memberPg, 'mode', { app: el.dataset.app, v: el.dataset.v }); },
-      'cmspg-cmd': el => { const m = csModal(); if (!m) return false; applyPregrantAction(m.memberPg, 'cmd', { app: el.dataset.app, cmd: el.dataset.cmd }); },
+      'cs-member-new': () => {
+        const m = csModal();
+        if (!m || m.busy || m.memberBusy || m.quickCreateBusy) return false;
+        const c = ctx.channelOf(m.cid), p = c && ctx.projectOf(c.project);
+        if (!isOwner(ctx.P) || p?.kind === 'internal') return false;
+        ctx.data('apps');
+        m.form ??= {};
+        m.errs ??= {};
+        m.form.qcAccount = '';
+        m.form.qcDisplayName = '';
+        m.form.qcPassword = '';
+        delete m.errs.qcAccount;
+        delete m.errs.qcDisplayName;
+        delete m.errs.qcPassword;
+        m.quickCreateErr = '';
+        m.quickCreatePg = createPregrantState(false);
+        m.membersSubView = { mode: 'create' };
+        ctx.S.focus = '#f-qcAccount';
+      },
+      'cs-member-grants': el => {
+        const m = csModal();
+        const userId = el?.dataset?.uid;
+        if (!m || !userId || m.busy || m.memberBusy || m.grantBusy) return false;
+        const c = ctx.channelOf(m.cid), p = c && ctx.projectOf(c.project);
+        if (!isOwner(ctx.P) || p?.kind === 'internal') return false;
+        ctx.data('apps');
+        ctx.refreshRules?.();
+        m.grantErr = '';
+        m.memberGrants = null;
+        ensureMemberGrants(m, userId, p);
+        m.membersSubView = { mode: 'grants', userId };
+        ctx.S.focus = '#cs-subview-back';
+      },
+      'cs-members-back': () => {
+        const m = csModal();
+        if (!m || m.busy || m.memberBusy || m.quickCreateBusy || m.grantBusy) return false;
+        const prev = m.membersSubView;
+        m.membersSubView = null;
+        m.memberGrants = null;
+        m.quickCreateErr = '';
+        m.grantErr = '';
+        ctx.S.focus = prev?.mode === 'grants' && prev.userId ? `#cs-member-grants-${prev.userId}` : '#cs-member-new';
+      },
+      'cs-qc-submit': () => { void quickCreateAndAddMember(); return false; },
+      'cs-grant-save': () => { void saveMemberProjectGrants(); return false; },
+      'cs-grant-revoke': el => { void revokeMemberProjectGrant(el?.dataset?.id); return false; },
+      'csqcpg-toggle': () => {
+        const m = csModal();
+        if (!m || m.quickCreateBusy || m.memberBusy || m.busy) return false;
+        ctx.readModal();
+        applyPregrantAction(m.quickCreatePg, 'toggle', {});
+        ctx.S.focus = '#csqcpg-toggle';
+      },
+      'csqcpg-preset': el => {
+        const m = csModal();
+        if (!m || m.quickCreateBusy || m.memberBusy || m.busy) return false;
+        const c = ctx.channelOf(m.cid), p = c && ctx.projectOf(c.project);
+        ctx.readModal();
+        applyPregrantAction(m.quickCreatePg, 'preset', { preset: el.dataset.v, apps: projectGrantableApps(p) });
+        ctx.S.focus = `#csqcpg-preset-${el.dataset.v}`;
+      },
+      'csmgpg-toggle': () => {
+        const m = csModal();
+        if (!m || m.membersSubView?.mode !== 'grants' || m.grantBusy || m.busy) return false;
+        const c = ctx.channelOf(m.cid), p = c && ctx.projectOf(c.project);
+        ensureMemberGrants(m, m.membersSubView.userId, p);
+        applyPregrantAction(m.memberGrants.state, 'toggle', {});
+        m.memberGrants.openTouched = true;
+        ctx.S.focus = '#csmgpg-toggle';
+      },
+      'csmgpg-preset': el => {
+        const m = csModal();
+        if (!m || m.membersSubView?.mode !== 'grants' || m.grantBusy || m.busy) return false;
+        const c = ctx.channelOf(m.cid), p = c && ctx.projectOf(c.project);
+        const { apps } = ensureMemberGrants(m, m.membersSubView.userId, p);
+        applyPregrantAction(m.memberGrants.state, 'preset', { preset: el.dataset.v, apps });
+        m.memberGrants.touched = true;
+        m.grantErr = '';
+        ctx.S.focus = `#csmgpg-preset-${el.dataset.v}`;
+      },
       'cs-project-settings': el => {
         if (ctx.P.modal?.busy) return false;
         ctx.closeModal();
@@ -1256,10 +1588,40 @@ export function projectPages(ctx) {
         return true;
       }
       const modal = csModal();
-      if (modal && (ds.csTriggerMode || e.target.id === 'cs-trigger-mode')) {
-        modal.triggerModeDraft = e.target.value;
-        ctx.S.focus = '#cs-trigger-mode';
-        return true;
+      if (modal && ds.pgSelect) {
+        if (ds.pgSelect === 'csqcpg' && modal.membersSubView?.mode === 'create' && !modal.quickCreateBusy && !modal.memberBusy && !modal.busy) {
+          ctx.readModal();
+          const changed = ds.pgApp
+            ? applyPregrantAction(modal.quickCreatePg, 'app', { app: ds.pgApp, v: e.target.value })
+            : ds.pgSpecial
+              ? applyPregrantAction(modal.quickCreatePg, 'special', { key: ds.pgSpecial, v: e.target.value })
+              : false;
+          if (!changed) return false;
+          if (e.target.id) ctx.S.focus = `#${e.target.id}`;
+          return true;
+        }
+        if (ds.pgSelect === 'csmgpg' && modal.membersSubView?.mode === 'grants' && !modal.grantBusy && !modal.busy) {
+          const c = ctx.channelOf(modal.cid), p = c && ctx.projectOf(c.project);
+          ensureMemberGrants(modal, modal.membersSubView.userId, p);
+          const changed = ds.pgApp
+            ? applyPregrantAction(modal.memberGrants.state, 'app', { app: ds.pgApp, v: e.target.value })
+            : ds.pgSpecial
+              ? applyPregrantAction(modal.memberGrants.state, 'special', { key: ds.pgSpecial, v: e.target.value })
+              : false;
+          if (!changed) return false;
+          modal.memberGrants.touched = true;
+          modal.grantErr = '';
+          if (e.target.id) ctx.S.focus = `#${e.target.id}`;
+          return true;
+        }
+        return false;
+      }
+      if (modal && modal.membersSubView?.mode === 'create' && (ds.field === 'qcAccount' || ds.field === 'qcDisplayName')) {
+        modal.form ??= {};
+        modal.form[ds.field] = e.target.value;
+        const submitBtn = typeof document !== 'undefined' ? document.getElementById('cs-qc-submit') : null;
+        if (submitBtn) submitBtn.disabled = !canSubmitQuickCreate(modal);
+        return false;
       }
       if (modal && (ds.csMemberPick || e.target.id === 'cs-member-pick')) {
         modal.memberPick = e.target.value;
@@ -1366,7 +1728,7 @@ export function projectPages(ctx) {
     onChange(e) {
       const ds = e.target.dataset ?? {};
       const modal = csModal();
-      if (modal && (ds.csTriggerMode || e.target.id === 'cs-trigger-mode' || ds.csMemberPick || e.target.id === 'cs-member-pick')) return this.onInput(e);
+      if (modal && (ds.csMemberPick || e.target.id === 'cs-member-pick' || ds.pgSelect)) return this.onInput(e);
       return false;
     },
     escape() {

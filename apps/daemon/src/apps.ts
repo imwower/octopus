@@ -85,7 +85,7 @@ const serviceName = z.string().trim().regex(/^[a-z][a-z0-9_-]*$/, '服务名只�
 // cmds 是 daemon 目录里注册的全部 cmd，app.list 列内置服务时用；daemon 在服务之后建，所以按需取。
 // browserEngineStatus 给出容器引擎此刻的状态。
 export function createApps({ store, connectors, managedConnectors, cmds = () => [], now = () => new Date(), browserEngineStatus, turnChains, peerSummary, peerDiscover, projectOptions }: {
-  store: Store; connectors: Connectors; managedConnectors?: Pick<ManagedConnectors, 'isManaged' | 'isRunning'>; cmds?: () => { name: string; summary: string; risk: Risk; ownerOnly?: boolean }[]; now?: () => Date;
+  store: Store; connectors: Connectors; managedConnectors?: Pick<ManagedConnectors, 'isManaged' | 'isRunning'>; cmds?: () => { name: string; summary: string; risk: Risk; ownerOnly?: boolean; userOnly?: boolean }[]; now?: () => Date;
   projectOptions?: Partial<Record<string, (app: App, project: string, signal?: AbortSignal) => Promise<Record<string, { value: string; label: string; recommended?: boolean }[]>>>>;
   peerDiscover?: (name: string, signal?: AbortSignal) => Promise<unknown>;
   peerSummary?: (name: string) => unknown;
@@ -256,10 +256,10 @@ export function createApps({ store, connectors, managedConnectors, cmds = () => 
 
   // 程序在服务里能勾的命令：基础程序声明的、要目标的固定命令，扩展程序读到的命令。
   function programCmds(program: string) {
-    if (program === PEER_CONNECTOR) return cmds().filter(c => isPeerOutboundCmd(c.name)).map(c => ({ name: c.name, summary: c.summary, op: null, supported: true, ...(c.ownerOnly ? { owner_only: true } : {}) }));
-    if (program === BROWSER || program === FETCH) return cmds().filter(c => programOf(c.name) === program).map(c => ({ name: c.name, summary: c.summary, op: null, supported: true, ...(c.ownerOnly ? { owner_only: true } : {}) }));
+    if (program === PEER_CONNECTOR) return cmds().filter(c => isPeerOutboundCmd(c.name)).map(c => ({ name: c.name, summary: c.summary, op: null, supported: true, read_only: c.risk === 'read', ...(c.ownerOnly ? { owner_only: true } : {}), ...(c.userOnly ? { user_only: true } : {}) }));
+    if (program === BROWSER || program === FETCH) return cmds().filter(c => programOf(c.name) === program).map(c => ({ name: c.name, summary: c.summary, op: null, supported: true, read_only: c.risk === 'read', ...(c.ownerOnly ? { owner_only: true } : {}), ...(c.userOnly ? { user_only: true } : {}) }));
     const s = snap();
-    if (s.connectors.has(program)) return (s.connectorCmdsByConnector.get(program) ?? []).map(c => ({ name: c.name, summary: c.description.split('\n')[0], op: c.op, supported: c.supported }));
+    if (s.connectors.has(program)) return (s.connectorCmdsByConnector.get(program) ?? []).map(c => ({ name: c.name, summary: c.description.split('\n')[0], op: c.op, supported: c.supported, read_only: c.read_only }));
     return [];
   }
 
@@ -813,10 +813,12 @@ export function createApps({ store, connectors, managedConnectors, cmds = () => 
         grantable: !FORBIDDEN_GRANT_WILDCARD_APPS.has(name.toLowerCase()),
         connector: null, credential: null, config: {}, options_schema: null, needs_config: false,
         projects: store.appProjects(name),
-        cmds: cmds().filter(c => !managed(c.name) && staticAppOf(c.name) === name).map(({ name: cmd, summary, ownerOnly }) => ({
+        cmds: cmds().filter(c => !managed(c.name) && staticAppOf(c.name) === name).map(({ name: cmd, summary, risk, ownerOnly, userOnly }) => ({
           name: cmd,
           summary,
+          read_only: risk === 'read',
           ...(ownerOnly ? { owner_only: true } : {}),
+          ...(userOnly ? { user_only: true } : {}),
         })),
       });
       add({

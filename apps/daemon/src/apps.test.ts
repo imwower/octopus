@@ -1322,3 +1322,40 @@ test('自动刷新 prepare()：瞬时刷新失败保持凭证 ok，认证/永久
   assert.equal(failed(await w.exec(W1, 'shop.list_orders', { host: 'shop_auto', status: 'open' })).code, 'EXECUTION_FAILED');
   assert.equal(w.store.getCredential('crd_auto')?.status, 'down');
 });
+
+test('app.list 为内置应用与连接器命令暴露精确的 read_only 与 user_only 元数据', async t => {
+  const w = world(t);
+  await w.addShop();
+  const emptySchema = z.strictObject({});
+  w.daemon.register({ name: 'fs.read', description: '读取文件', schema: emptySchema, roles: ['worker'], grantable: true, risk: 'read', execute: () => ({ ok: true }) });
+  w.daemon.register({ name: 'fs.write', description: '写入文件', schema: emptySchema, roles: ['worker'], grantable: true, risk: 'recoverable', execute: () => ({ ok: true }) });
+  w.daemon.register({ name: 'shell.exec', description: '执行命令', schema: emptySchema, roles: ['worker'], grantable: true, risk: 'external', execute: () => ({ ok: true }) });
+  w.daemon.register({ name: 'conn.list', description: '列出运行连接', schema: emptySchema, roles: ['user'], risk: 'read', execute: () => ({ ok: true }) });
+  w.daemon.register({ name: 'fetch.get', description: '抓取网页', schema: emptySchema, roles: ['worker'], grantable: true, risk: 'read', execute: () => ({ ok: true }) });
+  ok(await w.user('app.add', { name: 'shop_dev', credential: DEV.id, connector: 'shop', config: { base_url: DEV_URL }, cmds: ['shop.list_orders', 'shop.cancel_order'] }));
+
+  const listed = z.object({
+    apps: z.array(z.looseObject({
+      name: z.string(),
+      cmds: z.array(z.looseObject({ name: z.string(), read_only: z.boolean().optional(), user_only: z.boolean().optional() })).optional(),
+    })),
+  }).parse(ok(await w.user('app.list', {}))).apps;
+
+  const byName = (name: string) => listed.find(a => a.name === name)?.cmds ?? [];
+  assert.deepEqual(byName('fs').map(c => [c.name, c.read_only, Boolean(c.user_only)]), [
+    ['fs.read', true, false],
+    ['fs.write', false, false],
+  ]);
+  assert.deepEqual(byName('shell').map(c => [c.name, c.read_only, Boolean(c.user_only)]), [
+    ['shell.exec', false, false],
+    ['conn.list', true, true],
+  ]);
+  assert.deepEqual(byName('fetch').map(c => [c.name, c.read_only, Boolean(c.user_only)]), [
+    ['fetch.get', true, false],
+  ]);
+  const shopCmds = byName('shop_dev').filter(c => c.name === 'shop.list_orders' || c.name === 'shop.cancel_order');
+  assert.deepEqual(shopCmds.map(c => [c.name, c.read_only]), [
+    ['shop.cancel_order', false],
+    ['shop.list_orders', true],
+  ]);
+});

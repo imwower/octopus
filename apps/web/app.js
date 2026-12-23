@@ -6,7 +6,7 @@ import {
   HTML_LANG, uuid, digest, decisionsOf, normName, channelNameError, loginError, timelineKind, countsUnread, agentName,
   fmtDur, firstUnreadId, tabLabels, approvalTitle, approvalTargetLabel, agentState, groupAlertErrors, alertSummary,
   isIsoTimestamp, maxIsoTimestamp, visibleAlerts, isAlertBannerDismissed, workerStopErrorText,
-  isOwner, myCallerOf, detectBotMentions,
+  isOwner, myCallerOf, detectMentions, parseMentionQuery, mentionCandidates, applyMentionPick,
 } from './model.js';
 import { esc, I, field, markdown, streamMarkdown, attachmentList, composerSize, syncAttrs, lightbox } from './ui.js';
 import { pauseReasonText } from './pause-i18n.js';
@@ -201,6 +201,7 @@ async function loadPage() {
     P.projectId ? loadProjectPinnedCanvases(P.projectId) : true,
     P.active ? loadChannelCanvases(P.active) : true,
   ]);
+  if (P.active) preloadChannelMembers(P.active);
   if (!P.socket) connect(reads);
 }
 
@@ -894,7 +895,8 @@ async function sendMessage(ch, body, { includeDraftAttachments = false } = {}) {
   delete P.sendErr[ch];
   const page = P;
   try {
-    const mentions = detectBotMentions(text);
+    const members = P.data[`channelMembers:${ch}`]?.value?.members ?? [];
+    const mentions = detectMentions(text, members);
     const row = await write(`post:${ch}`, 'channel.post', {
       channel: ch,
       ...(text ? { body: text } : {}),
@@ -2044,8 +2046,19 @@ function fetchData(key, background = false) {
   })().finally(() => {
     d.loading = null;
     if (page === P && (!background || P.visibleData.has(key))) queueRender({ background });
+    if (page === P && mentionPop.open && key === `channelMembers:${mentionPop.channel}`) {
+      const composerEl = $('#composer');
+      if (composerEl) updateMentionPop(composerEl);
+    }
   });
   return d.loading;
+}
+function preloadChannelMembers(ch) {
+  const c = ch ? channelOf(ch) : null;
+  if (!c || (c.member_count ?? 0) <= 1) return;
+  const key = `channelMembers:${ch}`;
+  const d = (P.data[key] ??= { fn: sourceOf(key), value: undefined, failed: false, loading: null, stale: true, again: false });
+  if (d.stale && !d.loading) void fetchData(key, true);
 }
 // 重读已经读过的；没读过的等页面用到时再读。
 const refresh = (...keys) => Promise.all(keys.filter(k => P.data[k]).map(key => fetchData(key)));
@@ -2264,6 +2277,7 @@ function openTab(id) {
   if (P.active !== id || P.view !== 'channel') CAP?.cancel();
   if (P.active !== id || P.view !== 'channel' || BROWSERS.overlayOpen()) {
     clearComposing();
+    closeMentionPop();
     P.agentActivity.clear();
     BROWSERS.close();
     ACTIVITY.dismissMenu();
@@ -2277,6 +2291,7 @@ function openTab(id) {
   const tl = timelineOf(id);
   if (!tl.loaded && !tl.loading) loadTimeline(id);
   else if (!P.starting) refreshAgents({ channel: id });
+  if (!P.starting) preloadChannelMembers(id);
   void loadChannelCanvases(id);
   const openedChannel = channelOf(id);
   if (openedChannel?.project) void loadProjectPinnedCanvases(openedChannel.project);
@@ -2292,6 +2307,7 @@ function closeTab(id) {
   P.tabs.splice(i, 1);
   if (P.active !== id) return;
   clearComposing();
+  closeMentionPop();
   BROWSERS.close();
   const next = P.tabs[i] ?? P.tabs[i - 1];
   P.agentActivity.clear();
@@ -2300,6 +2316,7 @@ function closeTab(id) {
   if (next) {
     P.projectId = channelOf(next.id).project; P.reveal = true;
     refreshAgents({ channel: next.id });
+    preloadChannelMembers(next.id);
     void loadChannelCanvases(next.id);
     if (P.projectId) void loadProjectPinnedCanvases(P.projectId);
   }
@@ -2657,6 +2674,11 @@ function connect(startupReads) {
       const existing = channelOf(data.channel);
       if (existing && typeof data.member_count === 'number') existing.member_count = data.member_count;
       invalidateData(`channelMembers:${data.channel}`);
+      if (data.channel === P.active && (existing?.member_count ?? data.member_count ?? 0) > 1) {
+        preloadChannelMembers(data.channel);
+      } else if (data.channel === mentionPop.channel && (existing?.member_count ?? data.member_count ?? 0) <= 1) {
+        closeMentionPop();
+      }
       if (!isOwner(P)) {
         const removedSelf = Array.isArray(data.members) && P.me?.id && !data.members.some(m => m.user_id === P.me.id);
         if (removedSelf && existing) applyDeletion('channel', data.channel);
@@ -2913,7 +2935,7 @@ function syncStreamNode(sc, ch, { allowRemoveHeld = false } = {}) {
       if (!timelineOf(ch).rows.length && !tlEl.querySelector('.empty')) {
         const empty = document.createElement('div');
         empty.className = 'empty';
-        empty.innerHTML = '<p>还没有消息，发一句话开始</p>';
+        empty.innerHTML = '<p>暂无消息</p>';
         L.apply(empty, S.lang);
         tlEl.append(empty);
       }
@@ -2924,8 +2946,8 @@ function syncStreamNode(sc, ch, { allowRemoveHeld = false } = {}) {
   tlEl.querySelector('.empty')?.remove();
   if (!el) {
     el = document.createElement('div');
-    el.className = 'msg tl-stream';
-    el.innerHTML = '<div class="msg-col"><div class="bubble"><div class="md" translate="no"></div></div></div>';
+    el.className = 'msg bot tl-stream';
+    el.innerHTML = '<span class="msg-bot-av" aria-hidden="true"><img src="assets/logo-small.png" width="24" height="24" alt=""></span><div class="msg-col"><div class="bubble"><div class="md" translate="no"></div></div></div>';
     tlEl.append(el);
   }
   el.dataset.streamId = stream.stream_id;
@@ -3009,6 +3031,7 @@ function endSession() {
   CAP?.cancel();
   pendingStreamPatch = null;
   clearComposing();
+  closeMentionPop();
   clearTimeout(P.reconnectTimer);
   clearTimeout(P.syncTimer);
   clearTimeout(P.retryTimer);
@@ -3176,7 +3199,7 @@ function timelineContent(ch) {
     const items = tl.rows.map(row => timelineItem(row, tl.decisions)).join('');
     body = items ? top + items : '';
   }
-  body ||= '<div class="empty"><p>还没有消息，发一句话开始</p></div>';
+  body ||= '<div class="empty"><p>暂无消息</p></div>';
   return `<div class="tl" role="log" aria-label="消息">${body}</div>`;
 }
 
@@ -3185,15 +3208,9 @@ function channelView(timeline) {
   const ch = P.active, chObj = channelOf(ch), t = tabOf(ch), archived = isArchivedChannel(chObj);
   const proj = chObj ? projectOf(chObj.project) : null;
   const canUnarchive = isOwner(P) || (proj?.created_by && proj.created_by === P.me?.id);
-  const isGroup = (chObj?.member_count ?? 0) > 1;
   const isMuted = chObj?.trigger_mode === 'muted';
   const groupBar = isMuted
     ? '<div class="composer-group-bar is-muted"><span class="pill s-idle">助手已静音（人工接管中）</span></div>'
-    : isGroup
-      ? '<div class="composer-group-bar"><span class="muted small">群聊：直接发送仅成员可见，@机器人 唤醒助手</span></div>'
-      : '';
-  const mentionBtn = isGroup && !isMuted
-    ? '<button type="button" class="btn ghost sm composer-mention" data-act="mention-bot" aria-label="提及机器人">@机器人</button>'
     : '';
   return `${slotWidgets('channel.top', { projectId: chObj?.project ?? P.projectId, channel: chObj ?? null })}<div class="scroll" id="tl-scroll" data-ch="${esc(ch)}">${timeline}</div>
     <div class="composer">
@@ -3204,10 +3221,10 @@ function channelView(timeline) {
       ${P.sendErr[ch] ? '<span class="field-err" role="alert">发送失败，请重试。</span>' : ''}
       ${t.uploadError ? `<span class="field-err" role="alert">${t.uploadError}</span>` : ''}
         <div class="composer-box">
+          <div class="mention-pop" id="mention-pop" role="listbox" aria-label="提及成员" hidden></div>
           <button class="icon composer-attach${t.attachments?.some(file => file.pending) ? ' is-uploading' : ''}" data-act="attachment-pick" aria-label="添加附件">${I.plus}</button>
           <input id="attachment-picker" type="file" multiple hidden>
         <textarea id="composer" data-cid="${esc(ch)}" rows="1" placeholder="发消息…" aria-label="发消息" data-ai-id="channel.composer">${esc(t.draft)}</textarea>
-        ${mentionBtn}
         <button class="btn primary sm" data-act="send"${canSend(t) && !P.busy[`post:${ch}`] ? '' : ' disabled'}>发送</button>
       </div>`}
     </div>`;
@@ -3224,10 +3241,17 @@ function timelineItem(row, decisions) {
       ? CV.renderCanvasCard(row.canvas, { sandboxUrl: canvasSandboxUrl(row.canvas.id, row.canvas.version, 'inline') })
       : '';
     const sysI18n = row.ui?._system_i18n === true;
-    const senderHeader = kind === 'other'
-      ? `<strong class="msg-sender" translate="no">${esc(row.sender_name || row.from.replace(/^user:/, ''))}</strong>${row.sender_role === 'owner' ? '<span class="tag msg-role">Owner</span>' : ''}`
+    const myName = P.me?.display_name || P.me?.account || '';
+    const senderHeader = kind === 'me'
+      ? `<strong class="msg-sender" translate="no">${esc(row.sender_name || myName || row.from.replace(/^user:/, ''))}</strong>`
+      : kind === 'other'
+        ? `<strong class="msg-sender" translate="no">${esc(row.sender_name || row.from.replace(/^user:/, ''))}</strong>${row.sender_role === 'owner' ? '<span class="tag msg-role">所有者</span>' : ''}`
+        : '';
+    const botAvatar = kind === 'chat'
+      ? '<span class="msg-bot-av" aria-hidden="true"><img src="assets/logo-small.png" width="24" height="24" alt=""></span>'
       : '';
-    return `<div class="msg${kind === 'me' ? ' me' : kind === 'other' ? ' other' : ''}" data-mark="${row.id}"${row.id === timelineOf(row.channel).firstUnread ? ' id="first-unread"' : ''}><div class="msg-col">
+    const msgClass = kind === 'me' ? ' me' : kind === 'other' ? ' other' : ' bot';
+    return `<div class="msg${msgClass}" data-mark="${row.id}"${row.id === timelineOf(row.channel).firstUnread ? ' id="first-unread"' : ''}>${botAvatar}<div class="msg-col">
       <span class="meta">${senderHeader}${time(row.created_at)}</span><div class="bubble"><div class="md"${sysI18n ? '' : ' translate="no"'}>${renderMarkdown(row)}</div>${uiHtml}${canvasHtml}${attachmentList(row.attachments)}</div></div></div>`;
   }
   const card = APPR.cardOf(row, decisions);
@@ -3376,9 +3400,9 @@ async function write(key, name, args) {
 // ---------- 设置 ----------
 // 按功能分三组（ui.md 第 2 节）；各页在 pages/ 下。普通成员仅见“常规”。
 const SET_GROUPS = [
-  ['基础', [['general', '常规']]],
+  ['基础', [['general', '常规'], ['users', '用户'], ['tokens', '访问令牌']]],
   ['工作空间', [['projects', '项目'], ['providers', '模型'], ['roles', '角色']]],
-  ['能力与安全', [['users', '用户'], ['apps', '应用'], ['connectors', '连接器'], ['credentials', '凭证'], ['tokens', '令牌']]],
+  ['能力与安全', [['apps', '应用'], ['connectors', '连接器'], ['credentials', '凭证']]],
 ];
 const SETS = SET_GROUPS.flatMap(([, items]) => items);
 const LEGACY_SET = {
@@ -3386,7 +3410,7 @@ const LEGACY_SET = {
   project: 'projects', config: 'providers', models: 'providers',
   security: 'credentials',
 };
-const visibleSetGroups = () => (isOwner(P) ? SET_GROUPS : [SET_GROUPS[0]]);
+const visibleSetGroups = () => (isOwner(P) ? SET_GROUPS : [['基础', [['general', '常规']]]]);
 const normalizeSet = k => {
   if (!isOwner(P)) return 'general';
   const mapped = Object.hasOwn(LEGACY_SET, k) ? LEGACY_SET[k] : k;
@@ -3707,7 +3731,7 @@ function alertsModal() {
 function requestGrantModal(m) {
   const title = m.reqCmd === 'project.create' ? '申请创建项目' : m.reqCmd === 'channel.create' ? '申请创建频道' : '按需申请权限';
   const projName = m.reqProject ? (projectOf(m.reqProject)?.name ?? m.reqProject) : '';
-  const body = `<p class="muted small">当前账号暂无该操作权限，提交后需等待 Owner 审批。</p>`
+  const body = `<p class="muted small">当前账号暂无该操作权限，提交后需等待所有者审批。</p>`
     + (projName ? `<p class="muted small">目标项目：<span translate="no">${esc(projName)}</span></p>` : '')
     + field('grantReason', '申请理由（可选）', { multi: true, ph: '例如：需要新建协作空间推进任务' }, m);
   return {
@@ -3747,7 +3771,7 @@ async function submitRequestGrant() {
   };
   await submit(m, `request-grant:${m.reqCmd}:${m.reqProject ?? ''}`, 'approval.request_grant', args, {
     done() {
-      P.toast = '已提交申请，等待 Owner 审批';
+      P.toast = '已提交申请，等待所有者审批';
       refreshApprovals();
     },
     fail() { failModal({ _: '无法提交申请，请重试。' }, '.modal .btn.primary'); },
@@ -3943,6 +3967,7 @@ async function addAttachments(files, ch = P.active) {
 
 async function send() {
   const ch = P.active, t = tabOf(ch);
+  closeMentionPop();
   const composerEl = $('#composer');
   if (composerEl && (!composerEl.dataset?.cid || composerEl.dataset.cid === ch)) t.draft = composerEl.value;
   const body = t.draft.trim();
@@ -3954,7 +3979,8 @@ async function send() {
   delete P.sendErr[ch];
   const page = P;
   try {
-    const mentions = detectBotMentions(body);
+    const members = P.data[`channelMembers:${ch}`]?.value?.members ?? [];
+    const mentions = detectMentions(body, members);
     const row = await write(`post:${ch}`, 'channel.post', { channel: ch, ...(body ? { body } : {}), ...(mentions ? { mentions } : {}), ...(attachments.length ? { attachments: attachments.map(file => file.ref) } : {}) });
     if (page !== P) return;
     if (t.draft.trim() === body) {
@@ -4162,8 +4188,8 @@ function go({ dataset: d }) {
   const switching = P.view !== d.view
     || (nextSet && P.set !== nextSet)
     || (d.view === 'project-settings' && (d.pid ?? P.projectId) !== P.psProject);
-  if (switching) clearComposing();
-  if (d.view !== 'channel') CAP?.cancel();
+  if (switching) { clearComposing(); closeMentionPop(); }
+  if (d.view !== 'channel') { CAP?.cancel(); closeMentionPop(); }
   BROWSERS.close();
   ACTIVITY.dismissMenu();
   if (d.view === 'schedules' && d.pid && projectOf(d.pid)) {
@@ -4318,29 +4344,6 @@ const ACT = {
   },
   'request-grant-ok': () => { void submitRequestGrant(); return false; },
   'toast-dismiss': () => { P.toast = ''; },
-  'mention-bot': () => {
-    const ch = P.active, t = ch ? tabOf(ch) : null;
-    if (!t) return false;
-    clearComposing();
-    const el = $('#composer');
-    const token = S.lang === 'zh' ? '@机器人 ' : '@bot ';
-    if (el && typeof el.selectionStart === 'number') {
-      const start = el.selectionStart, end = el.selectionEnd ?? start;
-      const val = el.value ?? t.draft ?? '';
-      const prefix = start > 0 && !/\s$/.test(val.slice(0, start)) ? ' ' : '';
-      const next = `${val.slice(0, start)}${prefix}${token}${val.slice(end)}`;
-      el.value = next;
-      t.draft = next;
-      const caret = start + prefix.length + token.length;
-      try { el.focus(); el.setSelectionRange?.(caret, caret); } catch { /* ignore */ }
-      updateComposer(el, false, ch);
-      return false;
-    }
-    const base = t.draft ?? '';
-    t.draft = base && !/\s$/.test(base) ? `${base} ${token}` : `${base}${token}`;
-    S.focus = '#composer';
-    return true;
-  },
   'ch-pin': el => {
     const id = el.dataset.id, c = channelOf(id), page = P;
     if (!c || isArchivedChannel(c) || P.busy[`ch-pin:${id}`]) return false;
@@ -4767,16 +4770,6 @@ function patchComposerBox(oldBox, nextBox) {
     if (oldTa.value !== nextTa.value) oldTa.value = nextTa.value;
   }
   const oldBtn = oldBox.querySelector('[data-act="send"]'), nextBtn = nextBox.querySelector('[data-act="send"]');
-  const oldMention = oldBox.querySelector('.composer-mention'), nextMention = nextBox.querySelector('.composer-mention');
-  if (oldMention && !nextMention) {
-    oldMention.remove();
-  } else if (!oldMention && nextMention && oldBtn) {
-    oldBox.insertBefore(nextMention, oldBtn);
-  } else if (oldMention && nextMention) {
-    if (oldMention.textContent !== nextMention.textContent) oldMention.textContent = nextMention.textContent;
-    const ml = nextMention.getAttribute('aria-label');
-    if (ml != null) oldMention.setAttribute('aria-label', ml);
-  }
   if (oldBtn && nextBtn) {
     oldBtn.disabled = nextBtn.disabled;
     if (oldBtn.textContent !== nextBtn.textContent) oldBtn.textContent = nextBtn.textContent;
@@ -5290,8 +5283,134 @@ function render(replaceHash = false) {
   syncSlidingIndicators(root);
   syncIndicatorObserver(root);
   hadInitialAppRender = true;
+  if (mentionPop.open) {
+    if (!c || c.id !== mentionPop.channel || (c.member_count ?? 0) <= 1 || isArchivedChannel(c)) closeMentionPop();
+    else if (!preserveTimeline) renderMentionPop($('#composer'));
+  }
   scheduleRetryRefresh();
   requestAnimationFrame(() => { markRead(); markDockRead(); });
+}
+
+// ---------- @ 提及补全浮层（命令式更新，不触发整页 render） ----------
+let mentionPop = { open: false, channel: null, start: 0, end: 0, query: '', items: [], index: 0 };
+
+function closeMentionPop() {
+  mentionPop = { open: false, channel: null, start: 0, end: 0, query: '', items: [], index: 0 };
+  const pop = $('#mention-pop');
+  if (pop) {
+    pop.hidden = true;
+    pop.innerHTML = '';
+  }
+  $('#composer')?.removeAttribute?.('aria-activedescendant');
+}
+
+function renderMentionPop(el) {
+  const pop = $('#mention-pop');
+  if (!pop || !mentionPop.open || !mentionPop.items.length) {
+    if (pop) { pop.hidden = true; pop.innerHTML = ''; }
+    el?.removeAttribute?.('aria-activedescendant');
+    return;
+  }
+  pop.innerHTML = mentionPop.items.map((item, idx) => {
+    const active = idx === mentionPop.index;
+    if (item.kind === 'all') {
+      return `<button type="button" class="mention-item${active ? ' on' : ''}" id="mention-opt-${idx}" role="option" aria-selected="${active}" data-mention-idx="${idx}"><span class="mention-all-av" aria-hidden="true">@</span><span class="mention-meta"><span class="mention-name">所有人 (${item.count})</span></span></button>`;
+    }
+    if (item.kind === 'bot') {
+      return `<button type="button" class="mention-item${active ? ' on' : ''}" id="mention-opt-${idx}" role="option" aria-selected="${active}" data-mention-idx="${idx}"><span class="mention-bot-av" aria-hidden="true"><img src="assets/logo-small.png" width="22" height="22" alt=""></span><span class="mention-meta"><span class="mention-name">机器人</span></span><span class="tag mention-badge">助手</span></button>`;
+    }
+    return `<button type="button" class="mention-item${active ? ' on' : ''}" id="mention-opt-${idx}" role="option" aria-selected="${active}" data-mention-idx="${idx}"><span class="mention-av" aria-hidden="true" translate="no">${esc(item.initial)}</span><span class="mention-meta"><span class="mention-name" translate="no">${esc(item.displayName)}</span><span class="mention-sub" translate="no">@${esc(item.account)}</span></span>${item.role === 'owner' ? '<span class="tag mention-badge">所有者</span>' : ''}</button>`;
+  }).join('');
+  pop.hidden = false;
+  L.apply(pop, S.lang);
+  el?.setAttribute?.('aria-activedescendant', `mention-opt-${mentionPop.index}`);
+  pop.querySelector?.('.mention-item.on')?.scrollIntoView?.({ block: 'nearest' });
+}
+
+function updateMentionPop(el, { composing = false } = {}) {
+  if (composing) return;
+  if (S.phase !== 'app' || P.view !== 'channel' || !el || el.id !== 'composer') {
+    if (mentionPop.open) closeMentionPop();
+    return;
+  }
+  const ch = el.dataset?.cid || P.active;
+  const chObj = ch ? channelOf(ch) : null;
+  if (!chObj || (chObj.member_count ?? 0) <= 1 || isArchivedChannel(chObj)) {
+    if (mentionPop.open) closeMentionPop();
+    return;
+  }
+  preloadChannelMembers(ch);
+  const val = String(el.value ?? '');
+  const caret = typeof el.selectionStart === 'number' ? el.selectionStart : val.length;
+  const match = parseMentionQuery(val, caret);
+  if (!match) {
+    if (mentionPop.open) closeMentionPop();
+    return;
+  }
+  const members = P.data[`channelMembers:${ch}`]?.value?.members ?? [];
+  const items = mentionCandidates({
+    query: match.query,
+    members,
+    myAccount: P.me?.account ?? '',
+    triggerMode: chObj.trigger_mode,
+    lang: S.lang,
+  });
+  if (!items.length) {
+    if (mentionPop.open) closeMentionPop();
+    return;
+  }
+  const prevKey = mentionPop.open && mentionPop.channel === ch ? mentionPop.items[mentionPop.index]?.key : null;
+  const preserved = prevKey ? items.findIndex(item => item.key === prevKey) : -1;
+  mentionPop = {
+    open: true,
+    channel: ch,
+    start: match.start,
+    end: match.end,
+    query: match.query,
+    items,
+    index: preserved >= 0 ? preserved : 0,
+  };
+  renderMentionPop(el);
+}
+
+function moveMentionIndex(delta) {
+  if (!mentionPop.open || !mentionPop.items.length) return false;
+  const len = mentionPop.items.length;
+  mentionPop.index = (mentionPop.index + delta + len) % len;
+  const pop = $('#mention-pop');
+  const opts = pop?.querySelectorAll?.('.mention-item') ?? [];
+  if (opts.length === len) {
+    opts.forEach((node, idx) => {
+      const on = idx === mentionPop.index;
+      node.classList?.toggle?.('on', on);
+      node.setAttribute?.('aria-selected', String(on));
+    });
+    opts[mentionPop.index]?.scrollIntoView?.({ block: 'nearest' });
+    $('#composer')?.setAttribute?.('aria-activedescendant', `mention-opt-${mentionPop.index}`);
+  } else {
+    renderMentionPop($('#composer'));
+  }
+  return true;
+}
+
+function pickMention(index = mentionPop.index) {
+  if (!mentionPop.open) return false;
+  const item = mentionPop.items[index];
+  if (!item) return false;
+  const el = $('#composer');
+  const ch = el?.dataset?.cid || mentionPop.channel || P.active;
+  const t = ch ? tabOf(ch) : null;
+  if (!el || !t) {
+    closeMentionPop();
+    return false;
+  }
+  const { value, caret } = applyMentionPick(String(el.value ?? t.draft ?? ''), mentionPop.start, mentionPop.end, item.token);
+  el.value = value;
+  t.draft = value;
+  closeMentionPop();
+  try { el.focus?.(); el.setSelectionRange?.(caret, caret); } catch { /* ignore */ }
+  updateComposer(el, false, ch);
+  return true;
 }
 
 // ---------- 事件 ----------
@@ -5318,11 +5437,13 @@ function syncInputValue(target, { composing = false, compositionEnd = false, sta
         t.draft = '';
         target.value = '';
         updateComposer(target, false, cid);
+        closeMentionPop();
       }
       return true;
     }
     t.draft = target.value;
     updateComposer(target, composing, cid);
+    updateMentionPop(target, { composing });
     return true;
   }
   if (target.dataset?.deny) P.deny[target.dataset.deny] = target.value;
@@ -5387,6 +5508,9 @@ root.addEventListener('compositionstart', startComposition);
 root.addEventListener('compositionend', finishComposition);
 root.addEventListener('focusout', e => {
   if (composingTarget && e.target === composingTarget) finishComposition(e);
+  if (e.target?.id === 'composer' && mentionPop.open && !e.relatedTarget?.closest?.('.mention-pop')) {
+    closeMentionPop();
+  }
   if (deferredBgRender) {
     queueMicrotask(() => {
       if (deferredBgRender && !isNonChannelFormFocused()) {
@@ -5450,6 +5574,7 @@ root.addEventListener('drop', e => {
   } else addAttachments(e.dataTransfer.files);
 });
 function handleRootClick(e) {
+  if (e.target?.id === 'composer') updateMentionPop(e.target);
   const el = e.target.closest('[data-act]');
   if (!el || !ACT[el.dataset.act]) return;
   if (e.isTrusted === false && (genShell || el.dataset.aiHumanOnly === 'true')) return;
@@ -5458,6 +5583,17 @@ function handleRootClick(e) {
   if (ACT[el.dataset.act](el, e) !== false) render();
 }
 root.addEventListener('click', handleRootClick);
+root.addEventListener('mousedown', e => {
+  const opt = e.target?.closest?.('.mention-item[data-mention-idx]');
+  if (!opt || !mentionPop.open) return;
+  e.preventDefault();
+  pickMention(Number(opt.dataset.mentionIdx));
+});
+root.addEventListener('keyup', e => {
+  if (e.target?.id !== 'composer' || isComposingEvent(e)) return;
+  if (['ArrowDown', 'ArrowUp', 'Enter', 'Tab', 'Escape'].includes(e.key)) return;
+  updateMentionPop(e.target);
+});
 function handleRootSubmit(e) {
   e.preventDefault();
   if (e.isTrusted === false && genShell) return;
@@ -5514,6 +5650,12 @@ root.addEventListener('scroll', e => {
 }, true);
 root.addEventListener('keydown', e => {
   const id = e.target.id;
+  if (id === 'composer' && mentionPop.open && !isComposingEvent(e)) {
+    if (e.key === 'ArrowDown') { e.preventDefault(); moveMentionIndex(1); return; }
+    if (e.key === 'ArrowUp') { e.preventDefault(); moveMentionIndex(-1); return; }
+    if (e.key === 'Enter' || e.key === 'Tab') { e.preventDefault(); pickMention(); return; }
+    if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation?.(); closeMentionPop(); return; }
+  }
   if (id === 'composer' && e.key === 'Enter' && !e.shiftKey && !isComposingEvent(e)) { e.preventDefault(); send(); return; }
   const enterAct = ENTER[id] ?? (e.target.dataset?.deny ? 'deny-ok' : null);
   if (enterAct && e.key === 'Enter' && !isComposingEvent(e)) { e.preventDefault(); if (ACT[enterAct]({ dataset: { id: e.target.dataset?.deny } }) !== false) render(); return; }
@@ -5548,6 +5690,12 @@ root.addEventListener('keydown', e => {
 document.addEventListener('keydown', e => {
   if (e.key === 'Escape' && e.target?.closest('.br-window .vnc')) return;
   if (e.key !== 'Escape' || S.phase !== 'app' || isComposingEvent(e)) return;
+  if (mentionPop.open) {
+    e.preventDefault();
+    e.stopPropagation?.();
+    closeMentionPop();
+    return;
+  }
   if (P.preview) { P.preview = null; render(); return; }
   if (P.modal?.kind === 'alerts' && P.confirm?.kind === 'worker-stop') ACT['confirm-cancel']();
   else if (P.modal) { if (P.modal.busy) return; closeModal(); }
@@ -5566,6 +5714,7 @@ document.addEventListener('keydown', e => {
 }, true);
 document.addEventListener('click', e => {
   if (S.phase !== 'app') return;
+  if (mentionPop.open && !e.target?.closest?.('.composer-box')) closeMentionPop();
   // 点在别的控件上焦点留在那里，否则回到项目切换按钮。
   if (P.projPanel && !e.target.closest('.project')) {
     P.projPanel = false;

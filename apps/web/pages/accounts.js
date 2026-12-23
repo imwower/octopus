@@ -117,7 +117,7 @@ export function accountPages(ctx) {
     const me = ctx.P.me;
     const name = me?.display_name || me?.account || 'admin';
     const showAccount = me?.account && me.account !== name;
-    const roleTag = me?.role ? `<span class="tag">${me.role === 'owner' ? 'Owner' : '成员'}</span>` : '';
+    const roleTag = me?.role ? `<span class="tag">${me.role === 'owner' ? '所有者' : '成员'}</span>` : '';
     return `<section class="card"><div class="card-head"><h2>账号</h2></div><div class="pad-s"><div class="item-row"><span class="item-main"><span class="user-title"><span class="item-name" translate="no">${esc(name)}</span>${showAccount ? ` <code class="muted small" translate="no">@${esc(me.account)}</code>` : ''} ${roleTag}</span></span>
       ${st().pwDone ? '<span class="muted" role="status">密码已修改</span>' : ''}<button class="btn sm" id="pw-open" data-ai-id="accounts.password" data-ai-human-only="true" data-act="pw-open">修改密码</button><button class="btn sm" id="logout-btn" data-ai-id="accounts.logout" data-ai-human-only="true" data-act="logout">退出登录</button></div></div></section>`;
   }

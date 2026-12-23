@@ -1316,3 +1316,60 @@ test('13. 安全回归 #6 + #7 + Nit #2：非 UTC 时区 expires_at 精确判定
   assert.ok(ownerMatched, 'owner mode should match * rule for app crm');
 });
 
+test('14. project.create 带 app=project 的预授权在 user.create、rule.grant 与 rule.revoke 均正常生效', async t => {
+  const w = await setupWorld(t);
+
+  // 1. user.create 携带 { app: 'project', cmd: 'project.create', scope: 'all' }
+  const created = await w.ok<{ user: { id: string }; grants: Array<{ id: number; app: string | null; cmd: string; scope: string }> }>(
+    w.exec('user:admin', 'user.create', {
+      account: 'creator1',
+      display_name: 'Creator 1',
+      password: MEMBER_PASS,
+      role: 'member',
+      pregrants: [{ app: 'project', cmd: 'project.create', scope: 'all' }],
+    }),
+  );
+  assert.equal(created.grants.length, 1);
+  assert.equal(created.grants[0].app, 'project');
+  assert.equal(created.grants[0].cmd, 'project.create');
+  assert.equal(created.grants[0].scope, 'all');
+  const me1 = await w.ok<{ can_create_project: boolean }>(w.exec('user:creator1', 'user.me', {}));
+  assert.equal(me1.can_create_project, true);
+  const proj1 = await w.ok<{ id: string }>(w.exec('user:creator1', 'project.create', { name: 'creator1-proj' }));
+  assert.equal(proj1.id, 'creator1-proj');
+
+  // 2. rule.revoke 撤销后立即失去建项目权限
+  await w.ok(w.exec('user:admin', 'rule.revoke', { id: created.grants[0].id }));
+  const me1After = await w.ok<{ can_create_project: boolean }>(w.exec('user:creator1', 'user.me', {}));
+  assert.equal(me1After.can_create_project, false);
+  assert.equal((await w.fail(w.exec('user:creator1', 'project.create', { name: 'creator1-proj-2' }))).code, 'PERMISSION_DENIED');
+
+  // 3. rule.grant 携带 { app: 'project', cmd: 'project.create', scope: 'all' } 再次授予，随后 rule.revoke 干净撤销
+  const granted = await w.ok<{ rule: { id: number; app: string | null; cmd: string; scope: string; source: string } }>(
+    w.exec('user:admin', 'rule.grant', {
+      grantee_type: 'user',
+      grantee_id: 'creator1',
+      app: 'project',
+      cmd: 'project.create',
+      scope: 'all',
+    }),
+  );
+  assert.equal(granted.rule.app, 'project');
+  assert.equal(granted.rule.cmd, 'project.create');
+  assert.equal(granted.rule.scope, 'all');
+  assert.equal(granted.rule.source, 'pregrant');
+  const me1Regranted = await w.ok<{ can_create_project: boolean }>(w.exec('user:creator1', 'user.me', {}));
+  assert.equal(me1Regranted.can_create_project, true);
+  const proj2 = await w.ok<{ id: string }>(w.exec('user:creator1', 'project.create', { name: 'creator1-proj-2' }));
+  assert.equal(proj2.id, 'creator1-proj-2');
+
+  await w.ok(w.exec('user:admin', 'rule.revoke', { id: granted.rule.id }));
+  const me1Final = await w.ok<{ can_create_project: boolean }>(w.exec('user:creator1', 'user.me', {}));
+  assert.equal(me1Final.can_create_project, false);
+
+  // 4. 禁止的系统/管理应用通配符与 ownerOnly 命令仍保持拦截
+  assert.equal((await w.fail(w.exec('user:admin', 'rule.grant', {
+    grantee_type: 'user', grantee_id: 'creator1', scope: 'all', app: 'user', cmd: '*',
+  }))).code, 'FORBIDDEN');
+});
+

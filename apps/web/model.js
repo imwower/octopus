@@ -55,9 +55,106 @@ export function canCreateProject(page, nowMs = Date.now()) {
 
 const ASCII_BOT_MENTION_RE = /(?:^|[^a-zA-Z0-9_.-])@(?:main|octopus|bot)(?=$|[^a-zA-Z0-9_.-])/i;
 const CJK_BOT_MENTION_RE = /(?:^|[^a-zA-Z0-9_.-])@(?:主控|机器人)/;
+const ASCII_ALL_MENTION_RE = /(?:^|[^a-zA-Z0-9_.-])@all(?=$|[^a-zA-Z0-9_.-])/i;
+const CJK_ALL_MENTION_RE = /(?:^|[^a-zA-Z0-9_.-])@(?:所有人|全員)(?=$|\s|[，。！？、；：,.!?;:)])/;
+const ALL_MENTION_KEYWORDS = ["all", "所有人", "全体", "全員", "everyone"];
+const BOT_MENTION_KEYWORDS = ["机器人", "bot", "octopus", "main", "主控", "助手", "ボット", "ai"];
 export function detectBotMentions(body) {
   const text = String(body ?? '');
   return (ASCII_BOT_MENTION_RE.test(text) || CJK_BOT_MENTION_RE.test(text)) ? ['main'] : null;
+}
+
+export function detectMentions(body, members = []) {
+  const text = String(body ?? '');
+  const result = [];
+  if (ASCII_ALL_MENTION_RE.test(text) || CJK_ALL_MENTION_RE.test(text)) result.push('all');
+  if (detectBotMentions(text)) result.push('main');
+  if (Array.isArray(members) && members.length && text.includes('@')) {
+    for (const m of members) {
+      if (m?.status === 'disabled') continue;
+      const account = String(m?.account ?? '').trim();
+      if (!account) continue;
+      const names = [account];
+      const display = String(m?.display_name ?? '').trim();
+      if (display && display.toLowerCase() !== account.toLowerCase()) names.push(display);
+      const matched = names.some(name => {
+        const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const re = /^[a-zA-Z0-9_.-]+$/.test(name)
+          ? new RegExp(`(?:^|[^a-zA-Z0-9_.-])@${escaped}(?=$|[^a-zA-Z0-9_.-])`, 'i')
+          : new RegExp(`(?:^|[^a-zA-Z0-9_.-])@${escaped}(?=$|\\s|[，。！？、；：,.!?;:)])`, 'i');
+        return re.test(text);
+      });
+      if (matched && !result.includes(account)) result.push(account);
+      if (result.length >= 20) break;
+    }
+  }
+  return result.length ? result : null;
+}
+
+export function parseMentionQuery(value, caret) {
+  const text = String(value ?? '');
+  const end = typeof caret === 'number' && caret >= 0 ? Math.min(caret, text.length) : text.length;
+  const before = text.slice(0, end);
+  const match = /(?:^|\s)@([^\s@]*)$/.exec(before);
+  if (!match) return null;
+  const query = match[1];
+  const start = end - query.length - 1;
+  return { start, end, query };
+}
+
+export function mentionCandidates({ query = '', members = [], myAccount = '', triggerMode = 'normal', lang = 'zh' } = {}) {
+  const q = String(query ?? '').trim().toLowerCase();
+  const me = String(myAccount ?? '').trim().toLowerCase();
+  const otherMembers = [];
+  for (const m of Array.isArray(members) ? members : []) {
+    if (!m || m.status === 'disabled') continue;
+    const account = String(m.account ?? '').trim();
+    if (!account) continue;
+    if (me && account.toLowerCase() === me) continue;
+    otherMembers.push(m);
+  }
+  const items = [];
+  if (otherMembers.length > 0 && (!q || ALL_MENTION_KEYWORDS.some(k => k.includes(q)))) {
+    items.push({
+      kind: 'all',
+      key: 'all',
+      count: otherMembers.length,
+      token: lang === 'zh' ? "@所有人 " : lang === 'ja' ? "@全員 " : "@all ",
+    });
+  }
+  if (triggerMode !== 'muted') {
+    if (!q || BOT_MENTION_KEYWORDS.some(k => k.includes(q))) {
+      items.push({
+        kind: 'bot',
+        key: 'bot',
+        label: '机器人',
+        tag: '助手',
+        token: lang === 'zh' ? "@机器人 " : "@bot ",
+      });
+    }
+  }
+  for (const m of otherMembers) {
+    const account = String(m.account ?? '').trim();
+    const displayName = String(m.display_name || account).trim();
+    if (q && !displayName.toLowerCase().includes(q) && !account.toLowerCase().includes(q)) continue;
+    const initial = [...displayName][0]?.toUpperCase() || '?';
+    items.push({
+      kind: 'member',
+      key: account,
+      account,
+      displayName,
+      role: m.role ?? 'member',
+      initial,
+      token: `@${displayName} `,
+    });
+  }
+  return items;
+}
+
+export function applyMentionPick(value, start, end, token) {
+  const text = String(value ?? '');
+  const next = `${text.slice(0, start)}${token}${text.slice(end)}`;
+  return { value: next, caret: start + token.length };
 }
 
 const RESERVED_ACCOUNTS = new Set(['daemon', 'system', 'main', 'chat', 'channel', 'all', 'owner', 'member', 'bot', 'octopus']);

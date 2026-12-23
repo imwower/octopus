@@ -1770,20 +1770,20 @@ test('多人群聊模型、预授权选择器与审批角色门禁单测', async
   assert.equal(nextStep({ request_kind: 'grant' }, 'all'), '已授予对应权限');
   assert.equal(nextStep({ request_kind: 'grant' }, 'deny'), '申请已拒绝');
 
-  // 2. 预授权选择器：特殊能力 + 应用只读 + 整个应用 + 自选命令
+  // 2. 预授权选择器（方案 A）：预设档位 + 单项微调 + collectPregrants
   const pg = createPregrantState(true);
-  applyPregrantAction(pg, 'cap', { v: 'project.create' });
-  applyPregrantAction(pg, 'cap', { v: 'channel.create' });
-  applyPregrantAction(pg, 'mode', { app: 'fetch', v: 'read' });
-  applyPregrantAction(pg, 'mode', { app: 'shop', v: 'custom' });
-  applyPregrantAction(pg, 'cmd', { app: 'shop', cmd: 'shop.list' });
-  pg.project = 'acme';
-  assert.deepEqual(collectPregrants(pg, { mode: 'user' }), [
-    { scope: 'all', cmd: 'project.create' },
+  applyPregrantAction(pg, 'special', { key: 'channel.create', v: 'on' });
+  applyPregrantAction(pg, 'app', { app: 'fetch', v: 'read' });
+  applyPregrantAction(pg, 'app', { app: 'fs', v: 'all' });
+  applyPregrantAction(pg, 'app', { app: 'shell', v: 'all' });
+  assert.deepEqual(collectPregrants(pg, 'project', 'acme'), [
     { scope: 'project', project: 'acme', cmd: 'channel.create' },
     { scope: 'project', project: 'acme', app: 'fetch', cmd: '*:read' },
-    { scope: 'project', project: 'acme', app: 'shop', cmd: 'shop.list' },
+    { scope: 'project', project: 'acme', app: 'fs', cmd: '*' },
+    { scope: 'project', project: 'acme', app: 'shell', cmd: '*' },
   ]);
+  applyPregrantAction(pg, 'app', { app: 'shell', v: 'off' });
+  assert.equal(pg.apps.shell, 'off');
 
   // 3. userPages 列表保护：最后一个活跃 owner 与当前自身禁用按钮置灰
   const uState = {};
@@ -1843,7 +1843,7 @@ test('多人群聊模型、预授权选择器与审批角色门禁单测', async
 
   const memberAp = makeAppr('member');
   const memberCard = memberAp.ap.approvalCard({ a: grantReq, outcome: 'pending' }, 'page');
-  assert.match(memberCard, /等待 Owner 审批…/);
+  assert.match(memberCard, /等待所有者审批…/);
   assert.doesNotMatch(memberCard, /data-act="appr-(once|grant-user|grant-channel|deny)"/);
 
   const ownerAp = makeAppr('owner');
@@ -1881,44 +1881,117 @@ test('Batch B 评审回归：预授权过滤、member 新建项目零 app.list�
     rules: [{ cmd: 'project.create', scope: 'all', grantee_type: 'user', grantee_id: 'alice', expires_at: new Date(Date.now() - 60_000).toISOString() }],
   }), false);
 
-  // 2. Pre-grant picker 排除 daemon / schedules 等系统应用与 ownerOnly 命令
+  // 2. Pre-grant picker（方案 A：4 档预设 + 折叠双列微调）：排除系统应用、4 档预设与自动 custom 识别、select 合法选项、stateFromRules / diffPregrantRules
+  const { renderGrantSummaryRow, detectPregrantPreset, stateFromRules, diffPregrantRules } = await import('./pages/users.js');
   const pg = createPregrantState(true);
-  applyPregrantAction(pg, 'mode', { app: 'fs', v: 'custom' });
-  const pickerHtml = renderPregrantPicker(pg, {
+  const sampleApps = [
+    { name: 'daemon', enabled: true, grantable: false, cmds: [{ name: 'user.list', owner_only: true, read_only: true }] },
+    { name: 'schedules', enabled: true, cmds: [{ name: 'schedule.delete', owner_only: true, read_only: false }] },
+    { name: 'credential', enabled: true, cmds: [{ name: 'credential.list', owner_only: true, read_only: true }] },
+    { name: 'fs', enabled: true, cmds: [{ name: 'fs.read', read_only: true }, { name: 'fs.write', read_only: false }, { name: 'fs.admin_purge', owner_only: true, read_only: false }] },
+    { name: 'shell', enabled: true, cmds: [{ name: 'shell.exec', read_only: false }, { name: 'conn.list', read_only: true, user_only: true }] },
+    { name: 'fetch', enabled: true, cmds: [{ name: 'fetch.get', read_only: true }, { name: 'fetch.page', read_only: true }] },
+    { name: 'shop_dev', enabled: true, cmds: [{ name: 'shop.list', read_only: true }, { name: 'shop.cancel', read_only: false }] },
+  ];
+  assert.equal(detectPregrantPreset(pg, sampleApps, 'all'), 'approval');
+  const defaultHtml = renderPregrantPicker(pg, {
     prefix: 'ucpg',
-    title: '预授权应用与功能',
-    mode: 'user',
-    projects: [{ id: 'acme', name: 'acme', kind: 'user' }],
-    apps: [
-      { name: 'daemon', enabled: true, grantable: false, cmds: [{ name: 'user.list', owner_only: true }] },
-      { name: 'schedules', enabled: true, cmds: [{ name: 'schedule.delete', owner_only: true }] },
-      { name: 'credential', enabled: true, cmds: [{ name: 'credential.list', owner_only: true }] },
-      { name: 'fs', enabled: true, cmds: [{ name: 'fs.read' }, { name: 'fs.admin_purge', owner_only: true }] },
-      { name: 'fetch', enabled: true, cmds: [{ name: 'fetch.get' }] },
-    ],
+    label: '默认工具权限',
+    scope: 'all',
+    apps: sampleApps,
   });
-  assert.doesNotMatch(pickerHtml, /data-app="(daemon|schedules|credential)"/);
-  assert.match(pickerHtml, /data-app="fs"/);
-  assert.match(pickerHtml, /data-app="fetch"/);
-  assert.match(pickerHtml, /data-cmd="fs\.read"/);
-  assert.doesNotMatch(pickerHtml, /data-cmd="fs\.admin_purge"/);
+  assert.doesNotMatch(defaultHtml, /data-pg-app="(daemon|schedules|credential)"/);
+  assert.match(defaultHtml, /id="ucpg-preset-approval"[^>]*aria-checked="true"/);
+  assert.match(defaultHtml, /按需审批[^]*默认[^]*仅查看[^]*协作编辑[^]*全部放行/);
+  assert.match(defaultHtml, /class="pg-custom-toggle" id="ucpg-toggle"[^>]*aria-expanded="true"/);
+  assert.doesNotMatch(defaultHtml, /特殊能力|未勾选的应用|已开 0 项|└|<code[^>]*>(?:channel|project)\.create<\/code>/);
+  assert.match(defaultHtml, /id="ucpg-app-fs"[^>]*><option value="off" selected>需审批<\/option><option value="read"\s*>仅查看<\/option><option value="all"\s*>全部<\/option><\/select>/);
+  assert.match(defaultHtml, /id="ucpg-app-shell"[^>]*><option value="off" selected>需审批<\/option><option value="all"\s*>全部<\/option><\/select>/, '纯写应用 shell 只提供需审批与全部');
+  assert.match(defaultHtml, /id="ucpg-app-fetch"[^>]*><option value="off" selected>需审批<\/option><option value="read"\s*>仅查看<\/option><\/select>/, '纯读应用 fetch 只提供需审批与仅查看');
+  assert.match(defaultHtml, /id="ucpg-special-channel-create"[^>]*><option value="off" selected>需审批<\/option><option value="on"\s*>开启<\/option><\/select>/);
 
-  // 3. addUserGrants 部分失败时移除已写入项并透出 error.detail
+  // 4 档预设切换与自动 custom 识别
+  applyPregrantAction(pg, 'preset', { preset: 'readonly', apps: sampleApps });
+  assert.equal(detectPregrantPreset(pg, sampleApps, 'all'), 'readonly');
+  assert.equal(pg.apps.fs, 'read');
+  assert.equal(pg.apps.fetch, 'read');
+  assert.equal(pg.apps.shell, 'off');
+  assert.equal(pg.special['channel.create'], false);
+
+  applyPregrantAction(pg, 'preset', { preset: 'collab', apps: sampleApps });
+  assert.equal(detectPregrantPreset(pg, sampleApps, 'all'), 'collab');
+  assert.equal(pg.apps.fs, 'all');
+  assert.equal(pg.apps.shop_dev, 'all');
+  assert.equal(pg.apps.fetch, 'read');
+  assert.equal(pg.apps.shell, 'off');
+  assert.equal(pg.special['channel.create'], false);
+
+  applyPregrantAction(pg, 'preset', { preset: 'full', apps: sampleApps });
+  assert.equal(detectPregrantPreset(pg, sampleApps, 'all'), 'full');
+  assert.equal(pg.apps.shell, 'all');
+  assert.equal(pg.apps.fetch, 'read');
+  assert.equal(pg.special['channel.create'], true);
+  const fullHtml = renderPregrantPicker(pg, { prefix: 'ucpg', label: '默认工具权限', scope: 'all', apps: sampleApps });
+  assert.match(fullHtml, /id="ucpg-preset-full"[^>]*aria-checked="true"/);
+  assert.match(fullHtml, /class="muted small pg-custom-count">已开 5 项<\/span>/);
+
+  // 微调其中一项自动变为 custom 并展示自定义胶囊
+  applyPregrantAction(pg, 'app', { app: 'shell', v: 'off' });
+  assert.equal(detectPregrantPreset(pg, sampleApps, 'all'), 'custom');
+  const customHtml = renderPregrantPicker(pg, { prefix: 'ucpg', label: '默认工具权限', scope: 'all', apps: sampleApps });
+  assert.match(customHtml, /class="tag pg-custom-pill">自定义 · 已开 4 项<\/span>/);
+  assert.match(customHtml, /class="sel pg-cell-sel is-all" id="ucpg-app-fs"/);
+  assert.match(customHtml, /class="sel pg-cell-sel is-read" id="ucpg-app-fetch"/);
+  assert.match(customHtml, /class="sel pg-cell-sel is-off" id="ucpg-app-shell"/);
+
+  // stateFromRules 与 diffPregrantRules：识别 * / *:read / channel.create，保留单命令 extraRules，忽略 project.create
+  const sampleRules = [
+    { id: 10, scope: 'all', app: 'project', cmd: 'project.create', expires_at: null },
+    { id: 11, scope: 'all', app: 'fs', cmd: '*', expires_at: null },
+    { id: 12, scope: 'all', app: 'fetch', cmd: '*:read', expires_at: null },
+    { id: 13, scope: 'all', app: 'channel', cmd: 'channel.create', expires_at: null },
+    { id: 14, scope: 'all', app: 'shell', cmd: 'shell.exec', expires_at: null },
+  ];
+  const hydrated = stateFromRules(sampleRules, sampleApps, 'all');
+  assert.equal(hydrated.state.apps.fs, 'all');
+  assert.equal(hydrated.state.apps.fetch, 'read');
+  assert.equal(hydrated.state.apps.shell, 'off');
+  assert.equal(hydrated.state.special['channel.create'], true);
+  assert.deepEqual(hydrated.extraRules.map(r => r.id), [14], '单条命令规则应归入 extraRules 而不被覆盖');
+  assert.deepEqual(diffPregrantRules(sampleRules, hydrated.state, sampleApps, 'all'), { toGrant: [], toRevoke: [] }, '未改动时 diff 为空');
+
+  const nextState = createPregrantState(false);
+  applyPregrantAction(nextState, 'preset', { preset: 'readonly', apps: sampleApps });
+  const switchedDiff = diffPregrantRules(sampleRules, nextState, sampleApps, 'all');
+  assert.deepEqual(switchedDiff.toRevoke.sort((a, b) => a - b), [11, 13], '切到仅查看应撤销 fs * 与 channel.create，不碰 extraRules #14');
+  assert.deepEqual(switchedDiff.toGrant, [
+    { scope: 'all', app: 'fs', cmd: '*:read' },
+    { scope: 'all', app: 'shop_dev', cmd: '*:read' },
+  ]);
+
+  // renderGrantSummaryRow 友好映射 *:read / * 与内置应用名，同时保留单条命令规则原样显示
+  const summaryOpts = { projectName: id => id, time: () => '12:00' };
+  const readSummary = renderGrantSummaryRow({ id: 1, scope: 'all', app: 'fs', cmd: '*:read', source: 'pregrant' }, summaryOpts);
+  const allSummary = renderGrantSummaryRow({ id: 2, scope: 'all', app: 'shell', cmd: '*', source: 'pregrant' }, summaryOpts);
+  const exactSummary = renderGrantSummaryRow({ id: 3, scope: 'project', project: 'acme', app: 'fs', cmd: 'fs.read', source: 'approval' }, summaryOpts);
+  assert.match(readSummary, /<span>文件<\/span> <code class="muted small" translate="no">fs<\/code> · <span class="tag">仅查看<\/span>/);
+  assert.match(allSummary, /<span>命令行<\/span> <code class="muted small" translate="no">shell<\/code> · <span class="tag">全部<\/span>/);
+  assert.match(exactSummary, /<span>文件<\/span> <code class="muted small" translate="no">fs<\/code> · <code translate="no">fs\.read<\/code>/);
+
+  // 3. user-detail 全局工具权限保存：部分失败保留未写入项并透出 error.detail，再次保存仅补写剩余项
   const writeCalls = [];
   let refreshedRules = 0;
+  let nextDetailRuleId = 100;
   const uState = {};
   const uP = {
     me: { id: 'admin', role: 'owner' },
     projects: [{ id: 'acme', name: 'acme', kind: 'user' }],
     rules: [],
-    modal: {
-      kind: 'user-detail',
-      uid: 'alice',
-      pg: { open: true, project: '', caps: ['project.create'], apps: { fetch: { mode: 'read', cmds: [] } } },
-      grantBusy: false,
-      grantErr: '',
+    modal: null,
+    data: {
+      users: { value: [{ id: 'alice', account: 'alice', display_name: '爱丽丝', role: 'member', status: 'active' }] },
+      apps: { value: sampleApps },
     },
-    data: { users: { value: [{ id: 'alice', account: 'alice', display_name: '爱丽丝', role: 'member', status: 'active' }] }, apps: { value: [] } },
   };
   const up = userPages({
     P: uP, S: { focus: null },
@@ -1928,21 +2001,40 @@ test('Batch B 评审回归：预授权过滤、member 新建项目零 app.list�
     projectOf: id => uP.projects.find(p => p.id === id),
     time: () => '12:00',
     render() {}, refresh: async () => {}, refreshRules: async () => { refreshedRules++; },
-    openModal() {}, failModal() {}, readModal() {}, submit: async () => {},
-    write: async (_k, _c, args) => {
-      writeCalls.push(args);
-      if (writeCalls.length === 2) throw Object.assign(new Error('denied'), { code: 'FORBIDDEN', detail: '禁止对系统应用授权' });
-      return { rule: { id: 1 } };
+    openModal: m => { uP.modal = { errs: {}, form: {}, ...m }; }, failModal() {}, readModal() {}, submit: async () => {},
+    write: async (_k, cmd, args) => {
+      writeCalls.push({ cmd, args });
+      if (cmd === 'rule.grant' && args.app === 'fetch' && writeCalls.length === 2) {
+        throw Object.assign(new Error('denied'), { code: 'FORBIDDEN', detail: '禁止对系统应用授权' });
+      }
+      if (cmd === 'rule.grant') {
+        const rule = { id: ++nextDetailRuleId, ...args, source: 'pregrant', expires_at: null };
+        uP.rules.push(rule);
+        return { rule };
+      }
+      return {};
     },
     gone: () => false,
   });
-  up.acts['user-grant-add-ok']();
+  up.acts['user-detail']({ dataset: { id: 'alice' } });
+  refreshedRules = 0;
+  up.onInput({ target: { id: 'udpg-app-fs', dataset: { pgSelect: 'udpg', pgApp: 'fs' }, value: 'read' } });
+  up.onInput({ target: { id: 'udpg-app-fetch', dataset: { pgSelect: 'udpg', pgApp: 'fetch' }, value: 'read' } });
+  up.acts['user-update-ok']();
   await new Promise(r => setTimeout(r, 0));
   assert.equal(writeCalls.length, 2);
-  assert.deepEqual(uP.modal.pg.caps, [], '已写入的 project.create 应从待提交列表移除避免重试重复');
-  assert.equal(uP.modal.pg.apps.fetch.mode, 'read', '失败项保留供修正或重试');
-  assert.equal(uP.modal.grantErr, '禁止对系统应用授权');
+  assert.equal(uP.rules.length, 1, '第 1 条 fs *:read 写入成功');
+  assert.equal(uP.modal.errs._, '禁止对系统应用授权');
   assert.equal(refreshedRules, 1);
+  // 重试仅补写未落库的 fetch *:read
+  writeCalls.length = 0;
+  up.acts['user-update-ok']();
+  await new Promise(r => setTimeout(r, 0));
+  assert.deepEqual(writeCalls, [{
+    cmd: 'rule.grant',
+    args: { grantee_type: 'user', grantee_id: 'alice', scope: 'all', app: 'fetch', cmd: '*:read' },
+  }]);
+  assert.equal(uP.modal.infoSaved, true);
 
   // 4. 获批 member 打开「新建项目」零 app.list / providers 调用
   const dataRequested = [];
@@ -2040,4 +2132,807 @@ test('Batch B 评审回归：预授权过滤、member 新建项目零 app.list�
   fakeNodes.splice(0, fakeNodes.length, userStatusJa);
   apply({ querySelectorAll: () => [] }, 'ja');
   assert.equal(userStatusJa.nodeValue, '有効');
+});
+
+test('用户管理界面不硬编码连接器专属字段，权限双开关与频道内快速新建账号并添加行为正确', async () => {
+  const usersSrc = readFileSync(new URL('./pages/users.js', import.meta.url), 'utf8');
+  const i18nSrc = readFileSync(new URL('./i18n.js', import.meta.url), 'utf8');
+  const forbiddenConnectorField = new RegExp(['ding' + 'talk', 'staff' + '_id', 'staff' + ' id', '钉' + '钉'].join('|'), 'i');
+  assert.doesNotMatch(usersSrc, forbiddenConnectorField);
+  assert.doesNotMatch(i18nSrc, forbiddenConnectorField);
+
+  const { userPages, createPregrantState } = await import('./pages/users.js');
+  const { projectPages } = await import('./pages/project.js');
+  const writeCalls = [];
+  let submitCall = null;
+  const uState = {};
+  const adminUser = {
+    id: 'admin',
+    account: 'admin',
+    display_name: 'Admin',
+    role: 'owner',
+    status: 'active',
+  };
+  const alice = {
+    id: 'alice',
+    account: 'alice',
+    display_name: '爱丽丝',
+    role: 'member',
+    status: 'active',
+    external_ids: { ext_account: 'ext-001' },
+  };
+  const uP = {
+    me: { id: 'admin', role: 'owner' },
+    projects: [],
+    rules: [],
+    modal: null,
+    data: { users: { value: [adminUser, alice] }, apps: { value: [] } },
+  };
+  const up = userPages({
+    P: uP, S: { focus: null },
+    state: (k, init) => (uState[k] ??= init()),
+    data: k => uP.data[k],
+    need: k => ({ values: [uP.data[k].value] }),
+    projectOf: () => null,
+    time: () => '12:00',
+    render() {},
+    refresh: async () => {},
+    refreshRules: async () => {},
+    openModal: m => { uP.modal = { errs: {}, form: {}, ...m }; },
+    failModal() {},
+    readModal() {},
+    submit: async (_m, _k, cmd, args) => { submitCall = { cmd, args }; },
+    write: async (_k, cmd, args) => { writeCalls.push({ cmd, args }); return {}; },
+    gone: () => false,
+  });
+
+  // 1. 开通账号弹窗：无身份下拉框、展示两个系统权限复选框；勾选「允许自己创建项目」提交带 project.create 预授权；勾选「设为系统 Owner」隐藏建项目与预授权选择器
+  up.acts['user-add']({});
+  let createModalOut = up.modals['user-create'](uP.modal);
+  assert.doesNotMatch(createModalOut.body, forbiddenConnectorField);
+  assert.doesNotMatch(createModalOut.body, /id="f-uRole"/);
+  assert.match(createModalOut.body, /id="f-ucAllowCreateProject"/);
+  assert.match(createModalOut.body, /id="f-ucIsOwner"/);
+  assert.match(createModalOut.body, /id="ucpg-toggle"/);
+
+  up.acts['uc-toggle-owner']();
+  createModalOut = up.modals['user-create'](uP.modal);
+  assert.doesNotMatch(createModalOut.body, /id="f-ucAllowCreateProject"/);
+  assert.doesNotMatch(createModalOut.body, /id="ucpg-toggle"/);
+  assert.match(createModalOut.body, /所有者默认拥有全部系统权限，无需单独预授权/);
+
+  up.acts['uc-toggle-owner']();
+  up.acts['uc-toggle-create-project']();
+  uP.modal.form = { uAccount: 'bob', uDisplayName: '鲍勃', uPassword: '' };
+  up.acts['user-create-ok']();
+  await new Promise(r => setTimeout(r, 0));
+  assert.deepEqual(submitCall, {
+    cmd: 'user.create',
+    args: {
+      account: 'bob',
+      display_name: '鲍勃',
+      role: 'member',
+      pregrants: [{ app: 'project', cmd: 'project.create', scope: 'all' }],
+    },
+  });
+
+  // 2. 用户详情弹窗：编辑当前登录所有者（且最后一个活跃所有者）时禁取消所有者权限
+  up.acts['user-detail']({ dataset: { id: 'admin' } });
+  const adminDetail = up.modals['user-detail'](uP.modal);
+  assert.doesNotMatch(adminDetail.body, /id="f-udRole"/);
+  assert.match(adminDetail.body, /id="f-udIsOwner"[^>]*checked[^>]*disabled/);
+  assert.match(adminDetail.body, /所有者默认拥有全部系统权限，无需单独预授权/);
+
+  // 3. 用户详情弹窗：成员开启/关闭「允许自己创建项目」走 rule.grant / rule.revoke，提升为 Owner 仅提交 id/display_name/role
+  up.acts['user-detail']({ dataset: { id: 'alice' } });
+  assert.deepEqual(uP.modal.form, { udDisplayName: '爱丽丝' });
+  assert.equal(uP.modal.isOwner, false);
+  assert.equal(uP.modal.allowCreateProject, false);
+  const detailModalOut = up.modals['user-detail'](uP.modal);
+  assert.doesNotMatch(detailModalOut.body, forbiddenConnectorField);
+  assert.match(detailModalOut.body, /id="f-udAllowCreateProject"/);
+  assert.match(detailModalOut.body, /id="f-udIsOwner"/);
+
+  // 开启「允许自己创建项目」
+  up.acts['ud-toggle-create-project']();
+  up.acts['user-update-ok']();
+  await new Promise(r => setTimeout(r, 0));
+  assert.deepEqual(writeCalls.splice(0), [{
+    cmd: 'rule.grant',
+    args: { grantee_type: 'user', grantee_id: 'alice', app: 'project', cmd: 'project.create', scope: 'all' },
+  }]);
+
+  // 已有规则时关闭「允许自己创建项目」触发 rule.revoke
+  uP.rules = [{ id: 88, grantee_type: 'user', grantee_id: 'alice', app: 'project', cmd: 'project.create', scope: 'all', expires_at: null }];
+  up.acts['user-detail']({ dataset: { id: 'alice' } });
+  assert.equal(uP.modal.allowCreateProject, true);
+  up.acts['ud-toggle-create-project']();
+  up.acts['user-update-ok']();
+  await new Promise(r => setTimeout(r, 0));
+  assert.deepEqual(writeCalls.splice(0), [{
+    cmd: 'rule.revoke',
+    args: { id: 88 },
+  }]);
+
+  // 修改显示名并设为系统 Owner：仅提交 { id, display_name, role }，不含 external_ids
+  uP.modal.form.udDisplayName = '爱丽丝·新';
+  up.acts['ud-toggle-owner']();
+  up.acts['user-update-ok']();
+  await new Promise(r => setTimeout(r, 0));
+  assert.deepEqual(writeCalls.splice(0), [{
+    cmd: 'user.update',
+    args: { id: 'alice', display_name: '爱丽丝·新', role: 'owner' },
+  }]);
+
+  // 4. 频道设置成员页签：移除触发模式控件；全员已在频道（candidates=0）时仍展示「暂无其他已有账号」与「+ 新建账号并添加」；创建 member（含项目级预授权）后立即调用 channel.member_add
+  const chWrites = [];
+  const chRefreshed = [];
+  const cP = {
+    loaded: true,
+    me: { id: 'admin', role: 'owner' },
+    projects: [{ id: 'demo', name: 'demo', kind: 'user', disabled_apps: [] }],
+    channels: [{ id: 'ch-demo', project: 'demo', name: 'default', apps: {}, trigger_mode: 'normal', member_count: 2 }],
+    rules: [],
+    modal: null,
+    data: {
+      apps: {
+        value: [
+          { name: 'fs', enabled: true, builtin: true, cmds: [{ name: 'fs.read', read_only: true }, { name: 'fs.write', read_only: false }] },
+          { name: 'shell', enabled: true, builtin: true, cmds: [{ name: 'shell.exec', read_only: false }] },
+          { name: 'fetch', enabled: true, builtin: true, cmds: [{ name: 'fetch.get', read_only: true }] },
+        ],
+      },
+      'channelMembers:ch-demo': {
+        value: {
+          trigger_mode: 'normal',
+          members: [
+            { user_id: 'admin', account: 'admin', display_name: 'Admin', role: 'owner' },
+            { user_id: 'alice', account: 'alice', display_name: 'Alice', role: 'member' },
+          ],
+        },
+      },
+      userDirectory: {
+        value: [
+          { id: 'admin', account: 'admin', display_name: 'Admin', role: 'owner' },
+          { id: 'alice', account: 'alice', display_name: 'Alice', role: 'member' },
+        ],
+      },
+    },
+  };
+  let nextRuleId = 500;
+  let failSecondGrant = false;
+  const cp = projectPages({
+    P: cP, S: { focus: null },
+    state: (_k, init) => init(),
+    data: k => cP.data[k] ?? { value: [] },
+    need: (...ks) => ({ values: ks.map(k => (cP.data[k] ?? { value: [] }).value) }),
+    openModal: m => { cP.modal = { errs: {}, form: {}, ...m }; },
+    projectOf: id => cP.projects.find(p => p.id === id),
+    channelOf: id => cP.channels.find(c => c.id === id),
+    time: () => '12:00',
+    readModal() {},
+    render() {},
+    hasProviderPause: () => false,
+    refresh: async (...keys) => { chRefreshed.push(...keys); },
+    refreshRules: async () => { chRefreshed.push('rules'); },
+    write: async (_k, cmd, args) => {
+      chWrites.push({ cmd, args });
+      if (cmd === 'user.create') return { user: { id: args.account, account: args.account }, grants: [] };
+      if (cmd === 'rule.grant') {
+        if (failSecondGrant && chWrites.filter(x => x.cmd === 'rule.grant').length === 2) {
+          throw Object.assign(new Error('denied'), { code: 'FORBIDDEN', detail: '禁止授予该应用' });
+        }
+        const rule = { id: ++nextRuleId, ...args, source: 'pregrant', expires_at: null };
+        cP.rules.push(rule);
+        return { rule };
+      }
+      if (cmd === 'rule.revoke') return { ok: true };
+      if (args.user_id === 'dave') throw Object.assign(new Error('add failed'), { code: 'EXECUTION_FAILED' });
+      return { member_count: 3 };
+    },
+    gone: () => false,
+    failBlock: () => '',
+    skeleton: () => '',
+  });
+  cp.acts['run-model']({ dataset: { cid: 'ch-demo', tab: 'members' } });
+  let csModalOut = cp.modals['channel-settings'](cP.modal);
+  let csHtml = csModalOut.body;
+  assert.doesNotMatch(csHtml, /id="cs-trigger-mode"|触发模式/);
+  assert.match(csHtml, /<h3 class="sub-h">当前成员<\/h3>/);
+  assert.match(csHtml, /<h3 class="sub-h">添加成员<\/h3>/);
+  assert.match(csHtml, /暂无其他已有账号/);
+  assert.match(csHtml, /class="btn ghost sm" id="cs-member-grants-alice" data-act="cs-member-grants" data-uid="alice">权限<\/button>/);
+  assert.doesNotMatch(csHtml, /data-act="cs-member-grants" data-uid="admin"/, '所有者不显示项目权限按钮');
+  assert.match(csHtml, /class="btn ghost" id="cs-member-new" data-act="cs-member-new">\+ 新建账号并添加<\/button>/);
+  assert.equal(csModalOut.cancel, false, '成员主视图不显示取消按钮');
+  assert.match(csModalOut.actions, /data-act="modal-close">关闭<\/button>/, '成员主视图底栏显示关闭按钮');
+  assert.doesNotMatch(csModalOut.actions, /data-act="cs-save"/, '成员主视图不显示禁用保存按钮');
+
+  // 4a. 进入「新建账号并添加」子视图：2列账号/显示名 + 方案 A 本项目权限预设 + 智能底栏 [返回][新建并添加]
+  cp.acts['cs-member-new']();
+  assert.deepEqual(cP.modal.membersSubView, { mode: 'create' });
+  csModalOut = cp.modals['channel-settings'](cP.modal);
+  csHtml = csModalOut.body;
+  assert.match(csHtml, /data-act="cs-members-back">← 返回成员列表<\/button>/);
+  assert.match(csHtml, /新建账号并添加到本频道/);
+  assert.match(csHtml, /class="cs-field-pair"[^]*id="f-qcAccount"[^]*id="f-qcDisplayName"/);
+  assert.match(csHtml, /id="f-qcPassword"/);
+  assert.match(csHtml, /class="pg-picker-title">本项目权限<\/span>/);
+  assert.match(csHtml, /id="csqcpg-preset-approval"[^>]*aria-checked="true"/);
+  assert.match(csHtml, /class="pg-custom-toggle" id="csqcpg-toggle"[^>]*aria-expanded="false"/);
+  assert.doesNotMatch(csHtml, /└|设为系统所有者|允许自己创建项目|特殊能力/);
+  assert.match(csModalOut.actions, /data-act="cs-members-back">返回<\/button>/);
+  assert.match(csModalOut.actions, /id="cs-qc-submit" data-act="cs-qc-submit" disabled>新建并添加<\/button>/);
+
+  cP.modal.form = { qcAccount: 'charlie', qcDisplayName: '查理', qcPassword: 'pw-charlie-1' };
+  cp.acts['csqcpg-toggle']();
+  csModalOut = cp.modals['channel-settings'](cP.modal);
+  assert.match(csModalOut.body, /允许在本项目创建频道/);
+  assert.doesNotMatch(csModalOut.body, /<code[^>]*>channel\.create<\/code>/);
+  assert.match(csModalOut.actions, /id="cs-qc-submit" data-act="cs-qc-submit">新建并添加<\/button>/);
+  cp.onInput({ target: { id: 'csqcpg-app-fetch', dataset: { pgSelect: 'csqcpg', pgApp: 'fetch' }, value: 'read' } });
+  cp.acts['cs-qc-submit']();
+  await new Promise(r => setTimeout(r, 0));
+  assert.deepEqual(chWrites.splice(0), [
+    {
+      cmd: 'user.create',
+      args: {
+        account: 'charlie',
+        display_name: '查理',
+        role: 'member',
+        password: 'pw-charlie-1',
+        pregrants: [{ scope: 'project', project: 'demo', app: 'fetch', cmd: '*:read' }],
+      },
+    },
+    {
+      cmd: 'channel.member_add',
+      args: { channel: 'ch-demo', user_id: 'charlie' },
+    },
+  ]);
+  assert.equal(cP.modal.membersSubView, null);
+  assert.equal(cP.modal.form.qcAccount, '');
+  assert.ok(chRefreshed.includes('users') && chRefreshed.includes('channelMembers:ch-demo') && chRefreshed.includes('rules'));
+
+  // 4b. user.create 成功但 channel.member_add 失败时刷新用户列表并给出明确错误提示
+  chRefreshed.length = 0;
+  cp.acts['cs-member-new']();
+  cP.modal.form = { qcAccount: 'dave', qcDisplayName: '戴夫', qcPassword: '' };
+  cp.acts['cs-qc-submit']();
+  await new Promise(r => setTimeout(r, 0));
+  assert.equal(cP.modal.quickCreateErr, '账号已创建，但无法添加到频道，请返回成员列表添加。');
+  assert.ok(chRefreshed.includes('users') && chRefreshed.includes('userDirectory'));
+  cp.acts['cs-members-back']();
+  assert.equal(cP.modal.membersSubView, null);
+
+  // 4c. 进入已有普通成员「项目权限」子视图（单一真源编辑器）：无重复列表、预设切换 diff 保存、部分失败重试、单独命令 extraRules
+  chWrites.length = 0;
+  chRefreshed.length = 0;
+  cp.acts['cs-member-grants']({ dataset: { uid: 'alice' } });
+  assert.deepEqual(cP.modal.membersSubView, { mode: 'grants', userId: 'alice' });
+  csModalOut = cp.modals['channel-settings'](cP.modal);
+  assert.match(csModalOut.body, /data-act="cs-members-back">← 返回成员列表<\/button>/);
+  assert.match(csModalOut.body, /translate="no">Alice<\/span><span>（本项目权限）<\/span>/);
+  assert.doesNotMatch(csModalOut.body, /当前已生效的本项目授权|暂未配置本项目预授权|新增 \/ 调整本项目预授权|其他单独放行的命令/, '无单条命令规则时不渲染冗余列表');
+  assert.match(csModalOut.body, /id="csmgpg-preset-approval"[^>]*aria-checked="true"/);
+  assert.match(csModalOut.body, /id="csmgpg-toggle"[^>]*aria-expanded="false"/);
+  assert.match(csModalOut.actions, /data-act="cs-members-back">返回<\/button>/);
+  assert.match(csModalOut.actions, /id="cs-grant-save" data-act="cs-grant-save" disabled>保存权限<\/button>/);
+
+  // 部分失败：选择自定义两项（channel.create + fetch:read），第 1 条写入成功、第 2 条失败 -> 保留剩余项可重试
+  failSecondGrant = true;
+  cp.acts['csmgpg-toggle']();
+  cp.onInput({ target: { id: 'csmgpg-special-channel-create', dataset: { pgSelect: 'csmgpg', pgSpecial: 'channel.create' }, value: 'on' } });
+  cp.onInput({ target: { id: 'csmgpg-app-fetch', dataset: { pgSelect: 'csmgpg', pgApp: 'fetch' }, value: 'read' } });
+  csModalOut = cp.modals['channel-settings'](cP.modal);
+  assert.match(csModalOut.body, /自定义 · 已开 2 项/);
+  assert.match(csModalOut.actions, /id="cs-grant-save" data-act="cs-grant-save">保存权限<\/button>/);
+  cp.acts['cs-grant-save']();
+  await new Promise(r => setTimeout(r, 0));
+  assert.equal(cP.modal.grantErr, '禁止授予该应用');
+  assert.equal(cP.rules.length, 1, '已写入的 channel.create 已生效');
+  assert.deepEqual(cP.modal.membersSubView, { mode: 'grants', userId: 'alice' }, '部分失败停留在子视图供重试');
+
+  // 重试剩余项并全部成功 -> 自动返回成员列表并展示权限标签
+  failSecondGrant = false;
+  chWrites.length = 0;
+  cp.acts['cs-grant-save']();
+  await new Promise(r => setTimeout(r, 0));
+  assert.deepEqual(chWrites.splice(0), [{
+    cmd: 'rule.grant',
+    args: { grantee_type: 'user', grantee_id: 'alice', scope: 'project', project: 'demo', app: 'fetch', cmd: '*:read' },
+  }]);
+  assert.equal(cP.modal.membersSubView, null, '保存成功后返回成员列表');
+  assert.equal(cP.rules.length, 2);
+
+  // 重新进入 Alice 项目权限：当前为自定义组合自动展开，点「全部放行」再切「仅查看」验证完整 revoke + grant diff
+  cp.acts['cs-member-grants']({ dataset: { uid: 'alice' } });
+  csModalOut = cp.modals['channel-settings'](cP.modal);
+  assert.match(csModalOut.body, /id="csmgpg-toggle"[^>]*aria-expanded="true"/, '自定义组合打开时自动展开微调区');
+  assert.match(csModalOut.body, /自定义 · 已开 2 项/);
+  cp.acts['csmgpg-preset']({ dataset: { v: 'full' } });
+  chWrites.length = 0;
+  cp.acts['cs-grant-save']();
+  await new Promise(r => setTimeout(r, 0));
+  assert.deepEqual(chWrites.splice(0), [
+    { cmd: 'rule.grant', args: { grantee_type: 'user', grantee_id: 'alice', scope: 'project', project: 'demo', app: 'fs', cmd: '*' } },
+    { cmd: 'rule.grant', args: { grantee_type: 'user', grantee_id: 'alice', scope: 'project', project: 'demo', app: 'shell', cmd: '*' } },
+  ]);
+  csModalOut = cp.modals['channel-settings'](cP.modal);
+  assert.match(csModalOut.body, /<span class="tag pg-member-tag">全部放行<\/span>/);
+
+  // 从「全部放行」切到「仅查看」：撤销 channel.create、fs *、shell *，授予 fs *:read，保留 fetch *:read
+  cp.acts['cs-member-grants']({ dataset: { uid: 'alice' } });
+  csModalOut = cp.modals['channel-settings'](cP.modal);
+  assert.match(csModalOut.body, /id="csmgpg-preset-full"[^>]*aria-checked="true"/);
+  assert.match(csModalOut.body, /id="csmgpg-toggle"[^>]*aria-expanded="false"/, '命中预设时默认折叠微调区');
+  cp.acts['csmgpg-preset']({ dataset: { v: 'readonly' } });
+  chWrites.length = 0;
+  cp.acts['cs-grant-save']();
+  await new Promise(r => setTimeout(r, 0));
+  const revokes = chWrites.filter(w => w.cmd === 'rule.revoke');
+  const grants = chWrites.filter(w => w.cmd === 'rule.grant');
+  assert.equal(revokes.length, 3, '应撤销 channel.create、fs * 与 shell *');
+  assert.deepEqual(grants, [
+    { cmd: 'rule.grant', args: { grantee_type: 'user', grantee_id: 'alice', scope: 'project', project: 'demo', app: 'fs', cmd: '*:read' } },
+  ]);
+
+  // 当存在单条命令规则（如聊天审批放行的 fs.read）时，底部展示「其他单独放行的命令」并支持撤销
+  cP.rules.push({ id: 901, grantee_type: 'user', grantee_id: 'alice', scope: 'project', project: 'demo', app: 'fs', cmd: 'fs.read', source: 'approval', expires_at: null });
+  cp.acts['cs-member-grants']({ dataset: { uid: 'alice' } });
+  csModalOut = cp.modals['channel-settings'](cP.modal);
+  assert.match(csModalOut.body, /其他单独放行的命令/);
+  assert.match(csModalOut.body, /data-act="cs-grant-revoke" data-id="901">撤销<\/button>/);
+  chWrites.length = 0;
+  cp.acts['cs-grant-revoke']({ dataset: { id: '901' } });
+  await new Promise(r => setTimeout(r, 0));
+  assert.deepEqual(chWrites.splice(0), [{ cmd: 'rule.revoke', args: { id: 901 } }]);
+  assert.equal(cP.rules.some(r => r.id === 901), false);
+
+  // 切离成员页签自动重置子视图并恢复 [取消][保存] 底栏
+  cp.acts['cs-tab']({ dataset: { v: 'role' } });
+  assert.equal(cP.modal.membersSubView, null);
+  cP.data['roles:demo:ch-demo'] = { value: { roles: { main: { model: { effective: null }, effort: { effective: null }, prompt: { effective: 'x', source: 'builtin' } }, worker: { models: { effective: [], invalid: [] }, effort: { effective: null }, prompt: { effective: 'y', source: 'builtin' } } } } };
+  cP.data['roles:demo'] = cP.data['roles:demo:ch-demo'];
+  csModalOut = cp.modals['channel-settings'](cP.modal);
+  assert.equal(csModalOut.cancel, true);
+  assert.match(csModalOut.actions, /data-act="cs-save"/);
+});
+
+test('EN/JA 下用户列表与频道设置成员页签的角色徽章和页签文案完整翻译且无中文残留', async () => {
+  const { userPages } = await import('./pages/users.js');
+  const { projectPages } = await import('./pages/project.js');
+  const i18nSrc = readFileSync(new URL('./i18n.js', import.meta.url), 'utf8');
+
+  const VOID_TAGS = new Set(['input', 'img', 'br', 'hr']);
+  function parseMiniDom(html) {
+    const root = { tag: '#root', attrs: {}, parent: null, children: [] };
+    const stack = [root];
+    const tokRe = /<!--[\s\S]*?-->|<\/([a-z0-9-]+)\s*>|<([a-z0-9-]+)((?:\s+[^<>]*?)?)\s*(\/?)>|([^<]+)/gi;
+    let m;
+    while ((m = tokRe.exec(html))) {
+      const parent = stack.at(-1);
+      if (m[1]) {
+        const closeTag = m[1].toLowerCase();
+        while (stack.length > 1 && stack.at(-1).tag !== closeTag) stack.pop();
+        if (stack.length > 1) stack.pop();
+      } else if (m[2]) {
+        const tag = m[2].toLowerCase();
+        const attrs = {};
+        const attrRe = /([a-z0-9:-]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>/]+)))?/gi;
+        let am;
+        while ((am = attrRe.exec(m[3] || ''))) {
+          attrs[am[1].toLowerCase()] = am[2] ?? am[3] ?? am[4] ?? '';
+        }
+        const el = {
+          tag,
+          attrs,
+          parent,
+          children: [],
+          dataset: Object.fromEntries(
+            Object.entries(attrs)
+              .filter(([k]) => k.startsWith('data-'))
+              .map(([k, v]) => [k.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase()), v]),
+          ),
+          getAttribute: k => (Object.hasOwn(attrs, k) ? attrs[k] : null),
+          setAttribute: (k, v) => { attrs[k] = String(v); },
+          matchesOne(sel) {
+            const s = sel.trim();
+            if (s === '[translate="no"]') return attrs.translate === 'no';
+            if (s === '[data-pl]') return Object.hasOwn(attrs, 'data-pl');
+            if (s === '[data-sg]') return Object.hasOwn(attrs, 'data-sg');
+            if (s === '[role="columnheader"]') return attrs.role === 'columnheader';
+            if (s.startsWith('.')) return (attrs.class || '').split(/\s+/).includes(s.slice(1));
+            return tag === s;
+          },
+          closest(selList) {
+            const parts = selList.split(',');
+            for (let cur = this; cur && cur.tag !== '#root'; cur = cur.parent) {
+              if (parts.some(p => cur.matchesOne(p))) return cur;
+            }
+            return null;
+          },
+        };
+        parent.children.push(el);
+        if (!m[4] && !VOID_TAGS.has(tag)) stack.push(el);
+      } else if (m[5]) {
+        parent.children.push({ text: true, nodeValue: m[5], parentElement: parent });
+      }
+    }
+    const textNodes = [];
+    const elements = [];
+    const walk = node => {
+      for (const ch of node.children ?? []) {
+        if (ch.text) textNodes.push(ch);
+        else { elements.push(ch); walk(ch); }
+      }
+    };
+    walk(root);
+    return {
+      root,
+      textNodes,
+      elements,
+      querySelectorAll(sel) {
+        const names = [...sel.matchAll(/\[([a-z-]+)\]/g)].map(x => x[1]);
+        return elements.filter(el => names.some(a => Object.hasOwn(el.attrs, a)));
+      },
+      serialize(node = root) {
+        if (node.text) return node.nodeValue;
+        const inner = (node.children ?? []).map(c => this.serialize(c)).join('');
+        if (node.tag === '#root') return inner;
+        const attrsStr = Object.entries(node.attrs).map(([k, v]) => (v === '' ? ` ${k}` : ` ${k}="${v}"`)).join('');
+        return VOID_TAGS.has(node.tag) ? `<${node.tag}${attrsStr}>` : `<${node.tag}${attrsStr}>${inner}</${node.tag}>`;
+      },
+    };
+  }
+
+  function applyI18nToHtml(html, lang) {
+    const dom = parseMiniDom(html);
+    const warnings = [];
+    let idx = 0;
+    const applyCtx = {
+      window: {},
+      console: { warn: msg => warnings.push(String(msg)) },
+      Intl,
+      NodeFilter: { SHOW_TEXT: 4 },
+      document: {
+        createTreeWalker: () => ({
+          currentNode: null,
+          nextNode() {
+            this.currentNode = dom.textNodes[idx++];
+            return Boolean(this.currentNode);
+          },
+        }),
+      },
+    };
+    vm.createContext(applyCtx);
+    vm.runInContext(i18nSrc, applyCtx);
+    applyCtx.window.OCTO_I18N.apply(dom, lang);
+    return { html: dom.serialize(), dom, warnings };
+  }
+
+  const uP = {
+    me: { id: 'admin', role: 'owner' },
+    projects: [{ id: 'demo', name: 'demo', kind: 'user' }],
+    rules: [
+      { id: 1, grantee_type: 'user', grantee_id: 'alice', scope: 'project', project: 'demo', app: 'fs', cmd: 'fs.read', source: 'approval', expires_at: null },
+    ],
+    modal: null,
+    data: {
+      users: {
+        value: [
+          { id: 'admin', account: 'admin', display_name: 'Admin', role: 'owner', status: 'active' },
+          { id: 'alice', account: 'alice', display_name: 'Alice', role: 'member', status: 'active', grant_count: 1 },
+        ],
+      },
+      apps: {
+        value: [
+          { name: 'fs', enabled: true, builtin: true, cmds: [{ name: 'fs.read', read_only: true }, { name: 'fs.write', read_only: false }] },
+          { name: 'shell', enabled: true, builtin: true, cmds: [{ name: 'shell.exec', read_only: false }] },
+          { name: 'fetch', enabled: true, builtin: true, cmds: [{ name: 'fetch.get', read_only: true }] },
+        ],
+      },
+    },
+  };
+  const up = userPages({
+    P: uP, S: { focus: null },
+    state: (_k, init) => init(),
+    data: k => uP.data[k],
+    need: k => ({ values: [uP.data[k].value] }),
+    projectOf: id => uP.projects.find(p => p.id === id),
+    time: () => '12:00',
+    render() {},
+    refresh: async () => {},
+    refreshRules: async () => {},
+    openModal: m => { uP.modal = { errs: {}, form: {}, ...m }; },
+    failModal() {},
+    readModal() {},
+    submit: async () => {},
+    write: async () => ({}),
+    gone: () => false,
+  });
+  const usersHtml = up.views.users();
+  up.acts['user-add']({});
+  up.acts['ucpg-toggle']();
+  const userCreateOut = up.modals['user-create'](uP.modal);
+  up.acts['user-detail']({ dataset: { id: 'alice' } });
+  up.acts['udpg-toggle']();
+  const userDetailOut = up.modals['user-detail'](uP.modal);
+
+  const cP = {
+    loaded: true,
+    me: { id: 'admin', role: 'owner' },
+    projects: [{ id: 'demo', name: 'demo', kind: 'user', disabled_apps: [] }],
+    channels: [{ id: 'ch-demo', project: 'demo', name: 'default', apps: {}, trigger_mode: 'normal', member_count: 2 }],
+    rules: [],
+    modal: null,
+    data: {
+      apps: { value: [] },
+      'channelMembers:ch-demo': {
+        value: {
+          trigger_mode: 'normal',
+          members: [
+            { user_id: 'admin', account: 'admin', display_name: 'Admin', role: 'owner' },
+            { user_id: 'alice', account: 'alice', display_name: 'Alice', role: 'member' },
+          ],
+        },
+      },
+      userDirectory: {
+        value: [
+          { id: 'admin', account: 'admin', display_name: 'Admin', role: 'owner' },
+          { id: 'alice', account: 'alice', display_name: 'Alice', role: 'member' },
+        ],
+      },
+    },
+  };
+  const cp = projectPages({
+    P: cP, S: { focus: null },
+    state: (_k, init) => init(),
+    data: k => cP.data[k] ?? { value: [] },
+    openModal: m => { cP.modal = { errs: {}, form: {}, ...m }; },
+    projectOf: id => cP.projects.find(p => p.id === id),
+    channelOf: id => cP.channels.find(c => c.id === id),
+    readModal() {},
+    render() {},
+    hasProviderPause: () => false,
+    refresh: async () => {},
+    refreshRules: async () => {},
+    write: async () => ({}),
+    gone: () => false,
+    failBlock: () => '',
+    skeleton: () => '',
+  });
+  cp.acts['run-model']({ dataset: { cid: 'ch-demo', tab: 'members' } });
+  const csHtml = cp.modals['channel-settings'](cP.modal).body;
+  cp.acts['cs-member-new']();
+  const csCreateOut = cp.modals['channel-settings'](cP.modal);
+  cp.acts['cs-member-grants']({ dataset: { uid: 'alice' } });
+  const csGrantsOut = cp.modals['channel-settings'](cP.modal);
+
+  assert.match(usersHtml, /<span class="tag">所有者<\/span>/, 'users.js zh 所有者标签');
+  assert.doesNotMatch(usersHtml, /<span class="tag">Owner<\/span>/, 'users.js zh 不应出现英文 Owner 标签');
+  assert.match(csHtml, /<span class="tag">所有者<\/span>/, 'project.js zh 所有者标签');
+  assert.doesNotMatch(csHtml, /<span class="tag">Owner<\/span>/, 'project.js zh 不应出现英文 Owner 标签');
+
+  for (const [lang, ownerBadge, roleBadge, tabLabel, curHeading, addHeading, emptyHint, qcToggle] of [
+    ['en', 'Owner', 'Member', 'Members', 'Current members', 'Add members', 'No other existing accounts', '+ Create account & add'],
+    ['ja', 'オーナー', 'メンバー', 'メンバー', '現在のメンバー', 'メンバーを追加', '追加できる既存アカウントがありません', '+ アカウントを作成して追加'],
+  ]) {
+    const uOut = applyI18nToHtml(usersHtml, lang);
+    assert.deepEqual(uOut.warnings, [], `users.js ${lang} 不应有缺少文案告警`);
+    assert.match(uOut.html, new RegExp(`<span class="tag">${ownerBadge}<\\/span>`), `users.js ${lang} 所有者标签`);
+    assert.match(uOut.html, new RegExp(`<span class="tag">${roleBadge}<\\/span>`), `users.js ${lang} 成员标签`);
+    if (lang === 'en') assert.doesNotMatch(uOut.html, /[㐀-鿿]/, 'users.js en 不应残留中文');
+    assert.doesNotMatch(uOut.html, />(?:所有者|成员)</, `users.js ${lang} 不应残留未翻译角色标签`);
+
+    const csOut = applyI18nToHtml(csHtml, lang);
+    assert.deepEqual(csOut.warnings, [], `project.js ${lang} 不应有缺少文案告警`);
+    assert.match(csOut.html, new RegExp(`data-v="members" data-pl>${tabLabel}<\\/button>`), `project.js ${lang} 成员页签`);
+    assert.match(csOut.html, new RegExp(`<span class="tag">${ownerBadge}<\\/span>`), `project.js ${lang} 所有者标签`);
+    assert.match(csOut.html, new RegExp(`<span class="tag">${roleBadge}<\\/span>`), `project.js ${lang} 成员标签`);
+    assert.match(csOut.html, new RegExp(`<h3 class="sub-h">${curHeading}<\\/h3>`), `project.js ${lang} 当前成员标题`);
+    assert.match(csOut.html, new RegExp(`<h3 class="sub-h">${addHeading}<\\/h3>`), `project.js ${lang} 添加成员标题`);
+    assert.ok(csOut.html.includes(emptyHint), `project.js ${lang} 空态提示`);
+    assert.ok(csOut.html.includes(qcToggle), `project.js ${lang} 新建账号并添加按钮`);
+    if (lang === 'en') assert.doesNotMatch(csOut.html, /[㐀-鿿]/, 'project.js en 不应残留中文');
+    assert.doesNotMatch(csOut.html, />(?:所有者|成员)</, `project.js ${lang} 不应残留未翻译角色标签`);
+
+    const createI18n = applyI18nToHtml(`${csCreateOut.body}${csCreateOut.actions}`, lang);
+    assert.deepEqual(createI18n.warnings, [], `project.js create sub-view ${lang} 不应有缺少文案告警`);
+    if (lang === 'en') assert.doesNotMatch(createI18n.html, /[㐀-鿿]/, 'project.js create sub-view en 不应残留中文');
+
+    const grantsI18n = applyI18nToHtml(`${csGrantsOut.body}${csGrantsOut.actions}`, lang);
+    assert.deepEqual(grantsI18n.warnings, [], `project.js grants sub-view ${lang} 不应有缺少文案告警`);
+    if (lang === 'en') assert.doesNotMatch(grantsI18n.html, /[㐀-鿿]/, 'project.js grants sub-view en 不应残留中文');
+
+    const userCreateI18n = applyI18nToHtml(`${userCreateOut.body}${userCreateOut.actions}`, lang);
+    assert.deepEqual(userCreateI18n.warnings, [], `users.js createModal ${lang} 不应有缺少文案告警`);
+    if (lang === 'en') assert.doesNotMatch(userCreateI18n.html, /[㐀-鿿]/, 'users.js createModal en 不应残留中文');
+
+    const userDetailI18n = applyI18nToHtml(`${userDetailOut.body}${userDetailOut.actions}`, lang);
+    assert.deepEqual(userDetailI18n.warnings, [], `users.js detailModal ${lang} 不应有缺少文案告警`);
+    if (lang === 'en') assert.doesNotMatch(userDetailI18n.html, /[㐀-鿿]/, 'users.js detailModal en 不应残留中文');
+  }
+});
+
+test('右侧抽屉成员页签仅在多人频道展示、单人自动回退状态，并正确渲染机器人/成员/管理入口及三语翻译', async () => {
+  const { parseMentionQuery, mentionCandidates, applyMentionPick, detectMentions } = await import('./model.js');
+
+  const channels = {
+    chGroup: { id: 'chGroup', name: 'team', project: 'p1', member_count: 2, trigger_mode: 'normal' },
+    chSolo: { id: 'chSolo', name: 'solo', project: 'p1', member_count: 1, trigger_mode: 'normal' },
+    chInternal: { id: 'chInternal', name: 'ops', project: 'pInt', member_count: 2, trigger_mode: 'muted' },
+  };
+  const projects = {
+    p1: { id: 'p1', name: 'acme', kind: 'normal' },
+    pInt: { id: 'pInt', name: 'octopus', kind: 'internal' },
+  };
+  const stateMap = {};
+  const tabs = { chGroup: { panel: true }, chSolo: { panel: true }, chInternal: { panel: true } };
+  const P = {
+    loaded: true,
+    active: 'chGroup',
+    me: { id: 'admin', account: 'admin', display_name: 'Admin', role: 'owner' },
+    agents: new Map(),
+    agentsFailed: {},
+    agentActivity: new Map(),
+  };
+  const dataStore = {
+    'channelMembers:chGroup': {
+      value: {
+        members: [
+          { user_id: 'admin', account: 'admin', display_name: 'Admin', role: 'owner', status: 'active' },
+          { user_id: 'alice', account: 'alice', display_name: '爱丽丝', role: 'member', status: 'active' },
+        ],
+      },
+      failed: false,
+    },
+    'channelMembers:chInternal': { value: { members: [] }, failed: false },
+    desktops: { value: [] },
+    browsers: { value: { apps: [] } },
+    'conns:chGroup': { value: { connections: [] } },
+    'conns:chSolo': { value: { connections: [] } },
+    'conns:chInternal': { value: { connections: [] } },
+  };
+  const refreshed = [];
+  const ctx = {
+    P,
+    S: {},
+    cmd: async () => ({}),
+    time: () => '<time>12:00</time>',
+    fmtTime: () => '12:00',
+    state: (k, init) => (stateMap[k] ??= init()),
+    tabOf: id => tabs[id],
+    channelOf: id => channels[id],
+    projectOf: id => projects[id],
+    data: key => dataStore[key] ?? { value: undefined, failed: false },
+    refresh: (...keys) => refreshed.push(...keys),
+    refreshAgents: () => {},
+    pendingList: () => [],
+    failBlock: () => '<div class="fail">fail</div>',
+    skeleton: () => '<div class="skel">loading</div>',
+  };
+  const activity = activityPanel(ctx, {});
+
+  // 1. 多人频道：「成员」位于最左侧，切到成员页签渲染机器人、成员列表、所有者/我 标签与「管理」按钮
+  activity.acts['activity-tab']({ dataset: { tab: 'members' } });
+  const groupHtml = activity.panel('chGroup');
+  const membersTabIdx = groupHtml.indexOf('id="activity-tab-members"');
+  const statusTabIdx = groupHtml.indexOf('id="activity-tab-status"');
+  assert.ok(membersTabIdx > 0 && statusTabIdx > membersTabIdx, '成员页签应排在状态页签左侧');
+  assert.match(groupHtml, /id="activity-tab-members"[^>]*aria-selected="true"[^>]*data-pl>成员<\/button>/);
+  assert.match(groupHtml, /<h3 class="group-h">成员（2）<\/h3>/);
+  assert.match(groupHtml, /data-act="run-model" data-cid="chGroup" data-tab="members">管理<\/button>/);
+  assert.match(groupHtml, /class="member-row is-bot"[^]*src="assets\/logo-small\.png"[^]*class="member-name">机器人<\/span><span class="tag">助手<\/span>/);
+  assert.match(groupHtml, /class="member-av"[^>]*>A<\/span>[^]*Admin<\/span><span class="tag">所有者<\/span><span class="tag">我<\/span>[^]*@admin/);
+  assert.match(groupHtml, /class="member-av"[^>]*>爱<\/span>[^]*爱丽丝<\/span>[^]*@alice/);
+  assert.ok(refreshed.includes('channelMembers:chGroup'));
+
+  // 2. 非 owner 看不到「管理」按钮，且「我」标签落在自己身上
+  P.me = { id: 'alice', account: 'alice', display_name: '爱丽丝', role: 'member' };
+  const memberViewHtml = activity.panel('chGroup');
+  assert.doesNotMatch(memberViewHtml, /data-act="run-model"[^>]*>管理<\/button>/);
+  assert.match(memberViewHtml, /爱丽丝<\/span><span class="tag">我<\/span>/);
+
+  // 3. 内部项目 owner 不显示「管理」按钮，静音显示「已静音」，空成员显示「暂无成员」
+  P.me = { id: 'admin', account: 'admin', display_name: 'Admin', role: 'owner' };
+  P.active = 'chInternal';
+  activity.acts['activity-tab']({ dataset: { tab: 'members' } });
+  const internalHtml = activity.panel('chInternal');
+  assert.doesNotMatch(internalHtml, /data-act="run-model"[^>]*>管理<\/button>/);
+  assert.match(internalHtml, /class="member-name">机器人<\/span><span class="tag">已静音<\/span>/);
+  assert.match(internalHtml, /暂无成员/);
+
+  // 4. 多人频道降级为单人频道时，不再渲染成员页签并自动回退到 status
+  channels.chGroup.member_count = 1;
+  const fallbackHtml = activity.panel('chGroup');
+  assert.doesNotMatch(fallbackHtml, /id="activity-tab-members"/);
+  assert.match(fallbackHtml, /id="activity-tab-status"[^>]*aria-selected="true"/);
+  assert.equal(stateMap.channelActivity.get('chGroup').fixed, 'status');
+
+  // 5. 单人频道尝试切 members 时直接回退 status
+  P.active = 'chSolo';
+  activity.acts['activity-tab']({ dataset: { tab: 'members' } });
+  const soloHtml = activity.panel('chSolo');
+  assert.doesNotMatch(soloHtml, /id="activity-tab-members"/);
+  assert.match(soloHtml, /id="activity-tab-status"[^>]*aria-selected="true"/);
+
+  // 6. 三语翻译验证：成员页签与抽屉主体在 EN / JA 下零中文残留且无缺键警告
+  channels.chGroup.member_count = 2;
+  P.active = 'chGroup';
+  activity.acts['activity-tab']({ dataset: { tab: 'members' } });
+  const i18nSrcHtml = activity.panel('chGroup');
+  const i18nSource = readFileSync(new URL('./i18n.js', import.meta.url), 'utf8');
+  const translateHtml = (html, lang) => {
+    const warnings = [];
+    const ctxI18n = { window: {}, console: { ...console, warn: (...a) => warnings.push(a.join(' ')) } };
+    vm.createContext(ctxI18n);
+    vm.runInContext(i18nSource, ctxI18n);
+    const L = ctxI18n.window.OCTO_I18N;
+    const translated = html.replace(/(<[^>]+>)([^<>]+)(?=<)/g, (m, openTag, txt) => {
+      if (/translate="no"/.test(openTag)) return m;
+      const t = txt.trim();
+      if (!t || !/[㐀-鿿]/.test(t)) return m;
+      const out = t === '成员' ? (lang === 'en' ? 'Members' : 'メンバー') : L.tr(t, lang);
+      assert.ok(out, `${lang} 缺少译文: ${t}`);
+      return openTag + txt.replace(t, out);
+    });
+    return { html: translated, warnings };
+  };
+  for (const lang of ['en', 'ja']) {
+    const res = translateHtml(i18nSrcHtml, lang);
+    assert.deepEqual(res.warnings, []);
+    if (lang === 'en') {
+      assert.match(res.html, /Members \(2\)/);
+      assert.match(res.html, />Bot</);
+      assert.match(res.html, />Assistant</);
+      assert.match(res.html, />Manage</);
+      assert.match(res.html, />Me</);
+    } else {
+      assert.match(res.html, /メンバー（2）/);
+      assert.match(res.html, />ボット</);
+      assert.match(res.html, />アシスタント</);
+      assert.match(res.html, />自分</);
+    }
+  }
+
+  // 7. @ 提及补全纯函数：解析边界、邮箱不误触、候选过滤、插入定位与 mentions 检测
+  assert.equal(parseMentionQuery('alice@example.com', 17), null);
+  assert.equal(parseMentionQuery('a@b', 3), null);
+  assert.equal(parseMentionQuery('hello @alice ', 13), null);
+  assert.deepEqual(parseMentionQuery('@', 1), { start: 0, end: 1, query: '' });
+  assert.deepEqual(parseMentionQuery('hello @al', 9), { start: 6, end: 9, query: 'al' });
+  assert.deepEqual(parseMentionQuery('第一行\n@机', 6), { start: 4, end: 6, query: '机' });
+
+  const sampleMembers = [
+    { account: 'admin', display_name: 'Admin', role: 'owner', status: 'active' },
+    { account: 'alice', display_name: 'Alice', role: 'member', status: 'active' },
+    { account: 'bob', display_name: 'Bob', role: 'member', status: 'active' },
+    { account: 'off', display_name: 'Disabled', role: 'member', status: 'disabled' },
+  ];
+  // 顺序：1st 所有人 (2) -> 2nd 机器人 -> 3rd+ 活跃其他成员（排除自己与禁用成员）
+  const allZh = mentionCandidates({ query: '', members: sampleMembers, myAccount: 'admin', triggerMode: 'normal', lang: 'zh' });
+  assert.deepEqual(allZh.map(x => [x.key, x.token, x.count ?? null]), [
+    ['all', '@所有人 ', 2],
+    ['bot', '@机器人 ', null],
+    ['alice', '@Alice ', null],
+    ['bob', '@Bob ', null],
+  ]);
+  const allEn = mentionCandidates({ query: 'all', members: sampleMembers, myAccount: 'admin', triggerMode: 'normal', lang: 'en' });
+  assert.deepEqual(allEn.map(x => [x.key, x.token, x.count]), [['all', '@all ', 2]]);
+  const allJa = mentionCandidates({ query: '全員', members: sampleMembers, myAccount: 'admin', triggerMode: 'normal', lang: 'ja' });
+  assert.deepEqual(allJa.map(x => [x.key, x.token, x.count]), [['all', '@全員 ', 2]]);
+  const botEn = mentionCandidates({ query: 'bot', members: sampleMembers, myAccount: 'admin', triggerMode: 'normal', lang: 'en' });
+  assert.deepEqual(botEn.map(x => [x.key, x.token]), [['bot', '@bot ']]);
+  const mutedList = mentionCandidates({ query: '', members: sampleMembers, myAccount: 'admin', triggerMode: 'muted', lang: 'zh' });
+  assert.deepEqual(mutedList.map(x => x.key), ['all', 'alice', 'bob']);
+  const soloOther = mentionCandidates({ query: '', members: [sampleMembers[0]], myAccount: 'admin', triggerMode: 'normal', lang: 'zh' });
+  assert.deepEqual(soloOther.map(x => x.key), ['bot']);
+  assert.deepEqual(applyMentionPick('hi @al world', 3, 6, '@Alice '), { value: 'hi @Alice  world', caret: 10 });
+  assert.deepEqual(detectMentions('@所有人 同步一下', sampleMembers), ['all']);
+  assert.deepEqual(detectMentions('@all please review', sampleMembers), ['all']);
+  assert.deepEqual(detectMentions('@全員 ご確認ください', sampleMembers), ['all']);
+  assert.deepEqual(detectMentions('@所有人 @机器人 @Alice 看下', sampleMembers), ['all', 'main', 'alice']);
+  assert.deepEqual(detectMentions('@机器人 @Alice 看下', sampleMembers), ['main', 'alice']);
+  assert.deepEqual(detectMentions('找 @admin 确认', sampleMembers), ['admin']);
+  assert.equal(detectMentions('发给 alice@example.com', sampleMembers), null);
 });

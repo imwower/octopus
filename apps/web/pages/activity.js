@@ -1,6 +1,6 @@
 // 动态面板（docs/ui.md 第 3.4 节）：当前频道的角色、运行记录和运行连接。
 // 用到的 cmd：agent.list（经外壳的 refreshAgents）、history.search/get、history.chain_stats（记录、原文和执行链统计）、conn.list/close（活跃 shell 连接）、desktop.list（工作台）。
-import { recordResult, recordSource, peerSource, peerResult, peerCommand, agentName, AGENT_STATE, agentState } from '../model.js';
+import { recordResult, recordSource, peerSource, peerResult, peerCommand, agentName, AGENT_STATE, agentState, isOwner, myCallerOf } from '../model.js';
 import { scheduleApprovalDetails, scheduleApprovalHeading } from './approvals.js';
 import { esc, I, RESOURCE_KINDS, renderResourceRow, recordResultPill, recordResultError, fetchPeerArtifact, syncAttrs } from '../ui.js';
 import { recordWithPeerResult, recordCallLabel, recordRuleTag, runRecordRow } from './run-record.js';
@@ -316,7 +316,10 @@ export function activityPanel(ctx, tools) {
 
   const activeTool = () => ctx.P.active && tools[listState(ctx.P.active).tab];
   const dismissMenu = () => { if (ctx.P.active) listState(ctx.P.active).toolMenu = false; };
+  const isGroupChannel = ch => (ctx.channelOf?.(ch)?.member_count ?? 0) > 1;
+  const fallbackFixedTab = (ch, st) => (st.fixed === 'members' && !isGroupChannel(ch) ? 'status' : (st.fixed ?? 'status'));
   function switchTab(ch, id) {
+    if (id === 'members' && !isGroupChannel(ch)) id = 'status';
     const st = listState(ch);
     const changed = st.tab !== id;
     if (changed) tools[st.tab]?.unmount();
@@ -328,6 +331,7 @@ export function activityPanel(ctx, tools) {
       st.highlightRecordId = null;
     }
     if (changed && id === 'status' && ctx.tabOf(ch)?.panel) ctx.refreshAgents({ channel: ch });
+    if (changed && id === 'members' && ctx.tabOf(ch)?.panel) ctx.refresh(`channelMembers:${ch}`);
     ctx.S.focus = `#activity-tab-${id}`;
   }
   function openTool(id, name) {
@@ -342,7 +346,7 @@ export function activityPanel(ctx, tools) {
   function floatTool() {
     const ch = ctx.P.active, st = listState(ch), tool = tools[st.tool];
     const name = tool.selected(ch);
-    switchTab(ch, st.fixed ?? 'status');
+    switchTab(ch, fallbackFixedTab(ch, st));
     st.tool = null;
     tool.open(name, false, ch);
   }
@@ -376,12 +380,50 @@ export function activityPanel(ctx, tools) {
     }
   }
 
+  function membersPane(ch, c, p) {
+    const memData = ctx.data(`channelMembers:${ch}`);
+    if (memData.value === undefined) return memData.failed ? ctx.failBlock('data-retry') : ctx.skeleton();
+    const activeMembers = (memData.value.members ?? []).filter(m => m && m.status !== 'disabled');
+    const canManage = isOwner(ctx.P) && p?.kind !== 'internal';
+    const isMuted = c?.trigger_mode === 'muted';
+    const myCaller = myCallerOf(ctx.P);
+    const botRow = `<li class="member-row is-bot">
+      <span class="member-av is-bot" aria-hidden="true"><img src="assets/logo-small.png" width="24" height="24" alt=""></span>
+      <div class="member-info"><span class="member-title"><span class="member-name">机器人</span><span class="tag">${isMuted ? '已静音' : '助手'}</span></span></div>
+    </li>`;
+    const memberRows = activeMembers.length
+      ? activeMembers.map(u => {
+          const name = u.display_name || u.account;
+          const initial = [...String(name || '?').trim()][0]?.toUpperCase() || '?';
+          const isMe = Boolean(myCaller && u.account && `user:${u.account}` === myCaller);
+          return `<li class="member-row">
+            <span class="member-av" aria-hidden="true" translate="no">${esc(initial)}</span>
+            <div class="member-info">
+              <span class="member-title"><span class="member-name" translate="no">${esc(name)}</span>${u.role === 'owner' ? '<span class="tag">所有者</span>' : ''}${isMe ? '<span class="tag">我</span>' : ''}</span>
+              <span class="member-account muted small" translate="no">@${esc(u.account)}</span>
+            </div>
+          </li>`;
+        }).join('')
+      : '<li class="member-empty muted small">暂无成员</li>';
+    return `<section class="group">
+      <div class="member-head"><h3 class="group-h">成员（${activeMembers.length}）</h3>${canManage ? `<button type="button" class="btn ghost sm" data-act="run-model" data-cid="${esc(ch)}" data-tab="members">管理</button>` : ''}</div>
+      <ul class="member-list">${botRow}${memberRows}</ul>
+    </section>`;
+  }
+
   function panel(ch, opts = {}) {
     const P = ctx.P, c = ctx.channelOf(ch), p = ctx.projectOf(c.project);
     const st = listState(ch);
+    const isGroup = isGroupChannel(ch);
+    if (!isGroup && st.tab === 'members') {
+      st.tab = 'status';
+      if (st.fixed === 'members') st.fixed = 'status';
+    }
+    const visibleTabs = isGroup ? { members: '成员', ...TABS } : TABS;
     const toolMenuEntering = Boolean(opts?.toolMenuEntering);
     let body, historyPages, lastRecord;
     if (tools[st.tab]) body = tools[st.tab].overlayOpen() ? '' : tools[st.tab].render(ch);
+    else if (st.tab === 'members') body = membersPane(ch, c, p);
     else if (st.tab === 'assets') body = resources(ch, st);
     else if (st.tab === 'records') {
       const d = list(ch, 'records'), pending = new Set(ctx.pendingList().map(a => a.id));
@@ -394,7 +436,7 @@ export function activityPanel(ctx, tools) {
       <div class="panel-head"><h2 class="ellip"><span class="muted">#</span><span translate="no">${esc(c.name)}</span> <span class="muted small" translate="no">${esc(p?.name ?? '')}</span></h2>
         <button class="icon" data-act="panel" aria-label="关闭动态面板">${I.x}</button></div>
       <div class="drawer-resizer" aria-hidden="true"></div>
-      <div class="drawer-tabs"><div class="seg-tabs activity-tabs" role="tablist" aria-label="动态">${Object.entries(TABS).map(([key, label]) => `<button id="activity-tab-${key}" role="tab" aria-selected="${key === st.tab}" aria-controls="activity-body" data-act="activity-tab" data-tab="${key}">${label}</button>`).join('')}${st.tool ? `<span class="drawer-tool-sep" aria-hidden="true"></span><button id="activity-tab-${st.tool}" role="tab" aria-selected="${st.tab === st.tool}" aria-controls="activity-body" data-act="activity-tab" data-tab="${st.tool}" data-br-handle="tab">${tools[st.tool].icon}<span translate="no">${esc(tools[st.tool].label(tools[st.tool].selected(ch)))}</span></button>${tools[st.tool].desktop() ? `<button class="icon drawer-float" data-act="drawer-tool-float" aria-label="悬浮窗">${I.expand}</button>` : ''}<button class="icon drawer-close" data-act="drawer-tool-close" aria-label="关闭工具页签">${I.x}</button>` : ''}</div>
+      <div class="drawer-tabs"><div class="seg-tabs activity-tabs" role="tablist" aria-label="动态">${Object.entries(visibleTabs).map(([key, label]) => `<button id="activity-tab-${key}" role="tab" aria-selected="${key === st.tab}" aria-controls="activity-body" data-act="activity-tab" data-tab="${key}"${key === 'members' ? ' data-pl' : ''}>${label}</button>`).join('')}${st.tool ? `<span class="drawer-tool-sep" aria-hidden="true"></span><button id="activity-tab-${st.tool}" role="tab" aria-selected="${st.tab === st.tool}" aria-controls="activity-body" data-act="activity-tab" data-tab="${st.tool}" data-br-handle="tab">${tools[st.tool].icon}<span translate="no">${esc(tools[st.tool].label(tools[st.tool].selected(ch)))}</span></button>${tools[st.tool].desktop() ? `<button class="icon drawer-float" data-act="drawer-tool-float" aria-label="悬浮窗">${I.expand}</button>` : ''}<button class="icon drawer-close" data-act="drawer-tool-close" aria-label="关闭工具页签">${I.x}</button>` : ''}</div>
       <div class="drawer-tools"><button class="icon" id="drawer-tool-add" data-act="drawer-tool-menu" aria-label="添加工具" aria-expanded="${!!st.toolMenu}">${I.plus}</button>${st.toolMenu ? `<div class="br-menu${toolMenuEntering ? ' is-entering' : ''}">${Object.values(tools).flatMap(tool => tool.options().map(item => `<button data-act="drawer-tool-open" data-v="${tool.id}" data-name="${esc(item.name)}">${tool.icon}<span translate="no">${esc(item.label)}</span></button>`)).join('') || '<button disabled>还没有可用的浏览器</button>'}</div>` : ''}</div></div>
       <div class="panel-body${tools[st.tab]?.wide ? ' drawer-canvas' : ''}" id="activity-body" role="tabpanel" aria-labelledby="activity-tab-${st.tab}" data-channel="${esc(ch)}" data-tab="${st.tab}"${historyPages == null ? '' : ` data-history-pages="${historyPages}" data-last-record="${lastRecord ?? ''}"`}>${body}</div>
     </aside>`;
@@ -402,10 +444,11 @@ export function activityPanel(ctx, tools) {
 
   function status(ch, P) {
     const st = listState(ch);
+    const owner = isOwner(P);
     const agents = [...P.agents.values()].filter(a => a.channel === ch);
     const desks = ctx.data('desktops');
     const roles = P.agentsFailed[ch] ? ctx.failBlock('run-retry') : agents.map(a => roleRow(a, desks.value)).join('') || '<p class="muted small">—</p>';
-    const browsers = ctx.data('browsers');
+    const browsers = owner ? ctx.data('browsers') : { value: { apps: [] }, failed: false };
     const shellConns = ctx.data(`conns:${ch}`, () => cmd('conn.list', { channel_id: ch }));
     const mine = desks.value?.filter(x => x.channel === ch);
     const shells = (shellConns.value?.connections ?? []).map(x => `<div class="conn"><code translate="no">${esc(x.kind)}</code><span class="muted conn-cwd" translate="no" title="${esc(x.cwd)}">${esc(x.cwd)}${x.agent_id ? ` · ${esc(agentName(x.agent_id))}` : ''}</span><span class="pill ${x.busy ? 's-running' : 's-idle'}">${x.busy ? '运行中' : '空闲'}</span><button class="btn sm" data-act="conn-close" data-id="${esc(x.id)}" data-channel="${esc(ch)}"${closing.has(x.id) ? ' disabled' : ''}>关闭</button></div>`).join('');
@@ -435,12 +478,18 @@ export function activityPanel(ctx, tools) {
     const P = ctx.P, t = ctx.tabOf(P.active);
     t.panel = !t.panel;
     if (!t.panel) { activeTool()?.unmount(); dismissMenu(); ctx.S.focus = '#panel-btn'; return; }
-    const ch = P.active, { tab } = listState(ch);
-    if (tab === 'records') ctx.refresh(`activity:${ch}`);
+    const ch = P.active, st = listState(ch);
+    if (st.tab === 'members' && !isGroupChannel(ch)) {
+      st.tab = 'status';
+      if (st.fixed === 'members') st.fixed = 'status';
+    }
+    const { tab } = st;
+    if (tab === 'members') ctx.refresh(`channelMembers:${ch}`);
+    else if (tab === 'records') ctx.refresh(`activity:${ch}`);
     else if (tab === 'assets') ctx.refresh(`assets:${ch}`);
     else if (tab === 'status') {
       ctx.refreshAgents({ channel: ch });
-      ctx.refresh(`conns:${ch}`, 'desktops', 'browsers');
+      ctx.refresh(`conns:${ch}`, 'desktops', ...(isOwner(P) ? ['browsers'] : []));
     }
   }
 
@@ -620,8 +669,8 @@ export function activityPanel(ctx, tools) {
       'drawer-tool-open': el => openTool(el.dataset.v, el.dataset.name),
       'drawer-tool-float': floatTool,
       'drawer-tool-close': () => {
-        const st = listState(ctx.P.active);
-        if (st.tab === st.tool) switchTab(ctx.P.active, st.fixed ?? 'status');
+        const ch = ctx.P.active, st = listState(ch);
+        if (st.tab === st.tool) switchTab(ch, fallbackFixedTab(ch, st));
         else ctx.S.focus = `#activity-tab-${st.tab}`;
         st.tool = null;
       },
