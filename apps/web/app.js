@@ -3174,15 +3174,18 @@ function topbar(canvasMenuEntering = false) {
   const showTabs = P.view === 'channel';
   const t = showTabs && P.active ? tabOf(P.active) : null;
   const n = pendingList().length;
+  const hasPanelBtn = Boolean(t && !isHidden('channel.activity_drawer'));
+  const canvasMenuHtml = t && CV ? CV.renderCanvasMenu(P.canvasesByChannel[P.active]?.items ?? [], { open: P.canvasMenuOpen, activeId: P.canvasStage?.id || '', entering: canvasMenuEntering }) : '';
   return `<div class="topbar${showTabs ? '' : ' no-tabs'}">
     <button class="icon menu-btn" data-act="drawer" aria-label="打开导航" aria-expanded="${P.drawer}">${I.menu}</button>
-    ${showTabs && P.sideCollapsed ? sideToggle(true) : ''}
+    ${showTabs && P.sideCollapsed ? `${sideToggle(true)}<span class="topbar-sep topbar-sep-left" aria-hidden="true"></span>` : ''}
     ${showTabs ? `<div class="tabs" role="tablist" aria-label="已打开的频道">${tabsHtml()}</div>` : ''}
     <div class="topbar-actions">
+      ${showTabs && (hasPanelBtn || canvasMenuHtml) ? '<span class="topbar-sep topbar-sep-right" aria-hidden="true"></span>' : ''}
       ${t && P.canvasStage ? `<button type="button" class="btn sm only-mobile" data-act="chat-compact" aria-label="小窗">${I.compactChat}</button>` : ''}
       ${n ? `<button class="btn sm only-mobile warn-count" data-act="go" data-view="approvals" aria-label="${n} 个待审批">${n}</button>` : ''}
-      ${t && CV ? CV.renderCanvasMenu(P.canvasesByChannel[P.active]?.items ?? [], { open: P.canvasMenuOpen, activeId: P.canvasStage?.id || '', entering: canvasMenuEntering }) : ''}
-      ${t && !isHidden('channel.activity_drawer') ? `<button class="btn sm" id="panel-btn" data-act="panel" aria-pressed="${t.panel}" data-ai-id="channel.activity">动态</button>` : ''}
+      ${canvasMenuHtml}
+      ${hasPanelBtn ? `<button class="btn sm panel-toggle" id="panel-btn" data-act="panel" aria-pressed="${t.panel}" data-ai-id="channel.activity">${I.panelRight}<span>动态</span></button>` : ''}
     </div>
   </div>`;
 }
@@ -3248,19 +3251,40 @@ function channelView(timeline) {
 
 const accountOf = caller => String(caller || '').replace(/^user:/, '');
 const copyableTextOf = row => String(row?.body ?? '').trim();
+const BOT_ORIGIN_NAMES = new Set(['main', 'chat', 'agent', 'bot']);
+const isUserSender = row => Boolean(row && (row.origin === 'user' || String(row.from || '').startsWith('user:')));
 const replySnippetOf = body => {
-  const s = String(body ?? '').replace(/\s+/g, ' ').trim();
+  const s = String(body ?? '')
+    .replace(/^\s*```[^\n]*$/gm, ' ')
+    .replace(/`([^`\n]+)`/g, '$1')
+    .replace(/!\[([^\]]*)\]\([^)\n]+\)/g, '$1')
+    .replace(/\[([^\]]+)\]\([^)\n]+\)/g, '$1')
+    .replace(/\*\*([^*\n]+)\*\*/g, '$1')
+    .replace(/__([^_\n]+)__/g, '$1')
+    .replace(/~~([^~\n]+)~~/g, '$1')
+    .replace(/\*([^*\n]+)\*/g, (m, inner) => (inner.trim() === inner ? inner : m))
+    .replace(/^\s{0,3}(?:#{1,6}\s+|>\s+|[-*+]\s+)/gm, '')
+    .replace(/\s+/g, ' ')
+    .trim();
   return s.length > 120 ? `${s.slice(0, 120)}…` : s;
 };
 
 function senderNameOf(row) {
   if (!row) return '';
-  if (row.origin === 'user' || String(row.from || '').startsWith('user:')) {
+  if (isUserSender(row)) {
     const myCaller = myCallerOf(P);
     const myName = P.me?.display_name || P.me?.account || '';
     return row.sender_name || (myCaller && row.from === myCaller ? myName : '') || accountOf(row.from);
   }
-  return agentName(row.from || '') || row.origin || 'main';
+  return 'Bot';
+}
+
+function previewSenderNameOf(preview) {
+  if (!preview) return '';
+  const rawName = String(preview.sender_name || '').trim();
+  const origin = String(preview.origin || '').trim();
+  const isBot = (origin && origin !== 'user') || (!origin && BOT_ORIGIN_NAMES.has(rawName.toLowerCase()));
+  return isBot ? 'Bot' : rawName;
 }
 
 function markRecalledReferences(cid, id, recalledAt) {
@@ -3305,7 +3329,7 @@ function resolveQuote(ch, row) {
   return {
     id: row.reply_to,
     recalled: false,
-    senderName: preview.sender_name || '',
+    senderName: previewSenderNameOf(preview),
     body: replySnippetOf(preview.body),
     hasAttachments: Boolean(preview.has_attachments),
   };
@@ -3480,11 +3504,16 @@ function timelineItem(row, decisions) {
         ? '<div class="msg-quote is-recalled"><span class="msg-quote-text">原消息已撤回</span></div>'
         : `<button type="button" class="msg-quote" data-act="jump-msg" data-id="${quote.id}" data-cid="${esc(ch)}"><span class="msg-quote-sender" translate="no">${esc(quote.senderName)}</span>${quote.body ? `<span class="msg-quote-text" translate="no">${esc(quote.body)}</span>` : quote.hasAttachments ? '<span class="msg-quote-text">[附件]</span>' : ''}</button>`)
       : '';
-    const botAvatar = kind === 'chat'
-      ? '<span class="msg-bot-av" aria-hidden="true"><img src="assets/logo-small.png" width="24" height="24" alt=""></span>'
+    const otherInitial = kind === 'other'
+      ? ([...String(senderNameOf(row) || '?').trim()][0]?.toUpperCase() || '?')
       : '';
+    const leftAvatar = kind === 'chat'
+      ? '<span class="msg-bot-av" aria-hidden="true"><img src="assets/logo-small.png" width="24" height="24" alt=""></span>'
+      : kind === 'other'
+        ? `<span class="msg-other-av" aria-hidden="true" translate="no">${esc(otherInitial)}</span>`
+        : '';
     const msgClass = kind === 'me' ? ' me' : kind === 'other' ? ' other' : ' bot';
-    return `<div class="msg${msgClass}${menuOpen ? ' menu-open' : ''}" data-mark="${row.id}"${hasActions ? ' data-has-actions="1"' : ''}${row.id === timelineOf(row.channel).firstUnread ? ' id="first-unread"' : ''}>${botAvatar}<div class="msg-col">
+    return `<div class="msg${msgClass}${menuOpen ? ' menu-open' : ''}" data-mark="${row.id}"${hasActions ? ' data-has-actions="1"' : ''}${row.id === timelineOf(row.channel).firstUnread ? ' id="first-unread"' : ''}>${leftAvatar}<div class="msg-col">
       <span class="meta">${metaInner}</span><div class="bubble-row"><div class="bubble">${quoteHtml}<div class="md"${sysI18n ? '' : ' translate="no"'}>${renderMarkdown(row)}</div>${uiHtml}${canvasHtml}${attachmentList(row.attachments)}</div>${actionsHtml}</div></div></div>`;
   }
   const card = APPR.cardOf(row, decisions);
@@ -4875,7 +4904,7 @@ const ctx = {
   floatDrawerBrowser: () => { ACTIVITY.floatTool(); render(); }, browserInstances: () => BROWSERS.instances(),
   openDrawerTool: (id, name) => ACTIVITY.openTool(id, name),
   hasProviderPause: ch => agentsOf(ch).some(a => agentState(a) === 'paused' && providerPause(a)),
-  S, get P() { return P; }, cmd, revealCredential: id => api.revealCredential(id), write, submit, render, queueRender, gone, state, data, refresh, need, time, fmtTime, failBlock, skeleton, prefsCard,
+  S, get P() { return P; }, cmd, revealCredential: id => api.revealCredential(id), write, submit, render, queueRender, showToast, gone, state, data, refresh, need, time, fmtTime, failBlock, skeleton, prefsCard,
   openModal, closeModal, readModal, failModal, openRequestGrantModal, refreshRoles, go: dataset => go({ dataset }), act: (name, el) => ACT[name](el), projectOf, channelOf, channelsOf, activeChannelsOf, isArchivedChannel, isPinnedChannel, isDefaultChannel, applyChannelUpdate, curProject, pendingList,
   addProject, openTab, deleteScope: api.deleteScope, applyDeletion, refreshAgents, refreshAlerts, refreshRules, refreshApprovals, sortProjects, pendingOf, needCall, tabOf,
   applyUiState, startUiPreview, exitUiPreview, slotWidgets, isHidden, maxUploadBytes, syncHealthLimits,
@@ -5696,7 +5725,7 @@ function renderMentionPop(el) {
       return `<button type="button" class="mention-item${active ? ' on' : ''}" id="mention-opt-${idx}" role="option" aria-selected="${active}" data-mention-idx="${idx}"><span class="mention-all-av" aria-hidden="true">@</span><span class="mention-meta"><span class="mention-name">所有人 (${item.count})</span></span></button>`;
     }
     if (item.kind === 'bot') {
-      return `<button type="button" class="mention-item${active ? ' on' : ''}" id="mention-opt-${idx}" role="option" aria-selected="${active}" data-mention-idx="${idx}"><span class="mention-bot-av" aria-hidden="true"><img src="assets/logo-small.png" width="22" height="22" alt=""></span><span class="mention-meta"><span class="mention-name">机器人</span></span><span class="tag mention-badge">助手</span></button>`;
+      return `<button type="button" class="mention-item${active ? ' on' : ''}" id="mention-opt-${idx}" role="option" aria-selected="${active}" data-mention-idx="${idx}"><span class="mention-bot-av" aria-hidden="true"><img src="assets/logo-small.png" width="22" height="22" alt=""></span><span class="mention-meta"><span class="mention-name" translate="no">Bot</span></span><span class="tag mention-badge">助手</span></button>`;
     }
     return `<button type="button" class="mention-item${active ? ' on' : ''}" id="mention-opt-${idx}" role="option" aria-selected="${active}" data-mention-idx="${idx}"><span class="mention-av" aria-hidden="true" translate="no">${esc(item.initial)}</span><span class="mention-meta"><span class="mention-name" translate="no">${esc(item.displayName)}</span><span class="mention-sub" translate="no">@${esc(item.account)}</span></span>${item.role === 'owner' ? '<span class="tag mention-badge">所有者</span>' : ''}</button>`;
   }).join('');

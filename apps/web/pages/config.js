@@ -13,7 +13,7 @@ const provKind = p => isCli(p) ? `<span translate="no">CLI · ${CLI[p.runtime]}<
 const page = (title, body) => `<div class="head"><h1>${title}</h1></div><div class="scroll"><div class="pad">${body}</div></div>`;
 
 export function configPages(ctx) {
-  const st = () => ctx.state('config', () => ({ open: new Set(), edit: null, draft: '', restore: false, err: {}, saving: {}, expandedModels: new Set(), checking: new Set(), toggling: new Set(), clearingQuota: new Set(), quotaError: false, providerError: false, toggleError: false, workerDraft: null }));
+  const st = () => ctx.state('config', () => ({ open: new Set(), edit: null, draft: '', restore: false, err: {}, saving: {}, checking: new Set(), toggling: new Set(), clearingQuota: new Set(), quotaError: false, providerError: false, toggleError: false, workerDraft: null }));
 
   // ---------- 角色（系统默认，ui.md 第 7.2 节） ----------
   // main 是一个模型下拉，worker 是“可用模型”多选（design.md 第 8.2 节），改了立即保存。
@@ -80,37 +80,49 @@ export function configPages(ctx) {
   // ---------- AI 提供商（ui.md 第 5.1 节） ----------
   function providersView() {
     const got = ctx.need('providers'), S = st();
-    const refresh = (id = '', disabled = false) => `<button class="btn sm" id="prov-discover${id ? `-${esc(id)}` : ''}" data-act="prov-discover"${id ? ` data-id="${esc(id)}"` : ''}${disabled || S.checking.has(id) ? ' disabled' : ''}>刷新</button>`;
+    const refreshingAll = S.checking.has('');
+    const refresh = (id = '', disabled = false, label = '刷新') => `<button class="btn sm" id="prov-discover${id ? `-${esc(id)}` : ''}" data-act="prov-discover"${id ? ` data-id="${esc(id)}"` : ''}${disabled || S.checking.has(id) || (id && refreshingAll) ? ' disabled' : ''}>${label}</button>`;
     const head = `<div class="head"><h1>AI 提供商</h1></div>`;
     if (got.block) return `${head}<div class="scroll"><div class="pad">${got.block}</div></div>`;
     const [providers] = got.values;
     const rows = providers.map(p => {
       const id = esc(p.id), cli = isCli(p), enabled = p.enabled !== false, toggling = S.toggling.has(p.id);
-      const open = S.expandedModels.has(p.id), models = enabledModels(p), extra = models.length - 2;
-      const count = models.length === p.models.length ? '' : `<span class="tag">${models.length ? `已启用 ${models.length} / ${p.models.length}` : '已全部禁用'}</span>`;
-      const tags = (open ? models : models.slice(0, 2)).map(model => `<code class="tag" translate="no">${esc(model)}</code>`).join('');
-      const toggle = extra > 0 ? `<button type="button" class="link small" id="prov-models-${id}" data-act="prov-models" data-id="${id}" aria-expanded="${open}" aria-label="${open ? '收起模型' : `展开其余 ${extra} 个模型`}">${open ? '收起' : `+${extra}`}</button>` : '';
+      const models = enabledModels(p), total = p.models.length, enabledCount = models.length;
+      const tags = models.slice(0, 2).map(model => `<code class="tag" translate="no">${esc(model)}</code>`).join('');
+      const countBtn = total > 0 && (total > 2 || enabledCount < total)
+        ? `<button type="button" class="tag prov-model-count" id="prov-models-${id}" data-act="prov-edit" data-id="${id}" aria-label="编辑 ${esc(p.name)} 的模型（已启用 ${enabledCount} / ${total}）">${enabledCount === 0 ? '已全部禁用' : `${enabledCount} / ${total}`}</button>`
+        : '';
       const quota = Date.parse(p.quota_reset_at);
       const cooldown = enabled && quota > Date.now() ? `<span class="tag warn">额度受限 · ${new Date(quota).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' })} 恢复</span>` : '';
       const clearQuota = cooldown ? `<button class="btn sm" data-act="prov-clear-quota" data-id="${id}"${S.clearingQuota.has(p.id) ? ' disabled' : ''}>清除冷却</button>` : '';
       const [cls, label, defaultHint] = PROV[p.status] ?? PROV.unchecked;
       const hint = p.status === 'unavailable' && p.error === 'probe_timeout' ? '检查超时，请重试。' : defaultHint;
+      const rawErr = (p.status === 'unavailable' || p.status === 'error') && typeof p.error === 'string' ? p.error.trim() : '';
+      const showTip = Boolean(rawErr && (!cli || rawErr !== 'probe_timeout'));
+      const tipText = rawErr === 'probe_timeout' ? '检查超时，请重试。' : rawErr;
+      const tipId = `prov-tip-${id}`;
+      const pillHtml = showTip
+        ? `<span class="pill ${cls} has-tip" tabindex="0" aria-describedby="${tipId}">${label}</span>`
+        : `<span class="pill ${cls}">${label}</span>`;
+      const tipHtml = showTip
+        ? `<span class="prov-tip" id="${tipId}" role="tooltip"${rawErr === 'probe_timeout' ? '' : ' translate="no"'}>${esc(tipText)}</span>`
+        : '';
       const statusHtml = !enabled
         ? '<span class="pill s-idle">已禁用</span>'
-        : (cooldown || `<span class="pill ${cls}">${label}</span>${cli && hint ? `<span class="muted small">${hint}</span>` : ''}`);
-      const check = cli ? refresh(p.id, !enabled) : `<button class="btn sm" id="prov-check-${id}" data-act="prov-check" data-id="${id}"${!enabled || S.checking.has(p.id) ? ' disabled' : ''}>检测</button>`;
+        : (cooldown || `<span class="prov-status-wrap">${pillHtml}${cli && hint ? `<span class="muted small">${hint}</span>` : ''}${tipHtml}</span>`);
+      const check = cli ? refresh(p.id, !enabled) : `<button class="btn sm" id="prov-check-${id}" data-act="prov-check" data-id="${id}"${!enabled || S.checking.has(p.id) || refreshingAll ? ' disabled' : ''}>刷新</button>`;
       const enableSwitch = `<input type="checkbox" class="toggle" role="switch" id="prov-enable-${id}" data-act="prov-toggle" data-id="${id}" aria-label="启用 ${esc(p.name)}"${enabled ? ' checked' : ''}${toggling ? ' disabled' : ''}>`;
       return `<li class="item-row prov-row${enabled ? '' : ' is-off'}" role="row">
         <div class="item-main" role="rowheader"><span class="item-name" translate="no">${esc(p.name)}</span></div>
         <span class="prov-kind muted" role="cell">${provKind(p)}${cli && p.cli_version ? ` <code translate="no">${esc(p.cli_version)}</code>` : ''}</span>
-        <span class="prov-model-tags" role="cell">${tags}${toggle}${count}</span>
+        <span class="prov-model-tags" role="cell">${tags}${countBtn}</span>
         <div class="prov-status" role="cell">${statusHtml}</div>
         <div class="prov-enable" role="cell">${enableSwitch}</div>
         <div class="prov-acts" role="cell">${check}${clearQuota}<button class="btn sm" id="prov-edit-${id}" data-act="prov-edit" data-id="${id}">编辑</button></div></li>`;
     }).join('');
     const columns = '<li class="prov-head muted small" role="row"><span role="columnheader">名称</span><span role="columnheader">接入方式</span><span role="columnheader">模型</span><span role="columnheader">状态</span><span role="columnheader">启用</span><span role="columnheader">操作</span></li>';
     const body = rows ? `<ul class="list prov-list" role="table" aria-label="AI 提供商">${columns}${rows}</ul>` : '<div class="card-empty"><span>还没有 AI 提供商</span><button class="btn sm primary" id="prov-add-empty" data-act="prov-add">添加提供商</button></div>';
-    return `${head}<div class="scroll"><div class="pad">${S.quotaError ? '<p class="field-err" role="alert">无法清除冷却，请重试。</p>' : ''}${S.providerError ? '<p class="field-err" role="alert">无法检查，请重试。</p>' : ''}${S.toggleError ? '<p class="field-err" role="alert">无法保存，请重试。</p>' : ''}<section class="card"><div class="card-head prov-card-head">${refresh()}<button class="btn sm" id="prov-add" data-act="prov-add">添加</button></div>${body}</section></div></div>`;
+    return `${head}<div class="scroll"><div class="pad">${S.quotaError ? '<p class="field-err" role="alert">无法清除冷却，请重试。</p>' : ''}${S.providerError ? '<p class="field-err" role="alert">无法检查，请重试。</p>' : ''}${S.toggleError ? '<p class="field-err" role="alert">无法保存，请重试。</p>' : ''}<section class="card"><div class="card-head prov-card-head">${refresh('', false, '全部刷新')}<button class="btn sm" id="prov-add" data-act="prov-add">添加</button></div>${body}</section></div></div>`;
   }
   function refreshProviders() {
     st().workerDraft = null;
@@ -146,9 +158,56 @@ export function configPages(ctx) {
     S.checking.add(id);
     ctx.render();
     try {
-      await ctx.cmd(discover ? 'account.discover' : 'account.check', id ? { id } : {});
-      if (page !== ctx.P) return;
-      await refreshProviders();
+      if (discover && !id) {
+        const apiKeyIds = (ctx.data('providers').value ?? [])
+          .filter(p => !isCli(p) && p.enabled !== false)
+          .map(p => p.id);
+        let addedModels = 0;
+        let anyRpcError = false;
+        let anyUnavailable = false;
+        const discoverTask = ctx.cmd('account.discover', {}).catch(error => {
+          if (ctx.gone(error, page)) throw error;
+          console.error(error);
+          anyRpcError = true;
+        });
+        const queue = [...apiKeyIds];
+        const workers = Array.from({ length: Math.min(3, queue.length) }, async () => {
+          while (queue.length) {
+            const nextId = queue.shift();
+            try {
+              const res = await ctx.cmd('account.check', { id: nextId });
+              if (res?.added_models > 0) addedModels += res.added_models;
+              if (res?.provider && res.provider.status !== 'available') anyUnavailable = true;
+            } catch (error) {
+              if (ctx.gone(error, page)) throw error;
+              console.error(error);
+              anyRpcError = true;
+            }
+          }
+        });
+        await Promise.all([discoverTask, ...workers]);
+        if (page !== ctx.P) return;
+        await refreshProviders();
+        if (anyRpcError) S.providerError = true;
+        if (addedModels > 0) {
+          const msg = anyRpcError || anyUnavailable
+            ? `刷新失败，已新增 ${addedModels} 个模型`
+            : `刷新完成，新增 ${addedModels} 个模型`;
+          ctx.showToast?.(msg, 4500);
+        } else if (!anyRpcError) {
+          ctx.showToast?.('已刷新全部提供商', 3500);
+        }
+      } else {
+        const res = await ctx.cmd(discover ? 'account.discover' : 'account.check', id ? { id } : {});
+        if (page !== ctx.P) return;
+        await refreshProviders();
+        if (!discover && res?.added_models > 0) {
+          const msg = res.provider?.status === 'available'
+            ? `刷新完成，新增 ${res.added_models} 个模型`
+            : `刷新失败，已新增 ${res.added_models} 个模型`;
+          ctx.showToast?.(msg, 4500);
+        }
+      }
     } catch (error) {
       if (ctx.gone(error, page)) return;
       console.error(error);
@@ -186,8 +245,26 @@ export function configPages(ctx) {
     }
   }
   const provOf = id => ctx.data('providers').value?.find(p => p.id === id);
-  const visibleModels = m => m.models.map((model, index) => ({ model, index }))
-    .filter(({ model }) => model.manual || model.name.toLowerCase().includes((m.filter ?? '').toLowerCase()));
+  function shouldShowProbeBtn(m, p) {
+    if (!p) return true;
+    if (isCli(p)) return false;
+    if (m.readingModels) return true;
+    const urlNow = (m.form.url ?? '').trim();
+    const origUrl = (p.base_url ?? '').trim();
+    const keyNow = (m.form.key ?? '').trim();
+    return Boolean(keyNow || urlNow !== origUrl);
+  }
+  function visibleModels(m) {
+    const filter = (m.filter ?? '').toLowerCase();
+    const on = [], off = [], manual = [];
+    for (let index = 0; index < m.models.length; index++) {
+      const model = m.models[index];
+      if (model.manual) { manual.push({ model, index }); continue; }
+      if (filter && !model.name.toLowerCase().includes(filter)) continue;
+      (model.on ? on : off).push({ model, index });
+    }
+    return [...on, ...off, ...manual];
+  }
   function syncManualModels(m) {
     for (let i = 0; i < m.models.length; i++) {
       if (m.models[i].manual && Object.hasOwn(m.form, `model${i}`)) {
@@ -215,9 +292,10 @@ export function configPages(ctx) {
         + field('key', 'API 密钥', { req: !editing, type: 'password', secret: true, hint: editing && p.key_set ? '已配置，留空表示不更换' : '', disabled: busy }, m);
     const count = m.models.filter(x => x.on && x.name.trim()).length;
     const total = m.models.filter(x => !x.manual || x.name.trim()).length;
+    const showProbe = shouldShowProbeBtn(m, p);
     const fetchBtn = cli
       ? `<button type="button" class="btn sm" id="prov-cli-refresh" data-act="prov-cli-refresh"${busy || p.enabled === false ? ' disabled' : ''}>${m.readingModels ? '刷新中…' : '刷新'}</button>`
-      : `<button type="button" class="btn sm" id="prov-read" data-act="prov-read"${busy ? ' disabled' : ''}>${m.readingModels ? '探测中…' : '探测模型'}</button>`;
+      : `<button type="button" class="btn sm" id="prov-read" data-act="prov-read"${busy ? ' disabled' : ''}${showProbe ? '' : ' hidden'}>${m.readingModels ? '探测中…' : '探测模型'}</button>`;
     const selectActs = m.models.some(x => !x.manual) ? `<div class="row prov-model-actions"><button type="button" class="link" id="prov-select-all" data-act="prov-select-all"${busy ? ' disabled' : ''}>全选</button><button type="button" class="link" id="prov-select-none" data-act="prov-select-none"${busy ? ' disabled' : ''}>全不选</button></div>` : '';
     const rows = visibleModels(m).map(({ model: x, index: j }) => {
       if (cli) {
@@ -513,17 +591,16 @@ export function configPages(ctx) {
       'prov-clear-quota': el => { clearProviderQuota(el.dataset.id); return false; },
       'prov-check': el => { checkProviders(el.dataset.id, false); return false; },
       'prov-toggle': el => { toggleProvider(el.dataset.id); return false; },
-      'prov-models': el => {
-        const { id } = el.dataset, open = st().expandedModels;
-        if (open.has(id)) open.delete(id); else open.add(id);
-        ctx.S.focus = `#prov-models-${CSS.escape(id)}`;
-        ctx.S.keepScroll = true;
-      },
       'prov-select-all': () => selectModels(true),
       'prov-select-none': () => selectModels(false),
       'prov-save': () => { saveProvider(); return false; },
     },
     onInput(e) {
+      if (ctx.P.modal?.kind === 'prov' && (e.target.dataset?.field === 'url' || e.target.dataset?.field === 'key')) {
+        const btn = document.getElementById('prov-read');
+        if (btn) btn.hidden = !shouldShowProbeBtn(ctx.P.modal, provOf(ctx.P.modal.id));
+        return false;
+      }
       if (e.target.id === 'prov-filter' || e.target.dataset?.pmOn !== undefined) {
         ctx.readModal();
         const m = ctx.P.modal;

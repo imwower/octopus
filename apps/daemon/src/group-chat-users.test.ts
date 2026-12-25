@@ -533,6 +533,32 @@ test('3. 多人群聊触发规则与背景上下文：单人直触发、多人�
   // 停掉 runner 以便检查后续入队状态
   await runner.stop();
 
+  // @Bot（大写 B）在多人频道同样唤醒 main（含句中标点或中文后紧跟 @Bot）
+  const atBotPost = await w.ok<{ id: number; to: string; status: string }>(
+    w.exec('user:alice', 'channel.post', { channel: 'ch1', body: '@Bot 帮我确认一下三点半的日程' }),
+  );
+  assert.equal(atBotPost.to, 'main.ch1.local');
+  assert.equal(atBotPost.status, 'queued');
+
+  const midPunctBotPost = await w.ok<{ id: number; to: string; status: string }>(
+    w.exec('user:alice', 'channel.post', { channel: 'ch1', body: '能挂定时器不，@Bot' }),
+  );
+  assert.equal(midPunctBotPost.to, 'main.ch1.local');
+  assert.equal(midPunctBotPost.status, 'queued');
+
+  const midCjkBotPost = await w.ok<{ id: number; to: string; status: string }>(
+    w.exec('user:alice', 'channel.post', { channel: 'ch1', body: '能挂定时器不@Bot' }),
+  );
+  assert.equal(midCjkBotPost.to, 'main.ch1.local');
+  assert.equal(midCjkBotPost.status, 'queued');
+
+  // 邮箱地址里的 @bot 不应误唤醒 main
+  const emailPost = await w.ok<{ id: number; to: string; status: string }>(
+    w.exec('user:alice', 'channel.post', { channel: 'ch1', body: '发邮件给 foo@bot.com 看下' }),
+  );
+  assert.equal(emailPost.to, 'channel');
+  assert.equal(emailPost.status, 'done');
+
   // reply_to main 的消息也能唤醒 main
   const mainReply = await w.ok<{ id: number }>(
     w.exec('main.ch1.local', 'channel.post', { channel: 'ch1', body: '已确认三点开会' }),

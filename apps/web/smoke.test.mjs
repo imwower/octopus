@@ -2666,24 +2666,19 @@ test('提供商：宿主 CLI 发现、状态、模型折叠和编辑弹窗', { t
   assert.equal(b.location.hash, '#config');
   assert.match(b.html(), /<nav class="settings-nav" aria-label="设置" data-pl>/);
   assert.match(b.html(), /id="setting-tab-providers"[^>]*>模型<\/button>/);
-  assert.match(b.html(), /id="prov-discover" data-act="prov-discover">刷新/);
+  assert.match(b.html(), /id="prov-discover" data-act="prov-discover">全部刷新/);
   assert.match(b.html(), /role="columnheader">模型/);
   const modelCell = () => b.html().match(/<span class="prov-model-tags" role="cell">([^]*?)<\/span>/)[1];
   assert.equal((modelCell().match(/<code class="tag"/g) ?? []).length, 2);
-  assert.match(modelCell(), /aria-expanded="false" aria-label="展开其余 2 个模型">\+2/);
-  assert.doesNotMatch(modelCell(), /title=|haiku|opus-next/);
-  b.act('prov-models', { id: 'claude' });
-  assert.equal((modelCell().match(/<code class="tag"/g) ?? []).length, 4);
-  assert.match(modelCell(), /aria-expanded="true" aria-label="收起模型">收起/);
-  assert.equal(b.seen.focused, '#prov-models-claude');
-  b.seen.focused = null;
-  b.act('prov-models', { id: 'claude' });
-  assert.match(modelCell(), /aria-expanded="false"[^>]*>\+2/);
-  assert.equal(b.seen.focused, '#prov-models-claude');
+  assert.match(modelCell(), /id="prov-models-claude" data-act="prov-edit" data-id="claude" aria-label="编辑 Claude 的模型（已启用 4 \/ 4）">4 \/ 4<\/button>/);
+  assert.doesNotMatch(modelCell(), /title=|haiku|opus-next|展开|收起/);
+  b.act('prov-edit', { id: 'claude' });
+  assert.match(b.html(), /编辑 Claude/);
+  b.escape();
 
   b.act('prov-discover');
   await b.until(/请在终端登录对应 CLI，然后刷新。/, '需终端登录');
-  await b.until(/id="prov-discover" data-act="prov-discover">刷新[^]*0\.99\.1[^]*需在终端登录/, '全量刷新后的版本和状态');
+  await b.until(/id="prov-discover" data-act="prov-discover">全部刷新[^]*0\.99\.1[^]*需在终端登录/, '全量刷新后的版本和状态');
   assert.match(b.html(), /不可用<\/span><span class="muted small">无法检查，请重试。/);
   assert.match(b.html(), /id="prov-discover-codex" data-act="prov-discover" data-id="codex"/);
   writeFileSync(join(dir, 'codex'), '#!/bin/sh\ncase "$1" in --version) printf "0.100.0\\n";; esac\n', { mode: 0o755 });
@@ -7125,7 +7120,7 @@ test('全局用户、多人群聊与统一预授权/审批端到端烟测', { ti
   ownerUi.act('panel');
   await ownerUi.until(/id="activity-tab-members"[^>]*data-pl>成员<\/button>[^]*id="activity-tab-status"/, '多人频道右侧抽屉首位显示成员页签');
   ownerUi.act('activity-tab', { tab: 'members' });
-  await ownerUi.until(/<h3 class="group-h">成员（2）<\/h3>[^]*data-act="run-model" data-cid="[^"]+" data-tab="members">管理<\/button>[^]*class="member-row is-bot"[^]*assets\/logo-small\.png[^]*机器人[^]*助手[^]*Admin[^]*所有者[^]*我[^]*爱丽丝[^]*@alice/, 'owner 抽屉成员页签展示机器人、成员与管理按钮');
+  await ownerUi.until(/<h3 class="group-h">成员（2）<\/h3>[^]*data-act="run-model" data-cid="[^"]+" data-tab="members">管理<\/button>[^]*class="member-row is-bot"[^]*assets\/logo-small\.png[^]*translate="no">Bot<\/span>[^]*助手[^]*Admin[^]*所有者[^]*我[^]*爱丽丝[^]*@alice/, 'owner 抽屉成员页签展示 Bot、成员与管理按钮');
   ownerUi.act('panel');
 
   // 单人频道 billing：无成员页签，发消息时 owner 自己的气泡也展示发送者名称
@@ -7186,8 +7181,8 @@ test('全局用户、多人群聊与统一预授权/审批端到端烟测', { ti
   assert.doesNotMatch(memberUi.html(), /composer-mention|data-act="mention-bot"/, 'member 视图同样无固定 @机器人 按钮');
   // 仅见已加入的 acme-web，看不到 billing 或 octopus
   assert.doesNotMatch(memberUi.html(), /translate="no">billing<|translate="no">octopus</);
-  // 多人时间线：admin 消息渲染为 .msg.other + 所有者标签；机器人回复渲染 .msg.bot + logo 头像且无 msg-sender
-  await memberUi.until(/class="msg other"[^]*class="msg-sender"[^>]*>Admin<\/strong><span class="tag msg-role">所有者<\/span>[^]*欢迎加入群聊/, 'member 看到 admin 消息为左侧 other 气泡');
+  // 多人时间线：admin 消息渲染为 .msg.other + 左侧首字母头像 + 所有者标签；机器人回复渲染 .msg.bot + logo 头像且无 msg-sender
+  await memberUi.until(/class="msg other"[^]*class="msg-other-av"[^>]*>A<\/span>[^]*class="msg-sender"[^>]*>Admin<\/strong><span class="tag msg-role">所有者<\/span>[^]*欢迎加入群聊/, 'member 看到 admin 消息为左侧带首字母头像的 other 气泡');
   memberUi.push({
     type: 'message',
     message: { id: botMsgId, project: 'acme-web', channel: acmeCh.id, from: `main.${acmeCh.id}.local`, to: 'channel', kind: 'message', hops: 0, body: '机器人已就位', origin: 'main', created_at: new Date().toISOString() },
@@ -7211,14 +7206,28 @@ test('全局用户、多人群聊与统一预授权/审批端到端烟测', { ti
     composerMock.selectionEnd = caret;
     memberUi.root.on.input({ target: composerMock, isComposing: false });
   };
-  typeComposer('a@b');
-  assert.equal(mentionPopEl.hidden, true, '邮箱样式 a@b 不应触发 @ 浮层');
+  typeComposer('foo@gmail.com');
+  assert.equal(mentionPopEl.hidden, true, '无匹配成员的邮箱 foo@gmail.com 不显示 @ 浮层');
   const htmlBeforeAt = memberUi.html();
-  typeComposer('@');
-  assert.equal(memberUi.html(), htmlBeforeAt, '输入 @ 仅命令式更新浮层，不触发整页 render');
-  assert.equal(mentionPopEl.hidden, false, '输入 @ 打开提及补全浮层');
-  assert.match(mentionPopEl.innerHTML, /data-mention-idx="0"[^]*class="mention-all-av"[^>]*>@<\/span>[^]*所有人 \(1\)[^]*data-mention-idx="1"[^]*assets\/logo-small\.png[^]*机器人[^]*data-mention-idx="2"[^]*Admin[^]*@admin[^]*所有者/);
+  typeComposer('能挂定时器不，@');
+  assert.equal(memberUi.html(), htmlBeforeAt, '句中标点后输入 @ 仅命令式更新浮层，不触发整页 render');
+  assert.equal(mentionPopEl.hidden, false, '句中标点后输入 @ 打开提及补全浮层');
+  assert.match(mentionPopEl.innerHTML, /data-mention-idx="0"[^]*class="mention-all-av"[^>]*>@<\/span>[^]*所有人 \(1\)[^]*data-mention-idx="1"[^]*assets\/logo-small\.png[^]*translate="no">Bot<\/span>[^]*data-mention-idx="2"[^]*Admin[^]*@admin[^]*所有者/);
   assert.doesNotMatch(mentionPopEl.innerHTML, /@alice/, '提及浮层排除当前用户自身');
+
+  // 选中 Bot 插入 @Bot 并保留前面的中文与逗号
+  memberUi.root.on.keydown({ target: composerMock, key: 'ArrowDown', preventDefault() {} });
+  memberUi.root.on.keydown({ target: composerMock, key: 'Enter', preventDefault() {}, stopPropagation() {} });
+  assert.equal(composerMock.value, '能挂定时器不，@Bot ', '句中选中 Bot 只替换 @ 片段并保留前缀');
+  assert.equal(mentionPopEl.hidden, true);
+
+  typeComposer('@');
+  assert.equal(mentionPopEl.hidden, false, '句首输入 @ 打开提及补全浮层');
+
+  // 输入 @机 仍能检索命中 Bot
+  typeComposer('@机');
+  assert.equal(mentionPopEl.hidden, false, '输入 @机 仍可检索命中 Bot');
+  assert.match(mentionPopEl.innerHTML, /data-mention-idx="0"[^]*translate="no">Bot<\/span>/);
 
   // Escape 只关浮层，不关右侧抽屉
   let escPrevented = false;
@@ -7227,15 +7236,15 @@ test('全局用户、多人群聊与统一预授权/审批端到端烟测', { ti
   assert.equal(mentionPopEl.hidden, true, 'Escape 关闭提及浮层');
   assert.match(memberUi.html(), /id="activity-body"/, 'Escape 关闭浮层时不应关闭右侧抽屉');
 
-  // 重新输入 @，按 ArrowDown 选到「机器人」再按 Enter 插入 @机器人 （不提交消息）
+  // 重新输入 @，按 ArrowDown 选到「Bot」再按 Enter 插入 @Bot （不提交消息）
   typeComposer('@');
   assert.equal(mentionPopEl.hidden, false);
   memberUi.root.on.keydown({ target: composerMock, key: 'ArrowDown', preventDefault() {} });
   let enterPrevented = false;
   memberUi.root.on.keydown({ target: composerMock, key: 'Enter', preventDefault() { enterPrevented = true; } });
   assert.equal(enterPrevented, true);
-  assert.equal(composerMock.value, '@机器人 ');
-  assert.equal(composerMock.selectionStart, '@机器人 '.length);
+  assert.equal(composerMock.value, '@Bot ');
+  assert.equal(composerMock.selectionStart, '@Bot '.length);
   assert.equal(mentionPopEl.hidden, true);
   assert.equal(sentPosts.length, 0, '选定 @ 补全项不应直接发送消息');
 
@@ -7248,10 +7257,10 @@ test('全局用户、多人群聊与统一预授权/审批端到端烟测', { ti
   await memberUi.until(/class="msg me"[^]*class="msg-sender"[^>]*>爱丽丝<\/strong>[^]*@所有人 同步一下进展/, 'member 自己的消息在右侧显示爱丽丝');
   assert.deepEqual(sentPosts.at(-1)?.mentions, ['all']);
 
-  // 发送 @机器人 @Admin 组合提及：mentions 同时包含 ['main', 'admin']
-  typeComposer('@机器人 @Admin 帮我看下进展');
+  // 发送 @Bot @Admin 组合提及：mentions 同时包含 ['main', 'admin']
+  typeComposer('@Bot @Admin 帮我看下进展');
   memberUi.act('send');
-  await memberUi.until(/class="msg me"[^]*@机器人 @Admin 帮我看下进展/, '组合提及消息发送成功');
+  await memberUi.until(/class="msg me"[^]*@Bot @Admin 帮我看下进展/, '组合提及消息发送成功');
   assert.deepEqual(sentPosts.at(-1)?.mentions, ['main', 'admin']);
   memberUi.act('panel');
 
@@ -7550,6 +7559,77 @@ test('消息撤回与重新编辑端到端烟测：自撤回/重新编辑/防重
   const adminRecallRes = await other('channel.recall', { channel: ch.id, id: adminSent.id });
   aliceUi.push({ type: 'message.update', message: adminRecallRes.message });
   await aliceUi.until(/class="notice msg-recalled"[^>]*><span>Admin 撤回了一条消息<\/span><\/div>/, '其他成员收到 WS 显示发送者撤回且无重新编辑');
+
+  // 6. 回复机器人消息：输入框引用条与气泡引用块均显示 Bot（translate="no"，绝不暴露 main），并清理 Markdown 语法
+  const botMsgId = 900101;
+  ownerUi.push({
+    type: 'message',
+    message: {
+      id: botMsgId,
+      project: 'acme-web',
+      channel: ch.id,
+      from: `main.${ch.id}.local`,
+      to: 'channel',
+      kind: 'message',
+      hops: 0,
+      origin: 'main',
+      body: '**频道成员**：Admin、`爱丽丝`',
+      created_at: new Date().toISOString(),
+    },
+  });
+  await ownerUi.until(new RegExp(`data-mark="${botMsgId}"`), '机器人消息上屏');
+  ownerUi.act('reply-msg', { id: String(botMsgId), cid: ch.id });
+  assert.match(ownerUi.html(), /class="composer-reply-sender" translate="no">Bot<\/strong>[^]*频道成员：Admin、爱丽丝/, '回复机器人消息在输入引用条显示 Bot 且清理 Markdown');
+  assert.doesNotMatch(ownerUi.html(), /class="composer-reply-sender"[^>]*>main<\/strong>/, '输入引用条不得暴露 main');
+  ownerUi.act('cancel-reply', { cid: ch.id });
+
+  // 气泡引用块：覆盖时间线命中与跨窗口 reply_preview 回退两种路径
+  ownerUi.push({
+    type: 'message',
+    message: {
+      id: botMsgId + 1,
+      project: 'acme-web',
+      channel: ch.id,
+      from: 'user:admin',
+      to: 'channel',
+      kind: 'message',
+      hops: 0,
+      origin: 'user',
+      sender_name: 'Admin',
+      body: '收到成员名单',
+      reply_to: botMsgId,
+      created_at: new Date().toISOString(),
+    },
+  });
+  await ownerUi.until(new RegExp(`data-mark="${botMsgId + 1}"[^]*class="msg-quote-sender" translate="no">Bot</span>[^]*频道成员：Admin、爱丽丝`), '气泡引用块（时间线命中）显示 Bot');
+
+  const outOfWindowBotId = 900001;
+  ownerUi.push({
+    type: 'message',
+    message: {
+      id: botMsgId + 2,
+      project: 'acme-web',
+      channel: ch.id,
+      from: 'user:admin',
+      to: 'channel',
+      kind: 'message',
+      hops: 0,
+      origin: 'user',
+      sender_name: 'Admin',
+      body: '补充确认历史结论',
+      reply_to: outOfWindowBotId,
+      reply_preview: {
+        id: outOfWindowBotId,
+        sender_name: 'main',
+        origin: 'main',
+        body: '**总结**：已完成核对',
+        recalled_at: null,
+      },
+      created_at: new Date().toISOString(),
+    },
+  });
+  await ownerUi.until(new RegExp(`data-mark="${botMsgId + 2}"[^]*class="msg-quote-sender" translate="no">Bot</span>[^]*总结：已完成核对`), '气泡引用块（reply_preview 回退）显示 Bot 且不暴露 main');
+  assert.doesNotMatch(ownerUi.html(), /class="msg-quote-sender"[^>]*>main<\/span>/, '气泡引用块不得暴露 main');
 
   assert.deepEqual(aliceUi.problems, []);
   assert.deepEqual(ownerUi.problems, []);

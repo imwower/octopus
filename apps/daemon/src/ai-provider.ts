@@ -253,9 +253,10 @@ function view({ keys }: Providers, stored: Provider, now = Date.now()) {
   const model_capabilities = Object.fromEntries(provider.models.map(model => [model, { agent: modelAgentCapability(provider, model) }]));
   const disabled_models = provider.disabled_models ?? [];
   const enabled = provider.enabled ?? true;
+  const error = provider.error ? sanitizeProviderError(provider.error) : provider.error;
   return provider.auth === 'api_key'
-    ? { ...provider, enabled, model_capabilities, disabled_models, key_set: keys.has(provider.id) }
-    : { ...provider, enabled, model_capabilities, disabled_models,
+    ? { ...provider, enabled, error, model_capabilities, disabled_models, key_set: keys.has(provider.id) }
+    : { ...provider, enabled, error, model_capabilities, disabled_models,
       cli_path: provider.cli_path ?? null, cli_version: provider.cli_version ?? null,
       auth_status: provider.status === 'available' ? 'logged_in' as const : 'not_logged_in' as const,
       account_email: null, account_plan: null };
@@ -359,7 +360,7 @@ export async function discoverHostProviders(
       ...defaults, ...base, ...status,
       enabled: base?.enabled ?? true,
       checked_at: new Date().toISOString(),
-      error: status.status === 'available' ? null : (probeError ?? null),
+      error: status.status === 'available' ? null : (probeError ? sanitizeProviderError(probeError) : null),
       models: [...models], default_model,
       ...(models_source !== undefined ? { models_source } : {}),
     };
@@ -391,9 +392,24 @@ export function listProviders(providers: Providers, now = Date.now()) {
   return providers.repository.list().map(p => view(providers, p, now));
 }
 
+export function sanitizeProviderError(raw: string, key = ''): string {
+  let text = raw;
+  if (key) {
+    text = text.split(key).join('***');
+    const encoded = encodeURIComponent(key);
+    if (encoded !== key) text = text.split(encoded).join('***');
+  }
+  text = text
+    .replace(/(https?:\/\/[^\s"'<>?#]+)[?#][^\s"'<>]*/gi, '$1')
+    .replace(/\b(Bearer\s+)[^\s"',;)]+/gi, '$1***')
+    .replace(/\b(x-api-key|authorization|api[_-]?key)\b(\s*[:=]\s*)(["']?)([^"'\s,;}\]]+)\3/gi, '$1$2$3***$3')
+    .replace(/\bsk-[A-Za-z0-9._-]{4,}\b/g, '***');
+  return text.replace(/\s+/g, ' ').trim().slice(0, 200) || '检查失败';
+}
+
 function summarize(error: unknown, key: string) {
   const message = error instanceof Error ? error.message : String(error);
-  return message.split(key).join('***').replace(/\s+/g, ' ').trim().slice(0, 200) || '检查失败';
+  return sanitizeProviderError(message, key);
 }
 
 const RESERVED_PROVIDER_IDS = new Set(['claude', 'codex', 'agy', 'claude-cli', 'codex-cli', 'agy-cli']);
@@ -712,12 +728,19 @@ export async function fetchProviderModels(
   if (!secret) throw new CmdError('INVALID_ARGUMENTS', '请填写 API 密钥');
 
   const openai = (existing?.api ?? input.api) === 'openai';
-  const primaryEndpoint = new URL(baseUrl.endsWith('/models') ? baseUrl :
-    resolveProviderUrl(baseUrl, openai ? '/models' : '/v1/models'),
-  ).toString();
-  const fallbackEndpoint = !openai && !baseUrl.endsWith('/models') && !baseUrl.endsWith('/v1')
-    ? new URL(resolveProviderUrl(baseUrl, '/models')).toString()
-    : null;
+  const endpoints: string[] = [
+    new URL(baseUrl.endsWith('/models') ? baseUrl : resolveProviderUrl(baseUrl, openai ? '/models' : '/v1/models')).toString(),
+  ];
+  if (!openai && !baseUrl.endsWith('/models') && !baseUrl.endsWith('/v1')) {
+    endpoints.push(new URL(resolveProviderUrl(baseUrl, '/models')).toString());
+    const parsedBase = new URL(baseUrl);
+    const trimmedPath = parsedBase.pathname.replace(/\/+$/, '');
+    if (/\/anthropic$/i.test(trimmedPath)) {
+      const parentBase = `${parsedBase.origin}${trimmedPath.slice(0, -'/anthropic'.length)}`;
+      endpoints.push(new URL(resolveProviderUrl(parentBase, '/v1/models')).toString());
+      endpoints.push(new URL(resolveProviderUrl(parentBase, '/models')).toString());
+    }
+  }
 
   const fetchFn = opts?.fetch ?? globalThis.fetch;
   const timeoutMs = opts?.timeoutMs ?? FETCH_MODELS_TIMEOUT_MS;
@@ -761,9 +784,9 @@ export async function fetchProviderModels(
     }
   };
 
-  let fetched = await requestModels(primaryEndpoint);
-  if (!fetched.ok && fetched.status === 404 && fallbackEndpoint) {
-    fetched = await requestModels(fallbackEndpoint);
+  let fetched = await requestModels(endpoints[0]);
+  for (let i = 1; i < endpoints.length && !fetched.ok && fetched.status === 404; i++) {
+    fetched = await requestModels(endpoints[i]);
   }
   if (!fetched.ok) {
     throw new CmdError('EXECUTION_FAILED', `读取模型失败（HTTP ${fetched.status}）`);
@@ -788,28 +811,92 @@ export async function fetchProviderModels(
   return { models: normalizeModels(ids).sort((a, b) => a.localeCompare(b)) };
 }
 
-export async function checkProvider(providers: Providers, id: string, run: CheckRunner, now = () => new Date()) {
+const CHECK_MODEL_FALLBACK_MAX = 3;
+
+function buildCheckCandidates(provider: Extract<Provider, { auth: 'api_key' }>): string[] {
+  const candidates: string[] = [];
+  const push = (m?: string) => {
+    if (m && !candidates.includes(m)) candidates.push(m);
+  };
+  if (isProviderModelEnabled(provider, provider.default_model)) push(provider.default_model);
+  for (const m of provider.models) {
+    if (candidates.length >= CHECK_MODEL_FALLBACK_MAX) break;
+    if (isProviderModelEnabled(provider, m)) push(m);
+  }
+  if (!candidates.length) push(provider.default_model || provider.models[0]);
+  return candidates.slice(0, CHECK_MODEL_FALLBACK_MAX);
+}
+
+function isModelSpecificCheckFailure(reason: string): boolean {
+  if (/\b401\b|unauthorized|invalid[_\s-]*api[_\s-]*key|invalid\s+x-api-key|authentication[_\s-]*error|account[_\s-]*(?:suspended|disabled)|billing|insufficient[_\s-]*(?:quota|balance|credit)/i.test(reason)) {
+    return false;
+  }
+  if (/\b404\b|not_found_error|model[_\s-]*not[_\s-]*found|unknown\s+model|model\s+.*\bdoes\s+not\s+exist\b/i.test(reason)) {
+    return true;
+  }
+  if (/\b403\b/.test(reason)) {
+    return /\b(?:model|permission|forbidden|access\s+is\s+disabled|not\s+allowed|disabled)\b|HTTP\s+403/i.test(reason);
+  }
+  return /\bpermission_error\b.*\bmodel\b|\bmodel\b.*\b(?:disabled|not\s+allowed|permission)/i.test(reason);
+}
+
+export async function checkProvider(
+  providers: Providers,
+  id: string,
+  run: CheckRunner,
+  now = () => new Date(),
+  opts?: { fetch?: typeof globalThis.fetch; onModelsChanged?: (providerId: string) => void },
+) {
   const provider = providers.repository.get(id);
   if (!provider) throw new CmdError('INVALID_ARGUMENTS', `未知 AI 提供商：${id}`);
   if (provider.auth !== 'api_key') throw new CmdError('EXECUTION_FAILED', '账号登录的提供商看登录状态，不做检查');
-  if (provider.enabled === false) return { provider: view(providers, provider), duration_ms: 0 };
+  if (provider.enabled === false) return { provider: view(providers, provider), duration_ms: 0, added_models: 0 };
   const key = providers.keys.read(id);
   const snapshotBaseUrl = provider.base_url;
   const snapshotKeyHash = createHash('sha256').update(key).digest('hex');
   const started = performance.now();
+  const candidates = buildCheckCandidates(provider);
+  const runOne = provider.api === 'openai' ? checkNativeOpenAi : run;
+  // 连通性检查与只读模型发现并发执行：模型探测失败（如中转不支持 /models）不阻塞或破坏连通性结果。
+  const checkPromise = (async (): Promise<{ ok: true; model: string } | { ok: false; model: string; error: string }> => {
+    let lastModel = candidates[0];
+    let lastError = '检查失败';
+    for (let i = 0; i < candidates.length; i++) {
+      const candidate = candidates[i];
+      lastModel = candidate;
+      try {
+        await runOne({ base_url: provider.base_url, model: candidate, key });
+        return { ok: true, model: candidate };
+      } catch (e) {
+        lastError = summarize(e, key);
+        if (i + 1 < candidates.length && isModelSpecificCheckFailure(lastError)) continue;
+        return { ok: false, model: candidate, error: lastError };
+      }
+    }
+    return { ok: false, model: lastModel, error: lastError };
+  })();
+  const discoverPromise = fetchProviderModels(
+    providers,
+    { id: provider.id, base_url: provider.base_url, api_key: key, api: provider.api },
+    { fetch: opts?.fetch, timeoutMs: 4_000 },
+  ).catch(() => null);
+  const [checkResult, discovered] = await Promise.all([checkPromise, discoverPromise]);
   let error: string | null = null;
-  const model = isProviderModelEnabled(provider, provider.default_model) ? provider.default_model
-    : provider.models.find(model => isProviderModelEnabled(provider, model)) ?? provider.default_model;
-  try {
-    await (provider.api === 'openai' ? checkNativeOpenAi : run)({ base_url: provider.base_url, model, key });
-  } catch (e) {
-    error = summarize(e, key);
+  let workingModel: string | null = null;
+  if (checkResult.ok) {
+    workingModel = checkResult.model;
+  } else {
+    const raw = checkResult.error;
+    error = checkResult.model && isModelSpecificCheckFailure(raw) && !raw.includes(checkResult.model)
+      ? sanitizeProviderError(`${checkResult.model}: ${raw}`, key)
+      : raw;
+    console.error(`[ERROR] ai-provider check failed id=${provider.id} name=${JSON.stringify(provider.name)} api=${provider.api} model=${checkResult.model} reason=${error}`);
   }
   const duration_ms = Math.round(performance.now() - started);
   const current = providers.repository.get(id);
   if (!current || current.auth !== 'api_key' || current.base_url !== snapshotBaseUrl || current.enabled === false) {
     const stale = current ?? { ...provider, status: error ? 'unavailable' : 'available', checked_at: now().toISOString(), error };
-    return { provider: view(providers, stale), duration_ms };
+    return { provider: view(providers, stale), duration_ms, added_models: 0 };
   }
   let currentKeyHash: string | null = null;
   if (providers.keys.has(id)) {
@@ -820,12 +907,39 @@ export async function checkProvider(providers: Providers, id: string, run: Check
     }
   }
   if (currentKeyHash !== snapshotKeyHash) {
-    return { provider: view(providers, current), duration_ms };
+    return { provider: view(providers, current), duration_ms, added_models: 0 };
   }
-  const checked: Provider = { ...current, status: error ? 'unavailable' : 'available', checked_at: now().toISOString(), error };
+  let mergedModels = current.models;
+  let mergedDisabled = current.disabled_models ?? [];
+  let added_models = 0;
+  if (discovered?.models.length) {
+    const existingSet = new Set(current.models);
+    const added = discovered.models.filter(m => !existingSet.has(m));
+    if (added.length > 0) {
+      added_models = added.length;
+      mergedModels = [...current.models, ...added];
+      if (mergedDisabled.length > 0) {
+        mergedDisabled = [...new Set([...mergedDisabled, ...added])];
+      }
+    }
+  }
+  const mergedDisabledSet = new Set(mergedDisabled);
+  const default_model = (workingModel && mergedModels.includes(workingModel) && !mergedDisabledSet.has(workingModel))
+    ? workingModel
+    : (current.default_model || mergedModels.find(m => !mergedDisabledSet.has(m)) || mergedModels[0]);
+  const checked: Provider = {
+    ...current,
+    models: mergedModels,
+    default_model,
+    ...(mergedDisabled.length || current.disabled_models !== undefined ? { disabled_models: mergedDisabled } : {}),
+    status: error ? 'unavailable' : 'available',
+    checked_at: now().toISOString(),
+    error,
+  };
   const next = checked.status === 'available' ? withoutQuota(checked) : checked;
   providers.repository.save(next);
-  return { provider: view(providers, next), duration_ms };
+  if (added_models > 0) opts?.onModelsChanged?.(id);
+  return { provider: view(providers, next), duration_ms, added_models };
 }
 
 // 走以后 desktop 会用的路径：独立 CLAUDE_CONFIG_DIR + 权限 600 的 --settings 文件传入密钥，
@@ -954,6 +1068,6 @@ export function registerAccountCmds(
     description: '对一个 AI 提供商做一次真实调用，按结果更新状态',
     schema: z.object({ id: z.string() }).strict(),
     roles: ['user'], ownerOnly: true, risk: 'internal',
-    execute: args => checkProvider(providers, args.id, run),
+    execute: args => checkProvider(providers, args.id, run, undefined, { fetch: opts?.fetch, onModelsChanged: opts?.onModelsChanged }),
   });
 }

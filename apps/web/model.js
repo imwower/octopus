@@ -95,7 +95,7 @@ export function parseMentionQuery(value, caret) {
   const text = String(value ?? '');
   const end = typeof caret === 'number' && caret >= 0 ? Math.min(caret, text.length) : text.length;
   const before = text.slice(0, end);
-  const match = /(?:^|\s)@([^\s@]*)$/.exec(before);
+  const match = /@([^\s@]*)$/.exec(before);
   if (!match) return null;
   const query = match[1];
   const start = end - query.length - 1;
@@ -127,9 +127,9 @@ export function mentionCandidates({ query = '', members = [], myAccount = '', tr
       items.push({
         kind: 'bot',
         key: 'bot',
-        label: '机器人',
+        label: 'Bot',
         tag: '助手',
-        token: lang === 'zh' ? "@机器人 " : "@bot ",
+        token: '@Bot ',
       });
     }
   }

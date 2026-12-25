@@ -19,7 +19,7 @@ import { createDaemon } from './index.ts';
 import { createMailbox } from './mailbox.ts';
 import { createTurns } from './runner.ts';
 import { openStore } from './store.ts';
-import { cachedStateFile, checkProvider, claudeCheckRunner, createProvider, deleteProvider, discoverHostProviders, fetchProviderModels, importProvider, isQuotaCooling, listProviders, markQuotaExhausted, openProviders, updateProvider, validateProviderBaseUrl, parseClaudeSettings, registerAccountCmds, registerHostDiscoveryCmd } from './ai-provider.ts';
+import { cachedStateFile, checkProvider, claudeCheckRunner, createProvider, deleteProvider, discoverHostProviders, fetchProviderModels, importProvider, isQuotaCooling, listProviders, markQuotaExhausted, openProviders, sanitizeProviderError, updateProvider, validateProviderBaseUrl, parseClaudeSettings, registerAccountCmds, registerHostDiscoveryCmd } from './ai-provider.ts';
 
 import { ensureIsolatedWorkDir, probeHostCli, resolveHostBinary, type HostCliOptions } from './host-cli.ts';
 
@@ -1379,4 +1379,258 @@ test('account.discover 刷新 CLI 版本与 Codex 模型：兼容缺 models_sour
   });
   assert.deepEqual(manualKept.models, ['my-manual-codex']);
   assert.equal(manualKept.models_source, 'manual');
+});
+
+test('checkProvider 失败脱敏暴露 error 并记录单条脱敏 ERROR 日志', async t => {
+  const dir = tempDir(t);
+  const providers = openProviders(dir);
+  const secretKey = 'sk-opencode-live-secret-999';
+  createProvider(providers, {
+    id: 'opencode-go',
+    name: 'OpenCode Go',
+    base_url: 'https://opencode.example/anthropic',
+    api_key: secretKey,
+    models: ['glm-5.3-flash', 'glm-5.4'],
+    disabled_models: ['glm-5.4'],
+    default_model: 'glm-5.3-flash',
+  });
+
+  const logs: string[] = [];
+  const origError = console.error;
+  console.error = (...args: unknown[]) => { logs.push(args.map(String).join(' ')); };
+  t.after(() => { console.error = origError; });
+
+  const res = await checkProvider(providers, 'opencode-go', async () => {
+    throw new Error(
+      `HTTP 403 Model access is disabled for glm-5.3-flash at https://opencode.example/v1/messages?api_key=leak-query&sig=1 ` +
+      `Authorization: Bearer tok-bearer-secret x-api-key: ${secretKey} other=sk-other-secret-777`,
+    );
+  });
+
+  assert.equal(res.provider.status, 'unavailable');
+  assert.ok(res.provider.error);
+  assert.match(res.provider.error, /HTTP 403 Model access is disabled for glm-5\.3-flash/);
+  assert.doesNotMatch(res.provider.error, /sk-opencode-live-secret-999|tok-bearer-secret|sk-other-secret-777|leak-query|sig=1/);
+  assert.match(res.provider.error, /https:\/\/opencode\.example\/v1\/messages\b/);
+
+  // 只记录一条脱敏 ERROR 日志，包含 id/name/api/model 与失败摘要且不含凭据或查询参数
+  assert.equal(logs.length, 1);
+  assert.match(logs[0], /^\[ERROR\] ai-provider check failed id=opencode-go name="OpenCode Go" api=anthropic model=glm-5\.3-flash reason=/);
+  assert.doesNotMatch(logs[0], /sk-opencode-live-secret-999|tok-bearer-secret|sk-other-secret-777|leak-query|sig=1/);
+
+  // 空 key 传入 sanitizeProviderError 不破坏文本
+  assert.equal(sanitizeProviderError('403 forbidden for model-a', ''), '403 forbidden for model-a');
+});
+
+test('checkProvider 多模型 403/404 自动顺延尝试下一个启用模型，401 立即中止，全部失败保留模型名', async t => {
+  const dir = tempDir(t);
+  const providers = openProviders(dir);
+
+  // 1) 默认模型 403 时自动尝试下一个启用模型，成功后更新 default_model 并标记 available
+  createProvider(providers, {
+    id: 'fb-403',
+    name: 'Fallback 403',
+    base_url: 'https://fb.example/anthropic',
+    api_key: 'sk-fb-secret',
+    models: ['glm-5.3-flash', 'glm-off', 'glm-5.4'],
+    disabled_models: ['glm-off'],
+    default_model: 'glm-5.3-flash',
+  });
+  const tried403: string[] = [];
+  const res403 = await checkProvider(providers, 'fb-403', async p => {
+    tried403.push(p.model);
+    if (p.model === 'glm-5.3-flash') {
+      throw new Error('403 Model glm-5.3-flash is not enabled for this workspace');
+    }
+  });
+  assert.deepEqual(tried403, ['glm-5.3-flash', 'glm-5.4']);
+  assert.equal(res403.provider.status, 'available');
+  assert.equal(res403.provider.error, null);
+  assert.equal(res403.provider.default_model, 'glm-5.4');
+
+  // 2) 401 鉴权失败立即停止，不再顺延尝试其他模型
+  createProvider(providers, {
+    id: 'stop-401',
+    name: 'Stop 401',
+    base_url: 'https://auth.example/v1',
+    api_key: 'sk-bad-secret',
+    models: ['m1', 'm2', 'm3'],
+    default_model: 'm1',
+  });
+  const tried401: string[] = [];
+  const res401 = await checkProvider(providers, 'stop-401', async p => {
+    tried401.push(p.model);
+    throw new Error('OpenAI 兼容接口请求失败（HTTP 401）：invalid api key');
+  });
+  assert.deepEqual(tried401, ['m1']);
+  assert.equal(res401.provider.status, 'unavailable');
+  assert.equal(res401.provider.default_model, 'm1');
+  assert.match(res401.provider.error ?? '', /HTTP 401/);
+
+  // 3) 404 最多顺延尝试 3 个启用模型，全部失败后标记 unavailable 并保留失败模型名
+  createProvider(providers, {
+    id: 'cap-404',
+    name: 'Cap 404',
+    base_url: 'https://cap.example/v1',
+    api_key: 'sk-cap-secret',
+    models: ['m1', 'm2', 'm3', 'm4'],
+    default_model: 'm1',
+  });
+  const tried404: string[] = [];
+  const res404 = await checkProvider(providers, 'cap-404', async p => {
+    tried404.push(p.model);
+    throw new Error('OpenAI 兼容接口请求失败（HTTP 404）');
+  });
+  assert.deepEqual(tried404, ['m1', 'm2', 'm3']);
+  assert.equal(res404.provider.status, 'unavailable');
+  assert.match(res404.provider.error ?? '', /m3.*HTTP 404/);
+});
+
+test('fetchProviderModels：/anthropic 地址连续 404 时回退至同源父路径 /v1/models 与 /models，401/403 立即终止', async t => {
+  const dir = tempDir(t);
+  const providers = openProviders(dir);
+
+  // 1) https://api.deepseek.com/anthropic -> /anthropic/v1/models (404) -> /anthropic/models (404) -> /v1/models (200)
+  const seenV1: string[] = [];
+  const resV1 = await fetchProviderModels(
+    providers,
+    { base_url: 'https://api.deepseek.com/anthropic', api_key: 'sk-ds-test' },
+    {
+      fetch: async input => {
+        const url = String(input);
+        seenV1.push(url);
+        if (url === 'https://api.deepseek.com/v1/models') {
+          return new Response(JSON.stringify({ data: [{ id: 'deepseek-reasoner' }, { id: 'deepseek-chat' }] }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        return new Response('not found', { status: 404 });
+      },
+    },
+  );
+  assert.deepEqual(seenV1, [
+    'https://api.deepseek.com/anthropic/v1/models',
+    'https://api.deepseek.com/anthropic/models',
+    'https://api.deepseek.com/v1/models',
+  ]);
+  assert.deepEqual(resV1, { models: ['deepseek-chat', 'deepseek-reasoner'] });
+
+  // 2) 父路径 /v1/models 也 404 时再试父路径 /models（大小写不敏感 /Anthropic/）
+  const seenRoot: string[] = [];
+  const resRoot = await fetchProviderModels(
+    providers,
+    { base_url: 'https://gateway.example.com/proxy/Anthropic/', api_key: 'sk-ds-test-2' },
+    {
+      fetch: async input => {
+        const url = String(input);
+        seenRoot.push(url);
+        if (url === 'https://gateway.example.com/proxy/models') {
+          return new Response(JSON.stringify({ data: [{ id: 'deepseek-chat' }] }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        return new Response('not found', { status: 404 });
+      },
+    },
+  );
+  assert.deepEqual(seenRoot, [
+    'https://gateway.example.com/proxy/Anthropic/v1/models',
+    'https://gateway.example.com/proxy/Anthropic/models',
+    'https://gateway.example.com/proxy/v1/models',
+    'https://gateway.example.com/proxy/models',
+  ]);
+  assert.deepEqual(resRoot, { models: ['deepseek-chat'] });
+
+  // 3) 401/403 立即停止，不继续尝试回退路径
+  for (const status of [401, 403]) {
+    const seenAuth: string[] = [];
+    await assert.rejects(
+      fetchProviderModels(
+        providers,
+        { base_url: 'https://api.deepseek.com/anthropic', api_key: 'sk-bad-auth' },
+        {
+          fetch: async input => {
+            seenAuth.push(String(input));
+            return new Response('denied', { status });
+          },
+        },
+      ),
+      err => err instanceof CmdError && err.code === 'EXECUTION_FAILED' && /密钥无效或无权限/.test(err.message),
+    );
+    assert.deepEqual(seenAuth, ['https://api.deepseek.com/anthropic/v1/models']);
+  }
+});
+
+test('checkProvider 同步发现模型：保留手动别名与已勾选禁用筛选，/models 404 不影响连通性通过', async t => {
+  const dir = tempDir(t);
+  const providers = openProviders(dir);
+
+  // 1) 已有 disabled_models（用户精简过列表）：新发现模型追加到 models 且默认纳入 disabled_models，不破坏原勾选与手动别名
+  createProvider(providers, {
+    id: 'curated',
+    name: 'Curated',
+    base_url: 'https://api.deepseek.com/anthropic',
+    api_key: 'sk-curated',
+    models: ['deepseek-chat', 'deepseek-flash[1m]', 'deepseek-old'],
+    disabled_models: ['deepseek-old'],
+    default_model: 'deepseek-chat',
+  });
+  const changed: string[] = [];
+  const resCurated = await checkProvider(providers, 'curated', async () => {}, undefined, {
+    onModelsChanged: id => changed.push(id),
+    fetch: async input => {
+      const url = String(input);
+      if (url === 'https://api.deepseek.com/v1/models') {
+        return new Response(JSON.stringify({ data: [{ id: 'deepseek-chat' }, { id: 'deepseek-reasoner' }, { id: 'deepseek-v4' }] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return new Response('not found', { status: 404 });
+    },
+  });
+  assert.equal(resCurated.provider.status, 'available');
+  assert.equal(resCurated.added_models, 2);
+  assert.deepEqual(resCurated.provider.models, ['deepseek-chat', 'deepseek-flash[1m]', 'deepseek-old', 'deepseek-reasoner', 'deepseek-v4']);
+  assert.deepEqual(resCurated.provider.disabled_models, ['deepseek-old', 'deepseek-reasoner', 'deepseek-v4']);
+  assert.equal(resCurated.provider.default_model, 'deepseek-chat');
+  assert.deepEqual(changed, ['curated']);
+
+  // 2) 未精简（disabled_models 为空）：新发现模型直接保持启用
+  createProvider(providers, {
+    id: 'open-all',
+    name: 'OpenAll',
+    base_url: 'https://relay.example/v1',
+    api_key: 'sk-open-all',
+    models: ['m1'],
+    default_model: 'm1',
+  });
+  const resOpen = await checkProvider(providers, 'open-all', async () => {}, undefined, {
+    fetch: async () => new Response(JSON.stringify({ data: [{ id: 'm1' }, { id: 'm2' }] }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    }),
+  });
+  assert.equal(resOpen.provider.status, 'available');
+  assert.equal(resOpen.added_models, 1);
+  assert.deepEqual(resOpen.provider.models, ['m1', 'm2']);
+  assert.deepEqual(resOpen.provider.disabled_models, []);
+
+  // 3) 中转不支持 /models（返回 404）：保留原有模型列表且连通性检查照常通过
+  createProvider(providers, {
+    id: 'no-models-ep',
+    name: 'NoModels',
+    base_url: 'https://relay.example/v1',
+    api_key: 'sk-no-models',
+    models: ['manual-m1'],
+    default_model: 'manual-m1',
+  });
+  const resFallback = await checkProvider(providers, 'no-models-ep', async () => {}, undefined, {
+    fetch: async () => new Response('not found', { status: 404 }),
+  });
+  assert.equal(resFallback.provider.status, 'available');
+  assert.equal(resFallback.added_models, 0);
+  assert.deepEqual(resFallback.provider.models, ['manual-m1']);
 });

@@ -546,21 +546,22 @@ test('模型页：简化右上角添加按钮、6 列启用开关、禁用态渲
   const mod = configPages(ctx);
   const html = mod.views.providers();
 
-  // 1) 右上角按钮简化为“添加”，表头 6 列含“启用”
+  // 1) 右上角按钮为“全部刷新”和“添加”，表头 6 列含“启用”
+  assert.match(html, /id="prov-discover" data-act="prov-discover">全部刷新<\/button>/);
   assert.match(html, /id="prov-add" data-act="prov-add">添加<\/button>/);
   assert.match(html, /role="columnheader">名称<\/span><span role="columnheader">接入方式<\/span><span role="columnheader">模型<\/span><span role="columnheader">状态<\/span><span role="columnheader">启用<\/span><span role="columnheader">操作<\/span>/);
 
   // 2) agy 超时展示“检查超时，请重试。”
   assert.match(html, /不可用<\/span><span class="muted small">检查超时，请重试。<\/span>/);
 
-  // 3) 禁用的 deepseek：灰色已禁用状态（无错误/冷却）、保留模型标签与数量、检测按钮禁用、编辑保持可用、开关未勾选
+  // 3) 禁用的 deepseek：灰色已禁用状态（无错误/冷却）、保留模型标签与可点击计数、行内刷新按钮禁用、编辑保持可用、开关未勾选
   const dsRow = html.slice(html.indexOf('DeepSeek'), html.indexOf('</li>', html.indexOf('DeepSeek')));
-  assert.match(dsRow, /<code class="tag" translate="no">ds-chat<\/code><span class="tag">已启用 1 \/ 2<\/span>/);
+  assert.match(dsRow, /<code class="tag" translate="no">ds-chat<\/code><button type="button" class="tag prov-model-count" id="prov-models-deepseek" data-act="prov-edit" data-id="deepseek" aria-label="编辑 DeepSeek 的模型（已启用 1 \/ 2）">1 \/ 2<\/button>/);
   assert.match(dsRow, /<div class="prov-status" role="cell"><span class="pill s-idle">已禁用<\/span><\/div>/);
   assert.doesNotMatch(dsRow, /额度受限|无法检查|检查超时/);
   assert.match(dsRow, /id="prov-enable-deepseek" data-act="prov-toggle" data-id="deepseek" aria-label="启用 DeepSeek">/);
   assert.doesNotMatch(dsRow, /id="prov-enable-deepseek"[^>]*checked/);
-  assert.match(dsRow, /id="prov-check-deepseek"[^>]*disabled>检测<\/button>/);
+  assert.match(dsRow, /id="prov-check-deepseek"[^>]*disabled>刷新<\/button>/);
   assert.match(dsRow, /id="prov-edit-deepseek" data-act="prov-edit" data-id="deepseek">编辑<\/button>/);
 
   // 4) 切换开关：提交中禁用 -> 失败时恢复并报错提示 -> 成功时刷新 providers + roles 并保焦点
@@ -585,6 +586,105 @@ test('模型页：简化右上角添加按钮、6 列启用开关、禁用态渲
   assert.equal(refreshes, 1);
   assert.equal(roleRefreshes, 1);
   assert.equal(ctx.S.focus, '#prov-enable-agy');
+
+  // 5) 启用中的 API 提供商不可用且带脱敏失败原因时，状态标附带可聚焦 tooltip 且 HTML 转义
+  providers.push(
+    {
+      id: 'opencode', name: 'OpenCode Go', runtime: 'claude', auth: 'api_key', api: 'anthropic',
+      base_url: 'https://opencode.example/anthropic', enabled: true,
+      models: ['glm-5.3-flash'], disabled_models: [], default_model: 'glm-5.3-flash',
+      status: 'unavailable', error: '403 Model <glm-5.3-flash> disabled in workspace', checked_at: null,
+    },
+    {
+      id: 'emptyerr', name: 'EmptyErr', runtime: 'claude', auth: 'api_key', api: 'anthropic',
+      base_url: 'https://empty.example/anthropic', enabled: true,
+      models: ['m1'], disabled_models: [], default_model: 'm1',
+      status: 'unavailable', error: null, checked_at: null,
+    },
+  );
+  const withTipHtml = mod.views.providers();
+  const ocRow = withTipHtml.slice(withTipHtml.indexOf('OpenCode Go'), withTipHtml.indexOf('</li>', withTipHtml.indexOf('OpenCode Go')));
+  assert.match(ocRow, /<span class="pill s-paused has-tip" tabindex="0" aria-describedby="prov-tip-opencode">不可用<\/span>/);
+  assert.match(ocRow, /<span class="prov-tip" id="prov-tip-opencode" role="tooltip" translate="no">403 Model &lt;glm-5\.3-flash&gt; disabled in workspace<\/span>/);
+
+  // 无 error 的不可用项与已禁用/可用项不渲染空 tooltip
+  const emptyRow = withTipHtml.slice(withTipHtml.indexOf('EmptyErr'), withTipHtml.indexOf('</li>', withTipHtml.indexOf('EmptyErr')));
+  assert.doesNotMatch(emptyRow, /prov-tip|has-tip/);
+  const claudeRow = withTipHtml.slice(withTipHtml.indexOf('Claude'), withTipHtml.indexOf('</li>', withTipHtml.indexOf('Claude')));
+  assert.doesNotMatch(claudeRow, /prov-tip|has-tip/);
+
+  // 6) 全部刷新：同时调用 account.discover 与全部已启用 api_key 提供商的 account.check，跳过禁用项并汇总提示
+  const cmdCalls = [];
+  const toasts = [];
+  ctx.cmd = async (name, args) => {
+    cmdCalls.push({ name, args });
+    if (name === 'account.check' && args.id === 'opencode') {
+      return { provider: { ...providers.find(p => p.id === 'opencode'), status: 'available' }, added_models: 2 };
+    }
+    if (name === 'account.check' && args.id === 'emptyerr') {
+      return { provider: { ...providers.find(p => p.id === 'emptyerr'), status: 'available' }, added_models: 0 };
+    }
+    return {};
+  };
+  ctx.showToast = (msg) => { toasts.push(msg); };
+  mod.acts['prov-discover']({ dataset: {} });
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.deepEqual(cmdCalls, [
+    { name: 'account.discover', args: {} },
+    { name: 'account.check', args: { id: 'opencode' } },
+    { name: 'account.check', args: { id: 'emptyerr' } },
+  ]);
+  assert.deepEqual(toasts, ['刷新完成，新增 2 个模型']);
+
+  // 7) 编辑弹窗：未改地址/密钥时隐藏“探测模型”，新增模式显示；模型按已启用优先排序且保留原始下标
+  const addModal = mod.modals.prov({
+    kind: 'prov', id: null,
+    form: { name: '', url: '', key: '' },
+    models: [], errs: {}, busy: false, readingModels: false, filter: '',
+  });
+  assert.match(addModal.body, /id="prov-read" data-act="prov-read">探测模型<\/button>/);
+
+  providers.push({
+    id: 'sorted-api', name: 'Sorted API', runtime: 'claude', auth: 'api_key', api: 'anthropic',
+    base_url: 'https://sorted.example/anthropic', key_set: true, enabled: true,
+    models: ['m-off-1', 'm-on-1', 'm-off-2', 'm-on-2'],
+    disabled_models: ['m-off-1', 'm-off-2'],
+    default_model: 'm-on-1', status: 'available', error: null, checked_at: null,
+  });
+  const editState = {
+    kind: 'prov', id: 'sorted-api',
+    form: { name: 'Sorted API', url: 'https://sorted.example/anthropic', key: '' },
+    models: [
+      { name: 'm-off-1', on: false },
+      { name: 'm-on-1', on: true },
+      { name: 'm-off-2', on: false },
+      { name: 'm-on-2', on: true },
+    ],
+    errs: {}, busy: false, readingModels: false, filter: '',
+  };
+  const editModal = mod.modals.prov(editState);
+  assert.match(editModal.body, /id="prov-read" data-act="prov-read" hidden>探测模型<\/button>/);
+  const renderedModels = [...editModal.body.matchAll(/<code translate="no">([^<]+)<\/code>/g)].map(m => m[1]);
+  assert.deepEqual(renderedModels, ['m-on-1', 'm-on-2', 'm-off-1', 'm-off-2']);
+  assert.match(editModal.body, /id="pm-on-1" data-pm-on="1" checked><code translate="no">m-on-1<\/code>/);
+  assert.match(editModal.body, /id="pm-on-0" data-pm-on="0"><code translate="no">m-off-1<\/code>/);
+
+  // 编辑模式输入新密钥后即时显露 #prov-read（不触发整页重绘）
+  const fakeReadBtn = { hidden: true };
+  const origDoc = globalThis.document;
+  globalThis.document = { getElementById: id => id === 'prov-read' ? fakeReadBtn : null };
+  try {
+    ctx.P.modal = editState;
+    editState.form.key = 'sk-new';
+    assert.equal(mod.onInput({ target: { dataset: { field: 'key' } } }), false);
+    assert.equal(fakeReadBtn.hidden, false);
+    editState.form.key = '';
+    assert.equal(mod.onInput({ target: { dataset: { field: 'key' } } }), false);
+    assert.equal(fakeReadBtn.hidden, true);
+  } finally {
+    ctx.P.modal = null;
+    globalThis.document = origDoc;
+  }
 });
 
 test('令牌自动刷新编辑：改配置实时切换关联规则提示且不重绘，关自动刷新须填静态令牌', async () => {
@@ -2822,7 +2922,7 @@ test('右侧抽屉成员页签仅在多人频道展示、单人自动回退状�
   assert.match(groupHtml, /id="activity-tab-members"[^>]*aria-selected="true"[^>]*data-pl>成员<\/button>/);
   assert.match(groupHtml, /<h3 class="group-h">成员（2）<\/h3>/);
   assert.match(groupHtml, /data-act="run-model" data-cid="chGroup" data-tab="members">管理<\/button>/);
-  assert.match(groupHtml, /class="member-row is-bot"[^]*src="assets\/logo-small\.png"[^]*class="member-name">机器人<\/span><span class="tag">助手<\/span>/);
+  assert.match(groupHtml, /class="member-row is-bot"[^]*src="assets\/logo-small\.png"[^]*class="member-name" translate="no">Bot<\/span><span class="tag">助手<\/span>/);
   assert.match(groupHtml, /class="member-av"[^>]*>A<\/span>[^]*Admin<\/span><span class="tag">所有者<\/span><span class="tag">我<\/span>[^]*@admin/);
   assert.match(groupHtml, /class="member-av"[^>]*>爱<\/span>[^]*爱丽丝<\/span>[^]*@alice/);
   assert.ok(refreshed.includes('channelMembers:chGroup'));
@@ -2839,7 +2939,7 @@ test('右侧抽屉成员页签仅在多人频道展示、单人自动回退状�
   activity.acts['activity-tab']({ dataset: { tab: 'members' } });
   const internalHtml = activity.panel('chInternal');
   assert.doesNotMatch(internalHtml, /data-act="run-model"[^>]*>管理<\/button>/);
-  assert.match(internalHtml, /class="member-name">机器人<\/span><span class="tag">已静音<\/span>/);
+  assert.match(internalHtml, /class="member-name" translate="no">Bot<\/span><span class="tag">已静音<\/span>/);
   assert.match(internalHtml, /暂无成员/);
 
   // 4. 多人频道降级为单人频道时，不再渲染成员页签并自动回退到 status
@@ -2889,19 +2989,21 @@ test('右侧抽屉成员页签仅在多人频道展示、单人自动回退状�
       assert.match(res.html, />Me</);
     } else {
       assert.match(res.html, /メンバー（2）/);
-      assert.match(res.html, />ボット</);
+      assert.match(res.html, /translate="no">Bot</);
       assert.match(res.html, />アシスタント</);
       assert.match(res.html, />自分</);
     }
   }
 
-  // 7. @ 提及补全纯函数：解析边界、邮箱不误触、候选过滤、插入定位与 mentions 检测
-  assert.equal(parseMentionQuery('alice@example.com', 17), null);
-  assert.equal(parseMentionQuery('a@b', 3), null);
+  // 7. @ 提及补全纯函数：句首/句中/中文标点后任意位置触发、空格结束、无匹配邮箱自动隐藏、候选过滤与插入定位
   assert.equal(parseMentionQuery('hello @alice ', 13), null);
   assert.deepEqual(parseMentionQuery('@', 1), { start: 0, end: 1, query: '' });
   assert.deepEqual(parseMentionQuery('hello @al', 9), { start: 6, end: 9, query: 'al' });
   assert.deepEqual(parseMentionQuery('第一行\n@机', 6), { start: 4, end: 6, query: '机' });
+  assert.deepEqual(parseMentionQuery('能挂定时器不，@', 8), { start: 7, end: 8, query: '' });
+  assert.deepEqual(parseMentionQuery('能挂定时器不@', 7), { start: 6, end: 7, query: '' });
+  assert.deepEqual(parseMentionQuery('能挂定时器不，@bo', 10), { start: 7, end: 10, query: 'bo' });
+  assert.deepEqual(parseMentionQuery('alice@example.com', 17), { start: 5, end: 17, query: 'example.com' });
 
   const sampleMembers = [
     { account: 'admin', display_name: 'Admin', role: 'owner', status: 'active' },
@@ -2909,11 +3011,11 @@ test('右侧抽屉成员页签仅在多人频道展示、单人自动回退状�
     { account: 'bob', display_name: 'Bob', role: 'member', status: 'active' },
     { account: 'off', display_name: 'Disabled', role: 'member', status: 'disabled' },
   ];
-  // 顺序：1st 所有人 (2) -> 2nd 机器人 -> 3rd+ 活跃其他成员（排除自己与禁用成员）
+  // 顺序：1st 所有人 (2) -> 2nd Bot -> 3rd+ 活跃其他成员（排除自己与禁用成员）
   const allZh = mentionCandidates({ query: '', members: sampleMembers, myAccount: 'admin', triggerMode: 'normal', lang: 'zh' });
   assert.deepEqual(allZh.map(x => [x.key, x.token, x.count ?? null]), [
     ['all', '@所有人 ', 2],
-    ['bot', '@机器人 ', null],
+    ['bot', '@Bot ', null],
     ['alice', '@Alice ', null],
     ['bob', '@Bob ', null],
   ]);
@@ -2922,16 +3024,23 @@ test('右侧抽屉成员页签仅在多人频道展示、单人自动回退状�
   const allJa = mentionCandidates({ query: '全員', members: sampleMembers, myAccount: 'admin', triggerMode: 'normal', lang: 'ja' });
   assert.deepEqual(allJa.map(x => [x.key, x.token, x.count]), [['all', '@全員 ', 2]]);
   const botEn = mentionCandidates({ query: 'bot', members: sampleMembers, myAccount: 'admin', triggerMode: 'normal', lang: 'en' });
-  assert.deepEqual(botEn.map(x => [x.key, x.token]), [['bot', '@bot ']]);
+  assert.deepEqual(botEn.map(x => [x.key, x.token]), [['bot', '@Bot ']]);
+  const botJa = mentionCandidates({ query: 'ボ', members: sampleMembers, myAccount: 'admin', triggerMode: 'normal', lang: 'ja' });
+  assert.deepEqual(botJa.map(x => [x.key, x.token]), [['bot', '@Bot ']]);
+  const botZhAlias = mentionCandidates({ query: '机', members: sampleMembers, myAccount: 'admin', triggerMode: 'normal', lang: 'zh' });
+  assert.deepEqual(botZhAlias.map(x => [x.key, x.token]), [['bot', '@Bot ']]);
   const mutedList = mentionCandidates({ query: '', members: sampleMembers, myAccount: 'admin', triggerMode: 'muted', lang: 'zh' });
   assert.deepEqual(mutedList.map(x => x.key), ['all', 'alice', 'bob']);
   const soloOther = mentionCandidates({ query: '', members: [sampleMembers[0]], myAccount: 'admin', triggerMode: 'normal', lang: 'zh' });
   assert.deepEqual(soloOther.map(x => x.key), ['bot']);
+  assert.deepEqual(mentionCandidates({ query: 'example.com', members: sampleMembers, myAccount: 'admin', triggerMode: 'normal', lang: 'zh' }), []);
   assert.deepEqual(applyMentionPick('hi @al world', 3, 6, '@Alice '), { value: 'hi @Alice  world', caret: 10 });
+  assert.deepEqual(applyMentionPick('能挂定时器不，@bo 看看', 7, 10, '@Bot '), { value: '能挂定时器不，@Bot  看看', caret: 12 });
   assert.deepEqual(detectMentions('@所有人 同步一下', sampleMembers), ['all']);
   assert.deepEqual(detectMentions('@all please review', sampleMembers), ['all']);
   assert.deepEqual(detectMentions('@全員 ご確認ください', sampleMembers), ['all']);
-  assert.deepEqual(detectMentions('@所有人 @机器人 @Alice 看下', sampleMembers), ['all', 'main', 'alice']);
+  assert.deepEqual(detectMentions('@所有人 @Bot @Alice 看下', sampleMembers), ['all', 'main', 'alice']);
+  assert.deepEqual(detectMentions('@Bot @Alice 看下', sampleMembers), ['main', 'alice']);
   assert.deepEqual(detectMentions('@机器人 @Alice 看下', sampleMembers), ['main', 'alice']);
   assert.deepEqual(detectMentions('找 @admin 确认', sampleMembers), ['admin']);
   assert.equal(detectMentions('发给 alice@example.com', sampleMembers), null);

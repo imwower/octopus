@@ -389,7 +389,7 @@ export function activityPanel(ctx, tools) {
     const myCaller = myCallerOf(ctx.P);
     const botRow = `<li class="member-row is-bot">
       <span class="member-av is-bot" aria-hidden="true"><img src="assets/logo-small.png" width="24" height="24" alt=""></span>
-      <div class="member-info"><span class="member-title"><span class="member-name">机器人</span><span class="tag">${isMuted ? '已静音' : '助手'}</span></span></div>
+      <div class="member-info"><span class="member-title"><span class="member-name" translate="no">Bot</span><span class="tag">${isMuted ? '已静音' : '助手'}</span></span></div>
     </li>`;
     const memberRows = activeMembers.length
       ? activeMembers.map(u => {

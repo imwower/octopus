@@ -57,6 +57,10 @@ async function mock(t: TestContext, respond: (res: ServerResponse, body: Request
   const errors: unknown[] = [];
   const server = createServer(async (request, response) => {
     try {
+      if (request.method === 'GET' && request.url === '/v1/models') {
+        response.writeHead(404).end();
+        return;
+      }
       assert.equal(request.url, '/v1/chat/completions');
       assert.equal(request.headers.authorization, `Bearer ${key}`);
       let raw = '';
