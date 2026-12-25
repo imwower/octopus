@@ -631,12 +631,25 @@ export function createBrowser({ store, artifacts, container, emit = () => {}, em
         },
       });
 
+      const ensureBrowserAccess = (caller: string, cmd: string, isReadOnly: boolean) => {
+        if (store.isOwner(caller)) return;
+        const actor = store.getUserByCaller(caller);
+        if (!actor || actor.status !== 'active') throw new CmdError('FORBIDDEN', '当前用户不可用');
+        const rule = store.matchRule(null, cmd, null, {
+          granteeType: 'member', userId: actor.id, channelId: null, app: 'browsers', isReadOnly, nowIso: new Date().toISOString(),
+        });
+        if (!rule) {
+          throw new CmdError('PERMISSION_DENIED', '需要管理员全局授权后才能管理浏览器服务', { can_request: true });
+        }
+      };
+
       add({
         name: 'browsers.list',
         description: '列出可用浏览器与运行中的标签页和弹窗。',
         schema: z.strictObject({}),
-        roles: ['user'], ownerOnly: true, risk: 'read',
-        async execute() {
+        roles: ['user'], risk: 'read',
+        async execute(_args, { caller }) {
+          ensureBrowserAccess(caller, 'browsers.list', true);
           await refreshInstalled();
           const live = liveApps(await ownedContainers());
           const apps = await Promise.all(BUILTIN_BROWSERS.filter(s => engineStatus(s.engine) === 'ready').map(async s => {
@@ -652,24 +665,31 @@ export function createBrowser({ store, artifacts, container, emit = () => {}, em
         name: 'browsers.activate_page',
         description: '将运行中浏览器的指定页面或弹窗切到前景。',
         schema: takeoverPage,
-        roles: ['user'], ownerOnly: true, risk: 'internal',
-        execute: ({ target, page_id }) => controlPage(target, page_id, 'activate_page', activatedResult),
+        roles: ['user'], risk: 'internal',
+        execute: ({ target, page_id }, { caller }) => {
+          ensureBrowserAccess(caller, 'browsers.activate_page', false);
+          return controlPage(target, page_id, 'activate_page', activatedResult);
+        },
       });
 
       add({
         name: 'browsers.close_page',
         description: '关闭运行中浏览器的指定页面或弹窗。',
         schema: takeoverPage,
-        roles: ['user'], ownerOnly: true, risk: 'internal',
-        execute: ({ target, page_id }) => controlPage(target, page_id, 'close_page', closedResult),
+        roles: ['user'], risk: 'internal',
+        execute: ({ target, page_id }, { caller }) => {
+          ensureBrowserAccess(caller, 'browsers.close_page', false);
+          return controlPage(target, page_id, 'close_page', closedResult);
+        },
       });
 
       add({
         name: 'browsers.start',
         description: '启动一个浏览器服务。',
         schema: z.strictObject({ name: text }),
-        roles: ['user'], ownerOnly: true, risk: 'internal',
-        async execute({ name }) {
+        roles: ['user'], risk: 'internal',
+        async execute({ name }, { caller }) {
+          ensureBrowserAccess(caller, 'browsers.start', false);
           browserAppNamed(name);
           await refreshInstalled();
           const found = browserAppNamed(name);
@@ -683,8 +703,9 @@ export function createBrowser({ store, artifacts, container, emit = () => {}, em
         name: 'browsers.stop',
         description: '停止一个浏览器服务；Agent 打开的页面都关闭，保留的登录态还在。',
         schema: z.strictObject({ name: text }),
-        roles: ['user'], ownerOnly: true, risk: 'internal',
-        async execute({ name }) {
+        roles: ['user'], risk: 'internal',
+        async execute({ name }, { caller }) {
+          ensureBrowserAccess(caller, 'browsers.stop', false);
           const found = browserAppNamed(name);
           await serviceTask(name, () => stopApp(name));
           return serviceItem(found, false);

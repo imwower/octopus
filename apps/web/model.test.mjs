@@ -296,3 +296,22 @@ test('P0-1 & P1-2：前端审批脱敏覆盖空用户名 URL、Cookie/头/驼峰
   const preview = approvalPreview({ arguments: cyclic });
   assert.ok(preview.includes('[CIRCULAR]') && !preview.includes('at-1'));
 });
+
+test('approvalTitle：纯权限申请对内置命令与应用输出可读中文标题，自定义命令保持清晰兜底', () => {
+  assert.equal(
+    approvalTitle({ request_kind: 'grant', requested_by_name: 'Alice', cmd: 'schedule.create', app: 'schedules' }),
+    'Alice 申请创建定时任务权限',
+  );
+  assert.equal(
+    approvalTitle({ request_kind: 'grant', requested_by_name: 'Alice', cmd: '*', app: 'schedules' }),
+    'Alice 申请「定时任务」权限',
+  );
+  assert.equal(
+    approvalTitle({ request_kind: 'grant', requested_by_name: 'Alice', cmd: '*:read', app: 'browsers' }),
+    'Alice 申请「宿主机浏览器」只读权限',
+  );
+  assert.equal(
+    approvalTitle({ request_kind: 'grant', requested_by_name: 'Alice', cmd: 'http.get', app: 'shop' }),
+    'Alice 申请 shop 的 http.get 权限',
+  );
+});

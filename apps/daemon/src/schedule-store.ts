@@ -21,7 +21,11 @@ const scheduleRow = scheduleConfig.extend({
   filter_json: z.string().nullable().transform((value): ScheduleConfig['filter_json'] => value === null ? null : JSON.parse(value)),
   subscription_id: z.string(), next_run_at: z.number().nullable(), last_run_at: z.number().nullable(),
   last_status: z.union([status, z.enum(['idle', 'paused_app_disabled'])]),
-  pending_event_id: z.string().nullable(), created_at: z.number(), updated_at: z.number(),
+  pending_event_id: z.string().nullable(),
+  pending_prompt: z.string().nullable().default(null),
+  pending_triggered_by: z.string().nullable().default(null),
+  created_by: z.string().nullable().default(null),
+  created_at: z.number(), updated_at: z.number(),
 });
 export type Schedule = z.output<typeof scheduleRow>;
 const runRow = z.object({
@@ -42,7 +46,8 @@ export function openSchedules(db: DatabaseSync) {
       prompt TEXT NOT NULL, overlap_policy TEXT NOT NULL, notify_mode TEXT NOT NULL,
       subscription_id TEXT NOT NULL UNIQUE REFERENCES project_event_subscriptions(id),
       next_run_at INTEGER, last_run_at INTEGER, last_status TEXT NOT NULL DEFAULT 'idle',
-      pending_event_id TEXT REFERENCES events(id), created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+      pending_event_id TEXT REFERENCES events(id), pending_prompt TEXT, pending_triggered_by TEXT,
+      created_by TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
     );
     CREATE INDEX IF NOT EXISTS schedules_project ON schedules(project_id);
     CREATE INDEX IF NOT EXISTS schedules_due ON schedules(next_run_at) WHERE enabled = 1;
@@ -64,23 +69,33 @@ export function openSchedules(db: DatabaseSync) {
       DELETE FROM event_deliveries WHERE event_id = OLD.event_id AND subscription_id = (SELECT subscription_id FROM schedules WHERE id = OLD.schedule_id);
     END;
   `);
+  const scheduleCols = db.prepare('PRAGMA table_info(schedules)').all() as { name: string }[];
+  if (!scheduleCols.some(c => c.name === 'created_by')) {
+    db.exec('ALTER TABLE schedules ADD COLUMN created_by TEXT');
+  }
+  if (!scheduleCols.some(c => c.name === 'pending_prompt')) {
+    db.exec('ALTER TABLE schedules ADD COLUMN pending_prompt TEXT');
+  }
+  if (!scheduleCols.some(c => c.name === 'pending_triggered_by')) {
+    db.exec('ALTER TABLE schedules ADD COLUMN pending_triggered_by TEXT');
+  }
   const byId = db.prepare('SELECT * FROM schedules WHERE id = ?');
   const bySub = db.prepare('SELECT * FROM schedules WHERE subscription_id = ?');
   const list = db.prepare('SELECT * FROM schedules WHERE project_id = ? ORDER BY created_at, id');
   const subscribed = db.prepare("SELECT * FROM schedules WHERE enabled = 1 AND trigger_kind = 'event'");
   const queued = db.prepare("SELECT * FROM schedules WHERE pending_event_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM schedule_runs r WHERE r.schedule_id = schedules.id AND r.status = 'running')");
   const due = db.prepare('SELECT * FROM schedules WHERE enabled = 1 AND next_run_at <= ? ORDER BY next_run_at, id');
-  const save = db.prepare(`INSERT INTO schedules (id, project_id, channel_id, name, enabled, trigger_kind, cron_expr, timezone, run_at, event_type, source_app, filter_json, prompt, overlap_policy, notify_mode, subscription_id, next_run_at, created_at, updated_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  const save = db.prepare(`INSERT INTO schedules (id, project_id, channel_id, name, enabled, trigger_kind, cron_expr, timezone, run_at, event_type, source_app, filter_json, prompt, overlap_policy, notify_mode, subscription_id, next_run_at, created_by, created_at, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET channel_id = excluded.channel_id, name = excluded.name, enabled = excluded.enabled, trigger_kind = excluded.trigger_kind,
       cron_expr = excluded.cron_expr, timezone = excluded.timezone, run_at = excluded.run_at, event_type = excluded.event_type, source_app = excluded.source_app,
       filter_json = excluded.filter_json, prompt = excluded.prompt, overlap_policy = excluded.overlap_policy, notify_mode = excluded.notify_mode,
-      next_run_at = excluded.next_run_at, updated_at = excluded.updated_at`);
+      next_run_at = excluded.next_run_at, created_by = excluded.created_by, updated_at = excluded.updated_at`);
   const advance = db.prepare('UPDATE schedules SET next_run_at = ?, enabled = ? WHERE id = ?');
-  const pending = db.prepare('UPDATE schedules SET pending_event_id = ? WHERE id = ?');
+  const pending = db.prepare('UPDATE schedules SET pending_event_id = ?, pending_prompt = ?, pending_triggered_by = ? WHERE id = ?');
   const pauseSubsByChannel = db.prepare(`UPDATE project_event_subscriptions SET config = json_set(config, '$.enabled', json('false'))
     WHERE id IN (SELECT subscription_id FROM schedules WHERE channel_id = ? AND enabled = 1)`);
-  const pauseByChannel = db.prepare(`UPDATE schedules SET enabled = 0, next_run_at = NULL, pending_event_id = NULL, updated_at = ?
+  const pauseByChannel = db.prepare(`UPDATE schedules SET enabled = 0, next_run_at = NULL, pending_event_id = NULL, pending_prompt = NULL, pending_triggered_by = NULL, updated_at = ?
     WHERE channel_id = ? AND enabled = 1`);
   const remove = db.prepare('DELETE FROM schedules WHERE id = ?');
   const knownRun = db.prepare('SELECT * FROM schedule_runs WHERE schedule_id = ? AND event_id = ?');
@@ -105,14 +120,21 @@ export function openSchedules(db: DatabaseSync) {
     subscribed: () => subscribed.all().map(row => scheduleRow.parse(row)),
     queued: () => queued.all().map(row => scheduleRow.parse(row)),
     due: (now: number) => due.all(now).map(row => scheduleRow.parse(row)),
-    save(config: ScheduleConfig, project: string, id: string, subscription: string, next: number | null, now: number) {
+    save(config: ScheduleConfig, project: string, id: string, subscription: string, next: number | null, now: number, createdBy: string | null = null) {
       save.run(id, project, config.channel_id, config.name, Number(config.enabled), config.trigger_kind, config.cron_expr ?? null, config.timezone,
         typeof config.run_at === 'number' ? config.run_at : null, config.event_type ?? null, config.source_app ?? null,
-        config.filter_json ? JSON.stringify(config.filter_json) : null, config.prompt, config.overlap_policy, config.notify_mode, subscription, next, now, now);
+        config.filter_json ? JSON.stringify(config.filter_json) : null, config.prompt, config.overlap_policy, config.notify_mode, subscription, next, createdBy, now, now);
       return scheduleRow.parse(byId.get(id));
     },
     advance: (id: string, next: number | null, enabled: boolean) => { advance.run(next, Number(enabled), id); },
-    queue: (id: string, event: string | null) => { pending.run(event, id); },
+    queue: (id: string, event: string | null, snapshot?: { prompt?: string | null; triggered_by?: string | null }) => {
+      pending.run(
+        event,
+        event === null ? null : (snapshot?.prompt ?? null),
+        event === null ? null : (snapshot?.triggered_by ?? null),
+        id,
+      );
+    },
     pauseByChannel: (channelId: string, at: number) => {
       pauseSubsByChannel.run(channelId);
       return Number(pauseByChannel.run(at, channelId).changes);

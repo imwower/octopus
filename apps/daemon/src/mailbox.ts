@@ -139,7 +139,19 @@ function formatErrorSummary(error: { code: string; message: string; note?: strin
   return ERROR_CODE_LABELS[error.code] ?? '执行失败';
 }
 const errorSchema = z.object({ code: z.enum(errorCodes), message: z.string(), note: z.string().optional(), disabled_reason: z.enum(disabledReasons).optional() });
-const callBody = z.object({ arguments: z.unknown(), schedule_summary: scheduleSummary.optional(), rule: ruleRef.optional(), result: z.unknown().optional(), error: errorSchema.optional() });
+const callBody = z.object({
+  arguments: z.unknown(),
+  schedule_summary: scheduleSummary.optional(),
+  rule: ruleRef.optional(),
+  approval: z.object({
+    app: z.string().nullable().optional(),
+    request_kind: z.enum(['tool', 'grant']).optional(),
+    requested_by: z.string().nullable().optional(),
+    reason: z.string().optional(),
+  }).optional(),
+  result: z.unknown().optional(),
+  error: errorSchema.optional(),
+});
 const roleCall = (name: string) => name === 'role.get' || name === 'role.update';
 const roleReplay = z.object({
   arguments: z.unknown(),
@@ -455,6 +467,18 @@ function uiChannelOf({ channel, channel_id }: z.infer<typeof uiChannelSchema>) {
 }
 const channelOf = (args: unknown) => z.object({ channel: text }).parse(args).channel;
 const workerChannelOf = (args: unknown) => parseAgent(z.object({ address: text }).parse(args).address)?.channel ?? '';
+const desktopChannelOf = (args: unknown, store: Store) => {
+  const parsed = z.object({ id: text }).safeParse(args);
+  if (!parsed.success) return '';
+  const dot = parsed.data.id.indexOf('.');
+  if (dot <= 0) return '';
+  const ch = parsed.data.id.slice(dot + 1);
+  return store.getChannel(ch) ? ch : '';
+};
+const scheduleChannelOf = (args: unknown, store: Store) => {
+  const parsed = z.object({ id: text }).safeParse(args);
+  return parsed.success ? (store.schedules.get(parsed.data.id)?.channel_id ?? '') : '';
+};
 const targetChannel: Partial<Record<string, (args: unknown, store: Store) => string>> = {
   'channel.post': channelOf,
   'channel.recall': channelOf,
@@ -469,6 +493,11 @@ const targetChannel: Partial<Record<string, (args: unknown, store: Store) => str
   },
   'approval.decide': (args, store) => store.get(z.object({ id: z.number() }).parse(args).id)?.channel ?? '',
   'conn.list': args => z.object({ channel_id: text }).parse(args).channel_id,
+  'desktop.get': desktopChannelOf,
+  'desktop.health': desktopChannelOf,
+  'desktop.restart': desktopChannelOf,
+  'desktop.recycle': desktopChannelOf,
+  'schedule.get': scheduleChannelOf,
 };
 // 有目标的 cmd 参数里都叫 host（第 3 节的目标名），执行记录的 target 记它，方便显示和搜索；凭证记录 ID 另记。
 const targetOf = (args: unknown) => {
@@ -534,7 +563,8 @@ export function createMailbox({ store, turns, maxWorkers = 5, claimTimeoutMs = 1
     const row = projectEvent(channel, body, type, object);
     queueMicrotask(() => { if (store.get(row.id)?.event_object === object) publish(row); });
     return row.id;
-  }, now, scheduleError, project => queueMicrotask(() => { for (const listener of finished) listener(project, null); }), peerSummary, peerDiscover, peerSeedEventCursor);
+  }, now, scheduleError, project => queueMicrotask(() => { for (const listener of finished) listener(project, null); }), peerSummary, peerDiscover, peerSeedEventCursor,
+  caller => turns?.triggeredBy?.(caller) ?? store.openTurn(caller)?.triggered_by ?? null);
 
   type SystemNotice = {
     object: string; pause?: PauseNotice; deliver?: boolean; targets?: string[];
@@ -555,7 +585,9 @@ export function createMailbox({ store, turns, maxWorkers = 5, claimTimeoutMs = 1
       ...(event.pause ? { pause: event.pause } : {}),
       ...(event.triggered_by ? { triggered_by: event.triggered_by } : {}),
     }, {
-      project: found.project, channel, at: now().toISOString(), origin: { caller: event.caller ?? 'daemon', request_id: event.request_id ?? null, cause_id: null },
+      project: found.project, channel, at: now().toISOString(),
+      triggered_by: event.triggered_by ?? null,
+      origin: { caller: event.caller ?? 'daemon', request_id: event.request_id ?? null, cause_id: null },
       dedupe_key: event.type === 'schedule.fired' ? event.dedupe_key : undefined,
     });
     if (event.type === 'schedule.fired') {
@@ -568,7 +600,7 @@ export function createMailbox({ store, turns, maxWorkers = 5, claimTimeoutMs = 1
     if (written.duplicate) throw new Error('系统事件重复');
     if (event.deliver !== false) {
       const recipients = new Set([agentAddress('main', channel), ...(event.targets ?? [])]);
-      for (const target of recipients) store.events.reserve(written.id, 'system', target);
+      for (const target of recipients) store.events.reserve(written.id, 'system', target, undefined, event.triggered_by ?? null);
     }
     schedules.receive(written.event);
     distributeEvent(store, written.event, () => {});
@@ -877,6 +909,10 @@ export function createMailbox({ store, turns, maxWorkers = 5, claimTimeoutMs = 1
       credential_id: row.credential_id, credential_version: row.credential_version, outcome: row.outcome, finished_at: row.finished_at,
       ...(row.decided_by ? { decided_by: row.decided_by } : {}),
       ...(row.reject_reason ? { reject_reason: row.reject_reason } : {}),
+      ...(body.approval?.app ? { app: body.approval.app } : {}),
+      ...(body.approval?.request_kind ? { request_kind: body.approval.request_kind } : {}),
+      ...(body.approval?.requested_by ? { requested_by: body.approval.requested_by } : {}),
+      ...(body.approval?.reason ? { reason: body.approval.reason } : {}),
       ...(body.rule ? { rule: body.rule } : {}), ...(body.schedule_summary ? { schedule_summary: body.schedule_summary } : {}), result: body.result, error: body.error,
     };
     if (hidesBody(reader, row)) return call;
@@ -1331,7 +1367,7 @@ export function createMailbox({ store, turns, maxWorkers = 5, claimTimeoutMs = 1
           let resolved: ResolvedTarget | undefined;
           let refused: Failure | undefined;
           try {
-            plan = schedules.mutationSummary(name, args, agent);
+            plan = schedules.mutationSummary(name, args, agent, caller);
             if (plan) host = LOCAL;
             else if (host !== null) resolved = resolveTarget?.(caller, name, host);
           } catch (e) {
@@ -1373,19 +1409,6 @@ export function createMailbox({ store, turns, maxWorkers = 5, claimTimeoutMs = 1
           const callApp = appOfCmd(name, targetKey);
           const isReadOnly = readOnly(name);
           const atIso = now().toISOString();
-          const localDecision = judged !== undefined && !refused
-            ? verdict(store, risk, judged, name, targetKey, {
-                allowAuto,
-                triggeredBy: turnTriggeredBy,
-                channel: agent?.channel ?? null,
-                app: callApp,
-                isReadOnly,
-                nowIso: atIso,
-              })
-            : { authorization: 'direct' as const };
-          const decided = !isMemberTriggered && externalApproval === 'auto' && localDecision === 'ask' && risk === 'external' && allowAuto
-            ? { authorization: 'auto' as const }
-            : localDecision;
           const resolvedChannel = name === 'conn.close'
             ? (() => {
                 const parsed = z.object({ id: text, channel_id: text.optional() }).safeParse(args);
@@ -1394,6 +1417,23 @@ export function createMailbox({ store, turns, maxWorkers = 5, claimTimeoutMs = 1
                 return actual && (parsed.data.channel_id === undefined || parsed.data.channel_id === actual) ? actual : '';
               })()
             : plan?.channel_id ?? targetChannel[name]?.(args, store) ?? '';
+          const prevSchedule = name === 'schedule.update' && plan?.id ? store.schedules.get(plan.id) : undefined;
+          const crossChannelScheduleMove = Boolean(prevSchedule && plan && prevSchedule.channel_id !== plan.channel_id);
+          const verdictChannel = crossChannelScheduleMove ? null : (resolvedChannel || agent?.channel || null);
+          const localDecision = judged !== undefined && !refused
+            ? verdict(store, risk, judged, name, targetKey, {
+                allowAuto,
+                triggeredBy: turnTriggeredBy,
+                channel: verdictChannel,
+                app: callApp,
+                isReadOnly,
+                nowIso: atIso,
+                commandPolicy: cmd => ({ exists: true, ownerOnly: Boolean(policy(cmd).ownerOnly) }),
+              })
+            : { authorization: 'direct' as const };
+          const decided = !isMemberTriggered && externalApproval === 'auto' && localDecision === 'ask' && risk === 'external' && allowAuto
+            ? { authorization: 'auto' as const }
+            : localDecision;
           const target = agent ? undefined : store.getChannel(resolvedChannel);
           const project = agent || target ? undefined : store.getProject(targetProject[name]?.(args) ?? '');
           const roleProject = roleArgs?.project !== undefined && store.listChannels(roleArgs.project).length ? roleArgs.project : null;
@@ -1404,6 +1444,7 @@ export function createMailbox({ store, turns, maxWorkers = 5, claimTimeoutMs = 1
                 app: callApp,
                 is_read_only: isReadOnly,
                 request_kind: 'tool',
+                ...(verdictChannel !== (agent?.channel ?? null) ? { target_channel: verdictChannel } : {}),
               })
             : undefined;
           const chains = approval && agent ? turns?.chains(caller) : undefined;

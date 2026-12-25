@@ -1,7 +1,7 @@
 // 授权确认与规则：按风险级别判定直接执行、按规则、自动执行还是等用户确认；approval.list/decide、rule.list/revoke。见 docs/design.md 第 7 节。
 import { z } from 'zod';
 import { CmdError, type Failure } from '@octopus/catalog';
-import { parseAgent, RESTRICTED_TRIGGERER, userAccountOf } from './address.ts';
+import { parseAgent, RESTRICTED_TRIGGERER, userAccountOf, userCaller } from './address.ts';
 import type { Register } from './index.ts';
 import { appTargetId, isBrowserTargetId, isAppTargetId, staticAppOf } from './apps.ts';
 import { scheduleSummary } from './schedules.ts';
@@ -16,11 +16,11 @@ export type Policy = (name: string) => { risk: Risk; reason?: string; ownerOnly?
 
 export type GrantCommandPolicy = (name: string) => { exists: boolean; ownerOnly: boolean };
 
-// 不允许使用通配符（* / *:read）对普通成员授权的内置系统/管理前缀。
+// 不允许使用通配符（* / *:read）对普通成员授权的内置系统/敏感/管理前缀。
 export const FORBIDDEN_GRANT_WILDCARD_APPS = new Set([
-  'daemon', 'schedule', 'schedules', 'credential', 'user', 'rule', 'approval',
-  'account', 'app', 'connector', 'browsers', 'role', 'event', 'log',
-  'system', 'desktop', 'node', 'token', 'peer', 'provider', 'target', 'grant_token',
+  'daemon', 'credential', 'user', 'rule', 'approval',
+  'account', 'app', 'connector', 'role',
+  'system', 'node', 'token', 'provider', 'target', 'grant_token',
 ]);
 
 export function validateGrantableCommand(
@@ -53,6 +53,53 @@ export function validateGrantableCommand(
   }
 }
 
+export function isGlobalOnlyGrant(cmd: string, app?: string | null): boolean {
+  const c = cmd.trim();
+  const a = app?.trim().toLowerCase();
+  return a === 'browsers' || c.startsWith('browsers.');
+}
+
+export function normalizeGrantAppAndTarget(
+  store: Store,
+  cmd: string,
+  app?: string | null,
+  targetId?: string | null,
+  opts?: { inferAppTarget?: boolean },
+): { app: string | undefined; targetId: string | null } {
+  let normApp = app?.trim() || undefined;
+  if (normApp?.toLowerCase() === 'schedule') normApp = 'schedules';
+  let normTarget = targetId?.trim() || null;
+  if (normTarget) {
+    const targetAppName = isAppTargetId(normTarget);
+    if (targetAppName) {
+      const targetAppRec = store.getApp(targetAppName);
+      if (targetAppRec?.kind === 'builtin') {
+        normTarget = null;
+      } else if (targetAppRec?.connector === 'peer' && (!normApp || normApp === targetAppName || normApp === 'peer')) {
+        normApp = 'peer';
+      }
+    }
+  }
+  if (normApp) {
+    const appRec = store.getApp(normApp);
+    if (appRec?.connector === 'peer') {
+      normTarget = normTarget ?? appTargetId(appRec.name);
+      normApp = 'peer';
+    } else if (appRec?.kind === 'builtin') {
+      if (normTarget === appTargetId(appRec.name)) normTarget = null;
+    } else if (appRec && opts?.inferAppTarget && normTarget === null) {
+      normTarget = appTargetId(appRec.name);
+    }
+  } else if (cmd.startsWith('schedule.')) {
+    normApp = 'schedules';
+  }
+  return { app: normApp, targetId: normTarget };
+}
+
+function findUserByIdOrAccount(store: Store, idOrAccount: string) {
+  return store.getUser(idOrAccount) ?? store.getUserByAccount(idOrAccount);
+}
+
 // 频道内常规对话与协调命令：普通成员触发轮次时无需管理员审批即可执行；其余所有工具/应用/连接器调用一律走统一授权门禁。
 export const MEMBER_DIRECT_CMDS = new Set([
   'inbox.read', 'inbox.claim', 'inbox.ack',
@@ -64,14 +111,15 @@ export const MEMBER_DIRECT_CMDS = new Set([
   'agent.sleep', 'agent.progress', 'agent.list', 'agent.get',
   'worker.spawn', 'worker.update', 'worker.stop',
   'project.get', 'project.members', 'target.list',
+  'peer.complete',
 ]);
 
 export function appOfCmd(cmd: string, targetId?: string | null): string | null {
+  if (cmd.startsWith('peer.')) return 'peer';
   const appTarget = isAppTargetId(targetId);
   if (appTarget) return appTarget;
   if (isBrowserTargetId(targetId) || cmd.startsWith('browser.')) return 'browser';
   if (cmd.startsWith('fetch.')) return 'fetch';
-  if (cmd.startsWith('peer.')) return 'peer';
   const builtin = staticAppOf(cmd);
   if (builtin && builtin !== 'daemon') return builtin;
   const prefix = cmd.split('.')[0];
@@ -93,6 +141,7 @@ export interface VerdictOptions {
   app?: string | null;
   isReadOnly?: boolean;
   nowIso?: string;
+  commandPolicy?: GrantCommandPolicy;
 }
 
 export type Verdict = { authorization: 'direct' | 'auto' | 'rule'; rule?: Rule } | 'ask';
@@ -103,13 +152,21 @@ export type Verdict = { authorization: 'direct' | 'auto' | 'rule'; rule?: Rule }
 export function verdict(store: Store, risk: Risk, project: string, cmd: string, target: string | null, options?: VerdictOptions): Verdict {
   const triggeredBy = options?.triggeredBy ?? null;
   if (triggeredBy !== null && triggeredBy !== '') {
-    const actor = store.getUser(triggeredBy);
+    const actor = triggeredBy === RESTRICTED_TRIGGERER ? undefined : findUserByIdOrAccount(store, triggeredBy);
     const isOwnerActor = actor !== undefined && actor.status === 'active' && actor.role === 'owner';
     if (!isOwnerActor) {
+      if (options?.commandPolicy?.(cmd).ownerOnly) return 'ask';
       if (MEMBER_DIRECT_CMDS.has(cmd)) return { authorization: 'direct' };
+      if (!actor || actor.status !== 'active') return 'ask';
+      const actorCaller = userCaller(actor.account);
+      if (options?.channel != null) {
+        if (!store.canUserReadChannel(actorCaller, options.channel)) return 'ask';
+      } else if (project) {
+        if (!store.canUserSeeProject(actorCaller, project)) return 'ask';
+      }
       const rule = store.matchRule(project, cmd, risk === 'interrupt' ? null : target, {
         granteeType: 'member',
-        userId: triggeredBy,
+        userId: actor.id,
         channelId: options?.channel ?? null,
         app: options?.app ?? appOfCmd(cmd, target),
         isReadOnly: options?.isReadOnly ?? (risk === 'read'),
@@ -150,6 +207,7 @@ const meta = z.object({
   app: z.string().nullable().optional(),
   is_read_only: z.boolean().optional(),
   request_kind: z.enum(['tool', 'grant']).optional(),
+  target_channel: z.string().nullable().optional(),
 });
 export type ApprovalMeta = z.output<typeof meta>;
 const waitingBody = z.looseObject({ arguments: z.unknown(), schedule_summary: scheduleSummary.optional(), approval: meta.optional(), rule: ruleRef.optional() });
@@ -401,11 +459,21 @@ export function createApprovals({ store, now, report, publish, chains }: {
       if (rule.cmd === r.cmd && rTarget !== null) return false;
       return true;
     }
-    if (rRequester === RESTRICTED_TRIGGERER) return false;
+    if (!rRequester || rRequester === RESTRICTED_TRIGGERER) return false;
+    if (r.cmd && registeredCommandPolicy?.(r.cmd).ownerOnly) return false;
+    const actor = findUserByIdOrAccount(store, rRequester);
+    if (!actor || actor.status !== 'active' || actor.role === 'owner') return false;
+    const effectiveChannel = rMeta.target_channel !== undefined ? rMeta.target_channel : r.channel;
+    const actorCaller = userCaller(actor.account);
+    if (effectiveChannel !== null) {
+      if (!store.canUserReadChannel(actorCaller, effectiveChannel)) return false;
+    } else if (r.project !== null) {
+      if (!store.canUserSeeProject(actorCaller, r.project)) return false;
+    }
     if (rule.grantee_type === 'user') {
-      if (rIsOwner || rRequester !== rule.grantee_id) return false;
+      if (actor.id !== rule.grantee_id) return false;
     } else if (rule.grantee_type === 'channel') {
-      if (rIsOwner || r.channel !== rule.grantee_id) return false;
+      if (effectiveChannel === null || effectiveChannel !== rule.grantee_id) return false;
     }
     const cmdMatch = rule.cmd === r.cmd
       || (rule.cmd === '*' && rule.app !== null && rApp === rule.app)
@@ -413,7 +481,7 @@ export function createApprovals({ store, now, report, publish, chains }: {
     if (!cmdMatch) return false;
     if (rule.cmd === r.cmd && rule.app !== null && rApp !== null && rule.app !== rApp) return false;
     if (rule.target_id !== null) return rTarget === rule.target_id;
-    if (rule.cmd === r.cmd && rule.source !== 'pregrant' && rTarget !== null && rTarget.startsWith('app:')) return false;
+    if (rule.cmd === r.cmd && rule.source !== 'pregrant' && rTarget !== null && rTarget.startsWith('app:') && rule.app !== 'peer') return false;
     return true;
   }
 
@@ -446,7 +514,7 @@ export function createApprovals({ store, now, report, publish, chains }: {
         store.finishCall(id, {
           state: 'result', outcome: 'rejected', finished_at: at,
           decided_by: deciderId, reject_reason: note ?? null,
-          body: JSON.stringify({ ...callBase(row), error }),
+          body: JSON.stringify({ ...callBase(row), approval, error }),
         });
         if (approval.request_kind !== 'grant') {
           reports.push(...tell(row, `用户拒绝了 ${what(row)}${note === undefined ? '' : `，说明：${note}`}`, 'rejected'));
@@ -480,13 +548,16 @@ export function createApprovals({ store, now, report, publish, chains }: {
         }
         if (!requestedBy) throw new CmdError('INVALID_ARGUMENTS', '能力申请缺少申请人');
         validateGrantableCommand(ruleCmd, ruleApp ?? undefined, registeredCommandPolicy);
+        if (isGlobalOnlyGrant(ruleCmd, ruleApp) && decision !== 'all') {
+          throw new CmdError('INVALID_ARGUMENTS', '宿主机浏览器权限仅支持全局授权（all），不能按项目或频道授权');
+        }
         if (decision === 'channel' && ruleCmd === 'project.create') {
           throw new CmdError('INVALID_ARGUMENTS', 'project.create 不支持频道级授权');
         }
         const grantee_type = decision === 'channel' ? 'channel' : 'user';
         const grantee_id = decision === 'channel' ? row.channel : requestedBy;
         if (!grantee_id) throw new CmdError('INVALID_ARGUMENTS', '频道级授权须关联频道');
-        const allowAllScope = decision === 'all' || ruleCmd === 'project.create';
+        const allowAllScope = decision === 'all' || ruleCmd === 'project.create' || isGlobalOnlyGrant(ruleCmd, ruleApp);
         if (!allowAllScope && row.project === null) {
           throw new CmdError('INVALID_ARGUMENTS', '该能力申请未关联项目，不能按项目级授权，请选择全局（all）或拒绝');
         }
@@ -524,8 +595,12 @@ export function createApprovals({ store, now, report, publish, chains }: {
 
       const project = row.project;
       if (project === null) throw new Error(`执行记录 ${id} 没有项目`);
-      if (decision === 'channel' && row.channel === null) {
-        throw new CmdError('INVALID_ARGUMENTS', '该请求未关联频道，不能创建频道级授权');
+      if (isGlobalOnlyGrant(ruleCmd, ruleApp) && (decision === 'project' || decision === 'channel')) {
+        throw new CmdError('INVALID_ARGUMENTS', '宿主机浏览器权限仅支持单次（once）或全局授权（all），不能按项目或频道授权');
+      }
+      const effectiveChannel = approval.target_channel !== undefined ? approval.target_channel : row.channel;
+      if (decision === 'channel' && (effectiveChannel === null || (row.channel !== null && effectiveChannel !== row.channel))) {
+        throw new CmdError('INVALID_ARGUMENTS', '跨频道或未关联频道的请求不能创建频道级授权');
       }
       const createdRule = decision === 'once' ? undefined : store.addRule({
         scope: decision === 'all' ? 'all' : 'project',
@@ -615,7 +690,7 @@ export function createApprovals({ store, now, report, publish, chains }: {
       caller: string,
       risk: Risk,
       reason: string | undefined,
-      extra?: { requested_by?: string | null; app?: string | null; is_read_only?: boolean; request_kind?: 'tool' | 'grant' },
+      extra?: { requested_by?: string | null; app?: string | null; is_read_only?: boolean; request_kind?: 'tool' | 'grant'; target_channel?: string | null },
     ): ApprovalMeta {
       return {
         risk,
@@ -625,6 +700,7 @@ export function createApprovals({ store, now, report, publish, chains }: {
         ...(extra?.app !== undefined ? { app: extra.app } : {}),
         ...(extra?.is_read_only !== undefined ? { is_read_only: extra.is_read_only } : {}),
         ...(extra?.request_kind !== undefined ? { request_kind: extra.request_kind } : {}),
+        ...(extra?.target_channel !== undefined ? { target_channel: extra.target_channel } : {}),
       };
     },
     // 这一跳已按 waiting 写进记录：等用户处理，或等调用资格作废（signal）时失效。
@@ -717,7 +793,8 @@ export function createApprovals({ store, now, report, publish, chains }: {
         execute({ cmd, project, channel, app, reason }, { caller, request_id }) {
           const me = store.getUserByCaller(caller);
           if (!me || me.status !== 'active') throw new CmdError('FORBIDDEN', '当前用户不可用');
-          validateGrantableCommand(cmd, app, registeredCommandPolicy);
+          const { app: normalizedApp, targetId } = normalizeGrantAppAndTarget(store, cmd, app, null, { inferAppTarget: true });
+          validateGrantableCommand(cmd, normalizedApp, registeredCommandPolicy);
           let resolvedProject = project ?? null;
           let resolvedChannel = channel ?? null;
           if (resolvedChannel !== null) {
@@ -736,7 +813,6 @@ export function createApprovals({ store, now, report, publish, chains }: {
             }
           }
           const at = now().toISOString();
-          const targetId = app && store.getApp(app) ? appTargetId(app) : null;
           const row = store.insert({
             project: resolvedProject,
             channel: resolvedChannel,
@@ -744,13 +820,13 @@ export function createApprovals({ store, now, report, publish, chains }: {
             to: 'daemon',
             kind: 'call',
             body: JSON.stringify({
-              arguments: { cmd, ...(resolvedProject ? { project: resolvedProject } : {}), ...(resolvedChannel ? { channel: resolvedChannel } : {}), ...(app ? { app } : {}) },
+              arguments: { cmd, ...(resolvedProject ? { project: resolvedProject } : {}), ...(resolvedChannel ? { channel: resolvedChannel } : {}), ...(normalizedApp ? { app: normalizedApp } : {}) },
               approval: {
                 risk: 'internal',
                 reason: reason ?? '成员申请能力授权',
                 cause_id: null,
                 requested_by: me.id,
-                app: app ?? null,
+                app: normalizedApp ?? null,
                 is_read_only: cmd === '*:read',
                 request_kind: 'grant',
               },
@@ -760,7 +836,7 @@ export function createApprovals({ store, now, report, publish, chains }: {
             chain_id: null,
             hops: 0,
             cmd,
-            target: app ?? null,
+            target: normalizedApp ?? null,
             credential_id: targetId,
             state: 'waiting',
             authorization: null,
@@ -812,7 +888,11 @@ export function createApprovals({ store, now, report, publish, chains }: {
         ownerOnly: true,
         risk: 'internal',
         execute({ grantee_type, grantee_id, scope, project, app, cmd, target_id, expires_at }, { caller }) {
-          validateGrantableCommand(cmd, app, registeredCommandPolicy);
+          const normalized = normalizeGrantAppAndTarget(store, cmd, app, target_id);
+          validateGrantableCommand(cmd, normalized.app, registeredCommandPolicy);
+          if (isGlobalOnlyGrant(cmd, normalized.app) && (grantee_type !== 'user' || scope !== 'all')) {
+            throw new CmdError('INVALID_ARGUMENTS', '宿主机浏览器权限仅支持对成员授予全局（all）权限');
+          }
           const normalizedExpiresAt = normalizeExpiresAt(expires_at);
           const at = now().toISOString();
           const deciderId = userAccountOf(caller) ?? 'admin';
@@ -848,10 +928,10 @@ export function createApprovals({ store, now, report, publish, chains }: {
               scope,
               project: resolvedProject,
               cmd,
-              target_id: target_id ?? null,
+              target_id: normalized.targetId,
               grantee_type,
               grantee_id,
-              app: app ?? null,
+              app: normalized.app ?? null,
               created_by: deciderId,
               expires_at: normalizedExpiresAt,
               source: 'pregrant',

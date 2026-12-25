@@ -1114,3 +1114,106 @@ test('Peer 代理产物大小上限默认 100 MiB 且随配置动态抬升（下
   setMaxUploadMb(a.store, 10);
   assert.equal(a.peer.maxArtifactSize(), 100 * 1024 * 1024);
 });
+
+test('跨节点受限委派：非 owner 触发委派在对端保持受限身份、允许 peer.complete、对端事件带受限标记且不兼容旧节点 fail-closed', async t => {
+  const { a, b, grant } = await pair(t, 'auto');
+  // 1) discover 广播 restricted_delegation 能力
+  const disc = await a.peer.discover('remote-b');
+  assert.ok(disc.capabilities?.includes('restricted_delegation'), '新节点 discover 须声明 restricted_delegation 能力');
+
+  // 在 node a 上创建普通成员 alice 并授予 peer 权限，模拟 main 在 alice 触发的轮次里委派给 remote-b
+  const nowIso = new Date().toISOString();
+  a.store.addUser({
+    id: 'alice', account: 'alice', display_name: 'Alice', role: 'member', status: 'active',
+    password_hash: 'h', external_ids: {}, created_at: nowIso, updated_at: nowIso,
+  });
+  a.store.addChannelMember(a.project.channel.id, 'alice', 'admin', nowIso);
+  a.store.addRule({
+    scope: 'project', project: a.project.project.id, cmd: '*', target_id: null,
+    grantee_type: 'user', grantee_id: 'alice', app: 'peer', source: 'pregrant',
+    created_from: null, created_at: nowIso, expires_at: null,
+  });
+
+  const mainA = agentAddress('main', a.project.channel.id);
+  const turnA = a.store.addTurn({ address: mainA, message_ids: [1], started_at: nowIso, triggered_by: 'alice' });
+  try {
+    const res = await delegate(a, 'remote-b', 'restricted-del-1', '请帮我查状态');
+    assert.equal(res.accepted, true);
+    const chB = collab(b);
+    const runB = b.store.peerRuns.get(res.delegation_id);
+    assert.equal(runB?.triggered_by, '__restricted__', '对端 peer_run 必须落为 __restricted__');
+    const mainBAddr = agentAddress('main', chB.id);
+    const inbound = b.store.inbox(mainBAddr).find(m => m.peer_run_id === res.delegation_id);
+    assert.equal(inbound?.triggered_by, '__restricted__', '对端入站消息必须携带 __restricted__');
+
+    // 同一 request_id 以不同受限等级重试必须被拒绝（防止用已接受的受限/非受限委派互顶）
+    const retryConflict = await b.post('/node/v1/delegate', {
+      delegation_id: res.delegation_id,
+      project: 'beta',
+      from: a.project.channel.id,
+      body: '请帮我查状态',
+      request_id: 'restricted-del-1',
+      chain_id: inbound!.chain_id ?? randomUUID(),
+      hops: 1,
+      restricted: false,
+    }, grant.key);
+    assert.equal(retryConflict.status, 403, '同一 request_id 试图改变 restricted 标志必须返回 403 拒绝');
+
+    // 对端在受限轮次中：peer.complete 可直接执行，但 ownerOnly 命令被拦截
+    const turnB = b.store.addTurn({ address: mainBAddr, message_ids: [inbound!.id], started_at: nowIso, triggered_by: '__restricted__' });
+    try {
+      const mainB = callAs(b.daemon.catalog, mainBAddr);
+      assert.equal(failed(await mainB('node_token.create', { name: 'evil', projects: ['beta'] })).code, 'NOT_FOUND');
+      const completed = z.object({ delegation_id: z.string(), state: z.literal('completed') }).parse(
+        ok(await mainB('peer.complete', { result: '受限委派已完成' })),
+      );
+      assert.equal(completed.delegation_id, res.delegation_id);
+    } finally {
+      b.store.finishTurn(turnB.id, { finished_at: new Date().toISOString(), outcome: 'completed', usage: null, error: null });
+    }
+
+    // 2) 对端拉取事件时，非 owner 触发的事件须带 restricted: true
+    const ev = b.store.transaction(() => b.store.events.append('custom.note', { triggered_by: 'admin', text: 'spoof' }, {
+      origin: { caller: 'user:alice', request_id: null, cause_id: null }, project: 'beta', triggered_by: 'alice', at: nowIso,
+    }));
+    assert.ok(ev.event);
+    const evResp = await b.post('/node/v1/events', { project: 'beta', after: 0, limit: 10 }, grant.key);
+    assert.equal(evResp.status, 200);
+    const evPage = await evResp.json() as { events: { id: string; restricted?: boolean }[] };
+    const foundEv = evPage.events.find(e => e.id === ev.event!.id);
+    assert.equal(foundEv?.restricted, true, '非 owner 产生的事件对外暴露须带 restricted=true');
+
+    // 3) 不声明 restricted_delegation 能力的旧节点：非 owner 委派必须 fail-closed 拒绝，owner 仍可委派
+    const legacyServer = createServer((req, res) => {
+      if (req.url === '/node/v1/discover') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ node_id: 'legacy-node-1', projects: [{ id: 'legacy', name: 'legacy', apps: [], events: [] }] }));
+        return;
+      }
+      if (req.url === '/node/v1/delegate') {
+        const chunks: Buffer[] = [];
+        req.on('data', chunk => chunks.push(Buffer.from(chunk)));
+        req.on('end', () => {
+          const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { delegation_id: string };
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ delegation_id: parsed.delegation_id, run_id: parsed.delegation_id, state: 'running', accepted: true }));
+        });
+        return;
+      }
+      res.writeHead(404).end();
+    });
+    legacyServer.listen(0, '127.0.0.1');
+    await once(legacyServer, 'listening');
+    t.after(() => legacyServer.close());
+    const lAddr = legacyServer.address();
+    assert.ok(lAddr && typeof lAddr === 'object');
+    await a.add('legacy-peer', [`http://127.0.0.1:${lAddr.port}`], 'legacy-secret', 'legacy');
+    const legacyFail = failed(await a.main('peer.delegate', { host: 'legacy-peer', body: '试探旧节点' }, 'legacy-restricted-1'));
+    assert.equal(legacyFail.code, 'FORBIDDEN', '不支持 restricted_delegation 的旧节点须对非 owner 委派 fail-closed');
+  } finally {
+    a.store.finishTurn(turnA.id, { finished_at: new Date().toISOString(), outcome: 'completed', usage: null, error: null });
+  }
+  // owner（无非 owner triggered_by）仍可向旧节点委派
+  const ownerLegacy = state.parse(ok(await a.main('peer.delegate', { host: 'legacy-peer', body: 'owner 委派' }, 'legacy-owner-1')));
+  assert.equal(ownerLegacy.accepted, true);
+});

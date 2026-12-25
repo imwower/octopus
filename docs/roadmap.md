@@ -8,12 +8,10 @@
 - **应用与节点**：连接器、凭证和应用三层模型已统一；官方 Git / SSH 连接器支持 UDS 托管与启停。多节点委派收口到 `peer`，支持按项目授权、代理审批和结果回传。外部接入见 [连接器开发指南](connector-dev.md)。
 - **Web 与 Gen UI**：`apps/web/` 是唯一前端源码。聊天交互块、个人小窗、沙盒画布受控直调、全视口 Gen Shell 及原生回退已实现（Batch 5A / 5B）；审批卡片展示脱敏内容和原因。`account.fetch_models` 仅供用户只读探测，不改配置；界面追加并默认勾选新模型，保留旧项，不标记远端消失。
 - **WASM**：`runtime:wasm`、按授权合成 CSP 与撤销销毁、`requestAssetBuffer` 的 Transferable 二进制桥（上限随单文件上传上限收敛且封顶 100 MiB）已合入当前基线。daemon 两项和 Web VM 一项定向单测通过，未做真实浏览器或 GPU 验收，未重跑全量测试或 M1 门禁。
-- **全局用户、多人群聊与统一授权（Batch A — daemon 后端核心）**：已在 daemon 实现 `owner` / `member` 双身份用户体系（`admin` 无缝迁移、分账号限流、禁用即时踢会话与断 `/ws`）、原生多人群聊（`channel_members`、多人强制 `@` 或 `reply_to main` 唤醒、`muted` 模式、群聊背景上下文注入、核验 `sender` 元数据）、统一 `rules` 按需审批与预授权（`user`/`channel`/`owner` 作用域、`*` 与 `*:read`、`expires_at`、多管理员或签、`approval.request_grant`、建项目/建频道统一门禁与成员自建项目护栏）及防提权硬门禁（`triggered_by` 因果透传、不混批/不吸收、内部项目隔离、敏感端点与 `/ws` 逐帧过滤）。
+- **全局用户、多人群聊与统一授权（Batch A + B + 运维能力开放与交互打磨）**：已完成 daemon 与 Web 端双身份用户体系（`owner` / `member`）、原生多人群聊（`@` 补全、撤回与引用回复、发送者展示与 Bot 统一）、统一 `rules` 预授权与按需审批，并扩展开放定时任务（`schedules`）与非敏感运维能力（工作区维护 `desktop`、项目事件 `event`、项目日志 `log`、跨节点委派 `peer.delegate`、宿主机浏览器 `browsers` 非敏感操作）的成员申请与预授权（保持所有凭证/账号/提供商/令牌/治理/清登录态等严格 `ownerOnly`，并在计划创建/修改/定时与事件触发链路防提权）；补齐被拒/失效审批卡「重新申请」闭环、频道成员页「申请权限」入口，以及顶栏「动态」按钮与右侧抽屉联动微动效。
 - **开源**：已以干净单提交重开公开历史，并采用 [0BSD](../LICENSE)。随附第三方代码的许可见 [第三方声明](../THIRD_PARTY_NOTICES.md)。
 
 ## 下一步
-
-**Batch B（多人群聊与全局用户 Web 界面）**：在 `apps/web/` 接入用户管理页、成员权限与预授权弹窗、频道成员与触发模式设置、`@` 提及补全与多人群聊发送者展示、权限申请与多管理员审批卡片。
 
 **Batch 5C** 包含离线可信 3D/WebGL 运行时与全站 Gen Shell 受控写入。
 
@@ -43,3 +41,4 @@ pnpm test
 - **兼容与去重**：清理 `runner.ts` 的 `LEGACY_INBOX_DUTY`，评估移除浏览器的 `cleanupStaleWindows`、简化 `http-connector.ts` 的凭证散列，确认旧数据与调用方迁移后移除旧 `worker.model` 单值兼容读取（未证实仍有旧格式写入）。
 - **门禁**：`gate-m1.mjs` 当前用 `--from`，与 `ai-provider-cli.ts` 均硬编码 `claude-o` / `claude-d`；待改为 `--provider <id>`。Web 烟测仍有固定等待，本轮未复现全量并发下的偶发失败。
 - **待进一步核实**：同一 CLI 是否产生重复并发探测、`queue_latest` 的轮询延迟是否可避免、计划存储的级联触发器能否合并。
+- **权限与命令去重**：合并工作台重启/回收重复目标解析与鉴权、合并计划手动/定时/事件触发的执行身份判定、复用项目日志读取结果裁剪。

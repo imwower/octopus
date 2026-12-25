@@ -4,7 +4,7 @@ import { rmSync } from 'node:fs';
 import { z } from 'zod';
 import { CmdError } from '@octopus/catalog';
 import { agentAddress, callerOf, LOCAL, parseAgent, roleOf, userAccountOf, userCaller, type Agent } from './address.ts';
-import { validateGrantableCommand, type GrantCommandPolicy } from './approval.ts';
+import { isGlobalOnlyGrant, normalizeGrantAppAndTarget, validateGrantableCommand, type GrantCommandPolicy } from './approval.ts';
 import { artifactPath } from './artifact.ts';
 import { projectRolesSchema, type AgentConfig } from './agent-config.ts';
 import { desktopId, type Desktops } from './desktop.ts';
@@ -106,7 +106,7 @@ export function registerManageCmds(
   sockets: Pick<Daemon['sockets'], 'push'>,
   scope?: {
     apps?: Pick<Apps, 'visibleTargets' | 'unusable'>;
-    mailbox?: Pick<Mailbox, 'expireWhere' | 'releaseAuto'> & Partial<Pick<Mailbox, 'dropApprovals'>>;
+    mailbox?: Pick<Mailbox, 'expireWhere' | 'releaseAuto'> & Partial<Pick<Mailbox, 'dropApprovals' | 'triggeredBy'>>;
     shell?: Pick<Shell, 'end'>;
     browser?: Pick<Browser, 'closeFor'>;
     daemon?: Pick<Daemon, 'agents' | 'settled'>;
@@ -625,25 +625,30 @@ export function registerManageCmds(
         if (proj.kind === 'internal' && targetUser.role !== 'owner') {
           throw new CmdError('FORBIDDEN', '内部项目不允许添加普通成员');
         }
-        for (const item of pregrants ?? []) {
-          validateGrantableCommand(item.cmd, item.app, scope?.commandPolicy);
+        const normalizedPregrants = (pregrants ?? []).map(item => {
+          const normalized = normalizeGrantAppAndTarget(store, item.cmd, item.app, item.target_id);
+          validateGrantableCommand(item.cmd, normalized.app, scope?.commandPolicy);
+          if (isGlobalOnlyGrant(item.cmd, normalized.app) && item.scope !== 'all') {
+            throw new CmdError('INVALID_ARGUMENTS', '宿主机浏览器权限仅支持对成员授予全局（all）权限');
+          }
           normalizeExpiresAt(item.expires_at);
           if (proj.kind === 'internal') {
             throw new CmdError('FORBIDDEN', '不能对内部项目授予普通成员权限');
           }
-        }
+          return { item, normalized };
+        });
         const added = store.addChannelMember(found.id, targetUser.id, actor.id, atIso);
         const grants: Rule[] = [];
-        for (const item of pregrants ?? []) {
+        for (const { item, normalized } of normalizedPregrants) {
           const isChScope = item.scope === 'channel';
           grants.push(store.addRule({
             scope: item.scope === 'all' ? 'all' : 'project',
             project: item.scope === 'all' ? null : found.project,
             cmd: item.cmd,
-            target_id: item.target_id ?? null,
+            target_id: normalized.targetId,
             grantee_type: isChScope ? 'channel' : 'user',
             grantee_id: isChScope ? found.id : targetUser.id,
-            app: item.app ?? null,
+            app: normalized.app ?? null,
             created_by: actor.id,
             expires_at: item.expires_at ?? null,
             source: 'pregrant',
@@ -955,11 +960,20 @@ export function registerManageCmds(
     },
   });
 
-  // 调用者能看到的 desktop：owner 全部，member 仅所属频道，main 本项目。
+  // 调用者能看到的 desktop：owner 全部，member 仅所属频道，main 本项目（受限成员触发时进一步收敛到该成员可见频道）。
   async function visibleDesktops(caller: string) {
     const me = callerOf(store, caller);
     const views = (await desktops.list()).map(({ id, channel, owner, status }) => ({ id, project: store.getChannel(channel)?.project ?? null, channel, owner, status }));
-    if (me !== 'user') return views.filter(d => d.project === me.project);
+    if (me !== 'user') {
+      const projectViews = views.filter(d => d.project === me.project);
+      const triggeredBy = scope?.mailbox?.triggeredBy?.(caller) ?? store.openTurn(caller)?.triggered_by ?? null;
+      if (triggeredBy && !store.isOwnerId(triggeredBy)) {
+        const actor = store.getUser(triggeredBy) ?? store.getUserByAccount(triggeredBy);
+        if (!actor || actor.status !== 'active') return [];
+        return projectViews.filter(d => store.canUserReadChannel(userCaller(actor.account), d.channel));
+      }
+      return projectViews;
+    }
     if (store.isOwner(caller)) return views;
     const allowedChannels = new Set(visibleChannels(caller).map(c => c.id));
     return views.filter(d => allowedChannels.has(d.channel));
@@ -1008,11 +1022,29 @@ export function registerManageCmds(
     name: 'desktop.restart',
     description: '重启一个工作台（desktop）容器，刷新运行中缓存并关闭旧的 fs 桥接进程。会中断该工作台上的活跃 shell 会话。',
     schema: z.strictObject({ id: text }),
-    roles: ['user', 'main'], ownerOnly: true, risk: 'interrupt', reason: '会中断正在运行的 Agent 工作台会话',
+    roles: ['user', 'main'], risk: 'interrupt', reason: '会中断正在运行的 Agent 工作台会话',
     async execute({ id }, { caller }) {
       const me = callerOf(store, caller);
       const desktop = (await visibleDesktops(caller)).find(d => d.id === id);
       if (!desktop) throw new CmdError('INVALID_ARGUMENTS', `工作台不存在：${id}`);
+      if (me !== 'user') {
+        const triggeredBy = scope?.mailbox?.triggeredBy?.(caller) ?? store.openTurn(caller)?.triggered_by ?? null;
+        if (triggeredBy && !store.isOwnerId(triggeredBy)) {
+          const actor = store.getUser(triggeredBy) ?? store.getUserByAccount(triggeredBy);
+          if (!actor || actor.status !== 'active' || !store.canUserReadChannel(userCaller(actor.account), desktop.channel)) {
+            throw new CmdError('FORBIDDEN', '无权操作该频道的工作台');
+          }
+        }
+      } else if (!store.isOwner(caller)) {
+        const actor = store.getUserByCaller(caller);
+        if (!actor || actor.status !== 'active') throw new CmdError('FORBIDDEN', '当前用户不可用');
+        const rule = store.matchRule(desktop.project, 'desktop.restart', null, {
+          granteeType: 'member', userId: actor.id, channelId: desktop.channel, app: 'desktop', isReadOnly: false, nowIso: new Date().toISOString(),
+        });
+        if (!rule) {
+          throw new CmdError('PERMISSION_DENIED', '需要管理员授权后才能重启工作台', { can_request: true });
+        }
+      }
       if (me !== 'user' && desktop.owner && store.openTurn(desktop.owner)) {
         throw new CmdError('FORBIDDEN', '不能重启正在执行任务的 worker 工作台');
       }
@@ -1027,10 +1059,29 @@ export function registerManageCmds(
     name: 'desktop.recycle',
     description: '安全回收空闲或异常的工作台（desktop）容器，清理工作区子路径、运行缓存与 fs 桥接进程；关联 worker 正在执行任务、有待审批请求或未处理消息时拒绝回收。',
     schema: z.strictObject({ id: text }),
-    roles: ['user', 'main'], ownerOnly: true, risk: 'interrupt', reason: '会回收工作台并清理其中的临时文件',
+    roles: ['user', 'main'], risk: 'interrupt', reason: '会回收工作台并清理其中的临时文件',
     async execute({ id }, { caller }) {
+      const me = callerOf(store, caller);
       const desktop = (await visibleDesktops(caller)).find(d => d.id === id);
       if (!desktop) throw new CmdError('INVALID_ARGUMENTS', `工作台不存在：${id}`);
+      if (me !== 'user') {
+        const triggeredBy = scope?.mailbox?.triggeredBy?.(caller) ?? store.openTurn(caller)?.triggered_by ?? null;
+        if (triggeredBy && !store.isOwnerId(triggeredBy)) {
+          const actor = store.getUser(triggeredBy) ?? store.getUserByAccount(triggeredBy);
+          if (!actor || actor.status !== 'active' || !store.canUserReadChannel(userCaller(actor.account), desktop.channel)) {
+            throw new CmdError('FORBIDDEN', '无权操作该频道的工作台');
+          }
+        }
+      } else if (!store.isOwner(caller)) {
+        const actor = store.getUserByCaller(caller);
+        if (!actor || actor.status !== 'active') throw new CmdError('FORBIDDEN', '当前用户不可用');
+        const rule = store.matchRule(desktop.project, 'desktop.recycle', null, {
+          granteeType: 'member', userId: actor.id, channelId: desktop.channel, app: 'desktop', isReadOnly: false, nowIso: new Date().toISOString(),
+        });
+        if (!rule) {
+          throw new CmdError('PERMISSION_DENIED', '需要管理员授权后才能回收工作台', { can_request: true });
+        }
+      }
       if (desktop.owner) {
         if (store.openTurn(desktop.owner)) {
           throw new CmdError('CONFLICT', '工作台关联的 worker 正在执行任务，不能回收');

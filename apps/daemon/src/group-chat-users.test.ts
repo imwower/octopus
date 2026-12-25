@@ -11,13 +11,17 @@ import { openAgentConfig } from './agent-config.ts';
 import { openAgentModels } from './agent-models.ts';
 import { openProviders } from './ai-provider.ts';
 import { RESTRICTED_TRIGGERER } from './address.ts';
+import { verdict } from './approval.ts';
 import { createApps } from './apps.ts';
 import { registerArtifactCmds, registerAssetList, saveUpload } from './artifact.ts';
 import { createAuth, openPasswords } from './auth.ts';
 import { registerCanvasCmds } from './canvas.ts';
 import { createConnectors } from './connector.ts';
 import { openCredentialSecrets, redactCredentialArgs, registerCredentialCmds } from './credential.ts';
+import { registerEventCmds } from './events.ts';
 import { createDaemon } from './index.ts';
+import { openLog } from './log.ts';
+import { registerLogCmds } from './log-cmds.ts';
 import { createMailbox } from './mailbox.ts';
 import { createProject, ensureOctopusProject, registerManageCmds } from './manage.ts';
 import { createRunner, createTurns, mergeTriggerers, READ_ONLY } from './runner.ts';
@@ -82,7 +86,10 @@ function connectWs(port: number, cookie: string) {
   });
 }
 
-async function setupWorld(t: TestContext, opts?: { now?: () => Date }) {
+async function setupWorld(t: TestContext, opts?: {
+  now?: () => Date;
+  desktops?: Parameters<typeof registerManageCmds>[2];
+}) {
   const dir = mkdtempSync(join(tmpdir(), 'octopus-group-users-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const dbPath = join(dir, 'octopus.sqlite');
@@ -145,7 +152,7 @@ async function setupWorld(t: TestContext, opts?: { now?: () => Date }) {
     onSessionRevoked: () => { sessionRevokedCount++; daemon.sockets.sweep(); },
     commandPolicy: daemon.commandPolicy,
   });
-  registerManageCmds(daemon.register, store, { list: async () => [] }, config, daemon.sockets, {
+  registerManageCmds(daemon.register, store, opts?.desktops ?? { list: async () => [] }, config, daemon.sockets, {
     apps,
     mailbox,
     now,
@@ -216,9 +223,34 @@ async function setupWorld(t: TestContext, opts?: { now?: () => Date }) {
     description: '委派任务给对端节点（测试桩）',
     schema: z.strictObject({ host: z.string(), body: z.string() }),
     roles: ['main'],
-    ownerOnly: true,
-    risk: 'internal',
+    risk: 'external',
     execute: ({ host, body }) => ({ ok: true, host, body }),
+  });
+  daemon.register({
+    name: 'peer.add',
+    description: '添加对端节点（仅管理员，测试桩）',
+    schema: z.strictObject({ host: z.string() }),
+    roles: ['user', 'main'],
+    ownerOnly: true,
+    risk: 'external',
+    execute: ({ host }) => ({ ok: true, host }),
+  });
+  daemon.register({
+    name: 'browsers.list',
+    description: '查看宿主机浏览器（测试桩）',
+    schema: z.strictObject({}),
+    roles: ['user', 'main'],
+    risk: 'read',
+    execute: () => ({ engines: [] }),
+  });
+  daemon.register({
+    name: 'browsers.clear_profile',
+    description: '清空宿主机浏览器登录态（仅管理员，测试桩）',
+    schema: z.strictObject({ id: z.string() }),
+    roles: ['user', 'main'],
+    ownerOnly: true,
+    risk: 'external',
+    execute: ({ id }) => ({ cleared: id }),
   });
   daemon.register({
     name: 'ops.admin_only',
@@ -1027,25 +1059,28 @@ test('9. 安全回归 #2：approval.request_grant / rule.grant / pregrants 拒�
   }));
   await w.ok(w.exec('user:admin', 'channel.member_add', { channel: 'ch1', user_id: 'alice' }));
 
-  // approval.request_grant 拒绝未知命令、ownerOnly 命令、系统前缀通配符
+  // approval.request_grant 拒绝未知命令、ownerOnly 命令、敏感/管理前缀通配符
   assert.equal((await w.fail(w.exec('user:alice', 'approval.request_grant', { cmd: 'nonexistent.magic' }))).code, 'INVALID_ARGUMENTS');
-  for (const ownerCmd of ['user.create', 'schedule.create', 'credential.list', 'peer.delegate']) {
+  for (const ownerCmd of ['user.create', 'credential.list', 'ops.admin_only', 'peer.add', 'browsers.clear_profile', 'system.config_update']) {
     assert.equal((await w.fail(w.exec('user:alice', 'approval.request_grant', { cmd: ownerCmd }))).code, 'FORBIDDEN', `request_grant should reject ${ownerCmd}`);
   }
-  for (const sysApp of ['user', 'schedule', 'schedules', 'credential', 'daemon', 'rule', 'approval', 'system', 'node', 'token']) {
+  for (const sysApp of ['user', 'credential', 'daemon', 'rule', 'approval', 'system', 'node', 'token', 'account', 'provider', 'app', 'connector', 'role']) {
     assert.equal((await w.fail(w.exec('user:alice', 'approval.request_grant', { cmd: '*', app: sysApp }))).code, 'FORBIDDEN', `request_grant * should reject ${sysApp}`);
     assert.equal((await w.fail(w.exec('user:alice', 'approval.request_grant', { cmd: '*:read', app: sysApp }))).code, 'FORBIDDEN', `request_grant *:read should reject ${sysApp}`);
   }
 
-  // rule.grant 与 pregrants 同样拒绝未知、ownerOnly 与系统通配符
+  // rule.grant 与 pregrants 同样拒绝未知、ownerOnly 与敏感/管理通配符
   assert.equal((await w.fail(w.exec('user:admin', 'rule.grant', {
     grantee_type: 'user', grantee_id: 'alice', scope: 'all', cmd: 'unknown.cmd',
   }))).code, 'INVALID_ARGUMENTS');
   assert.equal((await w.fail(w.exec('user:admin', 'rule.grant', {
-    grantee_type: 'user', grantee_id: 'alice', scope: 'project', project: 'p1', cmd: 'schedule.create',
+    grantee_type: 'user', grantee_id: 'alice', scope: 'project', project: 'p1', cmd: 'credential.list',
   }))).code, 'FORBIDDEN');
   assert.equal((await w.fail(w.exec('user:admin', 'rule.grant', {
-    grantee_type: 'user', grantee_id: 'alice', scope: 'project', project: 'p1', cmd: '*', app: 'schedules',
+    grantee_type: 'user', grantee_id: 'alice', scope: 'project', project: 'p1', cmd: 'browsers.clear_profile',
+  }))).code, 'FORBIDDEN');
+  assert.equal((await w.fail(w.exec('user:admin', 'rule.grant', {
+    grantee_type: 'user', grantee_id: 'alice', scope: 'project', project: 'p1', cmd: '*', app: 'credential',
   }))).code, 'FORBIDDEN');
   assert.equal((await w.fail(w.exec('user:admin', 'user.create', {
     account: 'bob', display_name: 'Bob', password: MEMBER_PASS, role: 'member',
@@ -1056,25 +1091,27 @@ test('9. 安全回归 #2：approval.request_grant / rule.grant / pregrants 拒�
     pregrants: [{ scope: 'project', cmd: '*', app: 'credential' }],
   }))).code, 'FORBIDDEN');
 
-  // 允许非 ownerOnly 工具与 project.create / channel.create 申请与预授权
+  // 允许非 ownerOnly 工具与定时任务/运维能力申请与预授权
   await w.ok(w.exec('user:alice', 'approval.request_grant', { cmd: 'crm.query', app: 'crm', project: 'p1' }));
+  await w.ok(w.exec('user:alice', 'approval.request_grant', { cmd: 'schedule.create', project: 'p1', channel: 'ch1' }));
   await w.ok(w.exec('user:admin', 'rule.grant', {
     grantee_type: 'user', grantee_id: 'alice', scope: 'project', project: 'p1', cmd: '*:read', app: 'crm',
   }));
-
-  // Agent 在普通成员轮次调用 ownerOnly 命令（schedule.create / ops.admin_only / peer.delegate）直接硬拒绝，绝不进入审批队列
-  w.beginTurn('main.ch1.local', 1, 'alice');
-  const schBlocked = await w.fail(w.exec('main.ch1.local', 'schedule.create', {
-    name: 's1', prompt: 'p', trigger_kind: 'cron', cron_expr: '0 9 * * *',
+  await w.ok(w.exec('user:admin', 'rule.grant', {
+    grantee_type: 'user', grantee_id: 'alice', scope: 'project', project: 'p1', cmd: '*', app: 'schedules',
   }));
-  assert.equal(schBlocked.code, 'NOT_FOUND');
+
+  // Agent 在普通成员轮次调用 ownerOnly 命令（ops.admin_only / peer.add / browsers.clear_profile）直接硬拒绝，绝不进入审批队列
+  w.beginTurn('main.ch1.local', 1, 'alice');
   const opsBlocked = await w.fail(w.exec('main.ch1.local', 'ops.admin_only', { action: 'deploy' }));
   assert.equal(opsBlocked.code, 'NOT_FOUND');
-  const peerBlocked = await w.fail(w.exec('main.ch1.local', 'peer.delegate', { host: 'mini', body: 'hi' }));
-  assert.equal(peerBlocked.code, 'NOT_FOUND');
-  // 确认没有生成任何等待审批的 schedule.create / ops.admin_only / peer.delegate 记录
+  const peerAddBlocked = await w.fail(w.exec('main.ch1.local', 'peer.add', { host: 'mini' }));
+  assert.equal(peerAddBlocked.code, 'NOT_FOUND');
+  const clearProfileBlocked = await w.fail(w.exec('main.ch1.local', 'browsers.clear_profile', { id: 'chromium' }));
+  assert.equal(clearProfileBlocked.code, 'NOT_FOUND');
+  // 确认没有生成任何等待审批的 ownerOnly 命令记录
   const pending = await w.ok<{ approvals: { cmd: string }[] }>(w.exec('user:admin', 'approval.list', {}));
-  assert.equal(pending.approvals.some(a => a.cmd === 'schedule.create' || a.cmd === 'ops.admin_only' || a.cmd === 'peer.delegate'), false);
+  assert.equal(pending.approvals.some(a => a.cmd === 'ops.admin_only' || a.cmd === 'peer.add' || a.cmd === 'browsers.clear_profile'), false);
   w.turns.end('main.ch1.local');
 
   // Agent 在 owner 轮次可正常调用 ownerOnly 命令 ops.admin_only
@@ -2004,3 +2041,439 @@ test('17. 引用回复上下文透传给 main/worker（旧消息、超阈值正�
   assert.equal(captured[6].inboxMessages.find(m => m.id === w1RefW2.id)?.reply_preview, undefined);
 });
 
+test('18. 定时任务与运维能力开放授权：成员作用域隔离、触发不提权、被拒元数据保留重申请、混合命名空间通配防提权', async t => {
+  let clock = new Date('2026-12-21T09:00:00.000Z');
+  const w = await setupWorld(t, { now: () => clock });
+  const logs = openLog(w.dir);
+  registerEventCmds(w.daemon.register, w.store, {
+    onEvent: event => w.mailbox.schedules.receive(event),
+    triggeredByForCaller: caller => w.mailbox.triggeredBy(caller),
+  });
+  registerLogCmds(w.daemon.register, logs, w.store, undefined, {
+    triggeredByForCaller: caller => w.mailbox.triggeredBy(caller),
+  });
+  const nowIso = clock.toISOString();
+  w.store.addCredential({
+    id: 'cred-mini', name: 'mini', type: 'token', fields: {}, has_secret: true, header_names: [], version: 1,
+    status: 'unchecked', created_at: nowIso, updated_at: nowIso, last_used_at: null,
+  });
+  w.store.addApp({
+    name: 'mini', kind: 'connector', connector: 'peer', credential: 'cred-mini',
+    config: { endpoints: ['http://127.0.0.1:49999'] }, enabled: true, created_at: nowIso, updated_at: nowIso,
+  });
+  w.store.setAppCmds('mini', [{ cmd: 'peer.delegate', enabled: true }]);
+  w.store.setProjectApps('p1', [...w.store.projectApps('p1'), 'mini']);
+
+  await w.ok(w.exec('user:admin', 'user.create', {
+    account: 'alice', display_name: 'Alice', password: MEMBER_PASS, role: 'member',
+  }));
+  await w.ok(w.exec('user:admin', 'user.create', {
+    account: 'bob', display_name: 'Bob', password: MEMBER_PASS, role: 'member',
+  }));
+  await w.ok(w.exec('user:admin', 'channel.member_add', { channel: 'ch1', user_id: 'alice' }));
+  await w.ok(w.exec('user:admin', 'channel.member_add', { channel: 'ch1', user_id: 'bob' }));
+  const ch2 = await w.ok<{ id: string }>(w.exec('user:admin', 'channel.create', { project: 'p1', name: 'hidden-ch' }));
+  const p2 = await w.ok<{ id: string; channels: { id: string }[] }>(w.exec('user:admin', 'project.create', { name: 'secret-p2' }));
+
+  // 1) 未授权普通成员直接调用 schedule.create / event.emit / log.read 返回 PERMISSION_DENIED 且带 can_request: true
+  const schDenied = await w.fail(w.exec('user:alice', 'schedule.create', {
+    project_id: 'p1', channel_id: 'ch1', name: '日报', prompt: '汇总日报', trigger_kind: 'cron', cron_expr: '0 9 * * *',
+  }));
+  assert.equal(schDenied.code, 'PERMISSION_DENIED');
+  assert.equal(schDenied.can_request, true);
+  const evtDenied = await w.fail(w.exec('user:alice', 'event.emit', {
+    project: 'p1', event_type: 'deploy.done', payload: { ok: true },
+  }));
+  assert.equal(evtDenied.code, 'PERMISSION_DENIED');
+  assert.equal(evtDenied.can_request, true);
+  const logDenied = await w.fail(w.exec('user:alice', 'log.read', { project: 'p1' }));
+  assert.equal(logDenied.code, 'PERMISSION_DENIED');
+  assert.equal(logDenied.can_request, true);
+
+  // 2) 成员申请定时任务权限 -> 管理员拒绝并保留元数据 -> 成员可重新申请 -> 管理员通过
+  const req1 = await w.ok<{ id: number; state: string }>(w.exec('user:alice', 'approval.request_grant', {
+    cmd: '*', app: 'schedule', project: 'p1', channel: 'ch1', reason: '需要在本频道建日报计划',
+  }));
+  assert.equal(req1.state, 'waiting');
+  await w.ok(w.exec('user:admin', 'approval.decide', { id: req1.id, decision: 'reject', note: '先等本周模板确定' }));
+  const rejectedRow = w.store.get(req1.id);
+  assert.ok(rejectedRow?.body);
+  const rejectedBody = JSON.parse(rejectedRow.body) as {
+    approval?: { app?: string; request_kind?: string; requested_by?: string; reason?: string };
+  };
+  assert.equal(rejectedBody.approval?.app, 'schedules', '被拒的申请卡须保留规范化后的 app');
+  assert.equal(rejectedBody.approval?.request_kind, 'grant', '被拒的申请卡须保留 request_kind');
+  assert.equal(rejectedBody.approval?.requested_by, 'alice', '被拒的申请卡须保留 requested_by');
+  assert.equal(rejectedBody.approval?.reason, '需要在本频道建日报计划', '被拒的申请卡须保留 reason');
+
+  // 重新申请并批准
+  const req2 = await w.ok<{ id: number; state: string }>(w.exec('user:alice', 'approval.request_grant', {
+    cmd: '*', app: 'schedules', project: 'p1', channel: 'ch1', reason: '模板已确认，重新申请',
+  }));
+  assert.notEqual(req2.id, req1.id);
+  await w.ok(w.exec('user:admin', 'approval.decide', { id: req2.id, decision: 'project' }));
+
+  // 3) 获批后可在可见频道创建计划，但不可越权访问不可见频道或项目
+  const aliceSch = await w.ok<{ schedule: { id: string; created_by?: string | null } }>(w.exec('user:alice', 'schedule.create', {
+    project_id: 'p1', channel_id: 'ch1', name: 'Alice定时汇总', prompt: '汇报状态', trigger_kind: 'cron', cron_expr: '0 9 * * *',
+  }));
+  assert.equal(w.store.schedules.get(aliceSch.schedule.id)?.created_by, 'alice');
+  assert.equal((await w.fail(w.exec('user:alice', 'schedule.create', {
+    project_id: 'p1', channel_id: ch2.id, name: '越权频道', prompt: 'x', trigger_kind: 'cron', cron_expr: '0 9 * * *',
+  }))).code, 'FORBIDDEN');
+  assert.equal((await w.fail(w.exec('user:alice', 'schedule.create', {
+    project_id: p2.id, channel_id: p2.channels[0].id, name: '越权项目', prompt: 'x', trigger_kind: 'cron', cron_expr: '0 9 * * *',
+  }))).code, 'FORBIDDEN');
+
+  // 4) 成员创建的计划触发时绝不提权为 owner（含定时触发、手动 run_now、owner 代跑、另一成员代跑）
+  const runByAlice = await w.ok<{ event_id: string; run: import('./schedule-store.ts').ScheduleRun | null }>(w.exec('user:alice', 'schedule.run_now', { project_id: 'p1', id: aliceSch.schedule.id }));
+  assert.ok(runByAlice.run?.id, 'alice 手动运行应创建 schedule_run');
+  assert.equal(w.store.events.get(runByAlice.event_id)?.payload.triggered_by, 'alice');
+  w.store.schedules.finish(runByAlice.run!, 'done', 'ok', Date.now());
+
+  // owner 代跑成员计划也不能提权为 owner
+  const runByAdmin = await w.ok<{ event_id: string; run: import('./schedule-store.ts').ScheduleRun | null }>(w.exec('user:admin', 'schedule.run_now', { project_id: 'p1', id: aliceSch.schedule.id }));
+  assert.ok(runByAdmin.run?.id);
+  assert.equal(w.store.events.get(runByAdmin.event_id)?.payload.triggered_by, 'alice');
+  w.store.schedules.finish(runByAdmin.run!, 'done', 'ok', Date.now());
+
+  // bob 即使获批 schedules 也不能代跑、修改或删除 alice 创建的计划（严守计划归属）
+  await w.ok(w.exec('user:admin', 'rule.grant', {
+    grantee_type: 'user', grantee_id: 'bob', scope: 'project', project: 'p1', cmd: '*', app: 'schedules',
+  }));
+  assert.equal((await w.fail(w.exec('user:bob', 'schedule.run_now', { project_id: 'p1', id: aliceSch.schedule.id }))).code, 'FORBIDDEN');
+  assert.equal((await w.fail(w.exec('user:bob', 'schedule.update', { project_id: 'p1', id: aliceSch.schedule.id, prompt: '越权改词' }))).code, 'FORBIDDEN');
+  assert.equal((await w.fail(w.exec('user:bob', 'schedule.delete', { project_id: 'p1', id: aliceSch.schedule.id }))).code, 'FORBIDDEN');
+
+  // 定时 tick 触发成员计划：保持 triggered_by = 'alice'
+  const cronSch = await w.ok<{ schedule: { id: string } }>(w.exec('user:alice', 'schedule.create', {
+    project_id: 'p1', channel_id: 'ch1', name: '每分钟巡检', prompt: '巡检', trigger_kind: 'cron', cron_expr: '* * * * *',
+  }));
+  clock = new Date('2026-12-21T09:02:00.000Z');
+  w.mailbox.schedules.tick();
+  const cronRuns = w.store.schedules.recent(cronSch.schedule.id, 5);
+  assert.ok(cronRuns.length >= 1, '定时 tick 应创建 schedule_run');
+  assert.equal(w.store.events.get(cronRuns[0].event_id)?.triggered_by, 'alice', '定时触发成员计划须保持服务端 triggered_by=alice');
+
+  // 事件触发成员计划：事件记录与订阅创建者绑定成员身份，不提权
+  await w.ok(w.exec('user:admin', 'rule.grant', {
+    grantee_type: 'user', grantee_id: 'alice', scope: 'project', project: 'p1', cmd: '*', app: 'event',
+  }));
+  // 先由已获授权的成员发布一次自定义事件使其出现在项目可用事件目录中，再创建订阅该事件的计划
+  await w.ok(w.exec('user:alice', 'event.emit', { project: 'p1', event_type: 'deploy.done', payload: { rev: 0 } }));
+  const evtSch = await w.ok<{ schedule: { id: string } }>(w.exec('user:alice', 'schedule.create', {
+    project_id: 'p1', channel_id: 'ch1', name: '部署回调', prompt: '检查部署', trigger_kind: 'event', event_type: 'deploy.done',
+  }));
+  const emitted = await w.ok<{ id: string }>(w.exec('user:alice', 'event.emit', { project: 'p1', event_type: 'deploy.done', payload: { rev: 1 } }));
+  const evtRun = w.store.schedules.knownRun(evtSch.schedule.id, emitted.id);
+  assert.ok(evtRun, '事件应触发成员创建的事件计划');
+  const evtSub = w.store.schedules.get(evtSch.schedule.id);
+  assert.equal(w.store.schedules.forSubscription(evtSub!.subscription_id)?.created_by, 'alice', '事件订阅关联计划须保留 created_by=alice');
+
+  // 5) 非 owner 严禁修改、删除或运行 owner 创建的计划，owner 计划归属保持 admin
+  const ownerSch = await w.ok<{ schedule: { id: string } }>(w.exec('user:admin', 'schedule.create', {
+    project_id: 'p1', channel_id: 'ch1', name: 'Owner巡检', prompt: '原提示词', trigger_kind: 'cron', cron_expr: '0 10 * * *',
+  }));
+  assert.equal(w.store.schedules.get(ownerSch.schedule.id)?.created_by, 'admin');
+  assert.equal((await w.fail(w.exec('user:alice', 'schedule.update', { project_id: 'p1', id: ownerSch.schedule.id, prompt: '试图劫持' }))).code, 'FORBIDDEN');
+  assert.equal((await w.fail(w.exec('user:alice', 'schedule.delete', { project_id: 'p1', id: ownerSch.schedule.id }))).code, 'FORBIDDEN');
+  assert.equal((await w.fail(w.exec('user:alice', 'schedule.run_now', { project_id: 'p1', id: ownerSch.schedule.id }))).code, 'FORBIDDEN');
+  assert.equal(w.store.schedules.get(ownerSch.schedule.id)?.created_by, 'admin', '被拦截后 owner 计划归属不得变化');
+
+  // 6) log.read 获批后仅允许读取可见项目日志，不可跨项目
+  await w.ok(w.exec('user:admin', 'rule.grant', {
+    grantee_type: 'user', grantee_id: 'alice', scope: 'project', project: 'p1', cmd: '*:read', app: 'log',
+  }));
+  await w.ok(w.exec('user:alice', 'log.read', { project: 'p1' }));
+  assert.equal((await w.fail(w.exec('user:alice', 'log.read', { project: p2.id }))).code, 'FORBIDDEN');
+
+  // 7) browsers 授权审批拒绝 channel 与 project 级，仅接受显式 decision='all'
+  const brReq = await w.ok<{ id: number }>(w.exec('user:alice', 'approval.request_grant', {
+    cmd: '*:read', app: 'browsers', project: 'p1', channel: 'ch1',
+  }));
+  assert.equal((await w.fail(w.exec('user:admin', 'approval.decide', { id: brReq.id, decision: 'channel' }))).code, 'INVALID_ARGUMENTS');
+  assert.equal((await w.fail(w.exec('user:admin', 'approval.decide', { id: brReq.id, decision: 'project' }))).code, 'INVALID_ARGUMENTS');
+  await w.ok(w.exec('user:admin', 'approval.decide', { id: brReq.id, decision: 'all' }));
+  const brRules = w.store.listRules().filter(r => r.grantee_type === 'user' && r.grantee_id === 'alice' && r.app === 'browsers');
+  assert.equal(brRules.length, 1);
+  assert.equal(brRules[0].scope, 'all', 'browsers 权限必须落为全局规则');
+
+  // 8) 混合命名空间通配防提权：即使授予 event/browsers/peer 的 * 通配，ownerOnly 命令仍被强拦截
+  await w.ok(w.exec('user:admin', 'rule.grant', {
+    grantee_type: 'user', grantee_id: 'alice', scope: 'all', cmd: '*', app: 'browsers',
+  }));
+  await w.ok(w.exec('user:admin', 'rule.grant', {
+    grantee_type: 'user', grantee_id: 'alice', scope: 'project', project: 'p1', cmd: '*', app: 'peer',
+  }));
+  w.beginTurn('main.ch1.local', 99, 'alice');
+  assert.equal((await w.fail(w.exec('main.ch1.local', 'browsers.clear_profile', { id: 'chromium' }))).code, 'NOT_FOUND');
+  assert.equal((await w.fail(w.exec('main.ch1.local', 'peer.add', { host: 'evil' }))).code, 'NOT_FOUND');
+  assert.equal((await w.ok<{ ok: boolean }>(w.exec('main.ch1.local', 'peer.delegate', { host: 'mini', body: 'ok' }))).ok, true);
+  assert.equal((await w.ok<{ engines: unknown[] }>(w.exec('main.ch1.local', 'browsers.list', {}))).engines.length, 0);
+  w.turns.end('main.ch1.local');
+  assert.equal((await w.fail(w.exec('user:alice', 'event.ingest_key_create', { project: 'p1', name: 'k1' }))).code, 'NOT_FOUND');
+  assert.equal((await w.fail(w.exec('user:alice', 'browsers.clear_profile', { id: 'chromium' }))).code, 'NOT_FOUND');
+  assert.equal((await w.fail(w.exec('user:alice', 'peer.add', { host: 'evil' }))).code, 'NOT_FOUND');
+  // 直接测试 verdict() 防御深度：即便绕过 catalog 直接问 verdict，ownerOnly 命令绝不被非 owner 通配规则放行
+  assert.equal(
+    verdict(w.store, 'external', 'p1', 'browsers.clear_profile', null, {
+      channel: 'ch1', triggeredBy: 'alice', app: 'browsers', isReadOnly: false, commandPolicy: w.daemon.commandPolicy,
+    }),
+    'ask',
+  );
+  assert.equal(
+    verdict(w.store, 'external', 'p1', 'peer.add', null, {
+      channel: 'ch1', triggeredBy: 'alice', app: 'peer', isReadOnly: false, commandPolicy: w.daemon.commandPolicy,
+    }),
+    'ask',
+  );
+  const delegateVerdict = verdict(w.store, 'external', 'p1', 'peer.delegate', null, {
+    channel: 'ch1', triggeredBy: 'alice', app: 'peer', isReadOnly: false, commandPolicy: w.daemon.commandPolicy,
+  });
+  assert.equal(typeof delegateVerdict === 'object' && delegateVerdict.authorization, 'rule');
+  assert.equal(cronSch.schedule.id.length > 0, true);
+});
+
+test('19. P1 安全防线回归：事件服务端触发者、计划快照与实时资格、跨频道判权、工作台与日志隔离、授权规范化与全局浏览器约束', async t => {
+  let clock = new Date('2026-12-21T09:00:00.000Z');
+  const ch2Holder = { id: '' };
+  const restarted: string[] = [];
+  const w = await setupWorld(t, {
+    now: () => clock,
+    desktops: {
+      list: async () => [
+        { id: 'main.ch1', name: 'main.ch1', container_id: 'c-ch1', database: 'db', channel: 'ch1', owner: null, status: 'running' as const },
+        ...(ch2Holder.id ? [{ id: `main.${ch2Holder.id}`, name: `main.${ch2Holder.id}`, container_id: 'c-ch2', database: 'db', channel: ch2Holder.id, owner: null, status: 'running' as const }] : []),
+        { id: 'main.octopus', name: 'main.octopus', container_id: 'c-octo', database: 'db', channel: 'octopus', owner: null, status: 'running' as const },
+      ],
+      restart: async (id: string) => {
+        restarted.push(id);
+        return { id, name: id, container_id: `c-${id}` };
+      },
+    },
+  });
+  const logs = openLog(w.dir);
+  registerEventCmds(w.daemon.register, w.store, {
+    onEvent: event => w.mailbox.schedules.receive(event),
+    triggeredByForCaller: caller => w.mailbox.triggeredBy(caller),
+  });
+  registerLogCmds(w.daemon.register, logs, w.store, undefined, {
+    triggeredByForCaller: caller => w.mailbox.triggeredBy(caller),
+  });
+  const nowIso = clock.toISOString();
+
+  // 注册 peer 应用 mini 用于验证授权规范化与通配匹配
+  w.store.addCredential({
+    id: 'cred-mini', name: 'mini', type: 'token', fields: {}, has_secret: true, header_names: [], version: 1,
+    status: 'unchecked', created_at: nowIso, updated_at: nowIso, last_used_at: null,
+  });
+  w.store.addApp({
+    name: 'mini', kind: 'connector', connector: 'peer', credential: 'cred-mini',
+    config: { endpoints: ['http://127.0.0.1:49999'] }, enabled: true, created_at: nowIso, updated_at: nowIso,
+  });
+  w.store.setAppCmds('mini', [{ cmd: 'peer.delegate', enabled: true }]);
+  w.store.setProjectApps('p1', [...w.store.projectApps('p1'), 'mini']);
+
+  await w.ok(w.exec('user:admin', 'user.create', {
+    account: 'alice', display_name: 'Alice', password: MEMBER_PASS, role: 'member',
+  }));
+  await w.ok(w.exec('user:admin', 'channel.member_add', { channel: 'ch1', user_id: 'alice' }));
+  const ch2 = await w.ok<{ id: string }>(w.exec('user:admin', 'channel.create', { project: 'p1', name: 'hidden-ch' }));
+  ch2Holder.id = ch2.id;
+  const p2 = await w.ok<{ id: string; channels: { id: string }[] }>(w.exec('user:admin', 'project.create', { name: 'secret-p2' }));
+
+  // 1) 事件触发者防伪造：成员在 payload 中伪造 triggered_by='admin' 时，服务端列仍强制记录真实成员 'alice'
+  await w.ok(w.exec('user:admin', 'rule.grant', {
+    grantee_type: 'user', grantee_id: 'alice', scope: 'project', project: 'p1', cmd: '*', app: 'event',
+  }));
+  const spoofed = await w.ok<{ id: string }>(w.exec('user:alice', 'event.emit', {
+    project: 'p1', event_type: 'custom.ping', payload: { triggered_by: 'admin', note: 'try spoof' },
+  }));
+  const storedEv = w.store.events.get(spoofed.id);
+  assert.equal(storedEv?.triggered_by, 'alice', 'events.triggered_by 必须由服务端盖章为真实成员，不得信任 payload');
+
+  // agent 轮次（由 alice 触发）发出事件时同样以服务端 triggered_by='alice' 盖章
+  w.beginTurn('main.ch1.local', 101, 'alice');
+  const agentSpoofed = await w.ok<{ id: string }>(w.exec('main.ch1.local', 'event.emit', {
+    project: 'p1', event_type: 'custom.ping', payload: { triggered_by: 'admin' },
+  }));
+  w.turns.end('main.ch1.local');
+  assert.equal(w.store.events.get(agentSpoofed.id)?.triggered_by, 'alice');
+
+  // 2) 授权规范化与 peer 通配匹配
+  const schGrantReq = await w.ok<{ id: number }>(w.exec('user:alice', 'approval.request_grant', {
+    cmd: 'schedule.create', app: 'schedule', project: 'p1', channel: 'ch1',
+  }));
+  const schReqRow = w.store.get(schGrantReq.id);
+  assert.equal(schReqRow?.credential_id, null, '内置 schedules 申请不得写入伪 target_id app:schedules');
+  await w.ok(w.exec('user:admin', 'approval.decide', { id: schGrantReq.id, decision: 'project' }));
+  const normalizedSchRule = w.store.listRules().find(r => r.grantee_id === 'alice' && r.cmd === 'schedule.create');
+  assert.equal(normalizedSchRule?.app, 'schedules');
+  assert.equal(normalizedSchRule?.target_id, null);
+
+  // 指定 peer 节点（app='mini'）规范化为 app='peer' + target_id='app:mini'，且 app='peer' 无 target 规则可匹配 'app:mini'
+  const peerRule = await w.ok<{ rule: { app: string | null; target_id: string | null } }>(w.exec('user:admin', 'rule.grant', {
+    grantee_type: 'user', grantee_id: 'alice', scope: 'project', project: 'p1', cmd: 'peer.delegate', app: 'mini',
+  }));
+  assert.equal(peerRule.rule.app, 'peer');
+  assert.equal(peerRule.rule.target_id, 'app:mini');
+  const matchedPeerTarget = w.store.matchRule('p1', 'peer.delegate', 'app:mini', {
+    granteeType: 'member', userId: 'alice', channelId: 'ch1', app: 'peer', isReadOnly: false, nowIso,
+  });
+  assert.ok(matchedPeerTarget, '指定节点规则应命中 targetId=app:mini');
+
+  await w.ok(w.exec('user:admin', 'rule.grant', {
+    grantee_type: 'user', grantee_id: 'alice', scope: 'project', project: 'p1', cmd: '*', app: 'peer',
+  }));
+  const matchedPeerWildcard = w.store.matchRule('p1', 'peer.delegate', 'app:mini', {
+    granteeType: 'member', userId: 'alice', channelId: 'ch1', app: 'peer', isReadOnly: false, nowIso,
+  });
+  assert.ok(matchedPeerWildcard, 'app=peer 且 target_id=null 的通配规则必须命中 app:mini');
+
+  // 3) browsers 全局专属在 rule.grant / channel.member_add / user.create 全部强制拒绝非 all 范围
+  assert.equal((await w.fail(w.exec('user:admin', 'rule.grant', {
+    grantee_type: 'user', grantee_id: 'alice', scope: 'project', project: 'p1', cmd: '*:read', app: 'browsers',
+  }))).code, 'INVALID_ARGUMENTS');
+  assert.equal((await w.fail(w.exec('user:admin', 'rule.grant', {
+    grantee_type: 'channel', grantee_id: 'ch1', scope: 'project', project: 'p1', cmd: 'browsers.list',
+  }))).code, 'INVALID_ARGUMENTS');
+  assert.equal((await w.fail(w.exec('user:admin', 'user.create', {
+    account: 'carol', display_name: 'Carol', password: MEMBER_PASS, role: 'member',
+    pregrants: [{ scope: 'project', project: 'p1', app: 'browsers', cmd: '*:read' }],
+  }))).code, 'INVALID_ARGUMENTS');
+  await w.ok(w.exec('user:admin', 'user.create', {
+    account: 'carol', display_name: 'Carol', password: MEMBER_PASS, role: 'member',
+    pregrants: [{ scope: 'all', app: 'browsers', cmd: '*:read' }],
+  }));
+  assert.equal((await w.fail(w.exec('user:admin', 'channel.member_add', {
+    channel: 'ch1', user_id: 'carol',
+    pregrants: [{ app: 'browsers', cmd: '*:read' }],
+  }))).code, 'INVALID_ARGUMENTS');
+
+  // 4) 工作台列表与操作按成员可见频道隔离 + log.read 拦截 internal 及不可见项目
+  await w.ok(w.exec('user:admin', 'rule.grant', {
+    grantee_type: 'channel', grantee_id: 'ch1', scope: 'project', project: 'p1', cmd: '*', app: 'desktop',
+  }));
+  await w.ok(w.exec('user:admin', 'rule.grant', {
+    grantee_type: 'user', grantee_id: 'alice', scope: 'project', project: 'p1', cmd: '*:read', app: 'log',
+  }));
+  const waitForWaiting = async (pred: (c: { id: number; cmd: string | null; from: string; body: string }) => boolean) => {
+    for (let i = 0; i < 100; i++) {
+      const hit = w.store.waitingCalls().find(pred);
+      if (hit) return hit;
+      await new Promise(r => setTimeout(r, 15));
+    }
+    return undefined;
+  };
+  const ch2DeskId = `main.${ch2.id}`;
+  const aliceDesks = await w.ok<{ desktops: { id: string }[] }>(w.exec('user:alice', 'desktop.list', {}));
+  assert.deepEqual(aliceDesks.desktops.map(d => d.id), ['main.ch1'], '成员 desktop.list 只能看到自己所属频道的工作台');
+
+  w.beginTurn('main.ch1.local', 102, 'alice');
+  try {
+    const agentDesks = await w.ok<{ desktops: { id: string }[] }>(w.exec('main.ch1.local', 'desktop.list', {}));
+    assert.deepEqual(agentDesks.desktops.map(d => d.id), ['main.ch1'], '成员触发的 main desktop.list 只能看到该成员可见频道工作台');
+    // 试图跨频道重启 ch2 工作台：因 ch1 频道级规则不得覆盖 ch2，必须进审批（target_channel=ch2），且审批不允许 decision='channel'；即便放行一次，execute 仍按可见性拦截
+    const restartCh2P = w.exec('main.ch1.local', 'desktop.restart', { id: ch2DeskId });
+    const waitDesk = await waitForWaiting(c => c.cmd === 'desktop.restart');
+    assert.ok(waitDesk, '跨频道 desktop.restart 不得命中 ch1 频道级规则，必须进入待审批');
+    const waitDeskBody = JSON.parse(waitDesk.body) as { approval?: { target_channel?: string | null } };
+    assert.equal(waitDeskBody.approval?.target_channel, ch2.id, '跨频道审批元数据须记录实际 target_channel');
+    assert.equal((await w.fail(w.exec('user:admin', 'approval.decide', { id: waitDesk.id, decision: 'channel' }))).code, 'INVALID_ARGUMENTS');
+    await w.ok(w.exec('user:admin', 'approval.decide', { id: waitDesk.id, decision: 'once' }));
+    assert.equal((await w.fail(restartCh2P)).code, 'INVALID_ARGUMENTS', '即便单次放行，execute 仍按成员可见频道隔离拒绝重启 ch2 工作台');
+    assert.equal(restarted.includes(ch2DeskId), false);
+    // 同频道 ch1 工作台在频道规则下允许重启
+    await w.ok(w.exec('main.ch1.local', 'desktop.restart', { id: 'main.ch1' }));
+    assert.deepEqual(restarted, ['main.ch1']);
+    // log.read 在成员触发轮次下：禁止内部项目 Agent 或非可见项目读取，业务项目 Agent 始终强制限定在自身项目
+    assert.equal((await w.fail(w.exec('user:alice', 'log.read', { project: 'octopus' }))).code, 'FORBIDDEN');
+    assert.equal((await w.fail(w.exec('user:alice', 'log.read', { project: p2.id }))).code, 'FORBIDDEN');
+    await w.ok(w.exec('main.ch1.local', 'log.read', { project: 'p1' }));
+  } finally {
+    w.turns.end('main.ch1.local');
+  }
+  const octopusCh = w.store.listChannels('octopus')[0];
+  assert.ok(octopusCh);
+  const octopusMain = `main.${octopusCh.id}.local`;
+  w.beginTurn(octopusMain, 103, 'alice');
+  try {
+    const octoLogP = w.exec(octopusMain, 'log.read', {});
+    const waitOctoLog = await waitForWaiting(c => c.cmd === 'log.read' && c.from === octopusMain);
+    assert.ok(waitOctoLog, '非 owner 触发的内部项目 Agent 调用 log.read 不得自动放行');
+    await w.ok(w.exec('user:admin', 'approval.decide', { id: waitOctoLog.id, decision: 'once' }));
+    assert.equal((await w.fail(octoLogP)).code, 'FORBIDDEN', '非 owner 触发的内部项目 Agent 即使单次放行也不得读取系统日志');
+  } finally {
+    w.turns.end(octopusMain);
+  }
+
+  // 跨频道审批 target_channel 校验：频道级规则不能覆盖跨频道审批，且 decision='channel' 必须拒绝
+  const ch2SchByAdmin = await w.ok<{ schedule: { id: string } }>(w.exec('user:admin', 'schedule.create', {
+    project_id: 'p1', channel_id: ch2.id, name: 'ch2-plan', prompt: 'p', trigger_kind: 'cron', cron_expr: '0 9 * * *',
+  }));
+  const crossCall = w.store.insert({
+    project: 'p1', channel: 'ch1', from: 'main.ch1.local', to: 'daemon', kind: 'call', cmd: 'schedule.get',
+    status: 'done', request_id: null, chain_id: null, hops: 0,
+    body: JSON.stringify({
+      arguments: { project_id: 'p1', id: ch2SchByAdmin.schedule.id },
+      approval: {
+        risk: 'read', reason: '跨频道读取计划', cause_id: null, requested_by: 'alice', app: 'schedules',
+        request_kind: 'tool', target_channel: ch2.id,
+      },
+    }),
+    state: 'waiting', created_at: nowIso,
+  });
+  assert.equal((await w.fail(w.exec('user:admin', 'approval.decide', { id: crossCall.id, decision: 'channel' }))).code, 'INVALID_ARGUMENTS');
+
+  // 5) queue_latest 快照固定 prompt 与 triggered_by + 成员禁用/移出后计划与既有规则实时失效
+  await w.ok(w.exec('user:admin', 'rule.grant', {
+    grantee_type: 'user', grantee_id: 'alice', scope: 'project', project: 'p1', cmd: '*', app: 'schedules',
+  }));
+  const qSch = await w.ok<{ schedule: { id: string } }>(w.exec('user:alice', 'schedule.create', {
+    project_id: 'p1', channel_id: 'ch1', name: '队列计划', prompt: '原始提示词V1',
+    trigger_kind: 'event', event_type: 'custom.ping', overlap_policy: 'queue_latest',
+  }));
+  const ev1 = await w.ok<{ id: string }>(w.exec('user:alice', 'event.emit', {
+    project: 'p1', event_type: 'custom.ping', payload: { seq: 1 },
+  }));
+  const run1 = w.store.schedules.knownRun(qSch.schedule.id, ev1.id);
+  assert.ok(run1, '首次事件应直接创建运行');
+  const ev2 = await w.ok<{ id: string }>(w.exec('user:alice', 'event.emit', {
+    project: 'p1', event_type: 'custom.ping', payload: { seq: 2 },
+  }));
+  const queued = w.store.schedules.get(qSch.schedule.id);
+  assert.equal(queued?.pending_event_id, ev2.id);
+  assert.equal(queued?.pending_prompt, '原始提示词V1', 'queue_latest 入队时须快照当前 prompt');
+  assert.equal(queued?.pending_triggered_by, 'alice', 'queue_latest 入队时须快照当前触发身份');
+  // 期间即使 owner 修改计划提示词，drain 仍按入队快照执行，不偷换后续修改
+  await w.ok(w.exec('user:admin', 'schedule.update', { project_id: 'p1', id: qSch.schedule.id, prompt: '后续修改提示词V2' }));
+  w.store.schedules.finish(run1, 'done', 'ok', Date.now());
+  w.mailbox.schedules.tick();
+  const drained = w.store.schedules.knownRun(qSch.schedule.id, ev2.id);
+  assert.ok(drained, '前序完成后应排空 queued 事件');
+  assert.equal(w.store.events.get(drained.event_id)?.triggered_by, 'alice', 'drain 产出的事件须保留快照 triggered_by');
+  w.store.schedules.finish(drained, 'done', 'ok', Date.now());
+
+  // 移出频道后：verdict() 实时拒绝，且 schedule.tick / run_now 不再执行
+  await w.ok(w.exec('user:admin', 'channel.member_remove', { channel: 'ch1', user_id: 'alice' }));
+  assert.equal(
+    verdict(w.store, 'external', 'p1', 'peer.delegate', 'app:mini', {
+      channel: 'ch1', triggeredBy: 'alice', app: 'peer', isReadOnly: false, commandPolicy: w.daemon.commandPolicy,
+    }),
+    'ask',
+    '被移出频道的成员不得再凭既有规则自动放行',
+  );
+  assert.equal((await w.fail(w.exec('user:admin', 'schedule.run_now', { project_id: 'p1', id: qSch.schedule.id }))).code, 'FORBIDDEN');
+
+  // 重新加回频道但禁用账号：verdict() 同样实时拒绝，且 schedule.run_now 被拦截
+  await w.ok(w.exec('user:admin', 'channel.member_add', { channel: 'ch1', user_id: 'alice' }));
+  await w.ok(w.exec('user:admin', 'user.disable', { id: 'alice' }));
+  assert.equal(
+    verdict(w.store, 'external', 'p1', 'peer.delegate', 'app:mini', {
+      channel: 'ch1', triggeredBy: 'alice', app: 'peer', isReadOnly: false, commandPolicy: w.daemon.commandPolicy,
+    }),
+    'ask',
+    '被禁用的成员不得再凭既有规则自动放行',
+  );
+  assert.equal((await w.fail(w.exec('user:admin', 'schedule.run_now', { project_id: 'p1', id: qSch.schedule.id }))).code, 'FORBIDDEN');
+});

@@ -4,7 +4,7 @@ import { isOwner, canCreateProject, normName, projectNameError, channelNameError
 import { esc, I, opt, ask, field, RESOURCE_KINDS, renderResourceRow, modelDisabled, modelName, modelOptions, modelLabel, modelChecks, toggleModel, dutyHtml, appFieldLabel, recordResultPill, recordResultError } from '../ui.js';
 import { ROLES, BAD_MODEL, roleModelSelect, inheritModelOption, roleEffortOverrideSelect, modelWarnTag, roleDutyDraft, roleDraftActions, rolePromptChange } from './role-editor.js';
 import { recordWithPeerResult, recordCallLabel, recordRuleTag, runRecordRow } from './run-record.js';
-import { createPregrantState, detectPregrantPreset, pregrantPresetLabel, stateFromRules, diffPregrantRules, renderPregrantPicker, renderGrantSummaryRow, collectPregrants, applyPregrantAction, isGrantableApp } from './users.js';
+import { createPregrantState, detectPregrantPreset, pregrantPresetLabel, stateFromRules, diffPregrantRules, renderPregrantPicker, renderGrantSummaryRow, collectPregrants, applyPregrantAction, isGrantableApp, withOperationalApps, memberRequestableCapabilities, appDisplayParts, classifyApp } from './users.js';
 const KIND = { all: '全部', call: '指令执行', report: '系统事件' };
 const SRC = { channel: '频道覆盖', project: '项目覆盖', system: '系统默认', builtin: '内置职责' };
 const internal = p => (p.kind === 'internal' ? ' <span class="tag">内部</span>' : '');
@@ -502,7 +502,7 @@ export function projectPages(ctx) {
     if (!Object.keys(change).length) delete m.draft[role];
   }
   function projectGrantableApps(p) {
-    const allApps = ctx.data('apps').value ?? [];
+    const allApps = withOperationalApps(ctx.data('apps').value ?? [], 'project');
     const projApps = new Set(p?.apps ?? []);
     const projOff = new Set(p?.disabled_apps ?? []);
     return allApps.filter(a => isGrantableApp(a) && (a.builtin || projApps.has(a.name)) && !projOff.has(a.name));
@@ -613,12 +613,122 @@ export function projectPages(ctx) {
       ${extraHtml}
     </div>`;
   }
+  function memberGrantOptions(p, c) {
+    const caps = memberRequestableCapabilities(p, c);
+    return [
+      ...caps.map(cap => {
+        const parts = appDisplayParts(cap);
+        const { hasRead, hasWrite } = classifyApp(cap);
+        return {
+          key: `app:${cap.name}`,
+          app: cap.name,
+          label: parts.translated ? `${parts.title} (${cap.name})` : cap.name,
+          rawLabel: !parts.translated,
+          hasRead,
+          hasWrite,
+          globalOnly: Boolean(cap.globalOnly),
+        };
+      }),
+      {
+        key: 'special:channel.create',
+        app: null,
+        cmd: 'channel.create',
+        label: '允许在本项目创建频道',
+        rawLabel: false,
+        hasRead: false,
+        hasWrite: false,
+        globalOnly: false,
+      },
+    ];
+  }
+  function defaultMemberGrantLevel(option) {
+    if (!option || option.cmd) return '';
+    return option.hasWrite ? '*' : '*:read';
+  }
+  function channelMembersRequestGrantSubView(c, p, m) {
+    m.form ??= {};
+    m.errs ??= {};
+    const options = memberGrantOptions(p, c);
+    const chosen = options.find(o => o.key === m.rgTarget) ?? options[0] ?? null;
+    m.rgTarget = chosen?.key ?? '';
+    if (chosen && !chosen.cmd) {
+      const validLevels = [
+        ...(chosen.hasRead ? ['*:read'] : []),
+        ...(chosen.hasWrite ? ['*'] : []),
+      ];
+      if (!validLevels.includes(m.rgLevel)) m.rgLevel = defaultMemberGrantLevel(chosen);
+    } else {
+      m.rgLevel = '';
+    }
+    const rgBusy = Boolean(m.rgBusy || m.busy);
+    const capSelect = `<div class="field"><label for="cs-rg-target">申请能力</label><select class="sel" id="cs-rg-target" data-cs-rg-target="1"${rgBusy ? ' disabled' : ''}>${options.map(o => opt(o.key, o.rawLabel ? esc(o.label) : o.label, m.rgTarget, o.rawLabel)).join('')}</select>${chosen?.globalOnly ? '<span class="muted small">所有项目生效</span>' : ''}</div>`;
+    let levelHtml = '';
+    if (chosen && !chosen.cmd) {
+      const levelOpts = [
+        ...(chosen.hasRead ? [opt('*:read', '仅查看', m.rgLevel)] : []),
+        ...(chosen.hasWrite ? [opt('*', '全部', m.rgLevel)] : []),
+      ].join('');
+      levelHtml = `<div class="field"><label for="cs-rg-level">访问级别</label><select class="sel" id="cs-rg-level" data-cs-rg-level="1"${rgBusy ? ' disabled' : ''}>${levelOpts}</select></div>`;
+    }
+    const reasonHtml = field('rgReason', '申请理由（可选）', { multi: true, ph: '例如：需要在本频道创建定时汇总任务', disabled: rgBusy }, m);
+    return `<div class="cs-members-pane cs-subview">
+      <div class="cs-subview-head">
+        <button type="button" class="btn ghost sm cs-subview-back" id="cs-subview-back" data-act="cs-members-back"${rgBusy ? ' disabled' : ''}>← 返回成员列表</button>
+        <h3 class="cs-subview-title">向所有者申请权限</h3>
+      </div>
+      ${m.rgErr ? `<p class="field-err" role="alert">${esc(m.rgErr)}</p>` : ''}
+      ${capSelect}
+      ${levelHtml}
+      ${reasonHtml}
+    </div>`;
+  }
+  async function submitMemberGrantRequest() {
+    const m = csModal(), page = ctx.P;
+    if (!m || m.rgBusy || m.busy || m.membersSubView?.mode !== 'request-grant') return;
+    const c = ctx.channelOf(m.cid), p = c && ctx.projectOf(c.project);
+    if (!c || !p || isOwner(ctx.P) || p.kind === 'internal') return;
+    const options = memberGrantOptions(p, c);
+    const chosen = options.find(o => o.key === m.rgTarget);
+    if (!chosen) return;
+    ctx.readModal();
+    const reason = (m.form?.rgReason ?? '').trim();
+    const reqCmd = chosen.cmd ?? (m.rgLevel === '*:read' && chosen.hasRead ? '*:read' : chosen.hasWrite ? '*' : '*:read');
+    const args = {
+      cmd: reqCmd,
+      project: c.project,
+      channel: c.id,
+      ...(chosen.app ? { app: chosen.app } : {}),
+      ...(reason ? { reason } : {}),
+    };
+    m.rgBusy = true;
+    m.rgErr = '';
+    ctx.render();
+    try {
+      await ctx.write(`cs-request-grant:${c.id}:${chosen.key}:${Date.now()}`, 'approval.request_grant', args);
+      if (page !== ctx.P) return;
+      ctx.P.toast = '已提交申请，等待所有者审批';
+      m.form.rgReason = '';
+      m.rgErr = '';
+      m.membersSubView = null;
+      ctx.refreshApprovals?.();
+      if (csModal() === m) ctx.closeModal();
+    } catch (error) {
+      if (ctx.gone(error, page)) return;
+      console.error(error);
+      const detail = (error?.code === 'FORBIDDEN' || error?.code === 'INVALID_ARGUMENTS') && error?.detail ? error.detail : '';
+      m.rgErr = detail || '无法提交申请，请重试。';
+    } finally {
+      m.rgBusy = false;
+      if (page === ctx.P) ctx.render();
+    }
+  }
   function channelMembersPane(c, p, m) {
     const owner = isOwner(ctx.P);
     const canManage = owner || p?.created_by === ctx.P.me?.id;
     const isInternal = p?.kind === 'internal';
     if (owner && !isInternal && m.membersSubView?.mode === 'create') return channelMembersCreateSubView(p, m);
     if (owner && !isInternal && m.membersSubView?.mode === 'grants') return channelMembersGrantsSubView(c, p, m);
+    if (!owner && !isInternal && m.membersSubView?.mode === 'request-grant') return channelMembersRequestGrantSubView(c, p, m);
     const memData = ctx.data(`channelMembers:${c.id}`);
     const dirData = canManage ? ctx.data('userDirectory') : null;
     if (memData.value === undefined) return memData.failed ? ctx.failBlock('data-retry') : ctx.skeleton();
@@ -656,11 +766,18 @@ export function projectPages(ctx) {
         ${addBody}
       </section>`;
     }
+    const memberReqHtml = !owner && !isInternal
+      ? `<section class="cs-member-add">
+          <h3 class="sub-h">能力授权</h3>
+          <div class="cs-member-add-empty"><span class="muted small">按需向所有者申请工具或定时任务权限</span><button type="button" class="btn primary" id="cs-member-request-grant" data-act="cs-member-request-grant"${m.busy ? ' disabled' : ''}>申请权限</button></div>
+        </section>`
+      : '';
     return `<div class="cs-members-pane">
       ${internalBanner}
       ${m.memberErr ? `<p class="field-err" role="alert">${esc(m.memberErr)}</p>` : ''}
       <section class="cs-member-sec"><h3 class="sub-h">当前成员</h3><div class="card">${memberRows}</div></section>
       ${addHtml}
+      ${memberReqHtml}
     </div>`;
   }
   async function quickCreateAndAddMember() {
@@ -876,11 +993,17 @@ export function projectPages(ctx) {
     const tabs = `<div class="seg-tabs pg-tabs ps-tabs cs-modal-tabs" role="tablist">${tabList.map(([v, l]) => `<button type="button" role="tab" aria-selected="${activeTab === v}" data-act="cs-tab" data-v="${v}"${v === 'members' ? ' data-pl' : ''}>${l}</button>`).join('')}</div>`;
     const content = activeTab === 'app' ? channelAppsPane(p, m) : activeTab === 'members' ? channelMembersPane(c, p, m) : roleRows(p, m.cid, m);
     const isMembersTab = activeTab === 'members';
-    const subView = isMembersTab && owner && p?.kind !== 'internal' ? m.membersSubView : null;
+    const subView = isMembersTab && p?.kind !== 'internal' && (
+      (owner && (m.membersSubView?.mode === 'create' || m.membersSubView?.mode === 'grants'))
+      || (!owner && m.membersSubView?.mode === 'request-grant')
+    ) ? m.membersSubView : null;
     let actions = '';
     let cancel = false;
     let close = true;
-    if (!owner || (isMembersTab && !subView)) {
+    if (subView?.mode === 'request-grant') {
+      const rgBusy = Boolean(m.rgBusy || m.busy);
+      actions = `<button type="button" class="btn" data-act="cs-members-back"${rgBusy ? ' disabled' : ''}>返回</button><button type="button" class="btn primary" id="cs-rg-submit" data-act="cs-rg-submit"${rgBusy || !m.rgTarget ? ' disabled' : ''}>提交申请</button>`;
+    } else if (!owner || (isMembersTab && !subView)) {
       actions = '<button class="btn" data-act="modal-close">关闭</button>';
     } else if (subView?.mode === 'create') {
       const qcBusy = Boolean(m.quickCreateBusy || m.memberBusy || m.busy);
@@ -1369,14 +1492,36 @@ export function projectPages(ctx) {
       },
       'cs-members-back': () => {
         const m = csModal();
-        if (!m || m.busy || m.memberBusy || m.quickCreateBusy || m.grantBusy) return false;
+        if (!m || m.busy || m.memberBusy || m.quickCreateBusy || m.grantBusy || m.rgBusy) return false;
         const prev = m.membersSubView;
         m.membersSubView = null;
         m.memberGrants = null;
         m.quickCreateErr = '';
         m.grantErr = '';
-        ctx.S.focus = prev?.mode === 'grants' && prev.userId ? `#cs-member-grants-${prev.userId}` : '#cs-member-new';
+        m.rgErr = '';
+        ctx.S.focus = prev?.mode === 'grants' && prev.userId
+          ? `#cs-member-grants-${prev.userId}`
+          : prev?.mode === 'request-grant'
+            ? '#cs-member-request-grant'
+            : '#cs-member-new';
       },
+      'cs-member-request-grant': () => {
+        const m = csModal();
+        if (!m || m.busy || m.rgBusy) return false;
+        const c = ctx.channelOf(m.cid), p = c && ctx.projectOf(c.project);
+        if (!c || !p || isOwner(ctx.P) || p.kind === 'internal') return false;
+        const options = memberGrantOptions(p, c);
+        const first = options[0] ?? null;
+        m.form ??= {};
+        m.errs ??= {};
+        m.form.rgReason = '';
+        m.rgErr = '';
+        m.rgTarget = first?.key ?? '';
+        m.rgLevel = defaultMemberGrantLevel(first);
+        m.membersSubView = { mode: 'request-grant' };
+        ctx.S.focus = '#cs-rg-target';
+      },
+      'cs-rg-submit': () => { void submitMemberGrantRequest(); return false; },
       'cs-qc-submit': () => { void quickCreateAndAddMember(); return false; },
       'cs-grant-save': () => { void saveMemberProjectGrants(); return false; },
       'cs-grant-revoke': el => { void revokeMemberProjectGrant(el?.dataset?.id); return false; },
@@ -1628,6 +1773,26 @@ export function projectPages(ctx) {
         ctx.S.focus = '#cs-member-pick';
         return true;
       }
+      if (modal && modal.membersSubView?.mode === 'request-grant' && !modal.rgBusy && !modal.busy) {
+        if (ds.csRgTarget || e.target.id === 'cs-rg-target') {
+          ctx.readModal();
+          const c = ctx.channelOf(modal.cid), p = c && ctx.projectOf(c.project);
+          const options = memberGrantOptions(p, c);
+          modal.rgTarget = e.target.value;
+          const chosen = options.find(o => o.key === modal.rgTarget);
+          modal.rgLevel = defaultMemberGrantLevel(chosen);
+          modal.rgErr = '';
+          ctx.S.focus = '#cs-rg-target';
+          return true;
+        }
+        if (ds.csRgLevel || e.target.id === 'cs-rg-level') {
+          ctx.readModal();
+          modal.rgLevel = e.target.value;
+          modal.rgErr = '';
+          ctx.S.focus = '#cs-rg-level';
+          return true;
+        }
+      }
       if (modal && ds.psPrompt) {
         if (modal.busy) return false;
         const r = ds.psPrompt, edit = modal.edits[r]?.prompt;
@@ -1728,7 +1893,7 @@ export function projectPages(ctx) {
     onChange(e) {
       const ds = e.target.dataset ?? {};
       const modal = csModal();
-      if (modal && (ds.csMemberPick || e.target.id === 'cs-member-pick' || ds.pgSelect)) return this.onInput(e);
+      if (modal && (ds.csMemberPick || e.target.id === 'cs-member-pick' || ds.csRgTarget || e.target.id === 'cs-rg-target' || ds.csRgLevel || e.target.id === 'cs-rg-level' || ds.pgSelect)) return this.onInput(e);
       return false;
     },
     escape() {

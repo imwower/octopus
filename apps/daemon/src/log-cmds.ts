@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { CmdError } from '@octopus/catalog';
 import { z } from 'zod';
-import { locateAgent, roleOf } from './address.ts';
+import { locateAgent, roleOf, userCaller } from './address.ts';
 import type { Register } from './index.ts';
 import { redactLogMessage, type Log } from './log.ts';
 import { OCTOPUS } from './manage.ts';
@@ -130,18 +130,40 @@ export function registerLogCmds(
   logs: Pick<Log, 'read'>,
   store: Store,
   now = () => new Date(),
-  opts?: { emitAlert?: () => void },
+  opts?: { emitAlert?: () => void; triggeredByForCaller?: (caller: string) => string | null },
 ) {
   add({
     name: 'log.read',
-    description: '读系统运行日志，按项目、最低级别、来源、时间和关键字过滤，新的在前。业务项目的 Agent 只能读本项目日志。',
+    description: '读系统运行日志，按项目、最低级别、来源、时间和关键字过滤，新的在前。业务项目的 Agent 与普通成员只能读所属业务项目日志。',
     schema: logReadSchema,
-    roles: ['user', 'main', 'worker'], ownerOnly: true, risk: 'read',
+    roles: ['user', 'main', 'worker'], risk: 'read',
     execute(args, { caller }) {
-      if (roleOf(caller) === 'user') return logs.read(args);
+      if (roleOf(caller) === 'user') {
+        if (store.isOwner(caller)) return logs.read(args);
+        const proj = args.project ? store.getProject(args.project) : undefined;
+        if (!proj || proj.kind === 'internal' || !store.canUserSeeProject(caller, proj.id)) {
+          throw new CmdError('FORBIDDEN', '普通成员仅可读取所属业务项目的日志');
+        }
+        const actor = store.getUserByCaller(caller);
+        if (!actor || actor.status !== 'active') throw new CmdError('FORBIDDEN', '当前用户不可用');
+        const rule = store.matchRule(proj.id, 'log.read', null, {
+          granteeType: 'member', userId: actor.id, channelId: null, app: 'log', isReadOnly: true, nowIso: now().toISOString(),
+        });
+        if (!rule) {
+          throw new CmdError('PERMISSION_DENIED', '需要管理员授权后才能读取项目日志', { can_request: true });
+        }
+        return { ...logs.read({ ...args, project: proj.id }), write_failure: null };
+      }
       const agent = locateAgent(store, caller);
       const project = agent && store.getProject(agent.project);
       if (!project) throw new CmdError('FORBIDDEN', '不能读取系统日志');
+      const triggeredBy = opts?.triggeredByForCaller?.(caller) ?? store.openTurn(caller)?.triggered_by ?? null;
+      if (triggeredBy !== null && !store.isOwnerId(triggeredBy)) {
+        const actor = store.getUser(triggeredBy) ?? store.getUserByAccount(triggeredBy);
+        if (!actor || actor.status !== 'active' || project.kind === 'internal' || !store.canUserSeeProject(userCaller(actor.account), project.id)) {
+          throw new CmdError('FORBIDDEN', '普通成员仅可读取所属业务项目的日志');
+        }
+      }
       if (project.kind === 'internal') return logs.read(args);
       try {
         return { ...logs.read({ ...args, project: project.id }), write_failure: null };

@@ -1,19 +1,11 @@
 // 设置 · 用户管理与统一预授权选择器（owner 专用）。
 // 用到的 cmd：user.list、user.create、user.update、user.reset_password、user.disable、user.enable、rule.grant、rule.revoke、app.list。
-import { userAccountError, isOwner } from '../model.js';
+import { userAccountError, isOwner, BUILTIN_APP_LABELS } from '../model.js';
 import { esc, field, opt, ask } from '../ui.js';
 
-export const BUILTIN_APP_LABELS = {
-  artifact: '产出物',
-  ui: '界面',
-  canvas: '画布',
-  fs: '文件',
-  shell: '命令行',
-  browser: '浏览器',
-  fetch: '网络请求',
-};
+export { BUILTIN_APP_LABELS };
 
-function appDisplayParts(appOrName) {
+export function appDisplayParts(appOrName) {
   const isObj = appOrName && typeof appOrName === 'object';
   const id = String(isObj ? (appOrName.name ?? appOrName.id ?? '') : (appOrName ?? ''));
   const builtin = BUILTIN_APP_LABELS[id.toLowerCase()];
@@ -40,10 +32,103 @@ const activeProjectCreateRulesFor = (rulesList, userId, nowMs = Date.now()) =>
 const hasActiveProjectCreateRule = (rulesList, userId, nowMs = Date.now()) =>
   (rulesList ?? []).some(r => isActiveProjectCreateRule(r, userId, nowMs));
 export const FORBIDDEN_PREGRANT_APPS = new Set([
-  'daemon', 'schedule', 'schedules', 'credential', 'user', 'rule', 'approval',
-  'account', 'app', 'connector', 'browsers', 'role', 'event', 'log',
-  'system', 'desktop', 'node', 'token', 'peer', 'provider', 'target', 'grant_token',
+  'daemon', 'credential', 'user', 'rule', 'approval',
+  'account', 'app', 'connector', 'role',
+  'system', 'node', 'token', 'provider', 'target', 'grant_token',
 ]);
+
+export const BUILTIN_TOOL_APPS = [
+  { name: 'artifact', builtin: true, enabled: true, profile: 'both' },
+  { name: 'ui', builtin: true, enabled: true, profile: 'both' },
+  { name: 'canvas', builtin: true, enabled: true, profile: 'both' },
+  { name: 'fs', builtin: true, enabled: true, profile: 'both' },
+  { name: 'shell', builtin: true, enabled: true, profile: 'write-only' },
+  { name: 'browser', builtin: true, enabled: true, profile: 'both' },
+  { name: 'fetch', builtin: true, enabled: true, profile: 'read-only' },
+];
+
+export const OPERATIONAL_GRANT_APPS = [
+  { name: 'schedules', builtin: true, enabled: true, profile: 'both', scopes: ['all', 'project'] },
+  { name: 'desktop', builtin: true, enabled: true, profile: 'write-only', scopes: ['all', 'project'] },
+  { name: 'event', builtin: true, enabled: true, profile: 'write-only', scopes: ['all', 'project'] },
+  { name: 'log', builtin: true, enabled: true, profile: 'read-only', scopes: ['all', 'project'] },
+  { name: 'peer', builtin: true, enabled: true, profile: 'write-only', scopes: ['all', 'project'] },
+  { name: 'browsers', builtin: true, enabled: true, profile: 'both', scopes: ['all'] },
+];
+
+export function withOperationalApps(apps = [], scope = 'all') {
+  const effScope = scope === 'project' ? 'project' : 'all';
+  const base = Array.isArray(apps) ? [...apps] : [];
+  const seen = new Set(base.map(a => String(a?.name ?? '').toLowerCase()));
+  for (const op of OPERATIONAL_GRANT_APPS) {
+    if (!op.scopes.includes(effScope)) continue;
+    if (seen.has(op.name)) continue;
+    seen.add(op.name);
+    base.push({ name: op.name, builtin: true, enabled: true, profile: op.profile });
+  }
+  return base;
+}
+
+const OWNER_ONLY_MIXED_CMDS = new Set([
+  'event.ingest_key_create', 'event.ingest_key_list', 'event.ingest_key_revoke',
+  'browsers.clear_profile', 'browsers.engine_update', 'browsers.engine_install',
+  'ui.capability_revoke', 'ui.capabilities_list',
+]);
+
+export function inferAppFromCmd(cmd, app = null) {
+  if (app && typeof app === 'string') {
+    const trimmed = app.trim();
+    if (trimmed) return trimmed.toLowerCase() === 'schedule' ? 'schedules' : trimmed;
+  }
+  const c = String(cmd ?? '').trim();
+  if (!c || c === 'project.create' || c === 'channel.create') return null;
+  if (c.startsWith('schedule.')) return 'schedules';
+  if (c.startsWith('shell.') || c.startsWith('conn.')) return 'shell';
+  const prefix = c.split('.')[0].toLowerCase();
+  if (!prefix || prefix === 'project' || prefix === 'channel') return null;
+  return prefix;
+}
+
+export function isGrantableCommandClient(cmd, app = null) {
+  const c = String(cmd ?? '').trim();
+  if (!c) return false;
+  if (c === 'project.create' || c === 'channel.create') return true;
+  if (OWNER_ONLY_MIXED_CMDS.has(c)) return false;
+  const appLower = String(app ?? '').trim().toLowerCase();
+  if (appLower && (FORBIDDEN_PREGRANT_APPS.has(appLower) || FORBIDDEN_PREGRANT_APPS.has(appLower.split('.')[0]))) {
+    return false;
+  }
+  if (c === '*' || c === '*:read') return Boolean(appLower);
+  const prefix = c.split('.')[0].toLowerCase();
+  if (FORBIDDEN_PREGRANT_APPS.has(prefix)) return false;
+  if (prefix === 'project' || prefix === 'channel') return false;
+  if (prefix === 'peer' && c !== 'peer.delegate') return false;
+  return true;
+}
+
+export function memberRequestableCapabilities(project, channel = null) {
+  const projOff = new Set(project?.disabled_apps ?? []);
+  const chOverrides = channel?.apps ?? {};
+  const isEnabled = name => (Object.hasOwn(chOverrides, name) ? chOverrides[name] !== false : !projOff.has(name));
+  const out = [];
+  const seen = new Set();
+  const pushApp = item => {
+    const lower = String(item.name ?? '').toLowerCase();
+    if (!lower || seen.has(lower) || !isGrantableApp(item)) return;
+    seen.add(lower);
+    out.push(item);
+  };
+  for (const b of BUILTIN_TOOL_APPS) {
+    if (isEnabled(b.name)) pushApp(b);
+  }
+  for (const op of OPERATIONAL_GRANT_APPS) {
+    pushApp({ name: op.name, builtin: true, enabled: true, profile: op.profile, globalOnly: !op.scopes.includes('project') });
+  }
+  for (const name of project?.apps ?? []) {
+    if (isEnabled(name)) pushApp({ name, builtin: false, enabled: true });
+  }
+  return out;
+}
 
 export function isGrantableApp(app) {
   if (!app || app.enabled === false || app.kind === 'node') return false;
@@ -52,6 +137,7 @@ export function isGrantableApp(app) {
   const prefix = lower.split('.')[0];
   if (FORBIDDEN_PREGRANT_APPS.has(lower) || FORBIDDEN_PREGRANT_APPS.has(prefix)) return false;
   if (app.connector && FORBIDDEN_PREGRANT_APPS.has(String(app.connector).toLowerCase())) return false;
+  if (Array.isArray(app.cmds) && app.cmds.length > 0 && grantableAppCmds(app).length === 0) return false;
   return true;
 }
 
@@ -90,9 +176,10 @@ export function appGrantProfile(app) {
     if (hasRead) return 'read-only';
     return 'write-only';
   }
+  if (app?.profile === 'read-only' || app?.profile === 'write-only' || app?.profile === 'both') return app.profile;
   const name = String(app?.name ?? '').toLowerCase();
-  if (name === 'shell') return 'write-only';
-  if (name === 'fetch') return 'read-only';
+  if (name === 'shell' || name === 'desktop' || name === 'event' || name === 'peer') return 'write-only';
+  if (name === 'fetch' || name === 'log') return 'read-only';
   return 'both';
 }
 
@@ -135,10 +222,11 @@ export function presetStateFor(preset, apps = []) {
   const nextApps = {};
   for (const app of enabledApps) {
     const { hasRead, hasWrite } = classifyApp(app);
-    const isShell = String(app.name ?? '').toLowerCase() === 'shell';
+    const nameLower = String(app.name ?? '').toLowerCase();
+    const isHighRisk = nameLower === 'shell' || nameLower === 'desktop' || nameLower === 'peer' || nameLower === 'browsers';
     if (preset === 'approval') nextApps[app.name] = 'off';
     else if (preset === 'readonly') nextApps[app.name] = hasRead ? 'read' : 'off';
-    else if (preset === 'collab') nextApps[app.name] = isShell ? 'off' : hasWrite ? 'all' : hasRead ? 'read' : 'off';
+    else if (preset === 'collab') nextApps[app.name] = isHighRisk ? 'off' : hasWrite ? 'all' : hasRead ? 'read' : 'off';
     else if (preset === 'full') nextApps[app.name] = hasWrite ? 'all' : hasRead ? 'read' : 'off';
     else nextApps[app.name] = 'off';
   }
@@ -501,7 +589,7 @@ export function userPages(ctx) {
   function createModal(m) {
     const isOwnerChecked = Boolean(m.isOwner);
     const allowCreateProject = !isOwnerChecked && Boolean(m.allowCreateProject);
-    const apps = ctx.data('apps').value ?? [];
+    const apps = withOperationalApps(ctx.data('apps').value ?? [], 'all');
     const pregrantHtml = isOwnerChecked
       ? '<p class="muted small user-owner-note">所有者默认拥有全部系统权限，无需单独预授权</p>'
       : renderPregrantPicker(m.pg, { prefix: 'ucpg', label: '默认工具权限', apps, scope: 'all', disabled: m.busy });
@@ -534,7 +622,7 @@ export function userPages(ctx) {
     if (!display_name) errs.uDisplayName = '请填写显示名';
     if (password && password === 'admin') errs.uPassword = '不能用默认密码';
     if (Object.keys(errs).length) { ctx.failModal(errs); ctx.render(); return; }
-    const apps = ctx.data('apps').value ?? [];
+    const apps = withOperationalApps(ctx.data('apps').value ?? [], 'all');
     const pregrants = role === 'member' ? collectPregrants(m.pg, 'all', null, apps) : [];
     if (role === 'member' && m.allowCreateProject && !pregrants.some(g => g.cmd === 'project.create' && g.scope === 'all')) {
       pregrants.unshift({ app: 'project', cmd: 'project.create', scope: 'all' });
@@ -617,7 +705,7 @@ export function userPages(ctx) {
         ? '不能取消系统最后一个活跃所有者的管理权'
         : '不能取消当前登录账号的所有者权限';
     const isOwnerChecked = m.isOwner === undefined ? u.role === 'owner' : Boolean(m.isOwner);
-    const apps = ctx.data('apps').value ?? [];
+    const apps = withOperationalApps(ctx.data('apps').value ?? [], 'all');
     const nowMs = Date.now();
     const rulesSource = userActiveRules(u, nowMs);
     if (!m.allowCreateProjectTouched) m.allowCreateProject = hasActiveProjectCreateRule(rulesSource, u.id, nowMs);
@@ -681,7 +769,7 @@ export function userPages(ctx) {
       ctx.render();
       return;
     }
-    const apps = ctx.data('apps').value ?? [];
+    const apps = withOperationalApps(ctx.data('apps').value ?? [], 'all');
     const rulesSource = userActiveRules(u);
     const activeProjRules = activeProjectCreateRulesFor(rulesSource, u.id);
     const hadCreateProject = hasActiveProjectCreateRule(rulesSource, u.id);
@@ -822,7 +910,7 @@ export function userPages(ctx) {
         const m = ctx.P.modal;
         if (m?.kind !== modalKind || m.busy || m.grantBusy) return false;
         ctx.readModal();
-        const apps = ctx.data('apps').value ?? [];
+        const apps = withOperationalApps(ctx.data('apps').value ?? [], 'all');
         applyPregrantAction(m.pg, 'preset', { preset: el.dataset.v, apps });
         if (modalKind === 'user-detail') {
           m.pgTouched = true;
@@ -872,7 +960,7 @@ export function userPages(ctx) {
         if (!u) return false;
         ctx.data('apps');
         ctx.refreshRules();
-        const apps = ctx.data('apps').value ?? [];
+        const apps = withOperationalApps(ctx.data('apps').value ?? [], 'all');
         const initialRules = userActiveRules(u);
         const hydrated = stateFromRules(initialRules, apps, 'all');
         const pg = { ...hydrated.state, open: detectPregrantPreset(hydrated.state, apps, 'all') === 'custom' };

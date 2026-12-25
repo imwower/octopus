@@ -8,7 +8,7 @@ import { pipeline } from 'node:stream/promises';
 import WebSocket, { WebSocketServer } from 'ws';
 import { z } from 'zod';
 import { CmdError } from '@octopus/catalog';
-import { agentAddress, locateAgent, parseAgent } from './address.ts';
+import { agentAddress, locateAgent, parseAgent, RESTRICTED_TRIGGERER } from './address.ts';
 import { artifactPath, attachmentView, DEFAULT_MAX_UPLOAD_BYTES, getMaxUploadBytes } from './artifact.ts';
 import { PEER_CONNECTOR } from './connector.ts';
 import { connectorEvent, distributeEvent, eventName, systemTypes } from './events.ts';
@@ -26,9 +26,10 @@ const resultText = z.string().max(64_000);
 const key = z.string().min(1).max(200);
 const scope = z.object({ project: key });
 const runInput = scope.extend({ delegation_id: id });
-const delegateInput = runInput.extend({ from: key, from_channel_name: z.string().max(128).optional(), body: text, request_id: key, chain_id: id, hops: z.literal(1) });
+const delegateInput = runInput.extend({ from: key, from_channel_name: z.string().max(128).optional(), body: text, request_id: key, chain_id: id, hops: z.literal(1), restricted: z.boolean().optional() });
 const discovery = z.object({
   node_id: z.string().min(1),
+  capabilities: z.array(z.string()).optional(),
   projects: z.array(z.object({
     id: key, name: key, apps: z.array(key), events: z.array(key),
     event_cursor: z.int().nonnegative().optional(),
@@ -40,7 +41,7 @@ const decisions = z.enum(['approve', 'reject']);
 const decisionInput = runInput.extend({ id: z.int().positive(), decision: decisions, signature: z.string().regex(/^[a-f0-9]{64}$/) });
 const sign = (secret: string, input: Omit<z.infer<typeof decisionInput>, 'signature'>) => createHmac('sha256', secret)
   .update(JSON.stringify([input.project, input.delegation_id, input.id, input.decision])).digest('hex');
-const eventPage = z.object({ next: z.int().nonnegative(), events: z.array(connectorEvent.pick({ payload: true }).extend({ id, type: eventName, origin_node: z.literal('local') })) });
+const eventPage = z.object({ next: z.int().nonnegative(), events: z.array(connectorEvent.pick({ payload: true }).extend({ id, type: eventName, origin_node: z.literal('local'), restricted: z.boolean().optional() })) });
 const artifactInput = scope.extend({ ref: key });
 const chunkSize = 48 * 1024;
 type ArtifactInfo = { size: number; mime: string; name: string };
@@ -234,9 +235,10 @@ export function createPeer({ store, mailbox, artifacts, readSecret, cancelWork, 
     const sender = parseAgent(input.from);
     if (!sender || sender.role !== 'main' || sender.host !== 'local') throw denied();
     const host = boundApp(token.id)?.name ?? token.id.replaceAll('_', '-');
+    const incomingTriggeredBy = input.restricted ? RESTRICTED_TRIGGERER : null;
     const prior = runs.find(token.id, input.from, input.request_id);
     if (prior) {
-      if (prior.project !== input.project || prior.body !== input.body || prior.chain_id !== input.chain_id) throw new PeerError(409, 'CONFLICT', '委派幂等键已被使用');
+      if (prior.project !== input.project || prior.body !== input.body || prior.chain_id !== input.chain_id || (prior.triggered_by ?? null) !== incomingTriggeredBy) throw new PeerError(409, 'CONFLICT', '委派幂等键已被使用');
       return { accepted: true, ...publicState(prior) };
     }
     if (runs.get(input.delegation_id)) throw new PeerError(409, 'CONFLICT', '委派编号已被使用');
@@ -244,7 +246,7 @@ export function createPeer({ store, mailbox, artifacts, readSecret, cancelWork, 
     const hash = digest(JSON.stringify([host, sender.channel])).slice(0, 24);
     const channel = `${input.project}-collab-${hash}`;
     if (runs.forChannel(channel) || cancelling.has(channel)) throw new PeerError(409, 'CONFLICT', '此协作频道已有任务运行中');
-    const { from_channel_name, ...runData } = input;
+    const { from_channel_name, restricted: _restricted, ...runData } = input;
     const { message, renamedChannel } = store.transaction(() => {
       const existing = store.getChannel(channel);
       let renamedChannel: Channel | undefined;
@@ -260,8 +262,8 @@ export function createPeer({ store, mailbox, artifacts, readSecret, cancelWork, 
         }
       }
       const row = store.insert({ project: input.project, channel, from: agentAddress('main', sender.channel, host), to: agentAddress('main', channel),
-        kind: 'message', body: input.body, status: 'queued', request_id: null, chain_id: input.chain_id, peer_run_id: input.delegation_id, hops: input.hops, created_at, origin: 'node' });
-      runs.save({ ...runData, run_id: randomUUID(), channel, host, message_id: row.id, token_id: token.id, state: 'running' });
+        kind: 'message', body: input.body, status: 'queued', request_id: null, chain_id: input.chain_id, peer_run_id: input.delegation_id, hops: input.hops, created_at, origin: 'node', triggered_by: incomingTriggeredBy });
+      runs.save({ ...runData, run_id: randomUUID(), channel, host, message_id: row.id, token_id: token.id, state: 'running', triggered_by: incomingTriggeredBy });
       return { message: row, renamedChannel };
     });
     if (renamedChannel) emitChannelUpdated?.({ ...renamedChannel, apps: store.channelApps(channel) });
@@ -315,7 +317,7 @@ export function createPeer({ store, mailbox, artifacts, readSecret, cancelWork, 
       const requested = parse(scope.partial(), params).project;
       if (requested && !hasProject(token, requested)) throw denied();
       const eventCursor = store.events.last();
-      return { node_id: store.instanceId, projects: store.listProjects().filter(project => hasProject(token, project.id) && (!requested || requested === project.id)).map(project => ({
+      return { node_id: store.instanceId, capabilities: ['restricted_delegation'], projects: store.listProjects().filter(project => hasProject(token, project.id) && (!requested || requested === project.id)).map(project => ({
         id: project.id, name: project.name, apps: [...store.appStates(project.id)].filter(([, enabled]) => enabled).map(([name]) => name),
         events: [...new Set([...systemTypes, ...store.events.localTypes(project.id)])],
         event_cursor: eventCursor,
@@ -344,7 +346,10 @@ export function createPeer({ store, mailbox, artifacts, readSecret, cancelWork, 
       case 'events': {
         const { after } = parse(scope.extend({ after: z.int().nonnegative() }), params);
         const page = store.events.localProject(project, after, 50);
-        return { next: page.at(-1)?.cursor ?? after, events: page.map(event => ({ id: event.id, type: event.type, payload: event.payload, origin_node: 'local' })) };
+        return { next: page.at(-1)?.cursor ?? after, events: page.map(event => ({
+          id: event.id, type: event.type, payload: event.payload, origin_node: 'local',
+          ...(event.triggered_by !== null && !store.isOwnerId(event.triggered_by) ? { restricted: true } : {}),
+        })) };
       }
       case 'artifact.info': {
         const { file, info } = await artifact(token, parse(artifactInput, params));
@@ -670,6 +675,7 @@ export function createPeer({ store, mailbox, artifacts, readSecret, cancelWork, 
       for (const event of page.events) {
         const written = store.events.append(event.type, event.payload, {
           project, source_app: host, origin_node: host, dedupe_key: event.id,
+          triggered_by: event.restricted ? RESTRICTED_TRIGGERER : null,
           origin: { caller: `peer:${host}`, request_id: null, cause_id: null }, at: new Date().toISOString(),
         });
         if (!written.duplicate) {
@@ -936,7 +942,7 @@ export function createPeer({ store, mailbox, artifacts, readSecret, cancelWork, 
           throw new CmdError(code, error.message, { uncertain: error.code === 'PEER_UNCERTAIN' });
         }
       };
-      add({ name: 'peer.delegate', description: '委派一个任务给对端项目的 main。须提供 request_id。', roles: ['main'], ownerOnly: true, risk: 'internal', details,
+      add({ name: 'peer.delegate', description: '委派一个任务给对端项目的 main。须提供 request_id。', roles: ['main'], risk: 'internal', details,
         schema: z.strictObject({ host: alias, body: text, chain_id: id.optional() }),
         execute({ host, body, chain_id }, { caller, request_id, signal }) {
           return handle(async () => {
@@ -945,16 +951,24 @@ export function createPeer({ store, mailbox, artifacts, readSecret, cancelWork, 
             const sourceChannel = agent ? store.getChannel(agent.channel) : undefined;
             if (!agent || sourceChannel?.source?.kind === 'peer') throw denied();
             const project = resolveTarget(host, agent.project, agent.channel);
+            const triggered_by = mailbox.triggeredBy?.(caller) ?? store.openTurn(caller)?.triggered_by ?? null;
+            const restricted = triggered_by !== null && !store.isOwnerId(triggered_by);
             const prior = runs.find(null, caller, request_id);
             if (prior) {
-              if (prior.host !== host || prior.project !== project || prior.body !== body || (chain_id && prior.chain_id !== chain_id)) throw new PeerError(409, 'CONFLICT', '委派幂等键已被使用');
+              const priorRestricted = prior.triggered_by != null && !store.isOwnerId(prior.triggered_by);
+              if (prior.host !== host || prior.project !== project || prior.body !== body || (chain_id && prior.chain_id !== chain_id) || priorRestricted !== restricted) throw new PeerError(409, 'CONFLICT', '委派幂等键已被使用');
               return { accepted: prior.run_id !== prior.delegation_id, ...publicState(prior) };
             }
             const config = binding(host);
             const chain = mailbox.currentChain(caller, chain_id);
             if (chain && store.chain(chain).some(row => row.origin === 'node' && row.hops === 1 && row.to === caller)) throw denied();
+            if (restricted) {
+              const info = discovered.get(host) ?? await discover(host, signal);
+              if (!info.capabilities?.includes('restricted_delegation')) {
+                throw new PeerError(403, 'FORBIDDEN', '对端节点版本过旧，不支持受限成员跨节点委派');
+              }
+            }
             const delegation_id = randomUUID();
-            const triggered_by = mailbox.triggeredBy?.(caller) ?? store.openTurn(caller)?.triggered_by ?? null;
             const run: PeerRun = { delegation_id, run_id: delegation_id, project, body, from: caller, host, request_id, chain_id: chain ?? randomUUID(), hops: 1,
               state: 'running', token_id: null, message_id: null, channel: agent.channel, triggered_by };
             runs.save(run);
@@ -962,7 +976,7 @@ export function createPeer({ store, mailbox, artifacts, readSecret, cancelWork, 
             sending.add(delegation_id);
             try {
               const from_channel_name = sourceChannel?.name;
-              const reply = await call(config, 'delegate', { delegation_id, project, body, from: caller, ...(from_channel_name ? { from_channel_name } : {}), request_id, chain_id: run.chain_id, hops: 1 }, signal);
+              const reply = await call(config, 'delegate', { delegation_id, project, body, from: caller, ...(from_channel_name ? { from_channel_name } : {}), request_id, chain_id: run.chain_id, hops: 1, ...(restricted ? { restricted: true } : {}) }, signal);
               const state = runView.extend({ accepted: z.literal(true) }).safeParse(reply);
               if (!state.success || state.data.delegation_id !== delegation_id) throw new PeerError(502, 'PEER_UNCERTAIN', '节点确认响应无效');
               syncRun(run, state.data);

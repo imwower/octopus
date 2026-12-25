@@ -30,7 +30,7 @@ export const I = {
   recStop: svg('<circle cx="12" cy="12" r="8.5"/><rect x="9.5" y="9.5" width="5" height="5" rx="1"/>'),
   compactChat: svg('<rect x="3.5" y="4.5" width="17" height="15" rx="2.5"/><rect x="11.5" y="11" width="6.5" height="5.5" rx="1"/>'),
   panelLeft: svg('<rect x="3.5" y="4.5" width="17" height="15" rx="2.5"/><path d="M9.5 4.5v15"/>'),
-  panelRight: svg('<rect x="3.5" y="4.5" width="17" height="15" rx="2.5"/><path d="M14.5 4.5v15"/>'),
+  panelRight: svg('<rect class="panel-ico-frame" x="3.5" y="4.5" width="17" height="15" rx="2.5"/><rect class="panel-ico-pane" x="14.5" y="5.5" width="5" height="13" rx="1.2"/><path class="panel-ico-divider" d="M14.5 4.5v15"/>'),
   listLeft: svg('<rect x="3.5" y="4.5" width="17" height="15" rx="2.5"/><path d="M11.5 4.5v15M6.2 8.5h2.6M6.2 12h2.6M6.2 15.5h2.6"/>'),
   layers: svg('<path d="M12 4L3.5 9 12 14l8.5-5zM3.5 14l8.5 5 8.5-5"/>'),
   globe: svg('<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/>'),

@@ -2083,7 +2083,7 @@ export function openStore(path: string) {
         if (r.cmd === cmd && r.app !== null && opts?.app != null && r.app !== opts.app) continue;
         if (r.target_id !== null) {
           if (target === null || r.target_id !== target) continue;
-        } else if (r.cmd === cmd && r.source !== 'pregrant' && target !== null && target.startsWith('app:')) {
+        } else if (r.cmd === cmd && r.source !== 'pregrant' && target !== null && target.startsWith('app:') && r.app !== 'peer') {
           continue;
         }
         return r;

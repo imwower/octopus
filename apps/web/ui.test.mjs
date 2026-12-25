@@ -1943,18 +1943,30 @@ test('多人群聊模型、预授权选择器与审批角色门禁单测', async
 
   const memberAp = makeAppr('member');
   const memberCard = memberAp.ap.approvalCard({ a: grantReq, outcome: 'pending' }, 'page');
-  assert.match(memberCard, /等待所有者审批…/);
+  assert.match(memberCard, /等待所有者审批/);
+  assert.equal((memberCard.match(/class="pill /g) ?? []).length, 1, '审批卡只保留标题栏单一状态 pill');
   assert.doesNotMatch(memberCard, /data-act="appr-(once|grant-user|grant-channel|deny)"/);
+  assert.doesNotMatch(memberCard, /<details class="args">/, '纯权限申请不渲染空详情折叠项');
+  assert.doesNotMatch(memberCard, /<dl class="kv">/, '纯权限申请不渲染冗余键值表');
 
   const ownerAp = makeAppr('owner');
   const ownerGrantCard = ownerAp.ap.approvalCard({ a: grantReq, outcome: 'pending' }, 'page');
-  assert.match(ownerGrantCard, /data-act="appr-grant-user"[^>]*>同意并授权<\/button>/);
+  assert.match(ownerGrantCard, /data-act="appr-grant-user"[^>]*>允许该成员<\/button>/);
   assert.doesNotMatch(ownerGrantCard, /data-act="appr-once"/);
 
+  const schedGrantReq = { id: 12, project: 'acme', channel: 'ch1', from: 'user:alice', cmd: 'schedule.create', app: 'schedules', target: 'schedules', requested_by: 'alice', requested_by_name: '爱丽丝', request_kind: 'grant', reason: '成员申请能力授权', arguments: { cmd: 'schedule.create', project: 'acme', channel: 'ch1', app: 'schedules' }, created_at: new Date().toISOString() };
+  const tlGrantCard = ownerAp.ap.approvalCard({ a: schedGrantReq, outcome: 'pending' }, 'timeline');
+  assert.match(tlGrantCard, /<h3>爱丽丝 申请创建定时任务权限<\/h3>/, '频道内纯权限申请展示中文可读标题');
+  assert.doesNotMatch(tlGrantCard, /appr-source/, '频道聊天气泡内不重复展示项目与频道来源标签');
+  assert.doesNotMatch(tlGrantCard, /<pre class="exec">/, '纯权限申请不展示英文指令执行框');
+  assert.doesNotMatch(tlGrantCard, /成员申请能力授权/, '纯权限申请省略默认占位原因');
+  assert.doesNotMatch(tlGrantCard, /<details class="args">/, '纯权限申请不展示空详情折叠');
+
   const ownerToolCard = ownerAp.ap.approvalCard({ a: toolReq, outcome: 'pending' }, 'page');
-  assert.match(ownerToolCard, /data-act="appr-once"[^>]*>同意这次<\/button>/);
-  assert.match(ownerToolCard, /data-act="appr-grant-user"[^>]*>授权给此人<\/button>/);
-  assert.match(ownerToolCard, /data-act="appr-grant-channel"[^>]*>授权给本频道<\/button>/);
+  assert.match(ownerToolCard, /data-act="appr-once"[^>]*>仅这次<\/button>/);
+  assert.match(ownerToolCard, /data-act="appr-grant-user"[^>]*>允许该成员<\/button>/);
+  assert.match(ownerToolCard, /data-act="appr-grant-channel"[^>]*>允许本频道<\/button>/);
+  assert.match(ownerToolCard, /class="tag appr-source"/, '全局审批页保留项目与频道来源标签');
   ownerAp.P.approvals = [toolReq];
   ownerAp.ap.acts['appr-grant-user']({ dataset: { id: '11' } });
   const scopeCard = ownerAp.ap.approvalCard({ a: toolReq, outcome: 'pending' }, 'page');
@@ -2187,8 +2199,8 @@ test('Batch B 评审回归：预授权过滤、member 新建项目零 app.list�
 
   const projCreateWithCh = { id: 21, project: 'acme', channel: 'ch1', from: 'user:alice', cmd: 'project.create', requested_by: 'alice', requested_by_name: '爱丽丝', requested_by_role: 'member', request_kind: 'grant', created_at: new Date().toISOString() };
   const projCreateHtml = ap.approvalCard({ a: projCreateWithCh, outcome: 'pending' }, 'page');
-  assert.match(projCreateHtml, /data-act="appr-grant-user"[^>]*>同意并授权<\/button>/);
-  assert.doesNotMatch(projCreateHtml, /data-act="appr-grant-channel"/, 'project.create 审批卡不应展示「授权给本频道」');
+  assert.match(projCreateHtml, /data-act="appr-grant-user"[^>]*>允许该成员<\/button>/);
+  assert.doesNotMatch(projCreateHtml, /data-act="appr-grant-channel"/, 'project.create 审批卡不应展示「允许本频道」');
 
   apP.me = { id: 'alice', account: 'alice', role: 'member' };
   apP.apprTab = 'rules';
@@ -2556,11 +2568,16 @@ test('用户管理界面不硬编码连接器专属字段，权限双开关与�
   assert.deepEqual(chWrites.splice(0), [
     { cmd: 'rule.grant', args: { grantee_type: 'user', grantee_id: 'alice', scope: 'project', project: 'demo', app: 'fs', cmd: '*' } },
     { cmd: 'rule.grant', args: { grantee_type: 'user', grantee_id: 'alice', scope: 'project', project: 'demo', app: 'shell', cmd: '*' } },
+    { cmd: 'rule.grant', args: { grantee_type: 'user', grantee_id: 'alice', scope: 'project', project: 'demo', app: 'schedules', cmd: '*' } },
+    { cmd: 'rule.grant', args: { grantee_type: 'user', grantee_id: 'alice', scope: 'project', project: 'demo', app: 'desktop', cmd: '*' } },
+    { cmd: 'rule.grant', args: { grantee_type: 'user', grantee_id: 'alice', scope: 'project', project: 'demo', app: 'event', cmd: '*' } },
+    { cmd: 'rule.grant', args: { grantee_type: 'user', grantee_id: 'alice', scope: 'project', project: 'demo', app: 'log', cmd: '*:read' } },
+    { cmd: 'rule.grant', args: { grantee_type: 'user', grantee_id: 'alice', scope: 'project', project: 'demo', app: 'peer', cmd: '*' } },
   ]);
   csModalOut = cp.modals['channel-settings'](cP.modal);
   assert.match(csModalOut.body, /<span class="tag pg-member-tag">全部放行<\/span>/);
 
-  // 从「全部放行」切到「仅查看」：撤销 channel.create、fs *、shell *，授予 fs *:read，保留 fetch *:read
+  // 从「全部放行」切到「仅查看」：撤销 channel.create、fs *、shell *、schedules *、desktop *、event *、peer *，授予 fs *:read、schedules *:read，保留 fetch *:read 与 log *:read
   cp.acts['cs-member-grants']({ dataset: { uid: 'alice' } });
   csModalOut = cp.modals['channel-settings'](cP.modal);
   assert.match(csModalOut.body, /id="csmgpg-preset-full"[^>]*aria-checked="true"/);
@@ -2571,9 +2588,10 @@ test('用户管理界面不硬编码连接器专属字段，权限双开关与�
   await new Promise(r => setTimeout(r, 0));
   const revokes = chWrites.filter(w => w.cmd === 'rule.revoke');
   const grants = chWrites.filter(w => w.cmd === 'rule.grant');
-  assert.equal(revokes.length, 3, '应撤销 channel.create、fs * 与 shell *');
+  assert.equal(revokes.length, 7, '应撤销 channel.create、fs *、shell *、schedules *、desktop *、event * 与 peer *');
   assert.deepEqual(grants, [
     { cmd: 'rule.grant', args: { grantee_type: 'user', grantee_id: 'alice', scope: 'project', project: 'demo', app: 'fs', cmd: '*:read' } },
+    { cmd: 'rule.grant', args: { grantee_type: 'user', grantee_id: 'alice', scope: 'project', project: 'demo', app: 'schedules', cmd: '*:read' } },
   ]);
 
   // 当存在单条命令规则（如聊天审批放行的 fs.read）时，底部展示「其他单独放行的命令」并支持撤销
@@ -3079,4 +3097,279 @@ test('消息撤回纯函数：canRecallMessage 权限矩阵与 timelineKind/coun
   assert.equal(countsUnread(recalledRow, 'user:alice'), false);
   assert.equal(countsUnread(recalledRow, 'user:admin'), false);
   assert.equal(firstUnreadId([recalledRow, botMsg], 1, 'user:alice'), botMsg.id);
+});
+
+test('定时任务与非敏感能力授权契约、重新申请与右上角动态按钮 SVG/动效约束', async () => {
+  const {
+    OPERATIONAL_GRANT_APPS,
+    withOperationalApps,
+    isGrantableCommandClient,
+    memberRequestableCapabilities,
+  } = await import('./pages/users.js');
+  const { I } = await import('./ui.js');
+  const { projectPages } = await import('./pages/project.js');
+  const css = readFileSync(new URL('./app.css', import.meta.url), 'utf8');
+
+  // 1) 运维能力列表与 project/all 作用域过滤
+  const opNames = OPERATIONAL_GRANT_APPS.map(a => a.name);
+  for (const name of ['schedules', 'desktop', 'event', 'log', 'peer', 'browsers']) {
+    assert.ok(opNames.includes(name), `OPERATIONAL_GRANT_APPS 应包含 ${name}`);
+  }
+  const allApps = withOperationalApps([{ name: 'fs', cmds: [{ name: 'fs.read', read_only: true }, { name: 'fs.write', read_only: false }] }], 'all');
+  assert.ok(allApps.some(a => a.name === 'browsers'), '全局作用域应包含 browsers');
+  const projApps = withOperationalApps([{ name: 'fs', cmds: [{ name: 'fs.read', read_only: true }] }], 'project');
+  assert.ok(projApps.some(a => a.name === 'schedules'));
+  assert.ok(!projApps.some(a => a.name === 'browsers'), '项目作用域应排除全局专属 browsers');
+
+  // 2) isGrantableCommandClient 放行定时任务与非敏感运维命令，严格拦截凭证/账号/提供商/治理/清登录态
+  for (const okCmd of ['schedule.create', 'schedule.update', 'desktop.restart', 'event.emit', 'log.read', 'peer.delegate', 'browsers.list', 'project.create', 'channel.create']) {
+    assert.equal(isGrantableCommandClient(okCmd), true, `${okCmd} 应允许成员申请`);
+  }
+  for (const blocked of [
+    'credential.list', 'user.create', 'account.list', 'provider.update',
+    'event.ingest_key_create', 'browsers.clear_profile', 'browsers.engine_update',
+    'peer.add', 'system.config_update', 'approval.decide', 'rule.grant', 'app.add', 'connector.install',
+  ]) {
+    assert.equal(isGrantableCommandClient(blocked), false, `${blocked} 必须禁止成员申请`);
+  }
+
+  // 3) memberRequestableCapabilities 无需 app.list 即可推导项目能力，不含敏感系统应用
+  const caps = memberRequestableCapabilities(
+    { id: 'p1', disabled_apps: [], apps: ['crm'] },
+    { id: 'ch1', apps: { shell: false } },
+  );
+  const capNames = caps.map(a => a.name);
+  assert.ok(capNames.includes('fs'));
+  assert.ok(!capNames.includes('shell'), '频道禁用的内置能力不应出现在可申请列表');
+  assert.ok(capNames.includes('crm'));
+  assert.ok(capNames.includes('schedules'));
+  assert.ok(capNames.includes('desktop'));
+  assert.ok(capNames.includes('event'));
+  assert.ok(capNames.includes('log'));
+  assert.ok(capNames.includes('peer'));
+  assert.ok(capNames.includes('browsers'));
+  for (const secretApp of ['credential', 'account', 'provider', 'user', 'daemon', 'system', 'rule', 'approval']) {
+    assert.ok(!capNames.includes(secretApp), `成员可申请能力不得包含 ${secretApp}`);
+  }
+
+  // 4) 被拒/过期审批卡展示「重新申请」按钮（仅对发起成员/非 owner 且可授权命令展示，ownerOnly 与 owner 本人不展示）
+  const sentReReq = [];
+  const makeTestAppr = (role, approvals = []) => {
+    const apP = {
+      loaded: true,
+      me: { id: role === 'owner' ? 'admin' : 'alice', account: role === 'owner' ? 'admin' : 'alice', role },
+      projects: [{ id: 'p1', name: '演示项目', kind: 'user' }],
+      channels: [{ id: 'ch1', project: 'p1', name: '主频道' }],
+      approvals, rules: [], decided: new Map(), recent: [], scope: {}, memberGrant: {}, deny: {}, busy: {}, apprErr: {}, confirm: null,
+      data: { users: { value: [{ id: 'admin', role: 'owner' }, { id: 'alice', role: 'member' }] } },
+    };
+    return approvalPages({
+      P: apP,
+      S: { focus: null },
+      render() {},
+      write: async (_k, c, a) => { sentReReq.push({ c, a }); return { id: 99 }; },
+      time: () => '12:00',
+      failBlock: () => '',
+      skeleton: () => '',
+      projectOf: id => apP.projects.find(p => p.id === id),
+      channelOf: id => apP.channels.find(c => c.id === id),
+      curProject: () => apP.projects[0],
+      pendingList: () => apP.approvals,
+      pendingOf: id => apP.approvals.find(a => a.id === id),
+      needCall: () => null,
+      refreshRules() {},
+      refreshApprovals: async () => {},
+    });
+  };
+  const memberAp = makeTestAppr('member');
+  const deniedScheduleCard = memberAp.approvalCard({
+    a: { id: 50, cmd: 'schedule.create', app: 'schedules', project: 'p1', channel: 'ch1', requested_by: 'alice', from: 'user:alice', args: { name: '日报' } },
+    outcome: 'deny',
+  }, 'chat');
+  assert.match(deniedScheduleCard, /data-act="appr-rerequest"[^>]*>重新申请<\/button>/, '被拒的可授权卡片应对非 owner 发起人展示重新申请');
+  const deniedSecretCard = memberAp.approvalCard({
+    a: { id: 51, cmd: 'credential.list', app: 'credential', project: 'p1', channel: 'ch1', requested_by: 'alice', from: 'user:alice' },
+    outcome: 'deny',
+  }, 'chat');
+  assert.doesNotMatch(deniedSecretCard, /appr-rerequest/, 'ownerOnly 命令绝不展示重新申请');
+
+  // browsers 待审批卡片不提供「授权给本频道」选项，明确标明「全局」并提交 decision='all'（覆盖 grant 与 tool 两类卡片）
+  const brGrantReq = { id: 52, from: 'user:alice', cmd: 'browsers.list', app: 'browsers', project: 'p1', channel: 'ch1', request_kind: 'grant', requested_by: 'alice', created_at: new Date().toISOString() };
+  const brToolReq = { id: 53, from: 'main.ch1.local', cmd: 'browsers.list', app: 'browsers', project: 'p1', channel: 'ch1', request_kind: 'tool', requested_by: 'alice', created_at: new Date().toISOString() };
+  const ownerAp = makeTestAppr('owner', [brGrantReq, brToolReq]);
+  const brGrantCard = ownerAp.approvalCard({ a: brGrantReq, outcome: 'pending' }, 'page');
+  assert.doesNotMatch(brGrantCard, /data-d="channel"/, '宿主机浏览器权限卡片不提供频道级授权');
+  assert.match(brGrantCard, /data-act="appr-grant-user"[^>]*>允许该成员（全局）<\/button>/, '宿主机浏览器权限卡片须明确标明全局');
+  sentReReq.length = 0;
+  ownerAp.acts['appr-grant-user']({ dataset: { id: '52' } });
+  await new Promise(r => setTimeout(r, 0));
+  assert.equal(sentReReq[0]?.c, 'approval.decide');
+  assert.equal(sentReReq[0]?.a?.decision, 'all', '宿主机浏览器 grant 审批必须显式提交 decision=all');
+
+  const brToolCard = ownerAp.approvalCard({ a: brToolReq, outcome: 'pending' }, 'page');
+  assert.match(brToolCard, /data-act="appr-grant-user"[^>]*>允许该成员（全局）<\/button>/);
+  ownerAp.acts['appr-grant-user']({ dataset: { id: '53' } });
+  const brConfirmCard = ownerAp.approvalCard({ a: brToolReq, outcome: 'pending' }, 'page');
+  assert.match(brConfirmCard, /data-act="mgrant-ok"[^>]*>确认允许该成员（全局）<\/button>/, '宿主机浏览器工具审批确认按钮须明确标明全局');
+  sentReReq.length = 0;
+  ownerAp.acts['mgrant-ok']({ dataset: { id: '53' } });
+  await new Promise(r => setTimeout(r, 0));
+  assert.equal(sentReReq[0]?.c, 'approval.decide');
+  assert.equal(sentReReq[0]?.a?.decision, 'all', '宿主机浏览器 tool 审批确认必须显式提交 decision=all');
+
+  // 5) 频道设置 -> 成员：普通成员可见「申请权限」按钮并可打开子视图提交 approval.request_grant（零 app.list 调用）
+  const memCalls = [];
+  const memP = {
+    loaded: true,
+    me: { id: 'alice', role: 'member' },
+    projects: [{ id: 'p1', name: '演示项目', kind: 'user', disabled_apps: [], apps: ['crm'] }],
+    channels: [{ id: 'ch1', project: 'p1', name: '主频道', apps: {} }],
+    apps: [],
+    rules: [],
+    users: [],
+    busy: {},
+    errs: {},
+    data: {
+      'channelMembers:ch1': { value: [{ user_id: 'admin', account: 'admin', display_name: '管理员', role: 'owner' }, { user_id: 'alice', account: 'alice', display_name: 'Alice', role: 'member' }] },
+    },
+    modal: {
+      kind: 'channel-settings',
+      cid: 'ch1',
+      tab: 'members',
+      errs: {},
+      form: {},
+      membersSubView: null,
+    },
+  };
+  const memProj = projectPages({
+    P: memP,
+    S: { focus: null },
+    state: (_k, init) => init(),
+    write: async (_k, c, a) => { memCalls.push({ c, a }); return { id: 88 }; },
+    render() {},
+    readModal() {},
+    closeModal() {},
+    refresh: async () => {},
+    refreshRules: async () => {},
+    refreshApprovals: async () => {},
+    toast() {},
+    close() {},
+    openModal(m) { memP.modal = { errs: {}, form: {}, ...m }; },
+    need: (...ks) => ({ values: ks.map(k => (memP.data[k] ?? { value: [] }).value) }),
+    data: k => memP.data[k] ?? { value: [] },
+    projectOf: id => memP.projects.find(p => p.id === id),
+    channelOf: id => memP.channels.find(c => c.id === id),
+    time: () => '12:00',
+    hasProviderPause: () => false,
+    gone: () => false,
+    failBlock: () => '',
+    skeleton: () => '',
+    openTab() {},
+  });
+  const memberTabHtml = memProj.modals['channel-settings'](memP.modal);
+  assert.match(memberTabHtml.body, /data-act="cs-member-request-grant"[^>]*>申请权限<\/button>/);
+  memProj.acts['cs-member-request-grant']();
+  const reqSubViewHtml = memProj.modals['channel-settings'](memP.modal);
+  assert.match(reqSubViewHtml.body, /向所有者申请权限/);
+  assert.match(reqSubViewHtml.body, /value="app:schedules"/);
+  assert.doesNotMatch(reqSubViewHtml.body, /value="app:(credential|account|provider|user|daemon)"/);
+  memP.modal.rgTarget = 'app:schedules';
+  memP.modal.rgLevel = '*';
+  memP.modal.form.rgReason = '创建每日汇总';
+  memProj.acts['cs-rg-submit']();
+  await new Promise(r => setTimeout(r, 0));
+  assert.equal(memCalls.some(x => x.c === 'app.list'), false, '普通成员申请权限不得调用 ownerOnly app.list');
+  assert.deepEqual(memCalls, [{
+    c: 'approval.request_grant',
+    a: { project: 'p1', channel: 'ch1', app: 'schedules', cmd: '*', reason: '创建每日汇总' },
+  }]);
+
+  // 6) I.panelRight 具备分层动画类且 app.css 具备 reduced-motion 兜底
+  assert.match(I.panelRight, /class="panel-ico-frame"/);
+  assert.match(I.panelRight, /class="panel-ico-pane"/);
+  assert.match(I.panelRight, /class="panel-ico-divider"/);
+  assert.match(css, /\.btn\.panel-toggle\[aria-pressed="true"\]/);
+  assert.match(css, /@media\s*\(prefers-reduced-motion:\s*reduce\)[\s\S]*\.btn\.panel-toggle/);
+
+  // 7) 新增中英日三语文案完整覆盖
+  const i18nSrc = readFileSync(new URL('./i18n.js', import.meta.url), 'utf8');
+  const ctx = { window: {}, localStorage: { getItem: () => null, setItem() {} }, navigator: { language: 'zh-CN' }, document: { documentElement: {} }, Intl };
+  vm.runInNewContext(i18nSrc, ctx);
+  const i18n = ctx.window.OCTO_I18N;
+  const newPhrases = [
+    '定时任务', '工作区环境', '项目事件', '运行日志', '跨节点委托', '宿主机浏览器',
+    '重新申请', '重新申请权限', '申请权限', '向所有者申请权限', '申请能力', '访问级别', '所有项目生效',
+    '允许该成员（全局）', '确认允许该成员（全局）',
+  ];
+  for (const zh of newPhrases) {
+    const en = i18n.tr(zh, 'en');
+    const ja = i18n.tr(zh, 'ja');
+    assert.ok(en && !/[\u3400-\u9fff]/.test(en), `en 翻译缺失或含中文: ${zh} -> ${en}`);
+    assert.ok(ja && ja.length > 0, `ja 翻译缺失: ${zh} -> ${ja}`);
+  }
+});
+
+test('规则表展示优化：内置能力与已知指令人性化显示、自定义回落原样且最近使用列不重复前缀', () => {
+  const P = {
+    loaded: true,
+    me: { id: 'admin', account: 'admin', role: 'owner' },
+    projects: [{ id: 'p1', name: 'acme', kind: 'user' }],
+    channels: [{ id: 'ch1', project: 'p1', name: 'general' }],
+    approvals: [],
+    apprTab: 'rules',
+    rules: [
+      { id: 1, app: 'schedules', cmd: '*', scope: 'project', project: 'p1', grantee_type: 'user', grantee_name: 'Alice', source: 'pregrant', created_at: '2026-12-25T10:00:00Z', last_used_at: null },
+      { id: 2, app: 'schedules', cmd: '*:read', scope: 'project', project: 'p1', grantee_type: 'user', grantee_name: 'Alice', source: 'pregrant', created_at: '2026-12-25T10:00:00Z', last_used_at: '2026-12-25T11:00:00Z' },
+      { id: 3, app: 'schedules', cmd: 'schedule.create', scope: 'project', project: 'p1', grantee_type: 'user', grantee_name: 'Alice', source: 'approval', created_at: '2026-12-25T10:00:00Z', last_used_at: null },
+      { id: 4, app: 'peer', cmd: 'peer.delegate', scope: 'all', project: null, grantee_type: 'user', grantee_name: 'Alice', source: 'approval', created_at: '2026-12-25T10:00:00Z', last_used_at: null },
+      { id: 5, app: 'project', cmd: 'project.create', scope: 'all', project: null, grantee_type: 'user', grantee_name: 'Alice', source: 'approval', created_at: '2026-12-25T10:00:00Z', last_used_at: null },
+      { id: 6, app: 'channel', cmd: 'channel.create', scope: 'project', project: 'p1', grantee_type: 'user', grantee_name: 'Alice', source: 'pregrant', created_at: '2026-12-25T10:00:00Z', last_used_at: null },
+      { id: 7, app: 'fs', cmd: 'fs.delete', scope: 'project', project: 'p1', grantee_type: 'user', grantee_name: 'Alice', source: 'approval', created_at: '2026-12-25T10:00:00Z', last_used_at: null },
+      { id: 8, app: 'shop', cmd: '*', scope: 'project', project: 'p1', grantee_type: 'user', grantee_name: 'Alice', source: 'pregrant', created_at: '2026-12-25T10:00:00Z', last_used_at: null },
+      { id: 9, app: 'shop', cmd: 'http.get', scope: 'project', project: 'p1', grantee_type: 'user', grantee_name: 'Alice', source: 'approval', created_at: '2026-12-25T10:00:00Z', last_used_at: null },
+      { id: 10, app: null, cmd: 'http.post', target: 'shop', scope: 'all', project: null, grantee_type: 'owner', source: 'approval', created_at: '2026-12-25T10:00:00Z', last_used_at: '2026-12-25T11:00:00Z' },
+    ],
+    decided: new Map(), recent: [], scope: {}, memberGrant: {}, deny: {}, busy: {}, apprErr: {}, confirm: null, data: {},
+  };
+  const ap = approvalPages({
+    P, S: { focus: null },
+    render() {}, write: async () => ({}), time: iso => `<span translate="no">${iso.includes('11:00') ? '19:00' : '18:00'}</span>`,
+    failBlock: () => '', skeleton: () => '',
+    projectOf: id => P.projects.find(p => p.id === id),
+    channelOf: id => P.channels.find(c => c.id === id),
+    curProject: () => P.projects[0],
+    pendingList: () => P.approvals,
+    pendingOf: id => P.approvals.find(a => a.id === id),
+    needCall: () => null, refreshRules() {}, refreshApprovals() {},
+  });
+  const html = ap.views.approvals();
+  assert.match(html, /<span class="r-cmd"><span>定时任务<\/span> · <span>全部<\/span><\/span>/);
+  assert.match(html, /<span class="r-cmd"><span>定时任务<\/span> · <span>仅查看<\/span><\/span>/);
+  assert.match(html, /<span class="r-cmd"><span>定时任务<\/span> · <span>创建定时任务<\/span><\/span>/);
+  assert.match(html, /<span class="r-cmd"><span>跨节点委托<\/span><\/span>/);
+  assert.match(html, /<span class="r-cmd"><span>创建项目<\/span><\/span>/);
+  assert.match(html, /<span class="r-cmd"><span>创建频道<\/span><\/span>/);
+  assert.match(html, /<span class="r-cmd"><span>文件<\/span> · <code>fs\.delete<\/code><\/span>/);
+  assert.match(html, /<span class="r-cmd"><code translate="no">shop<\/code> · <span>全部<\/span><\/span>/);
+  assert.match(html, /<span class="r-cmd"><code translate="no">shop<\/code> · <code>http\.get<\/code><\/span>/);
+  assert.match(html, /<span class="r-cmd"><code>http\.post<\/code><\/span>/);
+
+  // 最近使用列：列头保留“最近使用”，单元格直接显示时间或“还没用过”，不再拼接“最近使用 ”前缀
+  assert.match(html, /<span>最近使用<\/span>/);
+  assert.match(html, /<span class="r-meta">还没用过<\/span>/);
+  assert.match(html, /<span class="r-meta"><span translate="no">19:00<\/span><\/span>/);
+  assert.doesNotMatch(html, /最近使用 还没用过/);
+  assert.doesNotMatch(html, /最近使用 <span translate="no">19:00<\/span>/);
+
+  // 三语覆盖检查
+  const i18nSrc = readFileSync(new URL('./i18n.js', import.meta.url), 'utf8');
+  const ctx = { window: {}, console, Intl };
+  vm.runInNewContext(i18nSrc, ctx);
+  const { tr } = ctx.window.OCTO_I18N;
+  assert.equal(tr('定时任务 · 全部', 'en'), 'Schedules · All');
+  assert.equal(tr('定时任务 · 全部', 'ja'), '定期タスク · すべて');
+  assert.equal(tr('定时任务 · 创建定时任务', 'en'), 'Schedules · Create schedules');
+  assert.equal(tr('定时任务 · 创建定时任务', 'ja'), '定期タスク · 定期タスク作成');
+  assert.equal(tr('还没用过', 'en'), 'Never used');
+  assert.equal(tr('还没用过', 'ja'), '未使用');
 });

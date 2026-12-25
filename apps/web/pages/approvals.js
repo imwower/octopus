@@ -1,9 +1,10 @@
 // 待确认页、规则和确认卡片（docs/ui.md 第 4 节、第 3.5 节）；卡片也用在频道时间线和底部弹层里。
 // 用到的 cmd：approval.decide、rule.revoke；列表由外壳的 approval.list、rule.list 读取和推送重读。
 import { SessionEnded } from '../api.js';
-import { isOwner, approvalRunner, peerSource, waitMinutes, approvalTitle, approvalPreview, approvalReason, redactApprovalValue, alsoReleased, scopeLine, approvalGroups, OUTCOME, DECISION_OUTCOME, nextStep, callOutcome, scheduleActions } from '../model.js';
+import { isOwner, approvalRunner, peerSource, waitMinutes, approvalTitle, approvalPreview, approvalReason, redactApprovalValue, alsoReleased, scopeLine, approvalGroups, OUTCOME, DECISION_OUTCOME, nextStep, callOutcome, scheduleActions, BUILTIN_APP_LABELS, GRANT_CMD_LABELS } from '../model.js';
 import { esc } from '../ui.js';
 import { scheduleKinds, scheduleOverlap, scheduleNotify } from './schedule-labels.js';
+import { inferAppFromCmd, isGrantableCommandClient } from './users.js';
 
 const GRANT_SCOPE_MODES = [['cmd', '仅此命令'], ['app_read', '应用只读'], ['app', '整个应用']];
 
@@ -51,7 +52,25 @@ export function approvalPages(ctx) {
     if (local) return local;
     const outcome = callOutcome(row, decisions);
     if (!outcome) return null;
-    return { a: { ...row, project: channelOf(row.channel)?.project ?? null }, outcome, note: row.error?.note ?? null };
+    return {
+      a: {
+        ...row,
+        project: row.project ?? channelOf(row.channel)?.project ?? null,
+        requested_by: row.requested_by ?? row.triggered_by ?? null,
+      },
+      outcome,
+      note: row.error?.note ?? null,
+    };
+  }
+  function canReRequest(a, outcome) {
+    if (!a || isOwner(ctx.P)) return false;
+    if (outcome !== 'deny' && outcome !== 'expired') return false;
+    const myId = ctx.P.me?.id ?? null;
+    if (!myId) return false;
+    const ownerOfReq = a.requested_by || a.triggered_by || null;
+    if (ownerOfReq && ownerOfReq !== myId) return false;
+    const app = inferAppFromCmd(a.cmd, a.app);
+    return isGrantableCommandClient(a.cmd, app);
   }
   const cardWhere = () => (ctx.P.sheet ? 'sheet' : ctx.P.view === 'approvals' ? 'page' : 'timeline');
   const ruleCode = (cmdName, target) => `<code class="rule">${esc(cmdName)}${target ? `<span class="at"> @ </span>${esc(target)}` : ''}</code>`;
@@ -78,6 +97,7 @@ export function approvalPages(ctx) {
   function approvalCard({ a, outcome, note, released, decidedBy }, where) {
     const owner = isOwner(ctx.P);
     const memberReq = isMemberRequest(a);
+    const isGrantOnly = a.request_kind === 'grant';
     const p = projectOf(a.project);
     const ch = channelOf(a.channel);
     const runner = approvalRunner(a) || '来访节点';
@@ -85,58 +105,86 @@ export function approvalPages(ctx) {
     const localParts = [p?.name, ch ? `#${ch.name}` : ''].filter(Boolean);
     const sourceBadge = isPeer
       ? `<span class="tag appr-source appr-source-peer">${peerLabel(a)}</span>`
-      : localParts.length ? `<span class="tag appr-source" translate="no">${esc(localParts.join(' · '))}</span>` : '';
-    const localSourceValue = [
-      p?.name ? `<span translate="no">${esc(p.name)}</span>` : '',
-      ch ? sourceLocation(a, where === 'page') : '',
-    ].filter(Boolean).join(' · ');
-    const safeArgs = redactApprovalValue(a.arguments ?? {});
-    const argsJson = JSON.stringify(safeArgs, null, 2);
-    const hasArgs = safeArgs && typeof safeArgs === 'object' ? Object.keys(safeArgs).length > 0 : safeArgs != null;
-    const preview = a.schedule_summary ? '' : approvalPreview({ ...a, arguments: safeArgs });
+      : where !== 'timeline' && localParts.length
+        ? `<span class="tag appr-source" translate="no">${esc(localParts.join(' · '))}</span>`
+        : '';
+    const statusPill = outcome === 'pending'
+      ? '<span class="pill s-sleeping">待确认</span>'
+      : `<span class="pill ${outcome === 'deny' || outcome === 'expired' ? 's-paused' : 's-ok'}">${OUTCOME[outcome]}</span>`;
+
+    let headingHtml = a.schedule_summary ? scheduleApprovalHeading(a) : esc(approvalTitle(a));
+    let cmdChip = '';
+    if (!a.schedule_summary && isGrantOnly && a.cmd && !GRANT_CMD_LABELS[a.cmd] && a.cmd !== '*' && a.cmd !== '*:read') {
+      const who = a.requested_by_name || a.requested_by || '成员';
+      headingHtml = esc(a.app ? approvalTitle({ ...a, cmd: '*' }) : `${who} 申请权限`);
+      cmdChip = `<code class="appr-cmd" translate="no">${esc(a.cmd)}</code>`;
+    }
+
+    const safeArgs = isGrantOnly ? null : redactApprovalValue(a.arguments ?? {});
+    const preview = a.schedule_summary || isGrantOnly ? '' : approvalPreview({ ...a, arguments: safeArgs });
     const previewHtml = preview ? `<pre class="exec" translate="no">${esc(preview)}</pre>` : '';
-    const previewCell = !preview ? ''
-      : (preview.length > 240 || preview.split('\n').length > 6
+    const previewBlock = !preview ? ''
+      : (preview.length > 240 || preview.split('\n').length > 4
         ? `<details class="exec-more"><summary translate="no">${esc(preview.split('\n')[0].slice(0, 80))}…</summary>${previewHtml}</details>`
         : previewHtml);
-    const reasonText = approvalReason(a);
-    const reasonCell = a.reason?.trim() ? `<span translate="no">${esc(reasonText)}</span>` : esc(reasonText);
+    const rawReason = approvalReason(a);
+    const reasonText = isGrantOnly && rawReason === '成员申请能力授权' ? '' : rawReason;
+    const reasonHtml = reasonText
+      ? `<p class="appr-reason">${a.reason?.trim() ? `<span translate="no">${esc(reasonText)}</span>` : esc(reasonText)}</p>`
+      : '';
     const cause = where === 'page' && a.cause_id ? needCall(a.cause_id) : null;
     const requesterLabel = a.requested_by_name || a.requested_by || '';
     const actualDecider = decidedBy || a.decided_by || '';
     const rejectNote = note || a.reject_reason || null;
-    const kv = (a.schedule_summary ? scheduleApprovalDetails(a, time) : [
-      memberReq && requesterLabel ? ['申请人', `<span translate="no">${esc(requesterLabel)}</span>`] : null,
-      previewCell ? ['执行内容', previewCell] : null,
-      // 目标是浏览器服务时先看画面再决定（ui.md 第 4 节“浏览器服务”）。
-      a.target ? ['目标', `<code>${esc(a.target)}</code>${a.browser ? ` <button class="btn sm" id="appr-br-${where}-${esc(a.id)}" data-act="br-open" data-channel="${esc(a.channel ?? '')}" data-v="${esc(a.browser)}">查看画面</button>` : ''}`] : null,
-      reasonText ? ['确认原因', reasonCell] : null,
-    ]).concat([
-      isPeer ? ['来源节点', peerOf(a) ? `<code translate="no">${esc(peerOf(a))}</code>` : '来访节点']
-        : localSourceValue ? ['来源', localSourceValue] : null,
-      outcome !== 'pending' && actualDecider ? ['处理人', `<span translate="no">${esc(actualDecider)}</span>`] : null,
-      cause && ch ? ['起因', `<button class="link" data-act="open" data-id="${esc(a.channel)}">用户 · ${time(cause.created_at)}</button> <span class="ask-text" translate="no">${esc(cause.body)}</span>`] : null,
-    ]).filter(Boolean).map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join('');
-    const rawArgsDetails = !a.schedule_summary && hasArgs
-      ? `<details class="args"><summary>详情</summary><pre class="exec" translate="no">${esc(argsJson)}</pre></details>`
-      : '';
+
+    let bodyInner = '';
+    if (a.schedule_summary) {
+      const kv = scheduleApprovalDetails(a, time).map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join('');
+      bodyInner = kv ? `<dl class="kv">${kv}</dl>` : '';
+    } else if (isGrantOnly) {
+      const causeLine = cause && ch
+        ? `<p class="appr-meta"><span>起因</span><button class="link" data-act="open" data-id="${esc(a.channel)}">用户 · ${time(cause.created_at)}</button><span class="ask-text" translate="no">${esc(cause.body)}</span></p>`
+        : '';
+      bodyInner = `${reasonHtml}${causeLine}`;
+    } else {
+      const argEntries = safeArgs && typeof safeArgs === 'object' && !Array.isArray(safeArgs)
+        ? Object.entries(safeArgs).filter(([, v]) => v !== undefined && v !== null && v !== '')
+        : [];
+      const hasMeaningfulArgs = Array.isArray(safeArgs)
+        ? safeArgs.length > 0
+        : argEntries.length > 1 || (argEntries.length === 1 && String(argEntries[0][1]).trim() !== preview);
+      const rawArgsDetails = hasMeaningfulArgs
+        ? `<details class="args"><summary>详情</summary><pre class="exec" translate="no">${esc(JSON.stringify(safeArgs, null, 2))}</pre></details>`
+        : '';
+      const metaParts = [
+        memberReq && requesterLabel ? `<span>触发成员：</span><span translate="no">${esc(requesterLabel)}</span>` : '',
+        // 目标是浏览器服务时先看画面再决定（ui.md 第 4 节“浏览器服务”）。
+        a.browser ? `<button class="btn sm" id="appr-br-${where}-${esc(a.id)}" data-act="br-open" data-channel="${esc(a.channel ?? '')}" data-v="${esc(a.browser)}">查看画面</button>` : '',
+        cause && ch ? `<span>起因</span><button class="link" data-act="open" data-id="${esc(a.channel)}">用户 · ${time(cause.created_at)}</button><span class="ask-text" translate="no">${esc(cause.body)}</span>` : '',
+      ].filter(Boolean);
+      const metaHtml = metaParts.length ? `<div class="appr-meta">${metaParts.join('')}</div>` : '';
+      bodyInner = `${previewBlock}${reasonHtml}${metaHtml}${rawArgsDetails}`;
+    }
+    const bodyHtml = bodyInner ? `<div class="appr-body">${bodyInner}</div>` : '';
+
     const err = ctx.P.apprErr[a.id] ? `<span class="field-err" role="alert">${ctx.P.apprErr[a.id]}</span>` : '';
     const busy = ctx.P.busy[`decide:${a.id}`] ? 'disabled' : '';
-    let foot, actions = '';
+    let foot = '', actions = '';
     if (outcome === 'pending' && !owner) {
-      foot = '<div class="outcome appr-readonly"><span class="pill s-sleeping">待确认</span><span>等待所有者审批…</span></div>';
+      foot = '<div class="appr-foot appr-readonly"><span>等待所有者审批</span></div>';
     } else if (where === 'schedules') {
-      foot = `<div class="appr-actions"><button class="btn primary" data-act="appr-once" data-id="${a.id}" ${busy}>批准</button><button class="btn danger" data-act="schedule-reject" data-id="${a.id}" ${busy}>拒绝</button>${err}</div>`;
+      foot = `<div class="appr-actions"><button class="btn sm primary" data-act="appr-once" data-id="${a.id}" ${busy}>批准</button><button class="btn sm danger" data-act="schedule-reject" data-id="${a.id}" ${busy}>拒绝</button>${err}</div>`;
     } else if (outcome === 'pending') {
       const mg = memberReq && ctx.P.memberGrant?.[a.id];
       const sc = !memberReq && !a.source && a.peer == null && ctx.P.scope[a.id];
+      const isBrowsersReq = a.app === 'browsers' || String(a.cmd ?? '').startsWith('browsers.');
       if (mg) {
-        const grantLabel = mg.decision === 'channel' ? '确认授权给本频道' : '确认授权给此人';
+        const grantLabel = mg.decision === 'channel' ? '确认允许本频道' : (isBrowsersReq ? '确认允许该成员（全局）' : '确认允许该成员');
         foot = `<div class="appr-scope">
           <div>选择授权粒度${a.app ? ` · <code translate="no">${esc(a.app)}</code>` : ''}</div>
           <div class="seg" role="group" aria-label="授权粒度">${GRANT_SCOPE_MODES.map(([v, l]) => `<button type="button" id="mgrant-${where}-${a.id}-${v}" data-act="mgrant-mode" data-id="${a.id}" data-v="${v}" aria-pressed="${mg.mode === v}">${l}</button>`).join('')}</div>
         </div>`;
-        actions = `<div class="appr-actions"><button class="btn primary" data-act="mgrant-ok" data-id="${a.id}" ${busy}>${grantLabel}</button><button class="btn" data-act="mgrant-back" data-id="${a.id}">返回</button>${err}</div>`;
+        actions = `<div class="appr-actions"><button class="btn sm primary" data-act="mgrant-ok" data-id="${a.id}" ${busy}>${grantLabel}</button><button class="btn sm" data-act="mgrant-back" data-id="${a.id}">返回</button>${err}</div>`;
       } else if (sc) {
         const also = alsoReleased(pendingList(), a, sc);
         const label = sc === 'project' ? `同意项目内 · ${p?.name ?? ''}` : '始终同意 · 所有项目';
@@ -147,28 +195,43 @@ export function approvalPages(ctx) {
           </fieldset>
           ${also.length ? `<div class="also"><span class="muted small">同时放行这些等待中的请求</span>${also.map(o => `<div class="also-item"><span>${esc(approvalTitle(o))}</span><span class="muted small">${sourceLocation(o)}${o.project !== a.project ? ` · <span translate="no">${esc(projectOf(o.project)?.name ?? '')}</span>` : ''} · ${time(o.created_at)}</span></div>`).join('')}</div>` : ''}
         </div>`;
-        actions = `<div class="appr-actions"><button class="btn primary" data-act="scope-ok" data-id="${a.id}" ${busy}>${esc(label)}</button><button class="btn" data-act="scope-back" data-id="${a.id}">返回</button>${err}</div>`;
+        actions = `<div class="appr-actions"><button class="btn sm primary" data-act="scope-ok" data-id="${a.id}" ${busy}>${esc(label)}</button><button class="btn sm" data-act="scope-back" data-id="${a.id}">返回</button>${err}</div>`;
       } else if (ctx.P.deny[a.id] != null) {
         const denyLabel = memberReq ? '拒绝原因（可选）' : `给 ${esc(runner)} 的说明（可选）`;
         foot = `<div class="appr-deny"><label for="deny-${where}-${a.id}">${denyLabel}</label>
           <input class="txt" id="deny-${where}-${a.id}" data-deny="${a.id}" value="${esc(ctx.P.deny[a.id])}" maxlength="500" autocomplete="off"></div>`;
-        actions = `<div class="appr-actions"><button class="btn danger-solid" data-act="deny-ok" data-id="${a.id}" ${busy}>拒绝</button><button class="btn" data-act="deny-back" data-id="${a.id}">返回</button>${err}</div>`;
+        actions = `<div class="appr-actions"><button class="btn sm danger-solid" data-act="deny-ok" data-id="${a.id}" ${busy}>拒绝</button><button class="btn sm" data-act="deny-back" data-id="${a.id}">返回</button>${err}</div>`;
       } else if (memberReq) {
-        const isGrantOnly = a.request_kind === 'grant';
-        foot = `<div class="appr-actions">${isGrantOnly ? '' : `<button class="btn primary" data-act="appr-once" data-id="${a.id}" ${busy}>同意这次</button>`}<button class="btn${isGrantOnly ? ' primary' : ''}" data-act="appr-grant-user" data-id="${a.id}" ${busy}>${isGrantOnly ? '同意并授权' : '授权给此人'}</button>${a.channel && a.cmd !== 'project.create' ? `<button class="btn" data-act="appr-grant-channel" data-id="${a.id}" ${busy}>授权给本频道</button>` : ''}<button class="btn danger" data-act="appr-deny" data-id="${a.id}" ${busy}>拒绝</button>${err}</div>`;
+        const allowChannelGrant = Boolean(a.channel && a.cmd !== 'project.create' && !isBrowsersReq);
+        const allowUserLabel = isBrowsersReq ? '允许该成员（全局）' : '允许该成员';
+        foot = `<div class="appr-actions">${isGrantOnly ? '' : `<button class="btn sm primary" data-act="appr-once" data-id="${a.id}" ${busy}>仅这次</button>`}<button class="btn sm${isGrantOnly ? ' primary' : ''}" data-act="appr-grant-user" data-id="${a.id}" ${busy}>${allowUserLabel}</button>${allowChannelGrant ? `<button class="btn sm" data-act="appr-grant-channel" data-id="${a.id}" ${busy}>允许本频道</button>` : ''}<button class="btn sm danger" data-act="appr-deny" data-id="${a.id}" ${busy}>拒绝</button>${err}</div>`;
       } else {
-        foot = `<div class="appr-actions"><button class="btn primary" data-act="appr-once" data-id="${a.id}" ${busy}>同意这次</button>${a.source || a.peer != null ? '' : `<button class="btn" data-act="appr-long" data-id="${a.id}" ${busy}>长期同意</button>`}<button class="btn danger" data-act="appr-deny" data-id="${a.id}" ${busy}>拒绝</button>${err}</div>`;
+        foot = `<div class="appr-actions"><button class="btn sm primary" data-act="appr-once" data-id="${a.id}" ${busy}>仅这次</button>${a.source || a.peer != null ? '' : `<button class="btn sm" data-act="appr-long" data-id="${a.id}" ${busy}>长期同意</button>`}<button class="btn sm danger" data-act="appr-deny" data-id="${a.id}" ${busy}>拒绝</button>${err}</div>`;
       }
     } else {
-      const tone = outcome === 'deny' || outcome === 'expired' ? 's-paused' : 's-ok';
-      foot = `<div class="outcome"><span class="pill ${tone}">${OUTCOME[outcome]}</span><span>${esc(nextStep(a, outcome))}</span>
-        ${released != null ? `<span>${released ? `已添加规则 · 同时放行 ${released} 个等待中的请求` : '已添加规则'}</span><button class="link" data-act="go" data-view="approvals" data-tab="rules">管理规则</button>` : ''}</div>
-        ${outcome === 'deny' && rejectNote ? `<div class="deny-note"><span class="muted small">${memberReq ? '拒绝原因' : `给 ${esc(runner)} 的说明`}</span><p translate="no">${esc(rejectNote)}</p></div>` : ''}`;
+      const reReqApp = inferAppFromCmd(a.cmd, a.app) ?? '';
+      const reReqBtn = canReRequest(a, outcome)
+        ? `<button type="button" class="btn sm appr-rerequest" data-act="appr-rerequest" data-id="${a.id}" data-cmd="${esc(a.cmd ?? '')}" data-app="${esc(reReqApp)}" data-project="${esc(a.project ?? '')}" data-channel="${esc(a.channel ?? '')}">重新申请</button>`
+        : '';
+      const summaryParts = [];
+      if (outcome === 'deny' && rejectNote) {
+        summaryParts.push(`<span class="appr-note"><span>${memberReq ? '拒绝原因：' : '说明：'}</span><span translate="no">${esc(rejectNote)}</span></span>`);
+      } else if (!isGrantOnly || (outcome !== 'deny' && outcome !== 'expired')) {
+        summaryParts.push(`<span>${esc(nextStep(a, outcome))}</span>`);
+      }
+      if (actualDecider) {
+        summaryParts.push(`<span class="appr-decider"><span>处理人：</span><span translate="no">${esc(actualDecider)}</span></span>`);
+      }
+      if (released != null) {
+        summaryParts.push(`<span>${released ? `已添加规则 · 同时放行 ${released} 个等待中的请求` : '已添加规则'}</span><button class="link" data-act="go" data-view="approvals" data-tab="rules">管理规则</button>`);
+      }
+      if (summaryParts.length || reReqBtn) {
+        foot = `<div class="outcome appr-foot">${summaryParts.join('')}${reReqBtn}</div>`;
+      }
     }
     return `<article class="appr${outcome === 'pending' ? ' is-pending' : ' is-done'}">
-      <div class="appr-head"><div class="appr-title"><h3>${a.schedule_summary ? scheduleApprovalHeading(a) : esc(approvalTitle(a))}</h3>${outcome === 'pending' ? '<span class="pill s-sleeping">待确认</span>' : ''}${sourceBadge}</div></div>
-      <div class="appr-body"><dl class="kv">${kv}</dl>${rawArgsDetails}</div>
-      ${foot}${actions}</article>`;
+      <div class="appr-head"><div class="appr-title"><h3>${headingHtml}</h3>${cmdChip}${sourceBadge}${statusPill}</div></div>
+      ${bodyHtml}${foot}${actions}</article>`;
   }
   const sheet = (entering = false) => {
     const a = pendingOf(ctx.P.sheet) ?? ctx.P.decided.get(ctx.P.sheet)?.a;
@@ -226,12 +289,23 @@ export function approvalPages(ctx) {
   function apprItem(card, selId) {
     const { a, outcome } = card;
     const memberReq = isMemberRequest(a);
-    const requester = memberReq && (a.requested_by_name || a.requested_by);
+    const isGrantOnly = a.request_kind === 'grant';
+    const requester = !isGrantOnly && memberReq && (a.requested_by_name || a.requested_by);
     const side = outcome === 'pending' ? `<span class="ai-wait">已等 ${waitMinutes(a.created_at, Date.now())} 分</span>`
       : `<span class="pill ${outcome === 'deny' || outcome === 'expired' ? 's-paused' : 's-ok'}">${OUTCOME[outcome]}</span>`;
+    let metaInner = '';
+    if (isGrantOnly) {
+      const isCustomCmd = Boolean(a.cmd && !GRANT_CMD_LABELS[a.cmd] && a.cmd !== '*' && a.cmd !== '*:read');
+      metaInner = [
+        a.channel ? sourceLocation(a) : '',
+        isCustomCmd ? `<code>${esc(a.cmd)}</code>` : '',
+      ].filter(Boolean).join(' · ');
+    } else {
+      metaInner = `${requester ? `<span class="tag" translate="no">${esc(requester)}</span>` : ''}${peerOf(a) !== null ? peerLabel(a) : `<span translate="no">${esc(approvalRunner(a))}</span>${a.channel ? ` · ${sourceLocation(a)}` : ''}`}${a.target ? ` · <code>${esc(a.target)}</code>` : ''}`;
+    }
     return `<li><button class="appr-item" id="appr-i-${a.id}" data-act="appr-sel" data-id="${a.id}" data-appr-item="1" aria-current="${a.id === selId}">
       <span class="ai-what">${a.schedule_summary ? scheduleApprovalHeading(a) : esc(approvalTitle(a))}</span>${side}
-      <span class="ai-meta">${requester ? `<span class="tag" translate="no">${esc(requester)}</span>` : ''}${peerOf(a) !== null ? peerLabel(a) : `<span translate="no">${esc(approvalRunner(a))}</span>${a.channel ? ` · ${sourceLocation(a)}` : ''}`}${a.target ? ` · <code>${esc(a.target)}</code>` : ''}</span>
+      ${metaInner ? `<span class="ai-meta">${metaInner}</span>` : ''}
     </button></li>`;
   }
   function approvalsView() {
@@ -269,6 +343,16 @@ export function approvalPages(ctx) {
     ctx.P.apprSel = next?.id ?? null; ctx.P.apprDetail = false;
     S.focus = next ? `#appr-i-${next.id}` : '.seg-tabs [aria-selected="true"]';
   }
+  function ruleCmdHtml(r) {
+    const appKey = String(r.app ?? '').trim().toLowerCase();
+    const appLabel = appKey ? BUILTIN_APP_LABELS[appKey] : null;
+    const cmdLabel = r.cmd === '*' ? '全部' : r.cmd === '*:read' ? '仅查看' : GRANT_CMD_LABELS[r.cmd] ?? null;
+    const cmdHtml = cmdLabel ? `<span>${cmdLabel}</span>` : `<code>${esc(r.cmd)}</code>`;
+    if (!r.app || (!appLabel && cmdLabel && (appKey === 'project' || appKey === 'channel'))) return cmdHtml;
+    if (appLabel && cmdLabel && appLabel === cmdLabel) return `<span>${cmdLabel}</span>`;
+    const appHtml = appLabel ? `<span>${appLabel}</span>` : `<code translate="no">${esc(r.app)}</code>`;
+    return `${appHtml} · ${cmdHtml}`;
+  }
   function rulesView() {
     const owner = isOwner(ctx.P);
     if (ctx.P.rulesFailed && !ctx.P.rules) return failBlock('rules-retry');
@@ -285,11 +369,11 @@ export function approvalPages(ctx) {
           ? `<span>频道：</span><span translate="no">#${esc(r.grantee_name ?? r.grantee_id ?? '')}</span>`
           : '所有者';
       const sourceText = r.source === 'pregrant' ? '预授权' : (fromCh ? `<span translate="no">#${esc(fromCh.name)}</span>` : '审批授权');
-      const cmdCell = r.app ? `<code translate="no">${esc(r.app)}</code> · <code>${esc(r.cmd)}</code>` : `<code>${esc(r.cmd)}</code>`;
+      const cmdCell = ruleCmdHtml(r);
       const expiryHtml = r.expires_at ? ` · 有效期至 ${time(r.expires_at)}` : '';
       return `<li class="rule-row">
         <span class="r-cmd">${cmdCell}</span><span class="r-target">${r.target ? `<code>${esc(r.target)}</code>` : '—'}</span><span class="r-grantee">${grantee}</span><span class="r-scope">${scope}</span>
-        <span class="r-meta">${sourceText}${expiryHtml} · ${time(r.created_at)}</span><span class="r-meta">最近使用 ${r.last_used_at ? time(r.last_used_at) : '还没用过'}</span>
+        <span class="r-meta">${sourceText}${expiryHtml} · ${time(r.created_at)}</span><span class="r-meta">${r.last_used_at ? time(r.last_used_at) : '还没用过'}</span>
         <span class="r-act">${owner ? `<button class="btn sm danger" id="rule-revoke-${r.id}" data-act="rule-revoke" data-id="${r.id}">撤销</button>` : ''}</span>
         ${ask ? `<div class="r-ask"><div class="inline-ask">${ruleCode(r.cmd, r.target)} 会重新询问。<button class="btn sm danger-solid" data-act="rule-revoke-ok" data-id="${r.id}">撤销</button><button class="btn sm" data-act="confirm-cancel">取消</button></div>${ctx.P.ruleErr === r.id ? '<span class="field-err" role="alert">无法撤销，请重试。</span>' : ''}</div>` : ''}
       </li>`;
@@ -332,13 +416,29 @@ export function approvalPages(ctx) {
     'appr-grant-user': el => {
       const id = Number(el.dataset.id), a = pendingOf(id);
       if (!a) return false;
+      const isBrowsersReq = a.app === 'browsers' || String(a.cmd ?? '').startsWith('browsers.');
       if (a.app && a.request_kind !== 'grant') {
-        (ctx.P.memberGrant ??= {})[id] = { decision: 'project', mode: 'cmd' };
+        (ctx.P.memberGrant ??= {})[id] = { decision: isBrowsersReq ? 'all' : 'project', mode: 'cmd' };
         S.focus = `#mgrant-${cardWhere()}-${id}-cmd`;
         return;
       }
-      decide(id, a.cmd === 'project.create' || a.project == null ? 'all' : 'project');
+      decide(id, a.cmd === 'project.create' || isBrowsersReq || a.project == null ? 'all' : 'project');
       return false;
+    },
+    'appr-rerequest': el => {
+      const reqCmd = (el.dataset.cmd ?? '').trim();
+      const reqApp = (el.dataset.app ?? '').trim() || null;
+      const reqProject = (el.dataset.project ?? '').trim() || null;
+      const reqChannel = (el.dataset.channel ?? '').trim() || null;
+      if (!reqCmd || !isGrantableCommandClient(reqCmd, reqApp)) return false;
+      if (ctx.P.sheet) ctx.P.sheet = null;
+      ctx.openRequestGrantModal?.({
+        cmd: reqCmd,
+        app: reqApp,
+        project: reqProject,
+        channel: reqChannel,
+        reRequest: true,
+      }, el);
     },
     'appr-grant-channel': el => {
       const id = Number(el.dataset.id), a = pendingOf(id);

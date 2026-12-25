@@ -203,8 +203,12 @@ peer.register(daemon.register);
 registerEventCmds(daemon.register, store, {
   onEvent: event => mailbox.schedules.receive(event),
   beforeProjectSubscribe: (project, signal) => peer.seedProjectEventCursors(project, signal),
+  triggeredByForCaller: caller => turns.triggeredBy(caller) ?? store.openTurn(caller)?.triggered_by ?? null,
 });
-registerLogCmds(daemon.register, logs, store, undefined, { emitAlert: () => daemon.emitAlert() });
+registerLogCmds(daemon.register, logs, store, undefined, {
+  emitAlert: () => daemon.emitAlert(),
+  triggeredByForCaller: caller => turns.triggeredBy(caller) ?? store.openTurn(caller)?.triggered_by ?? null,
+});
 registerSystemCmds(daemon.register, { version: process.env.OCTOPUS_VERSION || null, started_at }, { store, getMaxUploadBytes: resolveMaxUploadBytes });
 runner.register(daemon.register);
 registerWorkerCmds(daemon.register, { store, mailbox, models, providers: providers.repository, config, desktops, shell, browser, daemon, apps, turns: runner });

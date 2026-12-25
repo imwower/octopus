@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { CmdError } from '@octopus/catalog';
 import { userAccountOf } from './address.ts';
-import { validateGrantableCommand, type GrantCommandPolicy } from './approval.ts';
+import { isGlobalOnlyGrant, normalizeGrantAppAndTarget, validateGrantableCommand, type GrantCommandPolicy } from './approval.ts';
 import { ADMIN, hashPasswordRecord, type Auth } from './auth.ts';
 import type { Register } from './index.ts';
 import { isRuleExpired, normalizeExpiresAt, userRoles, type PublicUser, type Rule, type Store, type User } from './store.ts';
@@ -31,6 +31,10 @@ export function validatePregrantInput(
   input: z.output<typeof userPregrantSchema>,
   commandPolicy?: GrantCommandPolicy,
 ) {
+  const normalized = normalizeGrantAppAndTarget(store, input.cmd, input.app, input.target_id);
+  if (isGlobalOnlyGrant(input.cmd, normalized.app) && input.scope !== 'all') {
+    throw new CmdError('INVALID_ARGUMENTS', '宿主机浏览器权限仅支持全局（all）预授权');
+  }
   if (input.scope === 'project') {
     if (!input.project) throw new CmdError('INVALID_ARGUMENTS', '项目级预授权须提供 project');
     const proj = store.getProject(input.project);
@@ -39,8 +43,9 @@ export function validatePregrantInput(
   } else if (input.project !== undefined) {
     throw new CmdError('INVALID_ARGUMENTS', '全局预授权不能指定 project');
   }
-  validateGrantableCommand(input.cmd, input.app, commandPolicy);
+  validateGrantableCommand(input.cmd, normalized.app, commandPolicy);
   normalizeExpiresAt(input.expires_at);
+  return normalized;
 }
 
 export function registerUserCmds(
@@ -196,14 +201,15 @@ export function registerUserCmds(
         });
         const grants: Rule[] = [];
         for (const item of pregrants ?? []) {
+          const normalized = normalizeGrantAppAndTarget(store, item.cmd, item.app, item.target_id);
           grants.push(store.addRule({
             scope: item.scope,
             project: item.scope === 'project' ? (item.project ?? null) : null,
             cmd: item.cmd,
-            target_id: item.target_id ?? null,
+            target_id: normalized.targetId,
             grantee_type: 'user',
             grantee_id: created.id,
-            app: item.app ?? null,
+            app: normalized.app ?? null,
             created_by: createdBy,
             expires_at: item.expires_at ?? null,
             source: 'pregrant',

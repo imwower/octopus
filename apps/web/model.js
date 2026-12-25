@@ -237,6 +237,44 @@ export function approvalTargetLabel(target) {
 
 const ruleKey = a => (a.risk === 'interrupt' ? null : a.target);
 
+export const BUILTIN_APP_LABELS = {
+  artifact: '产出物',
+  ui: '界面',
+  canvas: '画布',
+  fs: '文件',
+  shell: '命令行',
+  browser: '浏览器',
+  fetch: '网络请求',
+  schedules: '定时任务',
+  schedule: '定时任务',
+  desktop: '工作区环境',
+  event: '项目事件',
+  log: '运行日志',
+  peer: '跨节点委托',
+  browsers: '宿主机浏览器',
+};
+
+export const GRANT_CMD_LABELS = {
+  'project.create': '创建项目',
+  'channel.create': '创建频道',
+  'schedule.create': '创建定时任务',
+  'schedule.update': '修改定时任务',
+  'schedule.delete': '删除定时任务',
+  'schedule.run_now': '运行定时任务',
+  'schedule.list': '查看定时任务',
+  'schedule.get': '查看定时任务',
+  'peer.delegate': '跨节点委托',
+  'shell.exec': '执行命令行',
+  'desktop.restart': '重启工作区',
+  'desktop.recycle': '回收工作区',
+  'fs.read': '读取文件',
+  'fs.write': '写入文件',
+  'fetch.get': '发起网络请求',
+  'fetch.page': '抓取网页',
+  'browser.open': '使用浏览器',
+  'browsers.list': '查看宿主机浏览器',
+};
+
 export const scheduleActions = {
   'schedule.create': '创建计划', 'schedule.update': '修改计划', 'schedule.delete': '删除计划', 'schedule.run_now': '运行计划',
 };
@@ -245,8 +283,19 @@ export function approvalTitle(a) {
   if (a.schedule_summary) return `${scheduleActions[a.cmd]} · ${a.schedule_summary.name}`;
   if (a.request_kind === 'grant') {
     const who = a.requested_by_name || a.requested_by || '成员';
-    if (a.cmd === 'project.create') return `${who} 申请创建项目权限`;
-    if (a.cmd === 'channel.create') return `${who} 申请创建频道权限`;
+    const cmdLabel = GRANT_CMD_LABELS[a.cmd];
+    if (cmdLabel) return `${who} 申请${cmdLabel}权限`;
+    const appKey = String(a.app ?? '').trim().toLowerCase();
+    const appLabel = BUILTIN_APP_LABELS[appKey];
+    if (a.cmd === '*') {
+      if (appLabel) return `${who} 申请「${appLabel}」权限`;
+      if (a.app) return `${who} 申请 ${a.app} 权限`;
+    }
+    if (a.cmd === '*:read') {
+      if (appLabel) return `${who} 申请「${appLabel}」只读权限`;
+      if (a.app) return `${who} 申请 ${a.app} 只读权限`;
+    }
+    if (appLabel) return `${who} 申请「${appLabel}」的 ${a.cmd} 权限`;
     return a.app ? `${who} 申请 ${a.app} 的 ${a.cmd} 权限` : `${who} 申请 ${a.cmd} 权限`;
   }
   const runner = approvalRunner(a) || '来访节点';

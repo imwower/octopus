@@ -4,7 +4,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { CmdError } from '@octopus/catalog';
 import { z } from 'zod';
 import type { Register } from './index.ts';
-import { agentAddress, locateAgent } from './address.ts';
+import { agentAddress, locateAgent, userAccountOf } from './address.ts';
 import type { Connector, Store } from './store.ts';
 
 const connectorUpdate = z.strictObject({ name: z.string().min(1), version: z.string() });
@@ -61,7 +61,7 @@ const scope = z.object({ project: z.string().nullable(), channel: z.string().nul
 const source = z.object({ caller: z.string(), request_id: z.string().nullable(), cause_id: z.string().nullable() });
 const eventRow = scope.extend({
   id: z.string(), type: eventName, cursor, ...source.shape, created_at: z.string(), payload: z.string(), node: z.string().nullable(), source_app: z.string().nullable(),
-  dedupe_key: z.string().nullable(), chain_id: z.string().nullable(), depth: z.int(),
+  dedupe_key: z.string().nullable(), chain_id: z.string().nullable(), depth: z.int(), triggered_by: z.string().nullable().default(null),
 });
 const subscription = z.object({ id: z.string(), type: eventPattern, cursor, service: z.string().nullable() });
 const projectSubscription = z.object({
@@ -95,7 +95,7 @@ export function openEvents(db: DatabaseSync) {
       cause_id TEXT,
       created_at TEXT NOT NULL,
       payload TEXT NOT NULL,
-      node TEXT, source_app TEXT, dedupe_key TEXT, chain_id TEXT, depth INTEGER NOT NULL DEFAULT 0
+      node TEXT, source_app TEXT, dedupe_key TEXT, chain_id TEXT, depth INTEGER NOT NULL DEFAULT 0, triggered_by TEXT
     );
     CREATE INDEX IF NOT EXISTS events_type_cursor ON events (type, cursor);
     CREATE TABLE IF NOT EXISTS event_subscriptions (
@@ -109,7 +109,7 @@ export function openEvents(db: DatabaseSync) {
   const columns = new Set(db.prepare('PRAGMA table_info(events)').all().map(column => column.name));
   db.exec('BEGIN');
   try {
-    for (const [name, definition] of Object.entries({ source_app: 'TEXT', dedupe_key: 'TEXT', chain_id: 'TEXT', depth: 'INTEGER NOT NULL DEFAULT 0' })) {
+    for (const [name, definition] of Object.entries({ source_app: 'TEXT', dedupe_key: 'TEXT', chain_id: 'TEXT', depth: 'INTEGER NOT NULL DEFAULT 0', triggered_by: 'TEXT' })) {
       if (!columns.has(name)) db.exec(`ALTER TABLE events ADD COLUMN ${name} ${definition}`);
     }
     db.exec(`
@@ -121,7 +121,7 @@ export function openEvents(db: DatabaseSync) {
       CREATE TABLE IF NOT EXISTS event_deliveries (
         event_id TEXT NOT NULL REFERENCES events(id), subscription_id TEXT NOT NULL,
         address TEXT, instruction TEXT, done INTEGER NOT NULL DEFAULT 0,
-        posted INTEGER, dispatched INTEGER,
+        posted INTEGER, dispatched INTEGER, triggered_by TEXT,
         PRIMARY KEY (event_id, subscription_id)
       );
       CREATE INDEX IF NOT EXISTS event_deliveries_stream ON event_deliveries (subscription_id, event_id);
@@ -138,12 +138,14 @@ export function openEvents(db: DatabaseSync) {
         SET address = 'main.' || substr(address, 6)
         WHERE done = 0 AND address LIKE 'chat.%';
     `);
+    const deliveryCols = new Set(db.prepare('PRAGMA table_info(event_deliveries)').all().map(column => column.name));
+    if (!deliveryCols.has('triggered_by')) db.exec('ALTER TABLE event_deliveries ADD COLUMN triggered_by TEXT');
     db.exec('COMMIT');
   } catch (error) {
     db.exec('ROLLBACK');
     throw error;
   }
-  const insertEvent = db.prepare('INSERT INTO events (id, type, project, channel, caller, request_id, cause_id, created_at, payload, node, source_app, dedupe_key, chain_id, depth) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING');
+  const insertEvent = db.prepare('INSERT INTO events (id, type, project, channel, caller, request_id, cause_id, created_at, payload, node, source_app, dedupe_key, chain_id, depth, triggered_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING');
   const last = db.prepare('SELECT COALESCE(MAX(cursor), 0) AS cursor FROM events');
   const save = db.prepare('INSERT INTO event_subscriptions (id, owner, type, cursor, service) VALUES (?, ?, ?, ?, ?)');
   const list = db.prepare('SELECT id, type, cursor, service FROM event_subscriptions WHERE owner = ? ORDER BY id');
@@ -154,7 +156,7 @@ export function openEvents(db: DatabaseSync) {
   const confirm = db.prepare('UPDATE event_subscriptions SET cursor = ? WHERE id = ? AND owner = ? AND cursor = ?');
   const remove = db.prepare('DELETE FROM event_subscriptions WHERE id = ? AND owner = ?');
   const removeApp = db.prepare('DELETE FROM event_subscriptions WHERE service = ?');
-  const reserveDelivery = db.prepare('INSERT INTO event_deliveries (event_id, subscription_id, address, instruction) VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING');
+  const reserveDelivery = db.prepare('INSERT INTO event_deliveries (event_id, subscription_id, address, instruction, triggered_by) VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING');
   const saveProject = db.prepare('INSERT INTO project_event_subscriptions (id, owner, cursor, config) VALUES (?, ?, ?, ?)');
   const listProject = db.prepare('SELECT id, owner, cursor, config FROM project_event_subscriptions WHERE owner != ?');
   const ownProject = db.prepare('SELECT id, cursor, config FROM project_event_subscriptions WHERE id = ? AND owner = ?');
@@ -196,7 +198,7 @@ export function openEvents(db: DatabaseSync) {
   const deliveryChannel = "(SELECT json_extract(s.config, '$.channel_id') FROM project_event_subscriptions s WHERE s.id = d.subscription_id)";
   const pendingRecipients = db.prepare(`SELECT DISTINCT d.address FROM event_deliveries d JOIN events e ON e.id = d.event_id
     WHERE d.address IS NOT NULL AND d.done = 0 AND ${enabledInProject(deliveryProject, deliveryChannel)}`);
-  const pendingDeliveries = db.prepare(`SELECT e.*, d.subscription_id, d.instruction, d.posted, d.dispatched FROM event_deliveries d JOIN events e ON e.id = d.event_id
+  const pendingDeliveries = db.prepare(`SELECT e.*, d.subscription_id, d.instruction, d.posted, d.dispatched, d.triggered_by AS delivery_triggered_by FROM event_deliveries d JOIN events e ON e.id = d.event_id
     WHERE d.address = ? AND d.done = 0 AND ${enabledInProject(deliveryProject, deliveryChannel)}
     ORDER BY e.cursor, d.subscription_id LIMIT ?`);
   const streamEvents = db.prepare(`SELECT e.* FROM event_deliveries d JOIN events e ON e.id = d.event_id
@@ -238,17 +240,17 @@ export function openEvents(db: DatabaseSync) {
   };
   function append(type: string, payload: Payload, context: {
     project?: string; channel?: string; source_app?: string; dedupe_key?: string; chain_id?: string; depth?: number; origin_node?: string;
-    origin: z.infer<typeof source>; at: string;
+    triggered_by?: string | null; origin: z.infer<typeof source>; at: string;
   }) {
     if (!db.isTransaction) throw new Error('事件须在事务内发布');
     const id = randomUUID();
-    const { project, channel, source_app, dedupe_key, chain_id, depth, origin_node, origin, at } = context;
+    const { project, channel, source_app, dedupe_key, chain_id, depth, origin_node, triggered_by, origin, at } = context;
     if (dedupe_key !== undefined) {
       const previous = deduped.get(source_app ?? null, type, project ?? null, channel ?? null, dedupe_key);
       if (previous) return { id: z.object({ id: z.uuid() }).parse(previous).id, duplicate: true as const };
     }
     const inserted = insertEvent.run(id, type, project ?? null, channel ?? null, origin.caller, origin.request_id, origin.cause_id,
-      at, JSON.stringify(payload), origin_node ?? null, source_app ?? null, dedupe_key ?? null, chain_id ?? id, depth ?? 0);
+      at, JSON.stringify(payload), origin_node ?? null, source_app ?? null, dedupe_key ?? null, chain_id ?? id, depth ?? 0, triggered_by ?? null);
     if (!inserted.changes) throw new Error('事件写入冲突');
     published();
     return { id, duplicate: false as const, event: parsed(getEvent.get(id)) };
@@ -292,14 +294,14 @@ export function openEvents(db: DatabaseSync) {
       invalidateProjectSubscriptions();
       return true;
     },
-    reserve(id: string, sub: string, address: string | null, instruction?: string) {
-      const reserved = reserveDelivery.run(id, sub, address, instruction ?? null).changes > 0;
+    reserve(id: string, sub: string, address: string | null, instruction?: string, triggeredBy?: string | null) {
+      const reserved = reserveDelivery.run(id, sub, address, instruction ?? null, triggeredBy ?? null).changes > 0;
       if (reserved && address) published();
       return reserved;
     },
     pendingRecipients: () => pendingRecipients.all().map(row => z.object({ address: z.string() }).parse(row).address),
     pending: (address: string, limit: number) => pendingDeliveries.all(address, limit).map(row => ({ ...parsed(row),
-      ...z.object({ subscription_id: z.string(), instruction: z.string().nullable(), posted: z.number().nullable(), dispatched: z.number().nullable() }).parse(row),
+      ...z.object({ subscription_id: z.string(), instruction: z.string().nullable(), posted: z.number().nullable(), dispatched: z.number().nullable(), delivery_triggered_by: z.string().nullable() }).parse(row),
     })),
     actions(key: DeliveryKey) {
       const row = actions.get(key.id, key.subscription_id);
@@ -437,7 +439,7 @@ export function distributeEvent(store: Store, event: BusEvent, triggered: (chann
 
     if (sub.target_role === 'stream') {
       store.events.reserve(event.id, sub.id, null);
-    } else if (store.events.reserve(event.id, sub.id, agentAddress('main', sub.channel_id), sub.prompt) && !shown.has(sub.channel_id)) {
+    } else if (store.events.reserve(event.id, sub.id, agentAddress('main', sub.channel_id), sub.prompt, event.triggered_by) && !shown.has(sub.channel_id)) {
       shown.add(sub.channel_id);
       triggered(sub.channel_id);
     }
@@ -473,20 +475,38 @@ export function registerEventCmds(
   hooks?: {
     onEvent?: (event: BusEvent) => void;
     beforeProjectSubscribe?: (project: string, signal?: AbortSignal) => Promise<void> | void;
+    triggeredByForCaller?: (caller: string) => string | null;
   },
 ) {
   add({
-    name: 'event.emit', description: '发布本项目自定义事件。', risk: 'internal', roles: ['main', 'user'], ownerOnly: true,
+    name: 'event.emit', description: '发布本项目自定义事件。', risk: 'internal', roles: ['main', 'user'],
     schema: z.strictObject({ project: z.string().min(1).optional(), ...fields }),
     execute(args, { caller, request_id }) {
       const agent = locateAgent(store, caller);
       const project = args.project ?? agent?.project;
       if (!project || (agent && agent.project !== project) || !store.getProject(project)) throw new CmdError('FORBIDDEN', '无权发布此项目的事件');
+      if (!agent && !store.isOwner(caller)) {
+        if (!store.canUserSeeProject(caller, project) || store.getProject(project)?.kind === 'internal') {
+          throw new CmdError('FORBIDDEN', '无权发布此项目的事件');
+        }
+        const actor = store.getUserByCaller(caller);
+        if (!actor || actor.status !== 'active') throw new CmdError('FORBIDDEN', '当前用户不可用');
+        const rule = store.matchRule(project, 'event.emit', null, {
+          granteeType: 'member', userId: actor.id, channelId: null, app: 'event', isReadOnly: false, nowIso: new Date().toISOString(),
+        });
+        if (!rule) {
+          throw new CmdError('PERMISSION_DENIED', '需要管理员授权后才能发布项目事件', { can_request: true });
+        }
+      }
       if (isReservedSystemEvent(args.event_type)) throw new CmdError('FORBIDDEN', '不能发布内置事件');
+      const triggeredBy = agent
+        ? (hooks?.triggeredByForCaller?.(caller) ?? store.openTurn(caller)?.triggered_by ?? null)
+        : (userAccountOf(caller) ?? null);
       return store.transaction(() => {
         if (args.chain_id ? !args.depth || !store.events.hasParent(args.chain_id, args.depth - 1) : args.depth) throw new CmdError('INVALID_ARGUMENTS', '事件链路或深度不合法');
         const result = store.events.append(args.event_type, args.payload, {
           project, dedupe_key: args.dedupe_key, chain_id: args.chain_id, depth: args.depth,
+          triggered_by: triggeredBy,
           origin: { caller, request_id: request_id ?? null, cause_id: null }, at: new Date().toISOString(),
         });
         if (!result.duplicate) {

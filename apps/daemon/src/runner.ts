@@ -907,8 +907,10 @@ export function createRunner({ store, mailbox, daemon, turns, models, providers,
       if (rows.length || events.length) {
         const triggerers: (string | null)[] = rows.map(r => rowTriggerer(r));
         for (const ev of events) {
-          if (typeof ev.payload.triggered_by === 'string' && ev.payload.triggered_by) {
-            triggerers.push(ev.payload.triggered_by);
+          // 仅信任服务端写入的 delivery_triggered_by / events.triggered_by 列，严禁信任事件 payload.triggered_by 或动态计划归属。
+          const stamped = ev.delivery_triggered_by ?? ev.triggered_by;
+          if (stamped) {
+            triggerers.push(stamped);
           } else if (ev.type === 'approval.resolved' && typeof ev.payload.call_id === 'number') {
             const callRow = store.get(ev.payload.call_id);
             triggerers.push(callRow?.triggered_by ?? null);

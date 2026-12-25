@@ -14,7 +14,7 @@ import { alertMessageText } from './alert-i18n.js';
 import { systemPages } from './pages/system.js';
 import { configPages } from './pages/config.js';
 import { accountPages } from './pages/accounts.js';
-import { userPages } from './pages/users.js';
+import { userPages, appDisplayParts } from './pages/users.js';
 import { credentialPages } from './pages/credentials.js';
 import { connectorPages } from './pages/connectors.js';
 import { appPages } from './pages/apps.js';
@@ -343,7 +343,17 @@ const refreshApprovals = serial(async () => {
     // 时间线里显示等待中的确认卡片：推送不带执行记录，按 id 补进已读过的时间线。
     for (const a of approvals) {
       const tl = P.timelines[a.channel];
-      if (tl?.loaded && !tl.ids.has(a.id)) addRows(tl, [{ id: a.id, kind: 'call', from: a.from, cmd: a.cmd, target: a.target, arguments: a.arguments, created_at: a.created_at, channel: a.channel, state: 'waiting', authorization: null }]);
+      if (tl?.loaded && !tl.ids.has(a.id)) {
+        addRows(tl, [{
+          id: a.id, kind: 'call', from: a.from, cmd: a.cmd, target: a.target, arguments: a.arguments,
+          created_at: a.created_at, channel: a.channel, state: 'waiting', authorization: null,
+          ...(a.app ? { app: a.app } : {}),
+          ...(a.request_kind ? { request_kind: a.request_kind } : {}),
+          ...(a.requested_by ? { requested_by: a.requested_by, triggered_by: a.requested_by } : {}),
+          ...(a.requested_by_name ? { requested_by_name: a.requested_by_name } : {}),
+          ...(a.reason ? { reason: a.reason } : {}),
+        }]);
+      }
     }
   } catch (error) {
     if (error instanceof SessionEnded || page !== P) return false;
@@ -3013,10 +3023,27 @@ function streamFrame(data) {
 }
 
 // 确认状态变化：重读列表；别处处理掉的卡片按执行记录重读结果。
-async function approvalFrame({ state }) {
+async function approvalFrame({ id, state }) {
   const page = P;
+  const prev = id != null ? pendingOf(id) : null;
   await refreshApprovals();
   if (state === 'waiting') return;
+  if (prev && !P.decided.has(prev.id) && (state === 'rejected' || state === 'expired')) {
+    const outcome = state === 'expired' ? 'expired' : 'deny';
+    let note = null, decidedBy = null;
+    if (prev.channel) {
+      try {
+        const row = await cmd('history.get', { id: prev.id });
+        if (page !== P) return;
+        note = row?.reject_reason ?? null;
+        decidedBy = row?.decided_by ?? null;
+      } catch {}
+    }
+    if (page === P && !P.decided.has(prev.id)) {
+      P.decided.set(prev.id, { a: prev, outcome, note, decidedBy });
+      queueRender({ background: true });
+    }
+  }
   refreshRules();
   if (!isOwner(P)) {
     void cmd('user.me', {}).then(me => {
@@ -3991,9 +4018,20 @@ function alertsModal() {
   return { title: '系统异常', close: true, cancel: false, modalClass: 'modal-md', fixed: true, body, actions };
 }
 function requestGrantModal(m) {
-  const title = m.reqCmd === 'project.create' ? '申请创建项目' : m.reqCmd === 'channel.create' ? '申请创建频道' : '按需申请权限';
+  const title = m.reqReRequest
+    ? '重新申请权限'
+    : m.reqCmd === 'project.create' ? '申请创建项目' : m.reqCmd === 'channel.create' ? '申请创建频道' : '按需申请权限';
   const projName = m.reqProject ? (projectOf(m.reqProject)?.name ?? m.reqProject) : '';
+  const capParts = m.reqApp ? appDisplayParts(m.reqApp) : null;
+  const capLine = capParts
+    ? (capParts.translated
+      ? `<span>${capParts.title}</span> <code translate="no">${esc(m.reqCmd)}</code>`
+      : `<code translate="no">${esc(m.reqApp)}</code> · <code translate="no">${esc(m.reqCmd)}</code>`)
+    : (m.reqCmd && m.reqCmd !== 'project.create' && m.reqCmd !== 'channel.create'
+      ? `<code translate="no">${esc(m.reqCmd)}</code>`
+      : '');
   const body = `<p class="muted small">当前账号暂无该操作权限，提交后需等待所有者审批。</p>`
+    + (capLine ? `<p class="muted small"><span>申请能力：</span>${capLine}</p>` : '')
     + (projName ? `<p class="muted small">目标项目：<span translate="no">${esc(projName)}</span></p>` : '')
     + field('grantReason', '申请理由（可选）', { multi: true, ph: '例如：需要新建协作空间推进任务' }, m);
   return {
@@ -4003,9 +4041,9 @@ function requestGrantModal(m) {
     actions: `<button class="btn primary" data-act="request-grant-ok"${m.busy ? ' disabled' : ''}>提交申请</button>`,
   };
 }
-function openRequestGrantModal({ cmd: reqCmd, project = null, channel = null }, trigger = null) {
+function openRequestGrantModal({ cmd: reqCmd, app = null, project = null, channel = null, reRequest = false }, trigger = null) {
   P.toast = '';
-  openModal({ kind: 'request-grant', reqCmd, reqProject: project, reqChannel: channel }, trigger);
+  openModal({ kind: 'request-grant', reqCmd, reqApp: app, reqProject: project, reqChannel: channel, reqReRequest: Boolean(reRequest) }, trigger);
   S.focus = '#f-grantReason';
 }
 function canCreateChannel(projectId) {
@@ -4027,11 +4065,12 @@ async function submitRequestGrant() {
   const reason = (m.form.grantReason ?? '').trim();
   const args = {
     cmd: m.reqCmd,
+    ...(m.reqApp ? { app: m.reqApp } : {}),
     ...(m.reqProject ? { project: m.reqProject } : {}),
     ...(m.reqChannel ? { channel: m.reqChannel } : {}),
     ...(reason ? { reason } : {}),
   };
-  await submit(m, `request-grant:${m.reqCmd}:${m.reqProject ?? ''}`, 'approval.request_grant', args, {
+  await submit(m, `request-grant:${m.reqCmd}:${m.reqApp ?? ''}:${m.reqProject ?? ''}`, 'approval.request_grant', args, {
     done() {
       P.toast = '已提交申请，等待所有者审批';
       refreshApprovals();
@@ -4056,7 +4095,7 @@ function modal(m, entering = false) {
     ${head}${r.wide || r.fixed ? `<div class="modal-body">${body}</div>` : body}${foot}</div></div>`;
 }
 // 草稿有没有改过：界面状态（错误、提交中、展开、当前分类、搜索词）不算，空输入不算。
-const draftOf = m => JSON.stringify(m, (k, v) => (['errs', 'busy', 'clean', 'back', 'ret', 'tab', 'step', 'more', 'q', 'filter', 'open', 'listTop', 'listTopByTab', 'resetListTop', 'original', 'origApps', 'origTriggerMode', 'edits', 'editor', 'writes', 'focusQ', 'keyFile', 'keyReading', 'keyReadSeq', 'secretVisible', 'secretDirty', 'revealedSecret', 'revealedHeaders', 'hdrVisible', 'hdrDirty', 'revealBusy', 'revealSeq', 'revealErr', 'advOpen', 'rsecVisible', 'rsecDirty', 'revealedRefreshSecrets', 'memberBusy', 'memberErr', 'grantBusy', 'grantErr', 'infoSaved'].includes(k) ? undefined
+const draftOf = m => JSON.stringify(m, (k, v) => (['errs', 'busy', 'clean', 'back', 'ret', 'tab', 'step', 'more', 'q', 'filter', 'open', 'listTop', 'listTopByTab', 'resetListTop', 'original', 'origApps', 'origTriggerMode', 'edits', 'editor', 'writes', 'focusQ', 'keyFile', 'keyReading', 'keyReadSeq', 'secretVisible', 'secretDirty', 'revealedSecret', 'revealedHeaders', 'hdrVisible', 'hdrDirty', 'revealBusy', 'revealSeq', 'revealErr', 'advOpen', 'rsecVisible', 'rsecDirty', 'revealedRefreshSecrets', 'memberBusy', 'memberErr', 'grantBusy', 'grantErr', 'rgBusy', 'rgErr', 'infoSaved'].includes(k) ? undefined
   : k === 'form' ? Object.fromEntries(Object.entries(v).filter(([, x]) => x !== '' && x != null)) : v));
 function openModal(m, trigger) {
   clearComposing();

@@ -5102,21 +5102,21 @@ test('线 3A：确认卡片首屏展示脱敏执行内容、具体原因与来�
   await b.until(/id="login-user"/, '登录页');
   b.fields['#login-pass'] = PASSWORD;
   b.act('login');
-  // 聊天流内联确认卡片首屏三要素：执行内容原文摘要、具体原因、来源标记
-  await b.until(/<dt>执行内容<\/dt>[^]*https:\/\/\[REDACTED\]@api\.example\.com\/release/, '频道首屏展示脱敏执行内容');
+  // 聊天流内联确认卡片精简布局：展示脱敏执行内容、具体原因与详情，不在频道内重复贴来源标签
+  await b.until(/<pre class="exec" translate="no">[^]*https:\/\/\[REDACTED\]@api\.example\.com\/release/, '频道首屏展示脱敏执行内容');
   const tlHtml = b.html();
-  assert.match(tlHtml, /class="tag appr-source" translate="no">acme-web · #/);
-  assert.match(tlHtml, /<dt>确认原因<\/dt><dd><span translate="no">会在生产主机执行命令<\/span><\/dd>/);
-  assert.match(tlHtml, /<dt>来源<\/dt><dd><span translate="no">acme-web<\/span>/);
+  assert.doesNotMatch(tlHtml, /class="tag appr-source"/, '频道内联审批卡不重复展示项目与频道来源标签');
+  assert.match(tlHtml, /class="appr-reason"><span translate="no">会在生产主机执行命令<\/span><\/p>/);
   assert.match(tlHtml, /<details class="args"><summary>详情<\/summary>/);
   for (const secret of ['raw-jwt-token', 'raw-db-pass', 'raw-qs-tok', 'sk-raw-approval-secret']) {
     assert.ok(!tlHtml.includes(secret), `timeline approval leaked secret: ${secret}`);
   }
 
-  // 切到审批页，首屏同样清晰呈现三要素且无泄漏，单次同意闭环生效
+  // 切到审批页，首屏同样清晰呈现执行内容、原因与来源标记且无泄漏，单次同意闭环生效
   b.act('go', { view: 'approvals' });
-  await b.until(/id="appr-detail"[^]*<dt>执行内容<\/dt>[^]*会在生产主机执行命令/, '审批页首屏展示三要素');
+  await b.until(/id="appr-detail"[^]*https:\/\/\[REDACTED\]@api\.example\.com\/release[^]*会在生产主机执行命令/, '审批页首屏展示执行内容与原因');
   const pageHtml = b.html();
+  assert.match(pageHtml, /class="tag appr-source" translate="no">acme-web · #/);
   for (const secret of ['raw-jwt-token', 'raw-db-pass', 'raw-qs-tok', 'sk-raw-approval-secret']) {
     assert.ok(!pageHtml.includes(secret), `approvals page leaked secret: ${secret}`);
   }
@@ -7279,23 +7279,24 @@ test('全局用户、多人群聊与统一预授权/审批端到端烟测', { ti
 
   // member 查看待审批页：待审批卡片只读，无审批/拒绝按钮
   memberUi.act('go', { view: 'approvals' });
-  await memberUi.until(/等待所有者审批…/, 'member 审批卡片为只读状态');
+  await memberUi.until(/等待所有者审批/, 'member 审批卡片为只读状态');
   assert.doesNotMatch(memberUi.html(), /data-act="appr-(once|grant-user|grant-channel|deny)"/);
 
-  // 5. owner 打开待审批页 -> 看到爱丽丝的申请与「同意并授权」（无「同意这次」）-> 批准 -> 在规则页看到并撤销
+  // 5. owner 打开待审批页 -> 看到爱丽丝的申请与「允许该成员」（无「仅这次」）-> 批准 -> 在规则页看到并撤销
   ownerUi.act('go', { view: 'approvals' });
   await ownerUi.until(/爱丽丝 申请创建项目权限/, 'owner 看到爱丽丝的建项目申请');
-  assert.match(ownerUi.html(), /<dt>申请人<\/dt><dd><span translate="no">爱丽丝<\/span><\/dd>/);
-  assert.match(ownerUi.html(), /data-act="appr-grant-user"[^>]*>同意并授权<\/button>/);
+  assert.match(ownerUi.html(), /需要建立新协作项目/);
+  assert.match(ownerUi.html(), /data-act="appr-grant-user"[^>]*>允许该成员<\/button>/);
   assert.doesNotMatch(ownerUi.html(), /data-act="appr-once"/);
   const reqIdMatch = /data-act="appr-grant-user" data-id="(\d+)"/.exec(ownerUi.html());
   assert.ok(reqIdMatch, '找到申请 ID');
   ownerUi.act('appr-grant-user', { id: reqIdMatch[1] });
   await ownerUi.until(/刚处理的[^]*已始终同意/, 'owner 批准并移入刚处理的列表');
   ownerUi.act('appr-sel', { id: reqIdMatch[1] });
-  await ownerUi.until(/<dt>处理人<\/dt>[^]*已授予对应权限/, '详情卡展示处理人与已授予对应权限');
+  await ownerUi.until(/已授予对应权限[^]*处理人：/, '详情卡展示已授予对应权限与处理人');
   ownerUi.act('appr-tab', { v: 'rules' });
-  await ownerUi.until(/<code>project\.create<\/code>[^]*用户：<\/span><span translate="no">爱丽丝<\/span>/, '规则列表展示用户归属');
+  await ownerUi.until(/<span class="r-cmd"><span>创建项目<\/span><\/span>[^]*用户：<\/span><span translate="no">爱丽丝<\/span>/, '规则列表展示可读指令名与用户归属');
+  assert.doesNotMatch(ownerUi.html(), /最近使用 还没用过/);
   const ruleIdMatch = /id="rule-revoke-(\d+)"/.exec(ownerUi.html());
   assert.ok(ruleIdMatch, '找到规则撤销按钮');
   ownerUi.act('rule-revoke', { id: ruleIdMatch[1] });
@@ -7349,7 +7350,13 @@ test('Batch B 端到端回归：预授权过滤、退登清 hash、member 路由
   await ownerUi.until(/id="ucpg-app-fetch"[^>]*data-pg-app="fetch"/, '预授权列表加载真实 app.list');
   assert.match(ownerUi.html(), /id="ucpg-app-shell"[^>]*><option value="off" selected>需审批<\/option><option value="all"\s*>全部<\/option><\/select>/, '真实 app.list 下 shell 为纯写应用');
   assert.match(ownerUi.html(), /id="ucpg-app-fs"[^>]*><option value="off" selected>需审批<\/option><option value="read"\s*>仅查看<\/option><option value="all"\s*>全部<\/option><\/select>/, '真实 app.list 下 fs 支持三态');
-  assert.doesNotMatch(ownerUi.html(), /data-pg-app="(daemon|schedules|credential|user|rule|approval|system)"/, '真实 app.list 预授权选择器必须排除系统/管理应用');
+  assert.match(ownerUi.html(), /data-pg-app="schedules"/, '预授权选择器应包含定时任务');
+  assert.match(ownerUi.html(), /data-pg-app="desktop"/, '预授权选择器应包含工作区环境');
+  assert.match(ownerUi.html(), /data-pg-app="event"/, '预授权选择器应包含项目事件');
+  assert.match(ownerUi.html(), /data-pg-app="log"/, '预授权选择器应包含运行日志');
+  assert.match(ownerUi.html(), /data-pg-app="peer"/, '预授权选择器应包含跨节点委托');
+  assert.match(ownerUi.html(), /data-pg-app="browsers"/, '预授权选择器应包含宿主机浏览器');
+  assert.doesNotMatch(ownerUi.html(), /data-pg-app="(daemon|credential|user|rule|approval|system|account|provider|token|role)"/, '真实 app.list 预授权选择器必须排除系统/凭据/账号管理应用');
   ownerUi.act('modal-close');
   ownerUi.hash('#project-settings/acme-web');
   await ownerUi.until(/data-act="ps-tab"/, 'owner 进入项目设置');
@@ -7633,4 +7640,80 @@ test('消息撤回与重新编辑端到端烟测：自撤回/重新编辑/防重
 
   assert.deepEqual(aliceUi.problems, []);
   assert.deepEqual(ownerUi.problems, []);
+});
+
+test('成员申请权限、被拒审批卡重新申请、审批生效与动态按钮切换端到端烟测', { timeout: 45000 }, async t => {
+  const { base, other } = await startDaemon(t, { seedApprovals: false });
+  const { channels } = await other('channel.list');
+  const ch = channels.find(c => c.project === 'acme-web');
+  await other('user.create', { account: 'alice', display_name: '爱丽丝', password: 'alice-pass-123', role: 'member' });
+  await other('channel.member_add', { channel: ch.id, user_id: 'alice' });
+
+  const aliceCmds = [];
+  const aliceUi = boot(base, {
+    intercept(name, response, args) {
+      if (name) aliceCmds.push([name, args, response.status]);
+      return response;
+    },
+  });
+  await aliceUi.until(/id="login-user"/, 'alice 登录页');
+  aliceUi.fields['#login-user'] = 'alice';
+  aliceUi.fields['#login-pass'] = 'alice-pass-123';
+  aliceUi.act('login');
+  await aliceUi.until(new RegExp(`id="composer" data-cid="${ch.id}"`), 'alice 进入频道');
+  await aliceUi.until(() => aliceUi.socket(), 'alice WS 就绪');
+  aliceUi.socket().onopen();
+
+  // 1) 右上角动态按钮具备动画 SVG 结构且可切换 aria-pressed 与右侧抽屉
+  assert.match(aliceUi.html(), /class="btn sm panel-toggle" id="panel-btn"[^>]*aria-pressed="false"/, '动态按钮默认未按下');
+  assert.match(aliceUi.html(), /class="panel-ico-pane"/, '动态按钮包含可动效 SVG 分层');
+  aliceUi.act('panel');
+  await aliceUi.until(/id="panel-btn"[^>]*aria-pressed="true"/, '点击动态按钮切换为展开态');
+  aliceUi.act('panel');
+  await aliceUi.until(/id="panel-btn"[^>]*aria-pressed="false"/, '再次点击动态按钮收起抽屉');
+
+  // 2) 在频道设置 -> 成员里点「申请权限」提交定时任务授权申请（零 app.list 调用）
+  aliceUi.act('run-model');
+  await aliceUi.until(/data-act="cs-member-request-grant"/, '普通成员在频道设置成员页看到申请权限入口');
+  aliceUi.act('cs-member-request-grant');
+  await aliceUi.until(/id="cs-rg-target"/, '进入申请权限子视图');
+  assert.match(aliceUi.html(), /value="app:schedules"/, '可申请列表含定时任务');
+  assert.match(aliceUi.html(), /value="app:desktop"/, '可申请列表含工作区环境');
+  assert.match(aliceUi.html(), /value="app:browsers"/, '可申请列表含宿主机浏览器');
+  assert.doesNotMatch(aliceUi.html(), /value="app:(credential|account|provider|user|daemon)"/, '可申请列表严禁含凭据/账号/提供商');
+  assert.equal(aliceCmds.some(([n]) => n === 'app.list'), false, '成员打开申请权限不得调用 ownerOnly 的 app.list');
+
+  aliceUi.change('cs-rg-target', 'app:schedules');
+  aliceUi.change('cs-rg-level', '*');
+  aliceUi.input({ field: 'rgReason' }, '需要定时发送日报');
+  aliceUi.act('cs-rg-submit');
+  await aliceUi.until(/已提交申请，等待所有者审批/, '提交定时任务权限申请成功');
+  aliceUi.act('modal-close');
+
+  const firstList = await other('approval.list');
+  const firstReq = firstList.approvals.find(a => a.requested_by === 'alice' && a.app === 'schedules');
+  assert.ok(firstReq, 'daemon 存在 alice 的定时任务权限申请');
+
+  // 3) WS 推送进入待审批，随后 owner 拒绝 -> 频道时间线与审批页均展示已拒绝卡片及「重新申请」按钮
+  aliceUi.push({ type: 'approval', approval: { id: firstReq.id, state: 'waiting', project: 'acme-web', channel: ch.id } });
+  await aliceUi.until(new RegExp(`data-mark="${firstReq.id}"`), '频道时间线展示待审批卡片');
+  await other('approval.decide', { id: firstReq.id, decision: 'reject', note: '先确认日报频率' });
+  aliceUi.push({ type: 'approval', approval: { id: firstReq.id, state: 'rejected', project: 'acme-web', channel: ch.id } });
+  await aliceUi.until(new RegExp(`data-act="appr-rerequest"[^>]*data-app="schedules"`), '频道时间线被拒审批卡展示重新申请按钮');
+  aliceUi.act('appr-rerequest', { cmd: firstReq.cmd, app: 'schedules', project: 'acme-web', channel: ch.id });
+  await aliceUi.until(/id="m-title">重新申请权限<\/h2>/, '打开重新申请权限弹窗');
+  aliceUi.input({ field: 'grantReason' }, '已确认每日 9 点发送');
+  aliceUi.act('request-grant-ok');
+  await aliceUi.until(/已提交申请，等待所有者审批/, '重新申请提交成功');
+
+  const secondList = await other('approval.list');
+  const secondReq = secondList.approvals.find(a => a.requested_by === 'alice' && a.app === 'schedules' && a.id !== firstReq.id);
+  assert.ok(secondReq, '重新申请生成了新的待审批记录');
+
+  // 4) owner 批准新申请后，alice 立即获得定时任务授权
+  await other('approval.decide', { id: secondReq.id, decision: 'project' });
+  const rulesRes = await other('rule.list', { grantee_type: 'user', grantee_id: 'alice' });
+  assert.ok(rulesRes.rules.some(r => r.app === 'schedules' && r.cmd === '*'), '批准后已保存 schedules 通配规则');
+
+  assert.deepEqual(aliceUi.problems, []);
 });
