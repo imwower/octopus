@@ -8,6 +8,7 @@ window.OCTO_I18N = (() => {
   const SG = { 连接器: 'Connector', 应用: 'App', 凭证: 'Credential', 工作台: 'Desktop', 项目: 'Project', Agent: 'Agent' }, PL = { 令牌: 'Tokens', 模型: 'Models', 用户: 'Users', 成员: 'Members' };
   const COL = { 启用: { en: 'Enabled', ja: '有効' }, 模型: { en: 'Models', ja: 'モデル' } };
   const USER_STATUS = { 已启用: { en: 'Active', ja: '有効' } };
+  const DRAFT_DISCARD = { 撤回: { en: 'Discard', ja: '破棄' } };
   const rows = [
     ["节点", "Node", "ノード"],
     ["旧节点", "Legacy node", "旧ノード"],
@@ -559,7 +560,18 @@ window.OCTO_I18N = (() => {
     ['更新界面草稿', 'Updating UI draft', 'UI 下書きを更新中'],
     ['草稿', 'Draft', '下書き'],
     ['发布', 'Publish', '公開'],
-    ['撤回', 'Discard', '破棄'],
+    ['撤回', 'Recall', '取り消す'],
+    ['重新编辑', 'Re-edit', '再編集'],
+    ['你撤回了一条消息', 'You recalled a message', 'メッセージを取り消しました'],
+    ['撤回失败', 'Failed to recall message', '取り消しに失敗しました'],
+    ['回复', 'Reply', '返信'],
+    ['更多', 'More', 'その他'],
+    ['取消回复', 'Cancel reply', '返信をキャンセル'],
+    ['原消息已撤回', 'Original message recalled', '元のメッセージは取り消されました'],
+    ['复制失败', 'Failed to copy', 'コピーに失敗しました'],
+    ['消息操作', 'Message actions', 'メッセージ操作'],
+    ['消息更多操作', 'More message actions', 'その他のメッセージ操作'],
+    ['[附件]', '[Attachment]', '[添付ファイル]'],
     ['未命名草稿', 'Untitled draft', '無題の下書き'],
     ['新版 UI 草稿', 'New UI draft', '新しい UI 下書き'],
     ['确认保存新版 UI', 'Save new UI version', '新しい UI を保存'],
@@ -1259,6 +1271,9 @@ window.OCTO_I18N = (() => {
     [/^(.+) 申请创建频道权限$/, '$1 requests permission to create channels', '$1 がチャンネル作成権限を申請しています'],
     [/^(.+) 申请 (.+) 的 (.+) 权限$/, '$1 requests $3 permission on $2', '$1 が $2 の $3 権限を申請しています'],
     [/^(.+) 申请 (.+) 权限$/, '$1 requests $2 permission', '$1 が $2 権限を申請しています'],
+    [/^你撤回了 (.+) 的一条消息$/, 'You recalled a message from $1', '$1 のメッセージを取り消しました'],
+    [/^(.+) 撤回了 (.+) 的一条消息$/, '$1 recalled a message from $2', '$1 が $2 のメッセージを取り消しました'],
+    [/^(.+) 撤回了一条消息$/, '$1 recalled a message', '$1 がメッセージを取り消しました'],
     [/^· (.+)$/, '· $t1', '· $t1'], [/^(.+) ·$/, '$t1 ·', '$t1 ·'],
   ];
   // 每一项都翻得出来才算命中，否则照常提示缺少文案。
@@ -1320,6 +1335,7 @@ window.OCTO_I18N = (() => {
       const core = v.trim();
       let out = COL[core]?.[lang] && n.parentElement.closest('[role="columnheader"]') ? COL[core][lang]
         : USER_STATUS[core]?.[lang] && n.parentElement.closest('.user-detail-meta') ? USER_STATUS[core][lang]
+        : DRAFT_DISCARD[core]?.[lang] && n.parentElement.closest('[data-act="ui-version-discard"]') ? DRAFT_DISCARD[core][lang]
         : lang === 'en' && SG[core] && n.parentElement.closest('[data-sg]') ? SG[core]
         : lang === 'en' && PL[core] && n.parentElement.closest('[data-pl]') ? PL[core]
         : tr(core, lang);

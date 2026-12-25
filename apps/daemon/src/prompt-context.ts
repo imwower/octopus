@@ -114,9 +114,9 @@ export function buildAppIndex(store: Store, agent: Agent, availability?: AppAvai
         continue;
       }
       if (agent.role === 'main') {
-        lines.push('- daemon：对话回复、项目调度、Worker 与目标管理（channel.dialogue、channel.post、project.get、worker.spawn/stop、agent.resume、desktop.*、target.list、agent.sleep、history.*）');
+        lines.push('- daemon：对话回复、项目调度、成员与目标管理（channel.dialogue、channel.post、channel.members、project.get、project.members、worker.spawn/stop、agent.resume、desktop.*、target.list、agent.sleep、history.*）');
       } else {
-        lines.push('- daemon：基础查询（target.list、history.*）');
+        lines.push('- daemon：基础查询（channel.members、project.members、target.list、history.*）');
       }
     } else if (name === 'artifact') {
       if (!isOn) {

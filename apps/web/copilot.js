@@ -3732,10 +3732,14 @@ window.OCTO_COPILOT = (() => {
             : '';
         const nextKeys = [];
         const rows = recent.map((m, idx) => {
+          const isRecalled = m.kind === 'recalled';
           const isNotice = m.kind === 'notice' || m.from === 'notice';
-          const isMe = !isNotice && (m.origin === 'user' || m.from === 'me');
-          const msgKey = m.id != null ? String(m.id) : `${isNotice ? 'n' : isMe ? 'u' : 'a'}:${m.at ?? idx}:${m.body ?? ''}`;
+          const isMe = !isNotice && !isRecalled && (m.origin === 'user' || m.from === 'me');
+          const msgKey = m.id != null ? String(m.id) : `${isRecalled ? 'r' : isNotice ? 'n' : isMe ? 'u' : 'a'}:${m.at ?? idx}:${m.body ?? ''}`;
           nextKeys.push(msgKey);
+          if (isRecalled) {
+            return `<div class="copilot-msg-row is-notice notice msg-recalled" data-msg-key="${esc(msgKey)}"><span>${esc(m.body ?? '')}</span></div>`;
+          }
           if (isNotice) {
             return `<div class="copilot-msg-row is-notice notice" data-msg-key="${esc(msgKey)}"><span translate="no">${esc(m.body ?? '')}</span></div>`;
           }

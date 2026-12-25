@@ -5840,3 +5840,62 @@ test('全局用户、多人群聊与按需授权：三语文案覆盖且 EN/JA �
   assert.doesNotMatch(appJsSrc, /composer-mention|data-act="mention-bot"|'mention-bot':/, '固定 @机器人 按钮及动作应已移除');
   assert.doesNotMatch(appCssSrc, /composer-mention/, 'composer-mention 废弃样式应已清理');
 });
+
+test('消息撤回与重新编辑：三语文案、草稿撤回上下文隔离与 Copilot Dock 渲染', () => {
+  const i18nCtx = vm.createContext({ window: {}, console });
+  vm.runInContext(read('i18n.js').toString(), i18nCtx);
+  const L = i18nCtx.window.OCTO_I18N;
+  const cases = [
+    ['撤回', 'Recall', '取り消す'],
+    ['重新编辑', 'Re-edit', '再編集'],
+    ['你撤回了一条消息', 'You recalled a message', 'メッセージを取り消しました'],
+    ['撤回失败', 'Failed to recall message', '取り消しに失敗しました'],
+    ['回复', 'Reply', '返信'],
+    ['更多', 'More', 'その他'],
+    ['复制', 'Copy', 'コピー'],
+    ['已复制', 'Copied', 'コピーしました'],
+    ['复制失败', 'Failed to copy', 'コピーに失敗しました'],
+    ['取消回复', 'Cancel reply', '返信をキャンセル'],
+    ['原消息已撤回', 'Original message recalled', '元のメッセージは取り消されました'],
+    ['消息操作', 'Message actions', 'メッセージ操作'],
+    ['消息更多操作', 'More message actions', 'その他のメッセージ操作'],
+    ['[附件]', '[Attachment]', '[添付ファイル]'],
+    ['Alice 撤回了一条消息', 'Alice recalled a message', 'Alice がメッセージを取り消しました'],
+    ['你撤回了 Alice 的一条消息', 'You recalled a message from Alice', 'Alice のメッセージを取り消しました'],
+    ['Admin 撤回了 Alice 的一条消息', 'Admin recalled a message from Alice', 'Admin が Alice のメッセージを取り消しました'],
+  ];
+  const uiSrc = read('ui.js').toString();
+  for (const iconKey of ['reply:', 'copy:', 'recall:', 'more:']) {
+    assert.ok(uiSrc.includes(iconKey), `ui.js 应定义图标 ${iconKey}`);
+  }
+  for (const [zh, en, ja] of cases) {
+    assert.equal(L.tr(zh, 'en'), en, `en: ${zh}`);
+    assert.equal(L.tr(zh, 'ja'), ja, `ja: ${zh}`);
+    assert.doesNotMatch(L.tr(zh, 'en'), /[㐀-鿿]/, `en 中文残留: ${zh}`);
+  }
+  // UI 草稿撤回按钮（data-act="ui-version-discard"）保持 Discard / 破棄，消息撤回按钮译为 Recall / 取り消す
+  for (const [lang, expectedMsg, expectedDraft] of [
+    ['en', 'Recall', 'Discard'],
+    ['ja', '取り消す', '破棄'],
+  ]) {
+    const msgNode = { nodeValue: '撤回', parentElement: { closest: sel => (sel === '[data-act="recall-msg"]' ? {} : null) } };
+    const draftNode = { nodeValue: '撤回', parentElement: { closest: sel => (sel === '[data-act="ui-version-discard"]' ? {} : null) } };
+    const nodes = [msgNode, draftNode];
+    let idx = 0;
+    const applyCtx = {
+      window: {}, console,
+      NodeFilter: { SHOW_TEXT: 4 },
+      document: { createTreeWalker: () => ({ currentNode: null, nextNode() { this.currentNode = nodes[idx++]; return Boolean(this.currentNode); } }) },
+    };
+    vm.createContext(applyCtx);
+    vm.runInContext(read('i18n.js').toString(), applyCtx);
+    applyCtx.window.OCTO_I18N.apply({ querySelectorAll: () => [] }, lang);
+    assert.equal(msgNode.nodeValue, expectedMsg);
+    assert.equal(draftNode.nodeValue, expectedDraft);
+  }
+
+  // Copilot Dock 渲染 kind='recalled' 为 .notice.msg-recalled 且不含 translate="no"（允许 i18n 翻译），不渲染空白气泡
+  const dockSrc = read('copilot.js').toString();
+  assert.match(dockSrc, /const isRecalled = m\.kind === 'recalled'/);
+  assert.match(dockSrc, /copilot-msg-row is-notice notice msg-recalled/);
+});

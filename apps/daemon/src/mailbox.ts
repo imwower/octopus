@@ -57,6 +57,17 @@ const PREVIEW = 200;
 const DIALOGUE_MAX_TEXT = 36_000;
 const ERROR_SUMMARY_MAX = 160;
 const ERROR_INPUT_BOUND = 512;
+const REPLY_PREVIEW_USER_MAX = 160;
+const REPLY_PREVIEW_AGENT_MAX = 600;
+
+export type ReplyPreview = {
+  id: number;
+  sender_name: string;
+  origin: Row['origin'];
+  body: string;
+  recalled_at: string | null;
+  has_attachments?: true;
+};
 
 const ASCII_BOT_MENTION_RE = /(?:^|[^a-zA-Z0-9_.-])@(?:main|octopus|bot)(?=$|[^a-zA-Z0-9_.-])/i;
 const CJK_BOT_MENTION_RE = /(?:^|[^a-zA-Z0-9_.-])@(?:主控|机器人)/;
@@ -215,6 +226,18 @@ const digests: Partial<Record<string, (result: unknown) => unknown>> = {
     return { count: x.projects.length, ids: x.projects.map(p => p.id) };
   },
   'project.get': r => ({ id: z.object({ id: z.string() }).parse(r).id }),
+  'project.members': r => {
+    const x = z.object({ project: z.object({ id: z.string() }), members: z.array(z.unknown()) }).parse(r);
+    return { project: x.project.id, count: x.members.length };
+  },
+  'channel.members': r => {
+    const x = z.object({ channel: z.string(), members: z.array(z.unknown()) }).parse(r);
+    return { channel: x.channel, count: x.members.length };
+  },
+  'channel.recall': r => {
+    const x = z.object({ ok: z.boolean(), message: withId }).parse(r);
+    return { ok: x.ok, id: x.message.id };
+  },
   'approval.list': r => {
     const x = z.object({ approvals: z.array(withId) }).parse(r);
     return { count: x.approvals.length, ids: ids(x.approvals) };
@@ -434,6 +457,7 @@ const channelOf = (args: unknown) => z.object({ channel: text }).parse(args).cha
 const workerChannelOf = (args: unknown) => parseAgent(z.object({ address: text }).parse(args).address)?.channel ?? '';
 const targetChannel: Partial<Record<string, (args: unknown, store: Store) => string>> = {
   'channel.post': channelOf,
+  'channel.recall': channelOf,
   'channel.ui_respond': args => uiChannelOf(uiChannelSchema.parse(args)),
   'worker.update': workerChannelOf,
   'worker.stop': workerChannelOf,
@@ -765,6 +789,42 @@ export function createMailbox({ store, turns, maxWorkers = 5, claimTimeoutMs = 1
     return uiBindings[cmd].run(cmd, input, channel, call, execute, { mode: 'executed', cmd, status: 'ok' });
   }
 
+  function canReadReplyTarget(target: Row, row: Row, reader: Agent | 'user'): boolean {
+    if (target.kind === 'call') return false;
+    if (row.channel === null || target.channel !== row.channel) return false;
+    if (reader !== 'user' && reader.role === 'worker') {
+      return target.kind === 'report'
+        || (target.kind === 'message' && (target.hops === 0 || target.from === reader.address || target.to === reader.address));
+    }
+    return true;
+  }
+
+  function replyPreviewOf(row: Row, reader: Agent | 'user'): ReplyPreview | undefined {
+    if (row.recalled_at !== null || row.reply_to === null || row.event_type === 'ui_answer') return undefined;
+    const target = store.get(row.reply_to);
+    if (!target || !canReadReplyTarget(target, row, reader)) return undefined;
+    const targetUser = (target.origin === 'user' || target.from.startsWith('user:')) ? store.getUserByCaller(target.from) : undefined;
+    const targetSenderName = (target.origin === 'user' || target.from.startsWith('user:'))
+      ? (targetUser?.display_name ?? userAccountOf(target.from) ?? target.from)
+      : (target.from.split('.')[0] || target.origin || '');
+    if (target.recalled_at !== null) {
+      return { id: target.id, sender_name: targetSenderName, origin: target.origin, body: '', recalled_at: target.recalled_at };
+    }
+    const maxChars = reader === 'user' ? REPLY_PREVIEW_USER_MAX : REPLY_PREVIEW_AGENT_MAX;
+    const rawSnippet = (target.body || '').replace(/\s+/g, ' ').trim();
+    const end = rawSnippet.length > maxChars && /[\uDC00-\uDFFF]/.test(rawSnippet.charAt(maxChars)) ? maxChars - 1 : maxChars;
+    const snippet = rawSnippet.length > maxChars ? `${rawSnippet.slice(0, end)}…` : rawSnippet;
+    const hasAtt = target.kind === 'message' && messageAttachments(store, target).length > 0;
+    return {
+      id: target.id,
+      sender_name: targetSenderName,
+      origin: target.origin,
+      body: snippet,
+      recalled_at: null,
+      ...(hasAtt ? { has_attachments: true } : {}),
+    };
+  }
+
   function view(row: Row, reader: Agent | 'user' = 'user', opts?: { sanitizeCall?: boolean }) {
     const base = {
       id: row.id, kind: row.kind, from: row.from, to: row.to, status: row.status, channel: row.channel,
@@ -780,9 +840,25 @@ export function createMailbox({ store, turns, maxWorkers = 5, claimTimeoutMs = 1
             sender_role: senderUser?.role ?? 'member',
           }
         : {};
+      if (row.recalled_at !== null) {
+        const recalledByUser = row.recalled_by ? store.getUserByCaller(row.recalled_by) : undefined;
+        const recalledByName = row.recalled_by
+          ? (recalledByUser?.display_name ?? userAccountOf(row.recalled_by) ?? row.recalled_by)
+          : undefined;
+        return {
+          ...base,
+          ...senderMeta,
+          body: '',
+          recalled_at: row.recalled_at,
+          recalled_by: row.recalled_by,
+          ...(recalledByName !== undefined ? { recalled_by_name: recalledByName } : {}),
+        };
+      }
+      const replyPreview = replyPreviewOf(row, reader);
       return {
         ...base,
         ...senderMeta,
+        ...(replyPreview ? { reply_preview: replyPreview } : {}),
         ...(row.mentions && row.mentions.length ? { mentions: row.mentions } : {}),
         body: reader !== 'user' && row.ui_response?.execution?.mode === 'executed'
           ? `${row.body}。系统已直接执行完成（executed），无需再次调用 ${row.ui_response.execution.cmd}。` : row.body,
@@ -1005,6 +1081,7 @@ export function createMailbox({ store, turns, maxWorkers = 5, claimTimeoutMs = 1
 
   return {
     send: sendOutbox,
+    replyPreview: replyPreviewOf,
     subscribe(listener: (message: ReturnType<typeof view>) => void) {
       listeners.add(listener);
     },
@@ -1792,6 +1869,47 @@ export function createMailbox({ store, turns, maxWorkers = 5, claimTimeoutMs = 1
           });
           if (fresh) publish(row);
           return view(row);
+        },
+      });
+
+      add({
+        name: 'channel.recall',
+        description: '撤回频道中的一条用户消息。发送者本人可撤回自己发送的消息（返回原正文与附件供重新编辑）；管理员（owner）可撤回任意成员发送的消息（不返回原内容）。',
+        schema: z.strictObject({
+          channel: text,
+          id: z.int().positive(),
+        }),
+        roles: ['user'], risk: 'internal',
+        execute({ channel, id }, { caller }) {
+          const found = store.getChannel(channel);
+          if (!found || !canSeeCaller(caller, found)) throw new CmdError('INVALID_ARGUMENTS', `频道不存在：${channel}`);
+          if (found.archived_at !== null) throw new CmdError('CONFLICT', '频道已归档，无法撤回消息');
+          const { updated, isSelf, originalBody, originalAttachments } = store.transaction(() => {
+            const row = store.get(id);
+            if (!row || row.channel !== channel || row.kind !== 'message' || row.hops !== 0) {
+              throw new CmdError('INVALID_ARGUMENTS', `消息不存在：${id}`);
+            }
+            if (row.origin !== 'user' || row.event_type === 'ui_answer') {
+              throw new CmdError('INVALID_ARGUMENTS', '该消息不支持撤回');
+            }
+            if (row.recalled_at !== null) {
+              throw new CmdError('CONFLICT', '该消息已撤回');
+            }
+            const isSelf = row.from === caller;
+            if (!isSelf && !store.isOwner(caller)) {
+              throw new CmdError('FORBIDDEN', '只能撤回自己发送的消息');
+            }
+            const originalBody = isSelf ? row.body : undefined;
+            const originalAttachments = isSelf ? messageAttachments(store, row) : undefined;
+            const updated = store.recallMessage(id, caller, now().toISOString());
+            return { updated, isSelf, originalBody, originalAttachments };
+          });
+          publishUpdate(updated);
+          return {
+            ok: true,
+            message: view(updated, 'user'),
+            ...(isSelf ? { original_body: originalBody, original_attachments: originalAttachments } : {}),
+          };
         },
       });
 

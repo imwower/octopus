@@ -217,9 +217,11 @@ export function registerAssetList(add: Register, store: Store, mailbox?: Pick<Ma
       }
 
       const artifacts = kind === 'link' || kind === 'canvas' ? [] : targets.flatMap(ch =>
-        store.channelArtifacts(ch.project, ch.id).map(a => ({
-          id: a.ref, ...attachmentView(a), channel: ch.id, channel_name: ch.name, saved_by: a.saved_by, message_id: a.message_id, created_at: a.saved_at,
-        })));
+        store.channelArtifacts(ch.project, ch.id)
+          .filter(a => a.source !== 'user' || a.message_id !== null)
+          .map(a => ({
+            id: a.ref, ...attachmentView(a), channel: ch.id, channel_name: ch.name, saved_by: a.saved_by, message_id: a.message_id, created_at: a.saved_at,
+          })));
       const canvases = kind === 'all' || kind === 'canvas' ? targets.flatMap(ch =>
         store.listCanvases(ch.project, ch.id).map(c => ({
           id: `canvas:${c.id}`,

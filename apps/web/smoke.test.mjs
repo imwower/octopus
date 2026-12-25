@@ -1048,16 +1048,22 @@ test('频道附件和动态抽屉使用真实上传、发送和分页接口', { 
     assert.doesNotMatch(b.html(), /class="asset-player"/);
   };
   openClip();
-  b.act('attachment-remove', { index: '0' });
+  b.act('send');
+  await b.until(/<video class="attachment-video"[^>]*aria-label="capture-preview\.webm"/, '发送视频附件');
   b.act('panel');
   b.act('activity-tab', { tab: 'assets' });
   await b.until(videoPattern, '资源面板视频缩略图');
   openClip();
   b.act('panel');
+  const uploadedRefs = [];
   for (let i = 0; i < 30; i++) {
     const response = await fetch(`${base}/assets?channel=${encodeURIComponent(ch)}&name=attachment-only-${i}.txt`, { method: 'POST', headers: { cookie: b.cookie }, body: file });
     assert.equal(response.status, 201);
-    await response.arrayBuffer();
+    const meta = await response.json();
+    uploadedRefs.push(meta.ref);
+  }
+  for (let i = 0; i < uploadedRefs.length; i += 10) {
+    await other('channel.post', { channel: ch, attachments: uploadedRefs.slice(i, i + 10) });
   }
   b.act('panel');
   b.act('activity-tab', { tab: 'assets' });
@@ -7187,7 +7193,7 @@ test('全局用户、多人群聊与统一预授权/审批端到端烟测', { ti
     message: { id: botMsgId, project: 'acme-web', channel: acmeCh.id, from: `main.${acmeCh.id}.local`, to: 'channel', kind: 'message', hops: 0, body: '机器人已就位', origin: 'main', created_at: new Date().toISOString() },
   });
   await memberUi.until(new RegExp(`class="msg bot" data-mark="${botMsgId}"[^>]*><span class="msg-bot-av"[^>]*><img src="assets\\/logo-small\\.png"[^]*机器人已就位`), '机器人消息渲染左侧章鱼头像');
-  const botMsgChunk = memberUi.html().match(new RegExp(`<div class="msg bot" data-mark="${botMsgId}">[\\s\\S]*?<\\/div><\\/div><\\/div><\\/div>`))?.[0] ?? '';
+  const botMsgChunk = memberUi.html().match(new RegExp(`<div class="msg bot" data-mark="${botMsgId}"[^>]*>[\\s\\S]*?机器人已就位[\\s\\S]*?<\\/div><\\/div><\\/div>`))?.[0] ?? '';
   assert.ok(botMsgChunk.includes('机器人已就位'), '定位机器人消息块');
   assert.doesNotMatch(botMsgChunk, /msg-sender/, '机器人消息不渲染文字名称');
   assert.doesNotMatch(memberUi.html(), /composer-group-bar|直接发送仅成员可见/, 'member 正常群聊同样不显示提示行');
@@ -7400,4 +7406,151 @@ test('Batch B 端到端回归：预授权过滤、退登清 hash、member 路由
 
   assert.deepEqual(ownerUi.problems, []);
   assert.deepEqual(memberUi.problems, []);
+});
+
+test('消息撤回与重新编辑端到端烟测：自撤回/重新编辑/防重复/追加草稿/附件恢复/owner代撤与WS同步', { timeout: 30000 }, async t => {
+  const { base, other } = await startDaemon(t, { seedApprovals: false });
+  const { channels } = await other('channel.list');
+  const ch = channels.find(c => c.project === 'acme-web');
+  await other('user.create', { account: 'alice', display_name: '爱丽丝', password: 'alice-pass-123', role: 'member' });
+  await other('channel.member_add', { channel: ch.id, user_id: 'alice' });
+
+  const aliceCmds = [];
+  const aliceUi = boot(base, {
+    intercept(name, response, args) {
+      if (name) aliceCmds.push([name, args, response.status]);
+      return response;
+    },
+  });
+  await aliceUi.until(/id="login-user"/, 'alice 登录页');
+  aliceUi.fields['#login-user'] = 'alice';
+  aliceUi.fields['#login-pass'] = 'alice-pass-123';
+  aliceUi.act('login');
+  await aliceUi.until(new RegExp(`id="composer" data-cid="${ch.id}"`), 'alice 进入多人频道');
+  await aliceUi.until(() => aliceUi.socket(), 'alice WS 就绪');
+  aliceUi.socket().onopen();
+
+  // 1. alice 发送带附件消息 -> 悬停图标操作条只显示回复和更多图标，点击 ... 展开复制/回复/撤回菜单（不含转发）
+  const sampleFile = new File(['hello-recall'], 'note.txt', { type: 'text/plain' });
+  aliceUi.root.on.change({ target: { id: 'attachment-picker', files: [sampleFile] } });
+  await aliceUi.until(/class="attachment-draft"[^]*note\.txt[^]*data-act="send">/, 'alice 上传附件草稿完成');
+  aliceUi.fields['#composer'] = '发错群的测试内容';
+  aliceUi.act('send');
+  await aliceUi.until(/<div class="bubble"><div class="md" translate="no"><p>发错群的测试内容<\/p><\/div>/, 'alice 消息上屏');
+  assert.doesNotMatch(aliceUi.html(), /class="msg-recall-btn"/, '不再在时间旁渲染文字版撤回按钮');
+  const aliceMoreMatch = aliceUi.html().match(/data-act="msg-menu" data-id="(\d+)" data-cid="([^"]+)"/);
+  assert.ok(aliceMoreMatch, 'alice 自己的消息应显示 ... 更多图标按钮');
+  const [, msgId, msgCid] = aliceMoreMatch;
+  assert.equal(msgCid, ch.id);
+  assert.match(aliceUi.html(), new RegExp(`data-act="reply-msg" data-id="${msgId}" data-cid="${ch.id}" aria-label="回复"`), '悬停条包含纯图标回复按钮');
+  assert.doesNotMatch(aliceUi.html(), /id="msg-menu"/, '未点击 ... 时不渲染浮层菜单');
+
+  // 点击 ... 展开菜单：包含复制、回复、撤回，且不含转发
+  aliceUi.act('msg-menu', { id: msgId, cid: msgCid });
+  assert.match(aliceUi.html(), /id="msg-menu"[^>]*role="menu"/, '点击 ... 展开消息浮层菜单');
+  assert.match(aliceUi.html(), new RegExp(`data-act="copy-msg" data-id="${msgId}"[^>]*>.*<span>复制<\/span>`), '菜单包含复制');
+  assert.match(aliceUi.html(), new RegExp(`data-act="reply-msg" data-id="${msgId}"[^>]*>.*<span>回复<\/span>`), '菜单包含回复');
+  assert.match(aliceUi.html(), new RegExp(`data-act="recall-msg" data-id="${msgId}"[^>]*>.*<span>撤回<\/span>`), '菜单包含撤回');
+  assert.doesNotMatch(aliceUi.html(), /转发/, '菜单不包含转发');
+
+  // 点击复制 -> 写入剪贴板并展示「已复制」提示，同时关闭菜单
+  aliceUi.act('copy-msg', { id: msgId, cid: msgCid });
+  await aliceUi.until(/class="toast-banner"[^>]*><span>已复制<\/span>/, '复制成功提示');
+  assert.equal(aliceUi.copied.at(-1), '发错群的测试内容', '复制写入消息纯文本');
+  assert.doesNotMatch(aliceUi.html(), /id="msg-menu"/, '执行复制后关闭菜单');
+  aliceUi.act('toast-dismiss');
+
+  // 再次打开菜单并点击撤回 -> 渲染「你撤回了一条消息」+「重新编辑」
+  aliceUi.act('msg-menu', { id: msgId, cid: msgCid });
+  aliceUi.act('recall-msg', { id: msgId, cid: msgCid });
+  await aliceUi.until(/class="notice msg-recalled"[^>]*><span>你撤回了一条消息<\/span><button[^>]*class="msg-reedit-btn"[^>]*data-act="reedit-msg"[^>]*>重新编辑<\/button>/, '撤回后显示占位与重新编辑按钮');
+  assert.ok(aliceCmds.some(([n, a]) => n === 'channel.recall' && a.channel === ch.id && a.id === Number(msgId)), '调用了真实 channel.recall');
+  assert.doesNotMatch(aliceUi.html(), /发错群的测试内容/, '已撤回消息正文不再出现在时间线');
+
+  // 2. 点击重新编辑 -> 填充 #composer、聚焦输入框、启用发送按钮、恢复附件；重复点击不重复拼接
+  aliceUi.act('reedit-msg', { id: msgId, cid: msgCid });
+  assert.match(aliceUi.html(), /<textarea id="composer"[^>]*>发错群的测试内容<\/textarea>/, '重新编辑回填原文');
+  assert.match(aliceUi.html(), /class="attachment-draft"[^]*note\.txt/, '重新编辑恢复附件草稿');
+  assert.match(aliceUi.html(), /<button class="btn primary sm" data-act="send">发送<\/button>/, '重新编辑启用发送按钮');
+  assert.equal(aliceUi.seen.focused, '#composer', '重新编辑聚焦输入框');
+
+  aliceUi.act('reedit-msg', { id: msgId, cid: msgCid });
+  assert.match(aliceUi.html(), /<textarea id="composer"[^>]*>发错群的测试内容<\/textarea>/, '连续点击重新编辑不重复拼接正文');
+  assert.equal((aliceUi.html().match(/note\.txt/g) ?? []).length, 1, '连续点击重新编辑不重复追加附件');
+
+  // 3. 输入框已有其他草稿时，重新编辑以换行追加
+  aliceUi.root.on.input({ target: { id: 'composer', dataset: { cid: ch.id }, value: '补充说明' }, isComposing: false });
+  aliceUi.act('reedit-msg', { id: msgId, cid: msgCid });
+  assert.match(aliceUi.html(), /<textarea id="composer"[^>]*>补充说明\n发错群的测试内容<\/textarea>/, '已有草稿时换行追加撤回原文');
+
+  // 4. alice 再发一条消息，owner (admin) 在另一会话中先回复该消息再代撤回 -> 验证引用条、reply_to 提交、气泡引用块与原消息撤回实时联动
+  aliceUi.fields['#composer'] = '待管理员撤回的消息';
+  aliceUi.act('send');
+  await aliceUi.until(/待管理员撤回的消息/, 'alice 第二条消息上屏');
+  const aliceMoreIds = [...aliceUi.html().matchAll(/data-act="msg-menu" data-id="(\d+)"/g)].map(m => Number(m[1]));
+  const aliceSecondId = aliceMoreIds.at(-1);
+  assert.ok(aliceSecondId > Number(msgId));
+
+  const ownerCmds = [];
+  const ownerUi = boot(base, {
+    intercept(name, response, args) {
+      if (name) ownerCmds.push([name, args, response.status]);
+      return response;
+    },
+  });
+  await ownerUi.until(/id="login-user"/, 'owner 登录页');
+  ownerUi.fields['#login-user'] = 'admin';
+  ownerUi.fields['#login-pass'] = PASSWORD;
+  ownerUi.act('login');
+  await ownerUi.until(new RegExp(`id="composer" data-cid="${ch.id}"`), 'owner 进入多人频道');
+  await ownerUi.until(/待管理员撤回的消息/, 'owner 看到 alice 消息');
+
+  // owner 点击快捷回复图标 -> 展示输入框上方引用预览条 -> 可取消 -> 再次点回复并发送携带 reply_to
+  ownerUi.act('reply-msg', { id: String(aliceSecondId), cid: ch.id });
+  assert.match(ownerUi.html(), new RegExp(`class="composer-reply" data-reply-id="${aliceSecondId}"`), '输入框上方展示引用预览条');
+  assert.match(ownerUi.html(), /class="composer-reply-sender"[^>]*>爱丽丝<\/strong>[^]*待管理员撤回的消息/, '引用条显示原发送者与摘要');
+  assert.equal(ownerUi.seen.focused, '#composer', '点击回复聚焦输入框');
+  ownerUi.act('cancel-reply', { cid: ch.id });
+  assert.doesNotMatch(ownerUi.html(), /class="composer-reply"/, '点击关闭取消引用条');
+
+  ownerUi.act('reply-msg', { id: String(aliceSecondId), cid: ch.id });
+  ownerUi.fields['#composer'] = '收到，马上处理';
+  ownerUi.act('send');
+  await ownerUi.until(/收到，马上处理/, 'owner 回复消息上屏');
+  assert.doesNotMatch(ownerUi.html(), /class="composer-reply"/, '发送成功后清除引用预览条');
+  assert.ok(ownerCmds.some(([n, a]) => n === 'channel.post' && a.reply_to === aliceSecondId && a.body === '收到，马上处理'), 'channel.post 携带 reply_to');
+  assert.match(ownerUi.html(), new RegExp(`class="msg-quote" data-act="jump-msg" data-id="${aliceSecondId}"[^>]*>.*待管理员撤回的消息`), '气泡内渲染可点击引用块');
+
+  // owner 打开 ... 菜单并代撤回 alice 消息 -> 菜单含撤回，撤回后引用块自动更新为「原消息已撤回」
+  ownerUi.act('msg-menu', { id: String(aliceSecondId), cid: ch.id });
+  assert.match(ownerUi.html(), new RegExp(`data-act="recall-msg" data-id="${aliceSecondId}"`), 'owner 菜单可撤回其他成员消息');
+  ownerUi.act('recall-msg', { id: String(aliceSecondId), cid: ch.id });
+  await ownerUi.until(/class="notice msg-recalled"[^>]*><span>你撤回了 爱丽丝 的一条消息<\/span><\/div>/, 'owner 代撤回渲染提示且不含重新编辑');
+  assert.doesNotMatch(ownerUi.html(), /data-act="reedit-msg"/, 'owner 代撤回他人消息不显示重新编辑');
+  assert.match(ownerUi.html(), /class="msg-quote is-recalled"><span class="msg-quote-text">原消息已撤回<\/span>/, '被引用原消息撤回后引用块更新为原消息已撤回');
+  assert.doesNotMatch(ownerUi.html(), /待管理员撤回的消息/, '撤回后引用块不再残留原正文');
+
+  // 模拟 WS 推送 owner 代撤回更新到 alice 端
+  const { messages: afterOwnerRecall } = await other('channel.read', { channel: ch.id, view: 'chat' });
+  const ownerRecalledRow = afterOwnerRecall.find(m => m.id === aliceSecondId);
+  assert.ok(ownerRecalledRow?.recalled_at);
+  aliceUi.push({ type: 'message.update', message: ownerRecalledRow });
+  await aliceUi.until(/class="notice msg-recalled"[^>]*><span>Admin 撤回了 爱丽丝 的一条消息<\/span><\/div>/, 'alice 收到 WS 更新显示管理员代撤回且无重新编辑');
+
+  // 5. owner 发送并撤回自己的消息 -> 普通成员打开他人消息的 ... 菜单只有复制和回复、没有撤回
+  const adminSent = await other('channel.post', { channel: ch.id, body: '管理员自发消息' });
+  aliceUi.push({ type: 'message', message: adminSent });
+  await aliceUi.until(/管理员自发消息/, 'alice 看到管理员消息');
+  aliceUi.act('msg-menu', { id: String(adminSent.id), cid: ch.id });
+  assert.match(aliceUi.html(), new RegExp(`data-act="copy-msg" data-id="${adminSent.id}"`), '普通成员可复制他人消息');
+  assert.match(aliceUi.html(), new RegExp(`data-act="reply-msg" data-id="${adminSent.id}"`), '普通成员可回复他人消息');
+  assert.doesNotMatch(aliceUi.html(), new RegExp(`data-act="recall-msg" data-id="${adminSent.id}"`), '普通成员不得看到他人消息的撤回菜单项');
+  aliceUi.escape();
+  assert.doesNotMatch(aliceUi.html(), /id="msg-menu"/, '按 Esc 关闭消息菜单');
+  const adminRecallRes = await other('channel.recall', { channel: ch.id, id: adminSent.id });
+  aliceUi.push({ type: 'message.update', message: adminRecallRes.message });
+  await aliceUi.until(/class="notice msg-recalled"[^>]*><span>Admin 撤回了一条消息<\/span><\/div>/, '其他成员收到 WS 显示发送者撤回且无重新编辑');
+
+  assert.deepEqual(aliceUi.problems, []);
+  assert.deepEqual(ownerUi.problems, []);
 });

@@ -12,7 +12,7 @@ import { openAgentModels } from './agent-models.ts';
 import { openProviders } from './ai-provider.ts';
 import { RESTRICTED_TRIGGERER } from './address.ts';
 import { createApps } from './apps.ts';
-import { registerArtifactCmds } from './artifact.ts';
+import { registerArtifactCmds, registerAssetList, saveUpload } from './artifact.ts';
 import { createAuth, openPasswords } from './auth.ts';
 import { registerCanvasCmds } from './canvas.ts';
 import { createConnectors } from './connector.ts';
@@ -155,6 +155,7 @@ async function setupWorld(t: TestContext, opts?: { now?: () => Date }) {
   registerCredentialCmds(daemon.register, { store, secrets, mailbox });
   registerSystemCmds(daemon.register, { version: 'test', started_at: now().toISOString() }, { store });
   registerArtifactCmds(daemon.register, store, artifactsDir, { readFile: () => { throw new Error('unused'); } });
+  registerAssetList(daemon.register, store, mailbox);
   registerCanvasCmds(daemon.register, { store, mailbox, emitCanvas: daemon.emitCanvas, uiBridge, now });
   registerUiCopilotCmds(daemon.register, { store, mailbox, bridge: uiBridge, turns, now, rpcTimeoutMs: 300 });
   registerWorkerCmds(daemon.register, {
@@ -1371,5 +1372,609 @@ test('14. project.create 带 app=project 的预授权在 user.create、rule.gran
   assert.equal((await w.fail(w.exec('user:admin', 'rule.grant', {
     grantee_type: 'user', grantee_id: 'creator1', scope: 'all', app: 'user', cmd: '*',
   }))).code, 'FORBIDDEN');
+});
+
+test('15. channel.recall：本人撤回与重新编辑、owner 代撤回、权限与非法目标拦截、查询排除与 WS 实时广播', async t => {
+  const w = await setupWorld(t);
+
+  // 创建普通成员 alice、bob 和频道外成员 outsider
+  await w.ok(w.exec('user:admin', 'user.create', { account: 'alice', display_name: '爱丽丝', password: MEMBER_PASS, role: 'member' }));
+  await w.ok(w.exec('user:admin', 'user.create', { account: 'bob', display_name: '鲍勃', password: MEMBER_PASS, role: 'member' }));
+  await w.ok(w.exec('user:admin', 'user.create', { account: 'outsider', display_name: '局外人', password: MEMBER_PASS, role: 'member' }));
+  await w.ok(w.exec('user:admin', 'channel.member_add', { channel: 'ch1', user_id: 'alice' }));
+  await w.ok(w.exec('user:admin', 'channel.member_add', { channel: 'ch1', user_id: 'bob' }));
+
+  const adminLogin = await w.login('admin', ADMIN_PASS);
+  const aliceLogin = await w.login('alice', MEMBER_PASS);
+  const adminWs = await connectWs(w.port, adminLogin.cookie);
+  const aliceWs = await connectWs(w.port, aliceLogin.cookie);
+  t.after(() => { adminWs.close(); aliceWs.close(); });
+
+  // 1. Alice 上传图片附件并发送带 @main 和链接的消息（进入 queued）
+  const ch1 = w.store.getChannel('ch1')!;
+  const upload = saveUpload(w.store, w.artifactsDir, ch1, 'draft.png', Buffer.from([0x89, 0x50, 0x4e, 0x47]), 'image/png');
+  const sent = await w.ok<{ id: number; status: string; body: string; attachments: Array<{ ref: string }> }>(
+    w.exec('user:alice', 'channel.post', {
+      channel: 'ch1',
+      body: '@main 秘密草稿 https://secret.example/spec',
+      mentions: ['@main'],
+      attachments: [upload.ref],
+    }),
+  );
+  assert.equal(sent.status, 'queued');
+  assert.equal(w.store.inbox('main.ch1.local').length, 1);
+  assert.equal(w.store.getArtifact(upload.ref)?.message_id, sent.id);
+  assert.equal(w.store.unread('user:admin', ch1), 1);
+  assert.equal(w.store.unreadByChannel('user:admin').get('ch1'), 1);
+
+  const assetsBefore = await w.ok<{ items: Array<{ id: string; kind: string }> }>(
+    w.exec('user:alice', 'asset.list', { channel: 'ch1' }),
+  );
+  assert.ok(assetsBefore.items.some(i => i.id === upload.ref));
+  assert.ok(assetsBefore.items.some(i => i.kind === 'link'));
+
+  // 2. 本人撤回：清正文/mentions/attachments，queued -> done，解绑附件，返回 original_body & original_attachments，广播 WS message.update
+  const recalled = await w.ok<{
+    ok: boolean;
+    message: {
+      id: number;
+      body: string;
+      status: string;
+      recalled_at?: string;
+      recalled_by?: string;
+      recalled_by_name?: string;
+      attachments?: unknown;
+      mentions?: unknown;
+    };
+    original_body?: string;
+    original_attachments?: Array<{ ref: string; name: string }>;
+  }>(w.exec('user:alice', 'channel.recall', { channel: 'ch1', id: sent.id }));
+
+  assert.equal(recalled.ok, true);
+  assert.equal(recalled.message.id, sent.id);
+  assert.equal(recalled.message.body, '');
+  assert.equal(recalled.message.status, 'done');
+  assert.equal(typeof recalled.message.recalled_at, 'string');
+  assert.equal(recalled.message.recalled_by, 'user:alice');
+  assert.equal(recalled.message.recalled_by_name, '爱丽丝');
+  assert.equal(recalled.message.attachments, undefined);
+  assert.equal(recalled.message.mentions, undefined);
+  assert.equal(recalled.original_body, '@main 秘密草稿 https://secret.example/spec');
+  assert.equal(recalled.original_attachments?.length, 1);
+  assert.equal(recalled.original_attachments?.[0].ref, upload.ref);
+
+  // 数据库校验：内容已清空、不再唤醒 main、附件已解绑、审计记录不泄露原正文
+  const dbRow = w.store.get(sent.id)!;
+  assert.equal(dbRow.body, '');
+  assert.equal(dbRow.mentions, null);
+  assert.equal(dbRow.attachments, null);
+  assert.equal(dbRow.status, 'done');
+  assert.ok(dbRow.recalled_at !== null);
+  assert.equal(dbRow.recalled_by, 'user:alice');
+  assert.equal(w.store.inbox('main.ch1.local').length, 0);
+  assert.equal(w.store.getArtifact(upload.ref)?.message_id, null);
+  const recallCalls = w.store.search({ project: 'p1' }, { cmd: 'channel.recall', kind: 'call' }, { limit: 10, offset: 0, order: 'desc' }).rows;
+  assert.equal(recallCalls.length, 1);
+  assert.ok(!recallCalls[0].body.includes('秘密草稿'));
+
+  // WS 实时广播验证
+  await new Promise(r => setTimeout(r, 50));
+  for (const ws of [adminWs, aliceWs]) {
+    const upd = ws.frames.find(f => f.type === 'message.update' && (f.message as { id: number }).id === sent.id);
+    assert.ok(upd, 'expected WS message.update for recalled message');
+    const msg = upd.message as { body: string; recalled_at?: string; recalled_by?: string; recalled_by_name?: string; attachments?: unknown };
+    assert.equal(msg.body, '');
+    assert.equal(msg.recalled_by, 'user:alice');
+    assert.equal(msg.recalled_by_name, '爱丽丝');
+    assert.equal(msg.attachments, undefined);
+  }
+
+  // 查询排除与时间线保留验证
+  const chatRead = await w.ok<{ messages: Array<{ id: number; body: string; recalled_at?: string; recalled_by?: string; recalled_by_name?: string; attachments?: unknown }> }>(
+    w.exec('user:admin', 'channel.read', { channel: 'ch1', view: 'chat' }),
+  );
+  const placeholder = chatRead.messages.find(m => m.id === sent.id);
+  assert.ok(placeholder, 'channel.read(view="chat") must keep recalled placeholder');
+  assert.equal(placeholder.body, '');
+  assert.equal(placeholder.recalled_by, 'user:alice');
+  assert.equal(placeholder.recalled_by_name, '爱丽丝');
+  assert.equal(placeholder.attachments, undefined);
+
+  const dialogue = await w.ok<{ messages: Array<{ id: number }> }>(
+    w.exec('user:admin', 'channel.dialogue', { channel: 'ch1' }),
+  );
+  assert.equal(dialogue.messages.some(m => m.id === sent.id), false);
+  assert.equal(w.store.unread('user:admin', ch1), 0);
+  assert.equal(w.store.unreadByChannel('user:admin').get('ch1') ?? 0, 0);
+  assert.equal(w.store.channelLinkMessages('p1', 'ch1').length, 0);
+
+  const assetsAfterRecall = await w.ok<{ items: Array<{ id: string }> }>(
+    w.exec('user:alice', 'asset.list', { channel: 'ch1' }),
+  );
+  assert.equal(assetsAfterRecall.items.length, 0);
+
+  // 3. 重新编辑并重发解绑后的附件引用成功
+  const reposted = await w.ok<{ id: number; body: string; attachments: Array<{ ref: string }> }>(
+    w.exec('user:alice', 'channel.post', {
+      channel: 'ch1',
+      body: '修改后的正式消息',
+      attachments: [upload.ref],
+    }),
+  );
+  assert.equal(reposted.attachments[0]?.ref, upload.ref);
+  assert.equal(w.store.getArtifact(upload.ref)?.message_id, reposted.id);
+  const assetsAfterRepost = await w.ok<{ items: Array<{ id: string }> }>(
+    w.exec('user:alice', 'asset.list', { channel: 'ch1', kind: 'image' }),
+  );
+  assert.deepEqual(assetsAfterRepost.items.map(i => i.id), [upload.ref]);
+
+  // 4. 群聊背景消息被 owner 撤回：普通成员不能撤回他人消息，owner 可撤回且不返回原正文，撤回后从 recentChannelBackground 排除
+  const bgMsg = await w.ok<{ id: number; status: string }>(
+    w.exec('user:alice', 'channel.post', { channel: 'ch1', body: '群聊背景待撤回消息' }),
+  );
+  assert.equal(bgMsg.status, 'done');
+  assert.ok(w.store.recentChannelBackground('ch1', new Set()).some(r => r.id === bgMsg.id));
+
+  assert.equal((await w.fail(w.exec('user:bob', 'channel.recall', { channel: 'ch1', id: bgMsg.id }))).code, 'FORBIDDEN');
+  assert.equal((await w.fail(w.exec('user:outsider', 'channel.recall', { channel: 'ch1', id: bgMsg.id }))).code, 'INVALID_ARGUMENTS');
+
+  const adminUser = w.store.getUserByCaller('user:admin')!;
+  const moderated = await w.ok<{
+    ok: boolean;
+    message: { id: number; body: string; recalled_by: string; recalled_by_name: string };
+    original_body?: string;
+    original_attachments?: unknown;
+  }>(w.exec('user:admin', 'channel.recall', { channel: 'ch1', id: bgMsg.id }));
+  assert.equal(moderated.ok, true);
+  assert.equal(moderated.message.recalled_by, 'user:admin');
+  assert.equal(moderated.message.recalled_by_name, adminUser.display_name);
+  assert.equal('original_body' in moderated, false);
+  assert.equal('original_attachments' in moderated, false);
+  assert.equal(w.store.recentChannelBackground('ch1', new Set()).some(r => r.id === bgMsg.id), false);
+
+  // 重复撤回被拒绝
+  assert.equal((await w.fail(w.exec('user:admin', 'channel.recall', { channel: 'ch1', id: bgMsg.id }))).code, 'CONFLICT');
+
+  // 5. 已在执行中的 claimed 消息撤回时保持 claimed 状态不破坏运行中轮次
+  const inFlight = await w.ok<{ id: number }>(
+    w.exec('user:alice', 'channel.post', { channel: 'ch1', body: '@main 正在处理中' }),
+  );
+  w.store.update(inFlight.id, { status: 'claimed', claimed_at: '2026-12-21T09:01:00.000Z' });
+  await w.ok(w.exec('user:alice', 'channel.recall', { channel: 'ch1', id: inFlight.id }));
+  assert.equal(w.store.get(inFlight.id)?.status, 'claimed');
+  assert.equal(w.store.get(inFlight.id)?.body, '');
+
+  // 6. 禁止撤回 bot 消息与 ui_answer 消息
+  const botUi = await w.ok<{ id: number }>(
+    w.exec('main.ch1.local', 'channel.post', {
+      channel: 'ch1',
+      body: '请选择方案',
+      ui: { version: 1, blocks: [{ type: 'actions', items: [{ id: 'ok', label: '确认' }] }] },
+    }),
+  );
+  assert.equal((await w.fail(w.exec('user:admin', 'channel.recall', { channel: 'ch1', id: botUi.id }))).code, 'INVALID_ARGUMENTS');
+
+  const uiAnswered = await w.ok<{ message: { id: number } }>(
+    w.exec('user:alice', 'channel.ui_respond', { channel: 'ch1', message_id: botUi.id, action_id: 'ok' }),
+  );
+  assert.equal((await w.fail(w.exec('user:alice', 'channel.recall', { channel: 'ch1', id: uiAnswered.message.id }))).code, 'INVALID_ARGUMENTS');
+
+  // 7. 归档频道无法撤回消息
+  const ch2 = await w.ok<{ id: string }>(w.exec('user:admin', 'channel.create', { project: 'p1', name: 'to-archive' }));
+  const archMsg = await w.ok<{ id: number }>(w.exec('user:admin', 'channel.post', { channel: ch2.id, body: '归档前消息' }));
+  await w.ok(w.exec('user:admin', 'channel.archive', { id: ch2.id }));
+  assert.equal((await w.fail(w.exec('user:admin', 'channel.recall', { channel: ch2.id, id: archMsg.id }))).code, 'CONFLICT');
+
+  // 8. 引用回复返回 reply_preview，且被引用原消息撤回后绝不回传原正文
+  const quotedOrigin = await w.ok<{ id: number }>(
+    w.exec('user:alice', 'channel.post', { channel: 'ch1', body: '敏感原文待引用' }),
+  );
+  const replyRow = await w.ok<{
+    id: number;
+    reply_to: number | null;
+    reply_preview?: { id: number; sender_name: string; origin: string; body: string; recalled_at: string | null };
+  }>(
+    w.exec('user:admin', 'channel.post', { channel: 'ch1', body: '同意你的看法', reply_to: quotedOrigin.id }),
+  );
+  assert.equal(replyRow.reply_to, quotedOrigin.id);
+  assert.equal(replyRow.reply_preview?.id, quotedOrigin.id);
+  assert.equal(replyRow.reply_preview?.sender_name, '爱丽丝');
+  assert.equal(replyRow.reply_preview?.body, '敏感原文待引用');
+  assert.equal(replyRow.reply_preview?.recalled_at, null);
+
+  await w.ok(w.exec('user:alice', 'channel.recall', { channel: 'ch1', id: quotedOrigin.id }));
+  const afterQuotedRecall = await w.ok<{
+    messages: Array<{
+      id: number;
+      reply_preview?: { id: number; body: string; recalled_at: string | null };
+    }>;
+  }>(w.exec('user:admin', 'channel.read', { channel: 'ch1', view: 'chat' }));
+  const updatedReply = afterQuotedRecall.messages.find(m => m.id === replyRow.id);
+  assert.ok(updatedReply?.reply_preview?.recalled_at, '原消息撤回后 reply_preview 携带 recalled_at');
+  assert.equal(updatedReply?.reply_preview?.body, '', '原消息撤回后 reply_preview 不得泄露原正文');
+});
+
+test('16. Agent 与用户可见项目/频道成员（channel.members / project.members）、普通成员直通与 turnPrompt 成员花名册', async t => {
+  const w = await setupWorld(t);
+
+  // 准备两个项目 p1（ch1 + ch2）和 p2（p2Ch）
+  const ch2 = await w.ok<{ id: string; name: string }>(w.exec('user:admin', 'channel.create', { project: 'p1', name: 'design' }));
+  const p2 = await w.ok<{ id: string; channels: Array<{ id: string }> }>(w.exec('user:admin', 'project.create', { name: 'p2' }));
+  const p2Ch = p2.channels[0].id;
+
+  // 创建多个用户：alice、bob、charlie（仅在 ch2 且从未发言）、dave（加入 ch1 后禁用）、outsider（不在 p1）
+  await w.ok(w.exec('user:admin', 'user.create', { account: 'alice', display_name: '爱丽丝', password: MEMBER_PASS, role: 'member' }));
+  await w.ok(w.exec('user:admin', 'user.create', { account: 'bob', display_name: '鲍勃', password: MEMBER_PASS, role: 'member' }));
+  await w.ok(w.exec('user:admin', 'user.create', { account: 'charlie', display_name: '查理', password: MEMBER_PASS, role: 'member' }));
+  await w.ok(w.exec('user:admin', 'user.create', { account: 'dave', display_name: '大卫', password: MEMBER_PASS, role: 'member' }));
+  await w.ok(w.exec('user:admin', 'user.create', { account: 'outsider', display_name: '局外人', password: MEMBER_PASS, role: 'member' }));
+
+  await w.ok(w.exec('user:admin', 'channel.member_add', { channel: 'ch1', user_id: 'alice' }));
+  await w.ok(w.exec('user:admin', 'channel.member_add', { channel: 'ch1', user_id: 'bob' }));
+  await w.ok(w.exec('user:admin', 'channel.member_add', { channel: 'ch1', user_id: 'dave' }));
+  await w.ok(w.exec('user:admin', 'user.disable', { id: 'dave' }));
+  await w.ok(w.exec('user:admin', 'channel.member_add', { channel: ch2.id, user_id: 'charlie' }));
+  await w.ok(w.exec('user:admin', 'channel.member_add', { channel: p2Ch, user_id: 'bob' }));
+
+  // 登记 worker
+  enlistAgent(w.store, 'w1.ch1.local', { grants: ['*'], targets: ['*'] });
+
+  // 1. main 查本频道、同项目另一频道与本项目成员汇总（含从未发言的 charlie，不含敏感字段）
+  const mainCh1 = await w.ok<{
+    channel: string;
+    channel_name: string;
+    project: string;
+    trigger_mode: string;
+    members: Array<Record<string, unknown>>;
+  }>(w.exec('main.ch1.local', 'channel.members', {}));
+  assert.equal(mainCh1.channel, 'ch1');
+  assert.equal(mainCh1.channel_name, 'default');
+  assert.equal(mainCh1.project, 'p1');
+  assert.equal(mainCh1.trigger_mode, 'normal');
+  assert.deepEqual(mainCh1.members.map(m => m.account).sort(), ['admin', 'alice', 'bob', 'dave']);
+  for (const m of mainCh1.members) {
+    assert.equal('password_hash' in m, false);
+    assert.equal('external_ids' in m, false);
+    assert.equal('grants' in m, false);
+  }
+
+  const mainCh2 = await w.ok<{ channel: string; channel_name: string; members: Array<{ account: string }> }>(
+    w.exec('main.ch1.local', 'channel.members', { channel: ch2.id }),
+  );
+  assert.equal(mainCh2.channel, ch2.id);
+  assert.equal(mainCh2.channel_name, 'design');
+  assert.ok(mainCh2.members.some(m => m.account === 'charlie'));
+
+  const mainProj = await w.ok<{
+    project: { id: string; name: string; kind: string; created_by: string };
+    members: Array<{
+      user_id: string;
+      account: string;
+      display_name: string;
+      role: string;
+      status: string;
+      is_creator: boolean;
+      channels: Array<{ id: string; name: string }>;
+    }>;
+    channels: Array<{
+      id: string;
+      name: string;
+      is_default: boolean;
+      archived_at: number | null;
+      trigger_mode: string;
+      member_count: number;
+      member_ids: string[];
+    }>;
+  }>(w.exec('main.ch1.local', 'project.members', {}));
+
+  assert.equal(mainProj.project.id, 'p1');
+  // 排序：active 在 disabled 前，creator/owner 在前，其余按 account 升序
+  assert.deepEqual(mainProj.members.map(m => m.account), ['admin', 'alice', 'bob', 'charlie', 'dave']);
+  assert.equal(mainProj.members[0].is_creator, true);
+  assert.equal(mainProj.members[3].account, 'charlie');
+  assert.deepEqual(mainProj.members[3].channels, [{ id: ch2.id, name: 'design' }]);
+  assert.equal(mainProj.members[4].status, 'disabled');
+  for (const m of mainProj.members) {
+    const rec = m as Record<string, unknown>;
+    assert.equal('password_hash' in rec, false);
+    assert.equal('external_ids' in rec, false);
+    assert.equal('grants' in rec, false);
+  }
+  assert.equal(mainProj.channels.length, 2);
+  const ch2Summary = mainProj.channels.find(c => c.id === ch2.id)!;
+  assert.ok(ch2Summary.member_ids.includes('charlie'));
+  assert.equal(ch2Summary.member_count, ch2Summary.member_ids.length);
+
+  // main 越界查其他项目频道或项目均被拒绝
+  assert.equal((await w.fail(w.exec('main.ch1.local', 'channel.members', { channel: p2Ch }))).code, 'INVALID_ARGUMENTS');
+  assert.equal((await w.fail(w.exec('main.ch1.local', 'project.members', { id: 'p2' }))).code, 'INVALID_ARGUMENTS');
+
+  // 2. worker 仅可查自己所在频道与所属项目，不可跨频道或跨项目
+  const workerCh1 = await w.ok<{ channel: string; members: Array<{ account: string }> }>(
+    w.exec('w1.ch1.local', 'channel.members', {}),
+  );
+  assert.equal(workerCh1.channel, 'ch1');
+  assert.ok(workerCh1.members.some(m => m.account === 'alice'));
+  assert.equal((await w.fail(w.exec('w1.ch1.local', 'channel.members', { channel: ch2.id }))).code, 'INVALID_ARGUMENTS');
+  assert.equal((await w.fail(w.exec('w1.ch1.local', 'channel.members', { channel: p2Ch }))).code, 'INVALID_ARGUMENTS');
+
+  const workerProj = await w.ok<{ project: { id: string }; members: Array<{ account: string }> }>(
+    w.exec('w1.ch1.local', 'project.members', {}),
+  );
+  assert.equal(workerProj.project.id, 'p1');
+  assert.ok(workerProj.members.some(m => m.account === 'charlie'));
+  assert.equal((await w.fail(w.exec('w1.ch1.local', 'project.members', { id: 'p2' }))).code, 'INVALID_ARGUMENTS');
+
+  // 3. 普通成员（member）触发的轮次中，main 与 worker 调用 channel.members / project.members 均直接放行（不进审批）
+  w.beginTurn('main.ch1.local', 901, 'alice');
+  await w.ok(w.exec('main.ch1.local', 'channel.members', {}));
+  await w.ok(w.exec('main.ch1.local', 'project.members', {}));
+  w.turns.end('main.ch1.local');
+
+  w.beginTurn('w1.ch1.local', 902, 'alice');
+  await w.ok(w.exec('w1.ch1.local', 'channel.members', {}));
+  await w.ok(w.exec('w1.ch1.local', 'project.members', {}));
+  w.turns.end('w1.ch1.local');
+  assert.equal(w.store.waitingCalls().length, 0);
+
+  // 4. user（owner / member / outsider）调用 project.members 与 channel.members
+  const ownerProj = await w.ok<{ members: Array<{ account: string }>; channels: Array<{ id: string }> }>(
+    w.exec('user:admin', 'project.members', { id: 'p1' }),
+  );
+  assert.equal(ownerProj.channels.length, 2);
+  assert.ok(ownerProj.members.some(m => m.account === 'charlie'));
+
+  const aliceProj = await w.ok<{ members: Array<{ account: string }>; channels: Array<{ id: string }> }>(
+    w.exec('user:alice', 'project.members', { id: 'p1' }),
+  );
+  assert.deepEqual(aliceProj.channels.map(c => c.id), ['ch1']);
+  assert.equal(aliceProj.members.some(m => m.account === 'charlie'), false);
+
+  assert.equal((await w.fail(w.exec('user:outsider', 'project.members', { id: 'p1' }))).code, 'INVALID_ARGUMENTS');
+  assert.equal((await w.fail(w.exec('user:admin', 'project.members', {}))).code, 'INVALID_ARGUMENTS');
+  assert.equal((await w.fail(w.exec('user:admin', 'channel.members', {}))).code, 'INVALID_ARGUMENTS');
+
+  // 5. turnPrompt 为 main 注入当前频道活跃成员单行花名册（不含已禁用用户 dave）
+  const capturedPrompts: string[] = [];
+  const runner = createRunner({
+    store: w.store,
+    mailbox: w.mailbox,
+    daemon: w.daemon,
+    turns: w.turns,
+    models: w.models,
+    providers: w.providers.repository,
+    config: w.config,
+    shell: { killRunning: async () => false, sweep: async () => {} },
+    url: () => `${w.base}/mcp`,
+    coalesceMs: 0,
+    scanMs: 60_000,
+    runtimes: {
+      claude: {
+        start: async opts => {
+          capturedPrompts.push(opts.prompt);
+          await w.exec('main.ch1.local', 'inbox.read', {});
+          await w.exec('main.ch1.local', 'channel.post', { channel: 'ch1', body: '已了解频道成员' });
+          return { code: 0, stdout: JSON.stringify({ is_error: false, terminal_reason: 'completed' }), stderr: '' };
+        },
+        kill: async () => {},
+        removeVolume: async () => {},
+        sweep: async () => {},
+      },
+    },
+  });
+  runner.start();
+  t.after(() => runner.stop());
+
+  await w.ok(w.exec('user:alice', 'channel.post', { channel: 'ch1', body: '@main 群里有哪些人？' }));
+  for (let i = 0; i < 40 && capturedPrompts.length === 0; i++) await new Promise(r => setTimeout(r, 25));
+  assert.equal(capturedPrompts.length, 1);
+  assert.match(capturedPrompts[0], /\[当前频道成员\] .*@admin, 所有者.*爱丽丝 \(@alice\).*鲍勃 \(@bob\).*project\.members \/ channel\.members/);
+  assert.ok(!capturedPrompts[0].includes('@dave'), 'disabled member should not appear in active roster');
+});
+
+test('17. 引用回复上下文透传给 main/worker（旧消息、超阈值正文、已撤回脱敏、跨频道与同级 worker 隔离）', async t => {
+  const w = await setupWorld(t);
+  await w.ok(w.exec('user:admin', 'user.create', { account: 'alice', display_name: '爱丽丝', password: MEMBER_PASS, role: 'member' }));
+  await w.ok(w.exec('user:admin', 'user.create', { account: 'bob', display_name: '鲍勃', password: MEMBER_PASS, role: 'member' }));
+  await w.ok(w.exec('user:admin', 'channel.member_add', { channel: 'ch1', user_id: 'alice' }));
+  await w.ok(w.exec('user:admin', 'channel.member_add', { channel: 'ch1', user_id: 'bob' }));
+  enlistAgent(w.store, 'w1.ch1.local', { grants: ['*'], targets: ['*'], model: 'mock/m1' });
+  enlistAgent(w.store, 'w2.ch1.local', { grants: ['*'], targets: ['*'], model: 'mock/m1' });
+
+  // 准备旧消息（位于 main 最近回复之前，不在 recentChannelBackground 窗口内）以及超长旧消息
+  const oldShort = await w.ok<{ id: number }>(
+    w.exec('user:alice', 'channel.post', { channel: 'ch1', body: '旧需求：先把报价口径锁定在 4200 元' }),
+  );
+  const oldLong = await w.ok<{ id: number }>(
+    w.exec('user:alice', 'channel.post', { channel: 'ch1', body: `长文起点-${'测'.repeat(700)}-长文结尾` }),
+  );
+  await w.ok(w.exec('main.ch1.local', 'channel.post', { channel: 'ch1', body: '好的，先记录一下阶段结论。' }));
+  assert.equal(
+    w.store.recentChannelBackground('ch1', new Set()).some(r => r.id === oldShort.id),
+    false,
+    'oldShort 位于 main 上一次发言之前，不在背景窗口内',
+  );
+
+  // 准备另一个频道的机密消息（标记为 done 避免唤醒 ch2 的 main）
+  const ch2 = await w.ok<{ id: string }>(w.exec('user:admin', 'channel.create', { project: 'p1', name: 'secret-ch' }));
+  const ch2Secret = await w.ok<{ id: number }>(
+    w.exec('user:admin', 'channel.post', { channel: ch2.id, body: '跨频道机密XYZ777' }),
+  );
+  w.store.update(ch2Secret.id, { status: 'done' });
+
+  // 准备同频道另一 worker 的内部私信（标记为 done 避免意外唤醒 w2）
+  const w2Private = await w.ok<{ id: number }>(
+    w.exec('main.ch1.local', 'outbox.send', { to: 'w2.ch1.local', body: '仅给w2的私密指令9911' }),
+  );
+  w.store.update(w2Private.id, { status: 'done' });
+
+  type PreviewMsg = {
+    id: number;
+    reply_to: number | null;
+    reply_preview?: { id: number; sender_name: string; origin: string | null; body: string; recalled_at: string | null };
+  };
+  const captured: Array<{ address: string; prompt: string; inboxMessages: PreviewMsg[] }> = [];
+  const runRunner = () => {
+    const r = createRunner({
+      store: w.store,
+      mailbox: w.mailbox,
+      daemon: w.daemon,
+      turns: w.turns,
+      models: w.models,
+      providers: w.providers.repository,
+      config: w.config,
+      shell: { killRunning: async () => false, sweep: async () => {} },
+      url: () => `${w.base}/mcp`,
+      coalesceMs: 0,
+      scanMs: 60_000,
+      runtimes: {
+        claude: {
+          start: async opts => {
+            await fetch(opts.url, {
+              method: 'POST',
+              headers: { authorization: `Bearer ${opts.token}`, 'content-type': 'application/json' },
+              body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
+            });
+            const addr = `${opts.agent.name}.${opts.agent.channel}.local`;
+            const inbox = await w.ok<{ messages: PreviewMsg[] }>(w.exec(addr, 'inbox.read', {}));
+            if (inbox.messages.length) {
+              await w.ok(w.exec(addr, 'inbox.ack', { ids: inbox.messages.map(m => m.id) }));
+            }
+            captured.push({ address: addr, prompt: opts.prompt, inboxMessages: inbox.messages });
+            return { code: 0, stdout: JSON.stringify({ is_error: false, terminal_reason: 'completed' }), stderr: '' };
+          },
+          kill: async () => {},
+          removeVolume: async () => {},
+          sweep: async () => {},
+        },
+      },
+    });
+    r.start();
+    return r;
+  };
+
+  const waitCaptured = async (expectedCount: number, addr = 'main.ch1.local') => {
+    for (let i = 0; i < 80 && (captured.length < expectedCount || w.store.openTurn(addr) !== undefined); i++) {
+      await new Promise(r => setTimeout(r, 25));
+    }
+    assert.equal(captured.length, expectedCount);
+    assert.equal(w.store.openTurn(addr), undefined);
+  };
+
+  const runner = runRunner();
+  t.after(() => runner.stop());
+
+  // 1) 回复位于背景窗口之前的旧消息：turnPrompt、inbox.read、channel.read、channel.dialogue 均带 reply_preview
+  const replyOld = await w.ok<{ id: number }>(
+    w.exec('user:bob', 'channel.post', { channel: 'ch1', body: '@main 请按这条旧需求出方案', reply_to: oldShort.id }),
+  );
+  await waitCaptured(1);
+  assert.equal(captured[0].address, 'main.ch1.local');
+  assert.ok(captured[0].prompt.includes('爱丽丝'), 'turnPrompt 应包含被引用消息发送者');
+  assert.ok(captured[0].prompt.includes('旧需求：先把报价口径锁定在 4200 元'), 'turnPrompt 应包含被引用旧消息正文');
+  const inboxOld = captured[0].inboxMessages.find(m => m.id === replyOld.id);
+  assert.equal(inboxOld?.reply_preview?.id, oldShort.id);
+  assert.equal(inboxOld?.reply_preview?.sender_name, '爱丽丝');
+  assert.equal(inboxOld?.reply_preview?.body, '旧需求：先把报价口径锁定在 4200 元');
+  assert.equal(inboxOld?.reply_preview?.recalled_at, null);
+
+  const mainRead = await w.ok<{ messages: PreviewMsg[] }>(w.exec('main.ch1.local', 'channel.read', { channel: 'ch1' }));
+  assert.equal(mainRead.messages.find(m => m.id === replyOld.id)?.reply_preview?.body, '旧需求：先把报价口径锁定在 4200 元');
+  const mainDialogue = await w.ok<{ messages: PreviewMsg[] }>(w.exec('main.ch1.local', 'channel.dialogue', { channel: 'ch1' }));
+  assert.equal(mainDialogue.messages.find(m => m.id === replyOld.id)?.reply_preview?.body, '旧需求：先把报价口径锁定在 4200 元');
+
+  // 2) 长文被引用时截断上限：user 为 160 字符 + 省略号，main 为 600 字符 + 省略号
+  const replyLong = await w.ok<{ id: number }>(
+    w.exec('user:bob', 'channel.post', { channel: 'ch1', body: '@main 核对这条长文', reply_to: oldLong.id }),
+  );
+  await waitCaptured(2);
+  const userReadLong = await w.ok<{ messages: PreviewMsg[] }>(w.exec('user:admin', 'channel.read', { channel: 'ch1' }));
+  const mainReadLong = await w.ok<{ messages: PreviewMsg[] }>(w.exec('main.ch1.local', 'channel.read', { channel: 'ch1' }));
+  const userPreviewBody = userReadLong.messages.find(m => m.id === replyLong.id)?.reply_preview?.body ?? '';
+  const mainPreviewBody = mainReadLong.messages.find(m => m.id === replyLong.id)?.reply_preview?.body ?? '';
+  assert.equal(userPreviewBody.length, 161);
+  assert.ok(userPreviewBody.endsWith('…'));
+  assert.equal(mainPreviewBody.length, 601);
+  assert.ok(mainPreviewBody.endsWith('…'));
+  assert.ok(!mainPreviewBody.includes('长文结尾'), '超出 600 字符的尾部应被截断');
+
+  // 3) 当前消息正文超过 INLINE_INBOX_MAX_BYTES（16 KiB）时，turnPrompt 仍保留 reply_to 与 reply_preview
+  const hugeReply = await w.ok<{ id: number }>(
+    w.exec('user:bob', 'channel.post', {
+      channel: 'ch1',
+      body: `@main ${'甲'.repeat(7000)}`,
+      reply_to: oldShort.id,
+    }),
+  );
+  await waitCaptured(3);
+  assert.ok(captured[2].prompt.includes('正文超出内联阈值'), '超长消息应进入非内联摘要分支');
+  assert.ok(captured[2].prompt.includes('旧需求：先把报价口径锁定在 4200 元'), '超长消息分支也必须包含被引用消息内容');
+  assert.ok(captured[2].prompt.includes(`"reply_to":${oldShort.id}`));
+  assert.equal(captured[2].inboxMessages.find(m => m.id === hugeReply.id)?.reply_preview?.body, '旧需求：先把报价口径锁定在 4200 元');
+
+  // 4) 被引用消息已撤回时：turnPrompt 显示 [原消息已撤回]，view()/inbox.read/channel.read 返回 body:''，绝不泄露原正文
+  await runner.stop();
+  const secretOrigin = await w.ok<{ id: number }>(
+    w.exec('user:alice', 'channel.post', { channel: 'ch1', body: '绝密报价8899不得泄露' }),
+  );
+  const replyToRecalled = await w.ok<{ id: number }>(
+    w.exec('user:bob', 'channel.post', { channel: 'ch1', body: '@main 帮我看一下这条', reply_to: secretOrigin.id }),
+  );
+  await w.ok(w.exec('user:alice', 'channel.recall', { channel: 'ch1', id: secretOrigin.id }));
+  const runner2 = runRunner();
+  t.after(() => runner2.stop());
+  await waitCaptured(4);
+  assert.ok(captured[3].prompt.includes('[原消息已撤回]'), 'turnPrompt 应对已撤回引用展示清晰提示');
+  assert.ok(!captured[3].prompt.includes('绝密报价8899不得泄露'), 'turnPrompt 绝不泄露已撤回原文');
+  const recalledInbox = captured[3].inboxMessages.find(m => m.id === replyToRecalled.id);
+  assert.ok(recalledInbox?.reply_preview?.recalled_at);
+  assert.equal(recalledInbox?.reply_preview?.body, '');
+  const recalledChannelRead = await w.ok<{ messages: PreviewMsg[] }>(w.exec('main.ch1.local', 'channel.read', { channel: 'ch1' }));
+  const recalledReadMsg = recalledChannelRead.messages.find(m => m.id === replyToRecalled.id);
+  assert.ok(recalledReadMsg?.reply_preview?.recalled_at);
+  assert.equal(recalledReadMsg?.reply_preview?.body, '');
+
+  // 5) 跨频道 reply_to（即使底层表里被异常写入）绝不泄露另一频道内容
+  await runner2.stop();
+  const forgedCross = w.store.insert({
+    project: 'p1',
+    channel: 'ch1',
+    from: 'user:bob',
+    to: 'main.ch1.local',
+    kind: 'message',
+    body: '@main 探测跨频道引用',
+    status: 'queued',
+    request_id: null,
+    chain_id: 'forged-cross-chain',
+    hops: 0,
+    created_at: '2026-12-21T09:10:00.000Z',
+    origin: 'user',
+    reply_to: ch2Secret.id,
+    triggered_by: 'bob',
+  });
+  const runner3 = runRunner();
+  t.after(() => runner3.stop());
+  await waitCaptured(5);
+  assert.ok(!captured[4].prompt.includes('跨频道机密XYZ777'), 'turnPrompt 绝不泄露跨频道消息');
+  assert.equal(captured[4].inboxMessages.find(m => m.id === forgedCross.id)?.reply_preview, undefined);
+  const crossRead = await w.ok<{ messages: PreviewMsg[] }>(w.exec('main.ch1.local', 'channel.read', { channel: 'ch1' }));
+  assert.equal(crossRead.messages.find(m => m.id === forgedCross.id)?.reply_preview, undefined);
+
+  // 6) worker 收到同频道可见消息引用时能看到 reply_preview，但看不到同级 worker 的私密内部消息
+  const w1Visible = await w.ok<{ id: number }>(
+    w.exec('main.ch1.local', 'outbox.send', { to: 'w1.ch1.local', body: '按该旧需求核查数据', reply_to: oldShort.id }),
+  );
+  await waitCaptured(6, 'w1.ch1.local');
+  assert.equal(captured[5].address, 'w1.ch1.local');
+  assert.ok(captured[5].prompt.includes('旧需求：先把报价口径锁定在 4200 元'));
+  assert.equal(captured[5].inboxMessages.find(m => m.id === w1Visible.id)?.reply_preview?.body, '旧需求：先把报价口径锁定在 4200 元');
+
+  const w1RefW2 = await w.ok<{ id: number }>(
+    w.exec('main.ch1.local', 'outbox.send', { to: 'w1.ch1.local', body: '无关任务', reply_to: w2Private.id }),
+  );
+  await waitCaptured(7, 'w1.ch1.local');
+  assert.equal(captured[6].address, 'w1.ch1.local');
+  assert.ok(!captured[6].prompt.includes('仅给w2的私密指令9911'), 'worker 绝不能通过 reply_preview 读取同级 worker 私信');
+  assert.equal(captured[6].inboxMessages.find(m => m.id === w1RefW2.id)?.reply_preview, undefined);
 });
 

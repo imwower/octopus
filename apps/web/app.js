@@ -3,7 +3,7 @@
 // 用户、Agent 和 daemon 写的内容都先转义，放在 translate="no" 里，不当界面文字翻译。
 import { createApi, ApiError, SessionEnded } from './api.js';
 import {
-  HTML_LANG, uuid, digest, decisionsOf, normName, channelNameError, loginError, timelineKind, countsUnread, agentName,
+  HTML_LANG, uuid, digest, decisionsOf, normName, channelNameError, loginError, timelineKind, countsUnread, canRecallMessage, agentName,
   fmtDur, firstUnreadId, tabLabels, approvalTitle, approvalTargetLabel, agentState, groupAlertErrors, alertSummary,
   isIsoTimestamp, maxIsoTimestamp, visibleAlerts, isAlertBannerDismissed, workerStopErrorText,
   isOwner, myCallerOf, detectMentions, parseMentionQuery, mentionCandidates, applyMentionPick,
@@ -56,7 +56,7 @@ function freshPage() {
     loaded: false, failed: false, me: null, toast: '', host: '', maxUploadBytes: DEFAULT_MAX_UPLOAD_BYTES, projects: [], channels: [], projectId: null, projPanel: false, drawer: false, sideCollapsed: false,
     view: 'channel', set: 'general', tabs: [], active: null, lastUsed: {}, timelines: {}, streams: new Map(), heldStreams: new Set(), agents: new Map(), agentsFailed: {}, agentReads: new Map(),
     alerts: null, alertDismissedAt: prefs.get('alerts.dismissed') ?? '', alertDismissedKeys: new Set(), alertDismissingKeys: new Set(), alertDismissingAll: false, alertErr: '', alertsReqSeq: 0, stoppingWorkers: new Set(), workerStopErr: {},
-    agentActivity: new Map(), runMsg: {}, sendErr: {}, uiErr: {}, uiDraft: {}, uiAnswers: new Map(), writes: {},
+    agentActivity: new Map(), runMsg: {}, sendErr: {}, uiErr: {}, uiDraft: {}, uiAnswers: new Map(), writes: {}, recalledDrafts: new Map(), recallingIds: new Set(), msgMenu: null, toastTimer: null, flashTimer: null,
     approvals: null, apprFailed: false, rules: null, rulesFailed: false, decided: new Map(), recent: [], apprTab: 'pending',
     apprSel: null, apprIdx: 0, apprDetail: false, scope: {}, memberGrant: {}, deny: {}, busy: {}, apprErr: {}, sheet: null, confirm: null, ruleErr: null,
     calls: new Map(), mdCache: new Map(), modal: null, offline: false, socket: null, attempts: 0, reconnectTimer: null, syncTimer: null, retryTimer: null, retryAt: null, navOpen: false,
@@ -1294,12 +1294,12 @@ function syncCopilotDock() {
       from: r.from,
       sender_name: r.sender_name,
       sender_role: r.sender_role,
-      body: kind === 'notice' ? noticeText(r) : r.body,
+      body: kind === 'notice' ? noticeText(r) : kind === 'recalled' ? recalledText(r) : r.body,
       created_at: r.created_at,
       timeText: r.created_at ? fmtTime(r.created_at) : '',
-      attachmentsHtml: r.attachments?.length ? attachmentList(r.attachments) : '',
-      ui: r.ui,
-      ui_answer: r.ui_answer,
+      attachmentsHtml: kind !== 'recalled' && r.attachments?.length ? attachmentList(r.attachments) : '',
+      ui: kind === 'recalled' ? null : r.ui,
+      ui_answer: kind === 'recalled' ? null : r.ui_answer,
       busy: Boolean(P.busy[`ui:${r.id}`]),
       error: P.uiErr[r.id],
     };
@@ -2285,7 +2285,7 @@ function openTab(id) {
   if (P.st.config && P.view === 'settings' && P.set === 'roles') P.st.config.workerDraft = null;
   if (P.st.credentials) Object.assign(P.st.credentials, { revealed: null, revealBusy: false, revealErr: '', revealSeq: (P.st.credentials.revealSeq ?? 0) + 1 });
   P.active = id; P.view = 'channel'; P.projectId = c.project; P.lastUsed[c.project] = id; P.drawer = false; P.reveal = true;
-  P.canvasMenuOpen = false;
+  P.canvasMenuOpen = false; P.msgMenu = null;
   resetCanvasStage();
   bumpUiRev();
   const tl = timelineOf(id);
@@ -2301,7 +2301,7 @@ function closeTab(id) {
   const i = P.tabs.findIndex(t => t.id === id);
   if (P.active === id) CAP?.cancel();
   if (P.canvasStage?.channel === id) resetCanvasStage();
-  if (P.active === id) P.canvasMenuOpen = false;
+  if (P.active === id) { P.canvasMenuOpen = false; P.msgMenu = null; }
   const closingTabEl = document.getElementById?.(`tab-${id}`)?.parentElement;
   if (closingTabEl?.classList?.contains?.('tab')) spawnExitGhost(closingTabEl);
   P.tabs.splice(i, 1);
@@ -2327,6 +2327,7 @@ function switchProject(id) {
     CAP?.cancel();
     clearComposing();
     clearPendingScroll(P.active);
+    P.msgMenu = null;
   }
   P.projectId = id;
   P.projPanel = false;
@@ -2643,6 +2644,9 @@ function connect(startupReads) {
         addRows(tl, [data.message]);
         changed = P.view === 'channel' && P.active === data.message.channel;
         if (P.copilotActive && data.message.channel === dockChannel()) syncCopilotDock();
+      }
+      if (data.message.recalled_at && markRecalledReferences(data.message.channel, data.message.id, data.message.recalled_at)) {
+        if (P.view === 'channel' && P.active === data.message.channel) changed = true;
       }
     } else if (data.type === 'agent') {
       changed = agentFrame(data);
@@ -3037,6 +3041,8 @@ function endSession() {
   clearTimeout(P.retryTimer);
   clearTimeout(P.inputSyncTimer);
   clearTimeout(P.canvasFlashTimer);
+  clearTimeout(P.toastTimer);
+  clearTimeout(P.flashTimer);
   const socket = P.socket;
   cursorLayer?.setSuppressed?.(false);
   cursorLayer?.clearAll?.();
@@ -3212,6 +3218,15 @@ function channelView(timeline) {
   const groupBar = isMuted
     ? '<div class="composer-group-bar is-muted"><span class="pill s-idle">助手已静音（人工接管中）</span></div>'
     : '';
+  const replyBar = !archived && t.replyTo ? `<div class="composer-reply" data-reply-id="${t.replyTo.id}">
+        <span class="composer-reply-bar" aria-hidden="true"></span>
+        <div class="composer-reply-body">
+          <span class="composer-reply-label">回复</span>
+          <strong class="composer-reply-sender" translate="no">${esc(t.replyTo.senderName)}</strong>
+          ${t.replyTo.body ? `<span class="composer-reply-text" translate="no">${esc(t.replyTo.body)}</span>` : t.replyTo.hasAttachments ? '<span class="composer-reply-text">[附件]</span>' : ''}
+        </div>
+        <button type="button" class="icon composer-reply-close" data-act="cancel-reply" data-cid="${esc(ch)}" aria-label="取消回复" title="取消回复">${I.x}</button>
+      </div>` : '';
   return `${slotWidgets('channel.top', { projectId: chObj?.project ?? P.projectId, channel: chObj ?? null })}<div class="scroll" id="tl-scroll" data-ch="${esc(ch)}">${timeline}</div>
     <div class="composer">
       ${archived ? `<div class="composer-archived"><span class="muted small">此频道已归档，仅可只读查看。</span>${canUnarchive ? `<button type="button" class="btn sm" data-act="ch-unarchive" data-id="${esc(ch)}"${P.busy[`ch-arch:${ch}`] ? ' disabled' : ''}>恢复频道</button>` : ''}</div>` : `
@@ -3220,6 +3235,7 @@ function channelView(timeline) {
       ${groupBar}
       ${P.sendErr[ch] ? '<span class="field-err" role="alert">发送失败，请重试。</span>' : ''}
       ${t.uploadError ? `<span class="field-err" role="alert">${t.uploadError}</span>` : ''}
+      ${replyBar}
         <div class="composer-box">
           <div class="mention-pop" id="mention-pop" role="listbox" aria-label="提及成员" hidden></div>
           <button class="icon composer-attach${t.attachments?.some(file => file.pending) ? ' is-uploading' : ''}" data-act="attachment-pick" aria-label="添加附件">${I.plus}</button>
@@ -3230,9 +3246,211 @@ function channelView(timeline) {
     </div>`;
 }
 
+const accountOf = caller => String(caller || '').replace(/^user:/, '');
+const copyableTextOf = row => String(row?.body ?? '').trim();
+const replySnippetOf = body => {
+  const s = String(body ?? '').replace(/\s+/g, ' ').trim();
+  return s.length > 120 ? `${s.slice(0, 120)}…` : s;
+};
+
+function senderNameOf(row) {
+  if (!row) return '';
+  if (row.origin === 'user' || String(row.from || '').startsWith('user:')) {
+    const myCaller = myCallerOf(P);
+    const myName = P.me?.display_name || P.me?.account || '';
+    return row.sender_name || (myCaller && row.from === myCaller ? myName : '') || accountOf(row.from);
+  }
+  return agentName(row.from || '') || row.origin || 'main';
+}
+
+function markRecalledReferences(cid, id, recalledAt) {
+  let touched = false;
+  if (P.msgMenu?.id === id) {
+    P.msgMenu = null;
+    touched = true;
+  }
+  const tab = tabOf(cid);
+  if (tab?.replyTo?.id === id) {
+    tab.replyTo = null;
+    touched = true;
+  }
+  const tl = P.timelines[cid];
+  if (tl) {
+    for (const row of tl.rows) {
+      if (row.reply_to === id && row.reply_preview && !row.reply_preview.recalled_at) {
+        row.reply_preview = { ...row.reply_preview, body: '', recalled_at: recalledAt };
+        touched = true;
+      }
+    }
+  }
+  return touched;
+}
+
+function resolveQuote(ch, row) {
+  if (!row?.reply_to || row.event_type === 'ui_answer') return null;
+  const live = timelineOf(ch).rows.find(r => r.id === row.reply_to);
+  if (live) {
+    if (live.recalled_at) return { id: row.reply_to, recalled: true, senderName: '', body: '', hasAttachments: false };
+    return {
+      id: row.reply_to,
+      recalled: false,
+      senderName: senderNameOf(live),
+      body: replySnippetOf(live.body),
+      hasAttachments: Array.isArray(live.attachments) && live.attachments.length > 0,
+    };
+  }
+  const preview = row.reply_preview;
+  if (!preview) return null;
+  if (preview.recalled_at) return { id: row.reply_to, recalled: true, senderName: '', body: '', hasAttachments: false };
+  return {
+    id: row.reply_to,
+    recalled: false,
+    senderName: preview.sender_name || '',
+    body: replySnippetOf(preview.body),
+    hasAttachments: Boolean(preview.has_attachments),
+  };
+}
+
+function msgMenuItems(row, ch) {
+  const kind = timelineKind(row, myCallerOf(P));
+  if (!['me', 'other', 'chat'].includes(kind)) return { canReply: false, canCopy: false, canRecall: false };
+  const archived = isArchivedChannel(channelOf(ch));
+  const myCaller = myCallerOf(P);
+  const myRole = P.me?.role ?? (isOwner(P) ? 'owner' : 'member');
+  const canReply = !archived && Number(row.id) > 0;
+  const canCopy = Boolean(copyableTextOf(row));
+  const canRecall = (kind === 'me' || kind === 'other') && canRecallMessage(row, { myCaller, myRole, archived });
+  return { canReply, canCopy, canRecall };
+}
+
+function msgMenuPopover() {
+  if (!P.msgMenu || P.view !== 'channel' || P.active !== P.msgMenu.ch || P.modal || P.preview || P.canvasStage) return '';
+  const { ch, id } = P.msgMenu;
+  const row = uiRowOf(ch, id);
+  if (!row || row.recalled_at) return '';
+  const { canReply, canCopy, canRecall } = msgMenuItems(row, ch);
+  const items = [];
+  if (canCopy) items.push(`<button type="button" class="msg-menu-item" role="menuitem" data-act="copy-msg" data-id="${row.id}" data-cid="${esc(ch)}">${I.copy}<span>复制</span></button>`);
+  if (canReply) items.push(`<button type="button" class="msg-menu-item" role="menuitem" data-act="reply-msg" data-id="${row.id}" data-cid="${esc(ch)}">${I.reply}<span>回复</span></button>`);
+  if (canRecall) {
+    if (items.length) items.push('<div class="msg-menu-sep" role="separator"></div>');
+    items.push(`<button type="button" class="msg-menu-item msg-menu-item-danger" role="menuitem" data-act="recall-msg" data-id="${row.id}" data-cid="${esc(ch)}"${P.recallingIds.has(row.id) ? ' disabled' : ''}>${I.recall}<span>撤回</span></button>`);
+  }
+  if (!items.length) return '';
+  return `<div class="msg-menu" id="msg-menu" role="menu" aria-label="消息更多操作" data-cid="${esc(ch)}" data-id="${row.id}">${items.join('')}</div>`;
+}
+
+function positionMsgMenu() {
+  const menu = $('#msg-menu');
+  if (!menu || !P.msgMenu) return;
+  const trigger = document.getElementById?.(`msg-more-${P.msgMenu.id}`) || $(`#msg-more-${P.msgMenu.id}`);
+  const anchor = trigger?.getBoundingClientRect?.();
+  const box = menu.getBoundingClientRect?.();
+  if (!anchor || !box || (!anchor.width && !anchor.height && !anchor.top && !anchor.left)) return;
+  const vw = window.innerWidth || 1280;
+  const vh = window.innerHeight || 800;
+  const mw = box.width || 160;
+  const mh = box.height || 120;
+  const pad = 8;
+  const gap = 6;
+  let left = anchor.right - mw;
+  if (left < pad) left = anchor.left;
+  left = Math.max(pad, Math.min(left, vw - mw - pad));
+  let top = anchor.bottom + gap;
+  if (top + mh > vh - pad && anchor.top - gap - mh >= pad) {
+    top = anchor.top - gap - mh;
+  } else {
+    top = Math.max(pad, Math.min(top, vh - mh - pad));
+  }
+  menu.style.setProperty('left', `${Math.round(left)}px`);
+  menu.style.setProperty('top', `${Math.round(top)}px`);
+}
+
+function showToast(text, autoHideMs = 0) {
+  clearTimeout(P.toastTimer);
+  P.toastTimer = null;
+  P.toast = text;
+  if (autoHideMs > 0) {
+    const page = P;
+    page.toastTimer = setTimeout(() => {
+      if (page !== P || page.toast !== text) return;
+      page.toast = '';
+      page.toastTimer = null;
+      render();
+    }, autoHideMs);
+  }
+}
+
+async function copyText(text) {
+  if (navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch { /* 非安全上下文 HTTP 降级为 execCommand */ }
+  }
+  if (typeof document.createElement !== 'function' || typeof document.execCommand !== 'function') return false;
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  ta.setAttribute?.('readonly', '');
+  ta.className = 'sr-only';
+  document.body.append(ta);
+  ta.select?.();
+  let ok = false;
+  try { ok = Boolean(document.execCommand('copy')); } catch { ok = false; }
+  ta.remove?.();
+  return ok;
+}
+
+function flashMessage(id) {
+  const sc = $('#tl-scroll');
+  const target = sc?.querySelector?.(`[data-mark="${id}"]`);
+  if (!target) return;
+  target.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
+  for (const el of document.querySelectorAll?.('.msg.msg-flash') ?? []) el.classList.remove('msg-flash');
+  clearTimeout(P.flashTimer);
+  target.classList?.add?.('msg-flash');
+  const page = P;
+  page.flashTimer = setTimeout(() => {
+    target.classList?.remove?.('msg-flash');
+    if (page === P) page.flashTimer = null;
+  }, 1400);
+}
+
+function clearOpenMessageActions() {
+  for (const open of document.querySelectorAll?.('.msg.actions-open') ?? []) open.classList.remove('actions-open');
+}
+
+function recalledText(row) {
+  const myCaller = myCallerOf(P);
+  const senderName = row.sender_name || accountOf(row.from) || '';
+  const recalledBy = row.recalled_by || row.from || '';
+  const recalledByName = row.recalled_by_name || accountOf(recalledBy) || '';
+  if (recalledBy === row.from) {
+    return myCaller && row.from === myCaller ? '你撤回了一条消息' : `${senderName} 撤回了一条消息`;
+  }
+  return myCaller && recalledBy === myCaller
+    ? `你撤回了 ${senderName} 的一条消息`
+    : `${recalledByName} 撤回了 ${senderName} 的一条消息`;
+}
+
 function timelineItem(row, decisions) {
   const kind = timelineKind(row, myCallerOf(P));
   if (kind === 'notice') return noticeItem(row);
+  if (kind === 'recalled') {
+    const ch = row.channel || P.active;
+    const archived = isArchivedChannel(channelOf(ch));
+    const myCaller = myCallerOf(P);
+    const recalledBy = row.recalled_by || row.from || '';
+    const saved = P.recalledDrafts.get(row.id);
+    const canReedit = !archived
+      && recalledBy === row.from
+      && Boolean(myCaller && row.from === myCaller)
+      && Boolean(saved && ((saved.body && saved.body.length > 0) || (Array.isArray(saved.attachments) && saved.attachments.length > 0)));
+    const reeditBtn = canReedit
+      ? `<button type="button" class="msg-reedit-btn" data-act="reedit-msg" data-id="${row.id}" data-cid="${esc(ch)}">重新编辑</button>`
+      : '';
+    return `<div class="notice msg-recalled" data-mark="${row.id}"${row.id === timelineOf(row.channel).firstUnread ? ' id="first-unread"' : ''}><span>${esc(recalledText(row))}</span>${reeditBtn}</div>`;
+  }
   if (kind === 'me' || kind === 'other' || kind === 'chat') {
     const uiHtml = row.ui && window.OCTO_GENUI
       ? window.OCTO_GENUI.renderUiBlock(row.ui, { messageId: row.id, answer: row.ui_answer, busy: Boolean(P.busy[`ui:${row.id}`]), error: P.uiErr[row.id], draft: P.uiDraft[row.id] })
@@ -3242,17 +3460,32 @@ function timelineItem(row, decisions) {
       : '';
     const sysI18n = row.ui?._system_i18n === true;
     const myName = P.me?.display_name || P.me?.account || '';
+    const ch = row.channel || P.active;
+    const { canReply, canCopy, canRecall } = msgMenuItems(row, ch);
+    const hasMore = canCopy || canReply || canRecall;
+    const hasActions = canReply || hasMore;
+    const menuOpen = Boolean(P.msgMenu && P.msgMenu.ch === ch && P.msgMenu.id === row.id);
     const senderHeader = kind === 'me'
-      ? `<strong class="msg-sender" translate="no">${esc(row.sender_name || myName || row.from.replace(/^user:/, ''))}</strong>`
+      ? `<strong class="msg-sender" translate="no">${esc(row.sender_name || myName || accountOf(row.from))}</strong>`
       : kind === 'other'
-        ? `<strong class="msg-sender" translate="no">${esc(row.sender_name || row.from.replace(/^user:/, ''))}</strong>${row.sender_role === 'owner' ? '<span class="tag msg-role">所有者</span>' : ''}`
+        ? `<strong class="msg-sender" translate="no">${esc(row.sender_name || accountOf(row.from))}</strong>${row.sender_role === 'owner' ? '<span class="tag msg-role">所有者</span>' : ''}`
         : '';
+    const metaInner = `${senderHeader}${time(row.created_at)}`;
+    const actionsHtml = hasActions
+      ? `<div class="msg-actions" role="toolbar" aria-label="消息操作">${canReply ? `<button type="button" class="msg-act-btn" data-act="reply-msg" data-id="${row.id}" data-cid="${esc(ch)}" aria-label="回复" title="回复">${I.reply}</button>` : ''}${hasMore ? `<button type="button" class="msg-act-btn${menuOpen ? ' is-open' : ''}" id="msg-more-${row.id}" data-act="msg-menu" data-id="${row.id}" data-cid="${esc(ch)}" aria-label="更多" title="更多" aria-haspopup="menu" aria-expanded="${menuOpen ? 'true' : 'false'}"${menuOpen ? ' aria-controls="msg-menu"' : ''}>${I.more}</button>` : ''}</div>`
+      : '';
+    const quote = resolveQuote(ch, row);
+    const quoteHtml = quote
+      ? (quote.recalled
+        ? '<div class="msg-quote is-recalled"><span class="msg-quote-text">原消息已撤回</span></div>'
+        : `<button type="button" class="msg-quote" data-act="jump-msg" data-id="${quote.id}" data-cid="${esc(ch)}"><span class="msg-quote-sender" translate="no">${esc(quote.senderName)}</span>${quote.body ? `<span class="msg-quote-text" translate="no">${esc(quote.body)}</span>` : quote.hasAttachments ? '<span class="msg-quote-text">[附件]</span>' : ''}</button>`)
+      : '';
     const botAvatar = kind === 'chat'
       ? '<span class="msg-bot-av" aria-hidden="true"><img src="assets/logo-small.png" width="24" height="24" alt=""></span>'
       : '';
     const msgClass = kind === 'me' ? ' me' : kind === 'other' ? ' other' : ' bot';
-    return `<div class="msg${msgClass}" data-mark="${row.id}"${row.id === timelineOf(row.channel).firstUnread ? ' id="first-unread"' : ''}>${botAvatar}<div class="msg-col">
-      <span class="meta">${senderHeader}${time(row.created_at)}</span><div class="bubble"><div class="md"${sysI18n ? '' : ' translate="no"'}>${renderMarkdown(row)}</div>${uiHtml}${canvasHtml}${attachmentList(row.attachments)}</div></div></div>`;
+    return `<div class="msg${msgClass}${menuOpen ? ' menu-open' : ''}" data-mark="${row.id}"${hasActions ? ' data-has-actions="1"' : ''}${row.id === timelineOf(row.channel).firstUnread ? ' id="first-unread"' : ''}>${botAvatar}<div class="msg-col">
+      <span class="meta">${metaInner}</span><div class="bubble-row"><div class="bubble">${quoteHtml}<div class="md"${sysI18n ? '' : ' translate="no"'}>${renderMarkdown(row)}</div>${uiHtml}${canvasHtml}${attachmentList(row.attachments)}</div>${actionsHtml}</div></div></div>`;
   }
   const card = APPR.cardOf(row, decisions);
   if (!card) return '';
@@ -3981,12 +4214,20 @@ async function send() {
   try {
     const members = P.data[`channelMembers:${ch}`]?.value?.members ?? [];
     const mentions = detectMentions(body, members);
-    const row = await write(`post:${ch}`, 'channel.post', { channel: ch, ...(body ? { body } : {}), ...(mentions ? { mentions } : {}), ...(attachments.length ? { attachments: attachments.map(file => file.ref) } : {}) });
+    const replyToId = t.replyTo?.id ?? null;
+    const row = await write(`post:${ch}`, 'channel.post', {
+      channel: ch,
+      ...(body ? { body } : {}),
+      ...(mentions ? { mentions } : {}),
+      ...(attachments.length ? { attachments: attachments.map(file => file.ref) } : {}),
+      ...(replyToId ? { reply_to: replyToId } : {}),
+    });
     if (page !== P) return;
     if (t.draft.trim() === body) {
       t.draft = '';
       t.draftClearSeq = (t.draftClearSeq ?? 0) + 1;
     }
+    if (t.replyTo?.id === replyToId) t.replyTo = null;
     t.attachments = t.attachments?.filter(file => !attachments.includes(file));
     t.uploadError = '';
     const tl = timelineOf(ch);
@@ -4005,6 +4246,36 @@ async function send() {
     P.sendErr[ch] = true;
   }
   render();
+}
+
+async function recallMessage(cid, id) {
+  if (P.recallingIds.has(id)) return;
+  const page = P;
+  P.recallingIds.add(id);
+  render();
+  try {
+    const res = await cmd('channel.recall', { channel: cid, id });
+    if (page !== P) return;
+    if (res?.original_body !== undefined || (Array.isArray(res?.original_attachments) && res.original_attachments.length)) {
+      P.recalledDrafts.set(id, {
+        body: typeof res.original_body === 'string' ? res.original_body : '',
+        attachments: Array.isArray(res.original_attachments) ? res.original_attachments : [],
+      });
+    }
+    const tl = P.timelines[cid];
+    if (tl && res?.message) addRows(tl, [res.message]);
+    if (res?.message?.recalled_at) markRecalledReferences(cid, id, res.message.recalled_at);
+    if (P.copilotActive && cid === dockChannel()) syncCopilotDock();
+  } catch (error) {
+    if (error instanceof SessionEnded || page !== P) return;
+    console.error(error);
+    showToast('撤回失败', 3000);
+  } finally {
+    if (page === P) {
+      P.recallingIds.delete(id);
+      render();
+    }
+  }
 }
 
 function uiRowOf(ch, msgId) {
@@ -4188,8 +4459,8 @@ function go({ dataset: d }) {
   const switching = P.view !== d.view
     || (nextSet && P.set !== nextSet)
     || (d.view === 'project-settings' && (d.pid ?? P.projectId) !== P.psProject);
-  if (switching) { clearComposing(); closeMentionPop(); }
-  if (d.view !== 'channel') { CAP?.cancel(); closeMentionPop(); }
+  if (switching) { clearComposing(); closeMentionPop(); P.msgMenu = null; }
+  if (d.view !== 'channel') { CAP?.cancel(); closeMentionPop(); P.msgMenu = null; }
   BROWSERS.close();
   ACTIVITY.dismissMenu();
   if (d.view === 'schedules' && d.pid && projectOf(d.pid)) {
@@ -4275,6 +4546,113 @@ const ACT = {
   side: () => { P.sideCollapsed = !P.sideCollapsed; P.projPanel = false; S.focus = P.sideCollapsed ? '#side-open' : '#side-close'; },
   go,
   send: () => { send(); return false; },
+  'msg-menu': el => {
+    const cid = el.dataset.cid || P.active;
+    const id = Number(el.dataset.id);
+    if (!cid || !(id > 0)) return false;
+    if (P.msgMenu && P.msgMenu.ch === cid && P.msgMenu.id === id) {
+      P.msgMenu = null;
+      S.focus = `#msg-more-${id}`;
+      S.keepScroll = true;
+      return;
+    }
+    P.msgMenu = { ch: cid, id };
+    S.focus = '#msg-menu [role="menuitem"]';
+    S.keepScroll = true;
+  },
+  'copy-msg': el => {
+    const cid = el.dataset.cid || P.active;
+    const id = Number(el.dataset.id);
+    P.msgMenu = null;
+    clearOpenMessageActions();
+    const row = cid && id > 0 ? uiRowOf(cid, id) : null;
+    const text = copyableTextOf(row);
+    if (!text) { render(); return false; }
+    const page = P;
+    void copyText(text).then(ok => {
+      if (page !== P) return;
+      showToast(ok ? '已复制' : '复制失败', 2400);
+      render();
+    });
+    render();
+    return false;
+  },
+  'reply-msg': el => {
+    const cid = el.dataset.cid || P.active;
+    const id = Number(el.dataset.id);
+    P.msgMenu = null;
+    clearOpenMessageActions();
+    if (!cid || !(id > 0) || isArchivedChannel(channelOf(cid))) return;
+    const row = uiRowOf(cid, id);
+    if (!row || row.recalled_at) return;
+    const t = tabOf(cid);
+    if (!t) return;
+    t.replyTo = {
+      id: row.id,
+      senderName: senderNameOf(row),
+      body: replySnippetOf(row.body),
+      hasAttachments: Array.isArray(row.attachments) && row.attachments.length > 0,
+      origin: row.origin,
+    };
+    if (P.active === cid) S.focus = '#composer';
+  },
+  'cancel-reply': el => {
+    const cid = el.dataset.cid || P.active;
+    const t = cid ? tabOf(cid) : null;
+    if (!t || !t.replyTo) return false;
+    t.replyTo = null;
+    if (P.active === cid) S.focus = '#composer';
+  },
+  'jump-msg': el => {
+    const id = Number(el.dataset.id);
+    if (id > 0) flashMessage(id);
+    return false;
+  },
+  'recall-msg': el => {
+    const cid = el.dataset.cid || P.active;
+    const id = Number(el.dataset.id);
+    P.msgMenu = null;
+    clearOpenMessageActions();
+    if (!cid || !(id > 0) || P.recallingIds.has(id)) { render(); return false; }
+    void recallMessage(cid, id);
+    return false;
+  },
+  'reedit-msg': el => {
+    const cid = el.dataset.cid || P.active;
+    const id = Number(el.dataset.id);
+    if (!cid || !(id > 0) || isArchivedChannel(channelOf(cid))) return false;
+    const saved = P.recalledDrafts.get(id);
+    if (!saved) return false;
+    const t = tabOf(cid);
+    if (!t) return false;
+    if (saved.body) {
+      if (!t.draft || !t.draft.trim()) {
+        t.draft = saved.body;
+      } else if (t.draft !== saved.body) {
+        t.draft = `${t.draft}\n${saved.body}`;
+      }
+    }
+    if (Array.isArray(saved.attachments) && saved.attachments.length) {
+      t.attachments ??= [];
+      for (const a of saved.attachments) {
+        if (!a?.ref || t.attachments.some(item => item.ref === a.ref)) continue;
+        t.attachments.push({ ref: a.ref, name: a.name, size: a.size, kind: a.kind, pending: false });
+      }
+    }
+    closeMentionPop();
+    if (P.active === cid) S.focus = '#composer';
+    render();
+    if (P.active === cid) {
+      const ta = $('#composer');
+      if (ta) {
+        if (ta.value !== t.draft) ta.value = t.draft;
+        ta.focus?.();
+        try { ta.setSelectionRange?.(ta.value.length, ta.value.length); } catch { /* ignore */ }
+        updateComposer(ta, false, cid);
+      }
+    }
+    return false;
+  },
   'genui-action': (el, e) => {
     if (e && e.isTrusted === false) return false;
     const rawMsg = el.dataset.msg || '';
@@ -4343,7 +4721,7 @@ const ACT = {
     openModal({ kind: 'newch', pid }, el);
   },
   'request-grant-ok': () => { void submitRequestGrant(); return false; },
-  'toast-dismiss': () => { P.toast = ''; },
+  'toast-dismiss': () => { clearTimeout(P.toastTimer); P.toastTimer = null; P.toast = ''; },
   'ch-pin': el => {
     const id = el.dataset.id, c = channelOf(id), page = P;
     if (!c || isArchivedChannel(c) || P.busy[`ch-pin:${id}`]) return false;
@@ -5068,7 +5446,7 @@ function render(replaceHash = false) {
   const html = `<div${layout} class="app${panelOpen ? ' has-panel' : ''}${P.drawer ? ' drawer-open' : ''}${P.sideCollapsed ? ' side-off' : ''}">
       ${P.loaded ? sidebar(drawerEntering, projPanelEntering, sideExpanding && !preserveTimeline) : `<aside class="side" id="side" aria-label="导航"${sideLoadingInert ? ' inert' : ''}>${sidebarBrand()}</aside>`}${P.drawer ? `<div class="drawer-scrim${drawerEntering ? ' is-entering' : ''}" data-act="drawer"></div>` : ''}
       <main class="main${viewSwitching ? ' is-switching' : ''}">${topbar(canvasMenuEntering)}${withSideOpen(view(timelineChanged ? timeline : '', { canvasStageEntering, settingsNavEntering }))}</main>${panelRendered}
-    </div>${P.sheet ? APPR.sheet(sheetEntering) : ''}${BROWSERS.overlay(brOverlayEntering)}${P.modal ? modal(P.modal, modalEntering) : ''}${keepPreview ? '' : lightbox(P.preview, previewEntering)}`;
+    </div>${P.sheet ? APPR.sheet(sheetEntering) : ''}${BROWSERS.overlay(brOverlayEntering)}${P.modal ? modal(P.modal, modalEntering) : ''}${msgMenuPopover()}${keepPreview ? '' : lightbox(P.preview, previewEntering)}`;
   const prevWasLoaded = Boolean(renderedTimeline?.loaded);
   const genFrames = new Map(Array.from(root.querySelectorAll(genFrameSelector), frame => [genFrameKey(frame), frame]));
   if (preserveTimeline) {
@@ -5189,6 +5567,7 @@ function render(replaceHash = false) {
   if (pageScroll && S.pageKey === pageWas) pageScroll.scrollTop = pageTop;
   if (P.reveal && P.view === 'channel' && P.active) { document.getElementById(`tab-${P.active}`)?.parentElement.scrollIntoView({ block: 'nearest', inline: 'nearest' }); P.reveal = false; }
   composerSize($('#composer'));
+  positionMsgMenu();
   restorePanelScroll(oldRecords);
   ACTIVITY.scrollHighlightedRecord($('.panel-body'));
   ACTIVITY.maybeAutoFill($('.panel-body'));
@@ -5576,7 +5955,23 @@ root.addEventListener('drop', e => {
 function handleRootClick(e) {
   if (e.target?.id === 'composer') updateMentionPop(e.target);
   const el = e.target.closest('[data-act]');
-  if (!el || !ACT[el.dataset.act]) return;
+  if (!el || !ACT[el.dataset.act]) {
+    if (S.phase === 'app' && !P.modal && !e.target?.closest?.('a, button, input, textarea, select, label, summary, video, audio, iframe, [data-act]')) {
+      const bubble = e.target?.closest?.('.msg[data-has-actions="1"] .bubble');
+      const isTouchLike = Boolean(window.matchMedia?.('(hover: none), (max-width: 760px)')?.matches || window.innerWidth <= 760);
+      if (bubble && isTouchLike) {
+        const msg = bubble.closest('.msg[data-has-actions="1"]');
+        if (msg) {
+          const wasOpen = msg.classList.contains('actions-open');
+          for (const open of document.querySelectorAll('.msg.actions-open')) {
+            if (open !== msg) open.classList.remove('actions-open');
+          }
+          msg.classList.toggle('actions-open', !wasOpen);
+        }
+      }
+    }
+    return;
+  }
   if (e.isTrusted === false && (genShell || el.dataset.aiHumanOnly === 'true')) return;
   if ((el.dataset.act === 'scrim' || el.dataset.act === 'sheet-scrim' || el.classList?.contains('asset-scrim')) && e.target !== el) return;
   if (S.phase === 'app' && P.modal && !el.closest('.modal') && el.dataset.act !== 'scrim') return;
@@ -5638,6 +6033,7 @@ root.addEventListener('input', e => {
 });
 root.addEventListener('scroll', e => {
   if (e.target.id === 'tl-scroll') {
+    if (P.msgMenu) { P.msgMenu = null; render(); }
     markRead();
     const sc = e.target, ch = sc.dataset.ch, t = tabOf(ch);
     const distFromBottom = Math.max(0, sc.scrollHeight - sc.scrollTop - sc.clientHeight);
@@ -5656,7 +6052,30 @@ root.addEventListener('keydown', e => {
     if (e.key === 'Enter' || e.key === 'Tab') { e.preventDefault(); pickMention(); return; }
     if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation?.(); closeMentionPop(); return; }
   }
+  if (id === 'composer' && e.key === 'Escape' && !isComposingEvent(e)) {
+    const t = P.active ? tabOf(P.active) : null;
+    if (t?.replyTo) {
+      e.preventDefault();
+      e.stopPropagation?.();
+      t.replyTo = null;
+      S.focus = '#composer';
+      render();
+      return;
+    }
+  }
   if (id === 'composer' && e.key === 'Enter' && !e.shiftKey && !isComposingEvent(e)) { e.preventDefault(); send(); return; }
+  if (e.target?.closest?.('#msg-menu') && ['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(e.key)) {
+    const items = [...document.querySelectorAll('#msg-menu [role="menuitem"]:not([disabled])')];
+    if (items.length) {
+      e.preventDefault();
+      const idx = items.indexOf(e.target);
+      const next = e.key === 'Home' ? 0
+        : e.key === 'End' ? items.length - 1
+          : (idx + (e.key === 'ArrowDown' ? 1 : items.length - 1)) % items.length;
+      items[next]?.focus?.();
+    }
+    return;
+  }
   const enterAct = ENTER[id] ?? (e.target.dataset?.deny ? 'deny-ok' : null);
   if (enterAct && e.key === 'Enter' && !isComposingEvent(e)) { e.preventDefault(); if (ACT[enterAct]({ dataset: { id: e.target.dataset?.deny } }) !== false) render(); return; }
   // 待确认列表：上下键移动选中，宽屏右侧详情跟着切换。
@@ -5697,6 +6116,15 @@ document.addEventListener('keydown', e => {
     return;
   }
   if (P.preview) { P.preview = null; render(); return; }
+  if (P.msgMenu) {
+    const prevId = P.msgMenu.id;
+    P.msgMenu = null;
+    S.focus = `#msg-more-${prevId}`;
+    S.keepScroll = true;
+    e.preventDefault?.();
+    render();
+    return;
+  }
   if (P.modal?.kind === 'alerts' && P.confirm?.kind === 'worker-stop') ACT['confirm-cancel']();
   else if (P.modal) { if (P.modal.busy) return; closeModal(); }
   else if (P.navOpen) { P.navOpen = false; S.focus = '#settings-nav-btn'; }
@@ -5715,6 +6143,10 @@ document.addEventListener('keydown', e => {
 document.addEventListener('click', e => {
   if (S.phase !== 'app') return;
   if (mentionPop.open && !e.target?.closest?.('.composer-box')) closeMentionPop();
+  if (P.msgMenu && !e.target?.closest?.('#msg-menu') && !e.target?.closest?.('[data-act="msg-menu"]')) { P.msgMenu = null; render(); }
+  if (!e.target?.closest?.('.msg.actions-open') && !e.target?.closest?.('#msg-menu')) {
+    for (const open of document.querySelectorAll('.msg.actions-open')) open.classList.remove('actions-open');
+  }
   // 点在别的控件上焦点留在那里，否则回到项目切换按钮。
   if (P.projPanel && !e.target.closest('.project')) {
     P.projPanel = false;

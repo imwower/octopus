@@ -12,6 +12,7 @@ export function recordResultError(result, summary) {
   return result === 'fail' ? '<div class="rec-err">执行失败</div>' : '';
 }
 const svg = d => `<svg viewBox="0 0 24 24" aria-hidden="true">${d}</svg>`;
+const strokeSvg = d => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${d}</svg>`;
 export const I = {
   menu: svg('<path d="M4 7h16M4 12h16M4 17h16"/>'),
   info: svg('<circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/>'),
@@ -35,7 +36,10 @@ export const I = {
   refresh: svg('<path d="M20 11a8 8 0 1 0-2.3 6.3M20 5v6h-6"/>'),
   expand: svg('<path d="M9 4H4v5M15 4h5v5M9 20H4v-5M15 20h5v-5"/>'),
   dockRight: svg('<rect x="3.5" y="4.5" width="17" height="15" rx="2.5"/><path d="M14.5 4.5v15M6.8 12h4.7M9.3 9.5L11.8 12l-2.5 2.5"/>'),
-  more: svg('<path d="M6 12h.01M12 12h.01M18 12h.01" stroke-width="2.6"/>'),
+  more: strokeSvg('<circle cx="5" cy="12" r="1.8" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.8" fill="currentColor" stroke="none"/><circle cx="19" cy="12" r="1.8" fill="currentColor" stroke="none"/>'),
+  reply: strokeSvg('<path d="M5.5 5.5h13A2.5 2.5 0 0 1 21 8v7.5a2.5 2.5 0 0 1-2.5 2.5H10l-4.5 3v-3H5.5A2.5 2.5 0 0 1 3 15.5V8a2.5 2.5 0 0 1 2.5-2.5Z"/><circle cx="8.5" cy="11.75" r="1.15" fill="currentColor" stroke="none"/><circle cx="12" cy="11.75" r="1.15" fill="currentColor" stroke="none"/><circle cx="15.5" cy="11.75" r="1.15" fill="currentColor" stroke="none"/>'),
+  copy: strokeSvg('<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5.5 15H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v.5"/>'),
+  recall: strokeSvg('<path d="M9 5.5L4 10.5l5 5"/><path d="M4 10.5h9a5 5 0 0 1 0 10h-2"/>'),
   eye: svg('<path d="M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6-10-6-10-6z"/><circle cx="12" cy="12" r="3"/>'),
   eyeOff: svg('<path d="M3 3l18 18M10.6 10.6a3 3 0 0 0 4.2 4.2M9.9 5.2A10.7 10.7 0 0 1 12 5c6.5 0 10 7 10 7a17 17 0 0 1-3.2 4.1M6.6 6.6C3.9 8.4 2 12 2 12s3.5 7 10 7a10.6 10.6 0 0 0 3.4-.6"/>'),
   pin: svg('<path d="M12 17v5M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16h14v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V6a1 1 0 0 1 1-1h.5a1 1 0 0 0 0-2h-9a1 1 0 0 0 0 2H8a1 1 0 0 1 1 1z"/>'),

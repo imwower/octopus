@@ -76,6 +76,8 @@ const rowSchema = z.object({
   decided_by: z.string().nullable(),
   reject_reason: z.string().nullable(),
   mentions: json(z.array(z.string())).nullable(),
+  recalled_at: z.string().nullable(),
+  recalled_by: z.string().nullable(),
 });
 export const channelTriggerModes = ['normal', 'muted'] as const;
 export type ChannelTriggerMode = typeof channelTriggerModes[number];
@@ -138,6 +140,24 @@ const channelMemberDetailSchema = channelMemberSchema.extend({
   status: z.enum(userStatuses),
 });
 export type ChannelMemberDetail = z.output<typeof channelMemberDetailSchema>;
+export interface ProjectMemberView {
+  user_id: string;
+  account: string;
+  display_name: string;
+  role: UserRole;
+  status: UserStatus;
+  is_creator: boolean;
+  channels: { id: string; name: string }[];
+}
+export interface ProjectChannelSummary {
+  id: string;
+  name: string;
+  is_default: boolean;
+  archived_at: number | null;
+  trigger_mode: ChannelTriggerMode;
+  member_count: number;
+  member_ids: string[];
+}
 // 产物的归属由 daemon 按保存者的可信身份写入；file 是后端目录里的文件名，只在 daemon 内部用（第 4.5 节）。
 const artifactSchema = z.object({ ref: z.string(), file: z.string(), project: z.string(), channel: z.string(), name: z.string(), size: z.number(), saved_by: z.string(), saved_at: z.string(), source: z.enum(['user', 'agent']), mime: z.string().nullable(), message_id: z.number().nullable() });
 
@@ -614,7 +634,7 @@ export interface ChainStats {
 }
 export type Artifact = z.output<typeof artifactSchema>;
 type CallFields = 'cmd' | 'target' | 'state' | 'authorization' | 'credential_id' | 'credential_version' | 'outcome' | 'finished_at' | 'replay';
-type OptionalFields = 'attachments' | CallFields | 'origin' | 'reply_to' | 'receipt_id' | 'event_type' | 'event_object' | 'ui' | 'ui_answer' | 'ui_response' | 'canvas' | 'peer_run_id' | 'triggered_by' | 'decided_by' | 'reject_reason' | 'mentions';
+type OptionalFields = 'attachments' | CallFields | 'origin' | 'reply_to' | 'receipt_id' | 'event_type' | 'event_object' | 'ui' | 'ui_answer' | 'ui_response' | 'canvas' | 'peer_run_id' | 'triggered_by' | 'decided_by' | 'reject_reason' | 'mentions' | 'recalled_at' | 'recalled_by';
 export type NewRow = Omit<Row, 'id' | 'claimed_at' | 'pause' | OptionalFields> & Partial<Pick<Row, OptionalFields>> & { pause?: PauseNotice };
 export type Change = Partial<Pick<Row, 'status' | 'claimed_at' | 'body' | 'state' | 'authorization' | 'credential_version' | 'outcome' | 'finished_at' | 'replay' | 'decided_by' | 'reject_reason'>>;
 // project 为调用者所在项目，user 查不属于项目的全局记录时为 null；带 channels 时限制为指定频道集合（普通成员可见范围）；带 self 时为 worker 的范围。
@@ -683,6 +703,8 @@ const COLUMN_MIGRATIONS: readonly [string, string, string][] = [
   ['messages', 'decided_by', 'TEXT'],
   ['messages', 'reject_reason', 'TEXT'],
   ['messages', 'mentions', 'TEXT'],
+  ['messages', 'recalled_at', 'TEXT'],
+  ['messages', 'recalled_by', 'TEXT'],
   ['agent_turns', 'triggered_by', 'TEXT'],
   ['agent_sleep', 'triggered_by', 'TEXT'],
 ];
@@ -794,7 +816,9 @@ CREATE TABLE IF NOT EXISTS messages (
   triggered_by TEXT,
   decided_by TEXT,
   reject_reason TEXT,
-  mentions TEXT
+  mentions TEXT,
+  recalled_at TEXT,
+  recalled_by TEXT
 );
 CREATE INDEX IF NOT EXISTS messages_inbox ON messages ("to", status);
 CREATE INDEX IF NOT EXISTS messages_chain ON messages (chain_id);
@@ -1092,6 +1116,8 @@ function mapRow(raw: unknown): Row {
     decided_by: (r.decided_by as string | null) ?? null,
     reject_reason: (r.reject_reason as string | null) ?? null,
     mentions: typeof r.mentions === 'string' ? JSON.parse(r.mentions) as string[] : null,
+    recalled_at: (r.recalled_at as string | null) ?? null,
+    recalled_by: (r.recalled_by as string | null) ?? null,
   };
 }
 
@@ -1330,14 +1356,16 @@ export function openStore(path: string) {
     allChannels: db.prepare('SELECT * FROM channels ORDER BY project, id'),
     addArtifact: db.prepare('INSERT INTO artifacts (ref, file, project, channel, name, size, saved_by, saved_at, source, mime, message_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'),
     channelArtifacts: db.prepare('SELECT * FROM artifacts WHERE project = ? AND channel = ?'),
-    channelLinkMessages: db.prepare(`SELECT ${MESSAGE_LIST_COLUMNS} FROM messages WHERE project = ? AND channel = ? AND kind = 'message' AND hops = 0 AND body LIKE '%http%' ORDER BY created_at DESC, id DESC`),
+    channelLinkMessages: db.prepare(`SELECT ${MESSAGE_LIST_COLUMNS} FROM messages WHERE project = ? AND channel = ? AND kind = 'message' AND hops = 0 AND recalled_at IS NULL AND body LIKE '%http%' ORDER BY created_at DESC, id DESC`),
     bindArtifact: db.prepare('UPDATE artifacts SET message_id = ? WHERE ref = ? AND message_id IS NULL'),
+    unbindMessageArtifacts: db.prepare('UPDATE artifacts SET message_id = NULL WHERE message_id = ?'),
     getArtifact: db.prepare('SELECT * FROM artifacts WHERE ref = ?'),
     listArtifacts: db.prepare('SELECT * FROM artifacts WHERE project = ? ORDER BY saved_at DESC, ref LIMIT ? OFFSET ?'),
     countArtifacts: db.prepare('SELECT COUNT(*) AS n FROM artifacts WHERE project = ?'),
     countArtifactsByFile: db.prepare('SELECT COUNT(*) AS n FROM artifacts WHERE file = ?'),
     deleteArtifact: db.prepare('DELETE FROM artifacts WHERE ref = ?'),
     insert: db.prepare(`INSERT INTO messages (${COLUMNS.map(quote).join(', ')}) VALUES (${COLUMNS.map(() => '?').join(', ')}) RETURNING *`),
+    recallMessage: db.prepare(`UPDATE messages SET recalled_at = ?, recalled_by = ?, body = '', mentions = NULL, attachments = NULL, canvas = NULL, status = CASE WHEN status = 'queued' THEN 'done' ELSE status END WHERE id = ? RETURNING ${MESSAGE_LIST_COLUMNS}`),
     answerUi: db.prepare('UPDATE messages SET ui_answer = ? WHERE id = ? AND ui_answer IS NULL'),
     get: db.prepare(`SELECT ${MESSAGE_LIST_COLUMNS} FROM messages WHERE id = ?`),
     chain: db.prepare(`SELECT ${MESSAGE_LIST_COLUMNS} FROM messages WHERE chain_id = ? ORDER BY id`),
@@ -1369,11 +1397,11 @@ export function openStore(path: string) {
     lastRead: db.prepare('SELECT last_read FROM channel_reads WHERE reader = ? AND channel = ?'),
     // 时间线上的行与 search 的频道范围相同：hops 为 0 的消息（用户消息、chat 的回复）和系统通知。
     unread: db.prepare(`SELECT COUNT(*) AS n FROM messages WHERE project = ? AND channel = ? AND (kind = 'report' OR (kind = 'message' AND hops = 0))
-      AND "from" <> ? AND id > COALESCE((SELECT last_read FROM channel_reads WHERE reader = ? AND channel = ?), 0)`),
+      AND recalled_at IS NULL AND "from" <> ? AND id > COALESCE((SELECT last_read FROM channel_reads WHERE reader = ? AND channel = ?), 0)`),
     unreadByChannel: db.prepare(`SELECT m.channel AS channel, COUNT(*) AS n FROM messages m
       LEFT JOIN channel_reads r ON r.reader = ? AND r.channel = m.channel
       WHERE m.channel IS NOT NULL AND (m.kind = 'report' OR (m.kind = 'message' AND m.hops = 0))
-      AND m."from" <> ? AND m.id > COALESCE(r.last_read, 0) GROUP BY m.channel`),
+      AND m.recalled_at IS NULL AND m."from" <> ? AND m.id > COALESCE(r.last_read, 0) GROUP BY m.channel`),
     sleepers: db.prepare('SELECT address, wake_at AS until FROM agent_sleep ORDER BY address'),
     activeSleepers: db.prepare(`SELECT s.address, s.wake_at AS until FROM agent_sleep s JOIN agents a ON a.address = s.address
       WHERE s.woken_by IS NULL AND a.paused_report IS NULL AND a.stopped_at IS NULL
@@ -1433,8 +1461,8 @@ export function openStore(path: string) {
     return [...new Set(parsed.map(name => name.trim()).filter(Boolean))];
   }
   const events = openEvents(db);
-  const dialogueStmt = db.prepare(`SELECT ${MESSAGE_LIST_COLUMNS} FROM messages WHERE project = ? AND channel = ? AND kind = 'message' AND hops = 0 AND origin IN ('user', 'main') AND NOT EXISTS (SELECT 1 FROM event_deliveries ed WHERE ed.posted = messages.id) ORDER BY id DESC LIMIT ?`);
-  const dialogueBeforeStmt = db.prepare(`SELECT ${MESSAGE_LIST_COLUMNS} FROM messages WHERE project = ? AND channel = ? AND kind = 'message' AND hops = 0 AND origin IN ('user', 'main') AND id < ? AND NOT EXISTS (SELECT 1 FROM event_deliveries ed WHERE ed.posted = messages.id) ORDER BY id DESC LIMIT ?`);
+  const dialogueStmt = db.prepare(`SELECT ${MESSAGE_LIST_COLUMNS} FROM messages WHERE project = ? AND channel = ? AND kind = 'message' AND hops = 0 AND origin IN ('user', 'main') AND recalled_at IS NULL AND NOT EXISTS (SELECT 1 FROM event_deliveries ed WHERE ed.posted = messages.id) ORDER BY id DESC LIMIT ?`);
+  const dialogueBeforeStmt = db.prepare(`SELECT ${MESSAGE_LIST_COLUMNS} FROM messages WHERE project = ? AND channel = ? AND kind = 'message' AND hops = 0 AND origin IN ('user', 'main') AND recalled_at IS NULL AND id < ? AND NOT EXISTS (SELECT 1 FROM event_deliveries ed WHERE ed.posted = messages.id) ORDER BY id DESC LIMIT ?`);
   const lastChannelUserStmt = db.prepare(`SELECT "from" FROM messages WHERE channel = ? AND kind = 'message' AND origin = 'user' AND "from" LIKE 'user:%' ORDER BY id DESC LIMIT 1`);
   const channelUsersStmt = db.prepare(`SELECT DISTINCT "from" FROM messages WHERE channel = ? AND kind = 'message' AND origin = 'user' AND "from" LIKE 'user:%'`);
   const uiVersionById = db.prepare('SELECT * FROM ui_versions WHERE user_id = ? AND id = ?');
@@ -1907,6 +1935,67 @@ export function openStore(path: string) {
     listChannelMembers(ch: string): ChannelMemberDetail[] {
       return statements.listChannelMembers.all(ch).map(channelMemberDetail);
     },
+    listProjectMembers(projectId: string, allowedChannelIds?: ReadonlySet<string>): { members: ProjectMemberView[]; channels: ProjectChannelSummary[] } {
+      const rawProj = statements.getProject.get(projectId);
+      if (!rawProj) return { members: [], channels: [] };
+      const proj = project(rawProj);
+      const projectChannels = statements.listChannels.all(projectId)
+        .map(channel)
+        .filter(ch => allowedChannelIds === undefined || allowedChannelIds.has(ch.id));
+      const byUserId = new Map<string, ProjectMemberView>();
+      const channels: ProjectChannelSummary[] = [];
+      for (const ch of projectChannels) {
+        const chMembers = statements.listChannelMembers.all(ch.id).map(channelMemberDetail);
+        channels.push({
+          id: ch.id,
+          name: ch.name,
+          is_default: ch.is_default,
+          archived_at: ch.archived_at,
+          trigger_mode: ch.trigger_mode,
+          member_count: chMembers.length,
+          member_ids: chMembers.map(m => m.user_id),
+        });
+        for (const m of chMembers) {
+          let entry = byUserId.get(m.user_id);
+          if (!entry) {
+            entry = {
+              user_id: m.user_id,
+              account: m.account,
+              display_name: m.display_name,
+              role: m.role,
+              status: m.status,
+              is_creator: m.user_id === proj.created_by,
+              channels: [],
+            };
+            byUserId.set(m.user_id, entry);
+          }
+          entry.channels.push({ id: ch.id, name: ch.name });
+        }
+      }
+      if (proj.created_by && !byUserId.has(proj.created_by)) {
+        const rawCreator = statements.getUser.get(proj.created_by);
+        if (rawCreator) {
+          const creator = user(rawCreator);
+          byUserId.set(creator.id, {
+            user_id: creator.id,
+            account: creator.account,
+            display_name: creator.display_name,
+            role: creator.role,
+            status: creator.status,
+            is_creator: true,
+            channels: [],
+          });
+        }
+      }
+      const statusRank = (s: UserStatus) => (s === 'active' ? 0 : 1);
+      const roleRank = (m: ProjectMemberView) => (m.is_creator ? 0 : m.role === 'owner' ? 1 : 2);
+      const members = [...byUserId.values()].sort((a, b) =>
+        statusRank(a.status) - statusRank(b.status)
+        || roleRank(a) - roleRank(b)
+        || a.account.localeCompare(b.account),
+      );
+      return { members, channels };
+    },
     channelMemberCount(ch: string): number {
       return z.object({ n: z.number() }).parse(statements.channelMemberCount.get(ch)).n;
     },
@@ -2142,8 +2231,16 @@ export function openStore(path: string) {
     recentChannelBackground(ch: string, excludeIds: ReadonlySet<number>, limit = 20): Row[] {
       const lastMain = db.prepare(`SELECT MAX(id) AS id FROM messages WHERE channel = ? AND kind = 'message' AND hops = 0 AND origin = 'main'`).get(ch) as { id: number | null } | undefined;
       const afterId = lastMain?.id ?? 0;
-      const rows = cachedStmt(`SELECT ${MESSAGE_LIST_COLUMNS} FROM messages WHERE channel = ? AND kind = 'message' AND hops = 0 AND origin = 'user' AND "to" = 'channel' AND status = 'done' AND id > ? ORDER BY id DESC LIMIT ?`).all(ch, afterId, limit).map(row);
+      const rows = cachedStmt(`SELECT ${MESSAGE_LIST_COLUMNS} FROM messages WHERE channel = ? AND kind = 'message' AND hops = 0 AND origin = 'user' AND "to" = 'channel' AND status = 'done' AND recalled_at IS NULL AND id > ? ORDER BY id DESC LIMIT ?`).all(ch, afterId, limit).map(row);
       return rows.filter(r => !excludeIds.has(r.id)).reverse();
+    },
+    recallMessage(id: number, recalledBy: string, at = new Date().toISOString()): Row {
+      return transaction(() => {
+        const updated = statements.recallMessage.get(at, recalledBy, id);
+        if (!updated) throw new Error(`消息不存在：${id}`);
+        statements.unbindMessageArtifacts.run(id);
+        return row(updated);
+      });
     },
     update(id: number, change: Change) {
       updateByKey('messages', 'id', id, change);

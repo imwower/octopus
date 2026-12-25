@@ -2936,3 +2936,38 @@ test('右侧抽屉成员页签仅在多人频道展示、单人自动回退状�
   assert.deepEqual(detectMentions('找 @admin 确认', sampleMembers), ['admin']);
   assert.equal(detectMentions('发给 alice@example.com', sampleMembers), null);
 });
+
+test('消息撤回纯函数：canRecallMessage 权限矩阵与 timelineKind/countsUnread 撤回态', async () => {
+  const { canRecallMessage, timelineKind, countsUnread, firstUnreadId } = await import('./model.js');
+  const aliceMsg = { id: 10, channel: 'ch1', kind: 'message', hops: 0, origin: 'user', from: 'user:alice', to: 'channel', body: 'hi', recalled_at: null };
+  const adminMsg = { id: 11, channel: 'ch1', kind: 'message', hops: 0, origin: 'user', from: 'user:admin', to: 'channel', body: 'ok', recalled_at: null };
+  const botMsg = { id: 12, channel: 'ch1', kind: 'message', hops: 0, origin: 'main', from: 'main.ch1.local', to: 'channel', body: 'reply', recalled_at: null };
+  const uiAnswer = { id: 13, channel: 'ch1', kind: 'message', hops: 0, origin: 'user', from: 'user:alice', to: 'main.ch1.local', event_type: 'ui_answer', body: 'yes', recalled_at: null };
+  const recalledRow = { ...aliceMsg, body: '', recalled_at: '2026-12-23T11:00:00.000Z', recalled_by: 'user:alice' };
+  const reportRow = { id: 14, channel: 'ch1', kind: 'report', hops: 0, origin: 'daemon', from: 'daemon', body: 'notice' };
+  const innerHop = { ...aliceMsg, id: 15, hops: 1 };
+
+  // canRecallMessage 矩阵
+  assert.equal(canRecallMessage(aliceMsg, { myCaller: 'user:alice', myRole: 'member', archived: false }), true);
+  assert.equal(canRecallMessage(aliceMsg, { myCaller: 'user:admin', myRole: 'owner', archived: false }), true);
+  assert.equal(canRecallMessage(adminMsg, { myCaller: 'user:alice', myRole: 'member', archived: false }), false);
+  assert.equal(canRecallMessage(aliceMsg, { myCaller: 'user:alice', myRole: 'member', archived: true }), false);
+  assert.equal(canRecallMessage(aliceMsg, { myCaller: 'user:admin', myRole: 'owner', archived: true }), false);
+  assert.equal(canRecallMessage(uiAnswer, { myCaller: 'user:alice', myRole: 'member', archived: false }), false);
+  assert.equal(canRecallMessage(uiAnswer, { myCaller: 'user:admin', myRole: 'owner', archived: false }), false);
+  assert.equal(canRecallMessage(botMsg, { myCaller: 'user:admin', myRole: 'owner', archived: false }), false);
+  assert.equal(canRecallMessage(recalledRow, { myCaller: 'user:alice', myRole: 'member', archived: false }), false);
+  assert.equal(canRecallMessage(recalledRow, { myCaller: 'user:admin', myRole: 'owner', archived: false }), false);
+  assert.equal(canRecallMessage(reportRow, { myCaller: 'user:admin', myRole: 'owner', archived: false }), false);
+  assert.equal(canRecallMessage(innerHop, { myCaller: 'user:alice', myRole: 'member', archived: false }), false);
+  assert.equal(canRecallMessage({ ...aliceMsg, id: 0 }, { myCaller: 'user:alice', myRole: 'member', archived: false }), false);
+  assert.equal(canRecallMessage(null, { myCaller: 'user:admin', myRole: 'owner', archived: false }), false);
+
+  // timelineKind 与 countsUnread 对已撤回消息返回 recalled / false
+  assert.equal(timelineKind(recalledRow, 'user:alice'), 'recalled');
+  assert.equal(timelineKind(recalledRow, 'user:admin'), 'recalled');
+  assert.equal(timelineKind(recalledRow), 'recalled');
+  assert.equal(countsUnread(recalledRow, 'user:alice'), false);
+  assert.equal(countsUnread(recalledRow, 'user:admin'), false);
+  assert.equal(firstUnreadId([recalledRow, botMsg], 1, 'user:alice'), botMsg.id);
+});

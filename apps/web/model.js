@@ -166,9 +166,11 @@ export function userAccountError(raw) {
   return null;
 }
 
-// 消息表里时间线上能看到的四种：当前用户消息（me）、其他成员消息（other）、main（含历史 chat）的回复（chat）、daemon 的系统通知（notice）。
+// 消息表里时间线上能看到的五种：当前用户消息（me）、其他成员消息（other）、main（含历史 chat）的回复（chat）、daemon 的系统通知（notice）、已撤回消息（recalled）。
 // 只进 inbox 的系统事件 channel 为空，channel.read 读不到；执行记录和 Agent 之间的消息不上时间线。
 export function timelineKind(row, myCaller = null) {
+  if (!row) return null;
+  if (row.recalled_at) return 'recalled';
   if (row.kind === 'report') return row.channel ? 'notice' : null;
   if (row.kind !== 'message' || row.hops !== 0) return null;
   if (row.origin === 'user' || row.from.startsWith('user:')) {
@@ -176,8 +178,16 @@ export function timelineKind(row, myCaller = null) {
   }
   return row.to === 'channel' ? 'chat' : null;
 }
-// 未读只数别人发到时间线上的（含其他人类成员、助手与系统通知）。
-export const countsUnread = (row, myCaller = null) => ['chat', 'notice', 'other'].includes(timelineKind(row, myCaller));
+// 未读只数别人发到时间线上的（含其他人类成员、助手与系统通知），已撤回不计未读。
+export const countsUnread = (row, myCaller = null) => Boolean(row && !row.recalled_at) && ['chat', 'notice', 'other'].includes(timelineKind(row, myCaller));
+
+export function canRecallMessage(row, { myCaller, myRole, archived } = {}) {
+  if (archived || !row || row.recalled_at) return false;
+  if (!(Number(row.id) > 0) || row.kind !== 'message' || (row.hops ?? 0) !== 0) return false;
+  if (row.origin !== 'user' && !String(row.from || '').startsWith('user:')) return false;
+  if (row.event_type === 'ui_answer') return false;
+  return (Boolean(myCaller) && row.from === myCaller) || myRole === 'owner';
+}
 
 // Agent 地址形如 w1.<频道 id>.local。
 export const agentName = address => address.split('.')[0];

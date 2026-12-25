@@ -532,17 +532,58 @@ export function registerManageCmds(
   }));
 
   add({
+    name: 'project.members',
+    description: '列出项目的成员汇总（含项目创建者与各频道去重成员）及频道成员概况。user 须传 id 且仅限可见项目；main 与 worker 限当前所属项目（可省略 id）。',
+    schema: z.strictObject({ id: text.optional() }),
+    roles: ['user', 'main', 'worker'], risk: 'read',
+    execute({ id }, { caller }) {
+      const me = callerOf(store, caller);
+      const wanted = id ?? (me === 'user' ? undefined : me.project);
+      if (wanted === undefined) throw new CmdError('INVALID_ARGUMENTS', '须提供项目 id');
+      const proj = me === 'user'
+        ? (store.canUserSeeProject(caller, wanted) ? store.getProject(wanted) : undefined)
+        : (me.project === wanted ? store.getProject(wanted) : undefined);
+      if (!proj) throw new CmdError('INVALID_ARGUMENTS', `项目不存在：${wanted}`);
+      const allowedChannels = me === 'user' && !store.isOwner(caller)
+        ? new Set(store.listChannels(proj.id).filter(c => store.canUserReadChannel(caller, c.id)).map(c => c.id))
+        : undefined;
+      const { members, channels } = store.listProjectMembers(proj.id, allowedChannels);
+      return {
+        project: { id: proj.id, name: proj.name, kind: proj.kind, created_by: proj.created_by },
+        members,
+        channels,
+      };
+    },
+  });
+
+  add({
     name: 'channel.members',
-    description: '列出频道的成员列表、触发模式与成员角色（仅限有权查看该频道的用户）。',
-    schema: z.strictObject({ channel: text }),
-    roles: ['user'], risk: 'read',
+    description: '列出频道的成员列表、触发模式与成员角色。user 须传 channel 且仅限有权查看的频道；main 默认当前频道，可查本项目内任意频道；worker 仅限当前频道（可省略 channel）。',
+    schema: z.strictObject({ channel: text.optional() }),
+    roles: ['user', 'main', 'worker'], risk: 'read',
     execute({ channel }, { caller }) {
-      const found = store.getChannel(channel);
-      if (!found || !store.canUserReadChannel(caller, found.id)) {
-        throw new CmdError('INVALID_ARGUMENTS', `频道不存在：${channel}`);
+      const me = callerOf(store, caller);
+      let target: string;
+      if (me === 'user') {
+        if (channel === undefined) throw new CmdError('INVALID_ARGUMENTS', '须提供 channel');
+        target = channel;
+      } else {
+        target = channel ?? me.channel;
+      }
+      const found = store.getChannel(target);
+      const visible = found && (
+        me === 'user'
+          ? store.canUserReadChannel(caller, found.id)
+          : me.role === 'main'
+            ? found.project === me.project
+            : found.id === me.channel
+      );
+      if (!visible) {
+        throw new CmdError('INVALID_ARGUMENTS', `频道不存在：${target}`);
       }
       return {
         channel: found.id,
+        channel_name: found.name,
         project: found.project,
         trigger_mode: found.trigger_mode,
         members: memberView(found.id),

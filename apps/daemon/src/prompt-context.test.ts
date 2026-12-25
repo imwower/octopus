@@ -156,7 +156,7 @@ test('buildAppIndex 仅列出当前项目/频道已启用且实际可用的应�
 
   const mainIndex = buildAppIndex(store, agent('main', 'ch1'), { hasReadyBrowser: () => true, hasAppCmds: () => false });
   // 包含已启用内置应用和自定义应用
-  assert.match(mainIndex, /daemon：/);
+  assert.match(mainIndex, /daemon：.*channel\.members.*project\.members/);
   assert.match(mainIndex, /artifact：/);
   assert.match(mainIndex, /browser：/);
   assert.match(mainIndex, /fetch：.*allow_domains=docs\.example\.com/);
@@ -331,6 +331,8 @@ test('双角色系统提示包含各自关键引导且可注入动态应用索�
   const workerPrompt = systemPrompt(agent('worker', 'ch1', 'p1', 'w1'), BUILTIN_DUTIES.worker.join('\n'), 'APP_INDEX_SAMPLE');
 
   assert.match(mainPrompt, /channel\.dialogue/);
+  assert.match(mainPrompt, /project\.members/);
+  assert.match(mainPrompt, /channel\.members/);
   assert.match(mainPrompt, /应用索引/);
   assert.match(mainPrompt, /自定义事件/);
   assert.match(mainPrompt, /schedule\.\*/);

@@ -24,7 +24,7 @@ import { enlistAgent } from './worker.ts';
 // 第 7 节决策表的只读行里 daemon 自己的 cmd；程序的固定 cmd 和扩展程序的命令由 apps 的 readOnly 判断。
 export const READ_ONLY = [
   'connector.read', 'fetch.get', 'fetch.page',
-  'role.get', 'connector.command_info', 'project.list', 'project.get', 'channel.list', 'channel.members', 'channel.read', 'channel.dialogue', 'agent.list', 'agent.get', 'desktop.list', 'desktop.get', 'desktop.health', 'target.list', 'conn.list',
+  'role.get', 'connector.command_info', 'project.list', 'project.get', 'project.members', 'channel.list', 'channel.members', 'channel.read', 'channel.dialogue', 'agent.list', 'agent.get', 'desktop.list', 'desktop.get', 'desktop.health', 'target.list', 'conn.list',
   'user.me', 'user.list', 'user.directory',
   'asset.list', 'inbox.read', 'history.search', 'history.get', 'history.chain_stats', 'artifact.get', 'artifact.list', 'approval.list', 'rule.list', 'ui.show', 'ui.manifest', 'ui.version_list', 'ui.capability_list', 'ui.snapshot', 'canvas.list', 'canvas.get', 'canvas.grant_list', 'browser.screenshot', 'browser.snapshot', 'browser.wait_for', 'fs.list', 'fs.read', 'fs.grep', 'log.read', 'system.alerts', 'system.health', 'credential.list',
   'app.list', 'app.get', 'app.project_options', 'connector.list', 'account.fetch_models', 'account.token_list', 'account.node_access_get', 'peer.status',
@@ -470,7 +470,7 @@ export interface RunnerPresenceClearEvent {
 
 export interface RunnerOptions {
   store: Store;
-  mailbox: Pick<Mailbox, 'systemEvent' | 'schedules' | 'publish' | 'onQueued' | 'canRead' | 'dropApprovals' | 'readOnly'> & Partial<Pick<Mailbox, 'recordMainReply'>>;
+  mailbox: Pick<Mailbox, 'systemEvent' | 'schedules' | 'publish' | 'onQueued' | 'canRead' | 'dropApprovals' | 'readOnly' | 'replyPreview'> & Partial<Pick<Mailbox, 'recordMainReply'>>;
   daemon: Pick<Daemon, 'agents' | 'sockets'> & Partial<Pick<Daemon, 'catalog' | 'hasEnabledCmd' | 'emitAlert'>>;
   turns: Turns;
   providers: ProviderRepository;
@@ -555,7 +555,7 @@ const RUNTIME_ROLE_HINTS: Record<Agent['role'], readonly string[]> = {
   main: [
     '直答与派单：寒暄、澄清、模型身份（以提示最后一行为准）、无需执行即可回答的问题直接流式回复；需要实际执行文件/代码/命令/浏览器或外部应用操作时，派生或复用本频道 worker 执行，必要时可先用 channel.post 发简短进度提示再派单挂起。',
     '派生新 worker 时，可直接在 worker.spawn 中附带 task（{ body, chain_id?, reply_to? }）与 sleep_minutes 一步完成派生、派单与挂起等待。',
-    '常用命令签名（可直接 execute，无需先 discover/describe）：project.get({ summary: true })；channel.post({ channel, body?, attachments?, reply_to?, chain_id?, ui? })；channel.dialogue({ limit? })；worker.spawn({ grants, targets?, model?, task?: { body, chain_id?, reply_to? }, sleep_minutes? })；worker.update({ address, model?, grants?, targets? })；outbox.send({ to, body, chain_id?, reply_to? })；worker.stop({ address })；agent.sleep({ minutes })；inbox.ack({ ids })；artifact.get({ ref })；peer.complete({ result, attachments? })。',
+    '常用命令签名（可直接 execute，无需先 discover/describe）：project.get({ summary: true })；project.members()；channel.members({ channel? })；channel.post({ channel, body?, attachments?, reply_to?, chain_id?, ui? })；channel.dialogue({ limit? })；worker.spawn({ grants, targets?, model?, task?: { body, chain_id?, reply_to? }, sleep_minutes? })；worker.update({ address, model?, grants?, targets? })；outbox.send({ to, body, chain_id?, reply_to? })；worker.stop({ address })；agent.sleep({ minutes })；inbox.ack({ ids })；artifact.get({ ref })；peer.complete({ result, attachments? })。',
   ],
   worker: [
     '常用命令签名（可直接 execute，无需先 discover/describe）：outbox.send({ to, body, chain_id?, reply_to? })；shell.exec({ host: "local", command, timeout_ms? })；fs.read({ host: "local", path })；fs.write({ host: "local", path, content })；fs.list({ host: "local", path? })；artifact.save({ path, name? })。',
@@ -1210,13 +1210,35 @@ export function createRunner({ store, mailbox, daemon, turns, models, providers,
   const approvalCalls = (events: PendingEvent[]) => events.flatMap(event =>
     event.type === 'approval.resolved' && typeof event.payload.call_id === 'number' ? [event.payload.call_id] : []);
 
-  function inlineMessageView(row: Row) {
+  function promptReplyPreview(row: Row, agent: Agent) {
+    const preview = mailbox.replyPreview(row, agent);
+    if (!preview) return undefined;
+    if (preview.recalled_at !== null) {
+      return {
+        id: preview.id,
+        sender_name: preview.sender_name,
+        origin: preview.origin,
+        body: '[原消息已撤回]',
+        recalled_at: preview.recalled_at,
+      };
+    }
+    return {
+      id: preview.id,
+      sender_name: preview.sender_name,
+      origin: preview.origin,
+      body: preview.body,
+      ...(preview.has_attachments ? { has_attachments: true } : {}),
+    };
+  }
+
+  function inlineMessageView(row: Row, agent: Agent) {
     const body = row.ui_response?.execution?.mode === 'executed'
       ? `${row.body}。系统已直接执行完成（executed），无需再次调用 ${row.ui_response.execution.cmd}。`
       : row.body;
     const isHuman = row.origin === 'user' || row.from.startsWith('user:');
     const senderUser = isHuman ? store.getUserByCaller(row.from) : undefined;
     const senderId = isHuman ? (senderUser?.id ?? userAccountOf(row.from) ?? row.from) : undefined;
+    const replyPreview = promptReplyPreview(row, agent);
     return {
       id: row.id,
       from: row.from,
@@ -1229,6 +1251,7 @@ export function createRunner({ store, mailbox, daemon, turns, models, providers,
       chain_id: row.chain_id,
       created_at: row.created_at,
       reply_to: row.reply_to,
+      ...(replyPreview ? { reply_preview: replyPreview } : {}),
       body,
       attachments: row.kind === 'message' ? messageAttachments(store, row) : [],
       ...(row.mentions && row.mentions.length ? { mentions: row.mentions } : {}),
@@ -1276,6 +1299,16 @@ export function createRunner({ store, mailbox, daemon, turns, models, providers,
       const schedules = [...activeRuns.values()];
       if (schedules.length) lines.push('以下计划正在执行。遇到异常或需要确认时及时说明；notify_mode 为 always 时完成请向频道汇报结果，为 on_error 时正常完成无需发消息，daemon 会在处理完后自动记录终态。',
         ...schedules.map(run => JSON.stringify({ run_id: run.id, notify_mode: run.notify_mode, chain_id: run.dispatched === null ? null : store.get(run.dispatched)?.chain_id })), '');
+      const activeMembers = store.listChannelMembers(agent.channel).filter(m => m.status === 'active');
+      if (activeMembers.length) {
+        const maxRoster = 30;
+        const shown = activeMembers
+          .slice(0, maxRoster)
+          .map(m => `${m.display_name} (@${m.account}${m.role === 'owner' ? ', 所有者' : ''})`)
+          .join('、');
+        const suffix = activeMembers.length > maxRoster ? ` 等共 ${activeMembers.length} 人` : '';
+        lines.push(`[当前频道成员] ${shown}${suffix}（查询项目或其他频道成员可调用 project.members / channel.members）`, '');
+      }
     }
     if (events.length) {
       const hasSubscribed = events.some(event => event.subscription_id !== 'system');
@@ -1329,14 +1362,25 @@ export function createRunner({ store, mailbox, daemon, turns, models, providers,
       }
     }
     if (rows.length) {
-      const inlineLines = rows.map(r => JSON.stringify(inlineMessageView(r)));
+      const inlineLines = rows.map(r => JSON.stringify(inlineMessageView(r, agent)));
       if (Buffer.byteLength(inlineLines.join('\n'), 'utf8') <= INLINE_INBOX_MAX_BYTES) {
         inlinedIds = rows.map(r => r.id);
         lines.push(`信箱通知（共 ${rows.length} 封待处理，已内联完整正文并自动标为已读，无需先调 inbox.read）：`, ...inlineLines);
       } else {
-        lines.push(`信箱通知（共 ${rows.length} 封待处理，正文超出内联阈值，请先调用 inbox.read 批量查收正文后再处理）：`, ...rows.map(r => JSON.stringify({
-          id: r.id, from: r.from, kind: r.kind, chain_id: r.chain_id, created_at: r.created_at, attachments_count: r.attachments?.length ?? 0, truncated: true,
-        })));
+        lines.push(`信箱通知（共 ${rows.length} 封待处理，正文超出内联阈值，请先调用 inbox.read 批量查收正文后再处理）：`, ...rows.map(r => {
+          const replyPreview = promptReplyPreview(r, agent);
+          return JSON.stringify({
+            id: r.id,
+            from: r.from,
+            kind: r.kind,
+            chain_id: r.chain_id,
+            created_at: r.created_at,
+            ...(r.reply_to !== null ? { reply_to: r.reply_to } : {}),
+            ...(replyPreview ? { reply_preview: replyPreview } : {}),
+            attachments_count: r.attachments?.length ?? 0,
+            truncated: true,
+          });
+        }));
       }
     }
     lines.push('', `当前模型：${model}`);

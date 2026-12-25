@@ -57,13 +57,13 @@ export function validateGrantableCommand(
 export const MEMBER_DIRECT_CMDS = new Set([
   'inbox.read', 'inbox.claim', 'inbox.ack',
   'outbox.send',
-  'channel.post', 'channel.read', 'channel.dialogue', 'channel.list',
+  'channel.post', 'channel.read', 'channel.dialogue', 'channel.list', 'channel.members',
   'history.search', 'history.get', 'history.chain_stats',
   'artifact.list', 'artifact.get', 'artifact.save',
   'canvas.list', 'canvas.get',
   'agent.sleep', 'agent.progress', 'agent.list', 'agent.get',
   'worker.spawn', 'worker.update', 'worker.stop',
-  'project.get', 'target.list',
+  'project.get', 'project.members', 'target.list',
 ]);
 
 export function appOfCmd(cmd: string, targetId?: string | null): string | null {
