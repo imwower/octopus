@@ -68,7 +68,7 @@ function extractAgyChunkText(update: Record<string, unknown>): string {
 }
 
 export function createHostAgyRuntime(options: HostCliOptions): RunnerContainers {
-  return createHostCliRuntime('Agy', options, true, turn => ['acp', '--process-per-session', '--disable-telemetry',
+  return createHostCliRuntime('Agy', options, true, turn => ['acp', '--process-per-session', '--disable-telemetry', '--include-default-customizations=false',
     ...(turn.disableBuiltinTools ? [] : ['--dangerously-skip-permissions'])],
     async ({ fresh, rpc, request, cwd, mcp, turn, resume, interrupt, isRevoked, session: cached, setSession, retryLostSession }) => {
       let sessionId: string | undefined;

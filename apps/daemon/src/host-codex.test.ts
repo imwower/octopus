@@ -9,6 +9,10 @@ import { classifyResult } from './turn-failure.ts';
 import type { TurnRequest } from './runtime.ts';
 
 const fake = String.raw`
+if (process.argv[2] === 'features' && process.argv[3] === 'list') {
+  console.log('skip_host_skill_discovery\texperimental\tfalse');
+  process.exit(0);
+}
 const { appendFileSync } = require('node:fs');
 const { createInterface } = require('node:readline');
 const log = value => appendFileSync(__filename + '.log', JSON.stringify(value) + '\n');
@@ -117,7 +121,7 @@ test('Codex stdio permissions, resume and cancellation', { timeout: 10_000 }, as
   const readLog = async () => (await readFile(`${binary}.log`, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
   const rows = await readLog();
   const [launch] = rows;
-  assert.deepEqual(launch.args, ['app-server', '--listen', 'stdio://']);
+  assert.deepEqual(launch.args, ['app-server', '--listen', 'stdio://', '--enable', 'skip_host_skill_discovery']);
   assert.equal(launch.home, process.env.HOME);
   assert.deepEqual(await readdir(launch.cwd), []);
   assert.doesNotThrow(() => process.kill(launch.pid, 0));
@@ -430,4 +434,13 @@ test('Codex stdio 在 turn/start 前触发 onReady 并通过 onUsage 上报 toke
   assert.equal(readyCount, 1);
   assert.ok(usages.length >= 1);
   assert.deepEqual(usages.at(-1), JSON.parse(exit.stdout).usage);
+});
+
+test('旧版 Codex 不支持 skip_host_skill_discovery 时不附加 --enable 参数', async t => {
+  const legacyFake = fake.replace('skip_host_skill_discovery\\texperimental\\tfalse', 'other_feature\\tstable\\ttrue');
+  const { runtime, turn, rows } = await codexFixture(t, legacyFake);
+  const exit = await runtime.start(turn);
+  assert.equal(exit.code, 0);
+  const [launch] = await rows();
+  assert.deepEqual(launch.args, ['app-server', '--listen', 'stdio://']);
 });

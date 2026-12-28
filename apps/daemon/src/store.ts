@@ -18,6 +18,80 @@ export const outcomes = ['succeeded', 'failed', 'rejected', 'expired', 'uncertai
 export const TOGGLEABLE_BUILTIN_APPS = ['ui', 'canvas', 'schedules', 'fs', 'shell', 'browser', 'fetch'] as const;
 export const CORE_BUILTIN_APPS = ['daemon', 'artifact'] as const;
 export const DEFAULT_PROJECT_APPS: readonly string[] = ['browser', 'fetch', 'artifact', 'ui', 'daemon', 'shell', 'fs', 'schedules', 'canvas'];
+export const MAX_SKILL_REVISIONS = 50;
+
+export type SkillSourceKind = 'manual' | 'host_import';
+
+const skillRowSchema = z.object({
+  id: z.string(),
+  slug: z.string(),
+  name: z.string(),
+  description: z.string(),
+  source_kind: z.enum(['manual', 'host_import']),
+  source_ref: z.string().nullable(),
+  active_revision: z.number(),
+  created_by: z.string(),
+  created_at: z.string(),
+  updated_by: z.string(),
+  updated_at: z.string(),
+});
+export type Skill = z.infer<typeof skillRowSchema>;
+
+const skillRevisionRowSchema = z.object({
+  skill_id: z.string(),
+  revision: z.number(),
+  name: z.string(),
+  description: z.string(),
+  body: z.string(),
+  note: z.string(),
+  updated_by: z.string(),
+  updated_at: z.string(),
+});
+export type SkillRevision = z.infer<typeof skillRevisionRowSchema>;
+
+export interface SkillSummary extends Skill {
+  enabled_projects: string[];
+  revision_count: number;
+}
+
+export interface SkillDetail extends SkillSummary {
+  body: string;
+  revisions: SkillRevision[];
+}
+
+export interface ProjectSkillView {
+  id: string;
+  slug: string;
+  name: string;
+  description: string;
+  source_kind: SkillSourceKind;
+  source_ref: string | null;
+  active_revision: number;
+  updated_by: string;
+  updated_at: string;
+  enabled: boolean;
+  enabled_by: string | null;
+  enabled_at: string | null;
+}
+
+export interface ActiveSkillRead {
+  id: string;
+  slug: string;
+  name: string;
+  description: string;
+  revision: number;
+  body: string;
+  updated_by: string;
+  updated_at: string;
+}
+
+export interface EnabledProjectSkillSummary {
+  id: string;
+  slug: string;
+  name: string;
+  description: string;
+  active_revision: number;
+}
 const pauseNotice = z.object({ roles: z.array(z.string()), pause_code: pauseCode, pause_message: z.string() });
 export type PauseNotice = z.infer<typeof pauseNotice>;
 const json = <T extends z.ZodType>(schema: T) => z.string().transform(text => schema.parse(JSON.parse(text)));
@@ -1041,6 +1115,39 @@ CREATE TABLE IF NOT EXISTS canvas_grants (
 );
 CREATE INDEX IF NOT EXISTS canvas_grants_lookup ON canvas_grants (user_id, project, channel, canvas_id, canvas_version, cmd, target, scope);
 CREATE INDEX IF NOT EXISTS canvas_grants_canvas ON canvas_grants (canvas_id, created_at DESC);
+CREATE TABLE IF NOT EXISTS skills (
+  id TEXT PRIMARY KEY,
+  slug TEXT NOT NULL UNIQUE,
+  name TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  source_kind TEXT NOT NULL CHECK (source_kind IN ('manual', 'host_import')),
+  source_ref TEXT,
+  active_revision INTEGER NOT NULL DEFAULT 1,
+  created_by TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_by TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS skill_revisions (
+  skill_id TEXT NOT NULL REFERENCES skills(id) ON DELETE CASCADE,
+  revision INTEGER NOT NULL,
+  name TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  body TEXT NOT NULL,
+  note TEXT NOT NULL DEFAULT '',
+  updated_by TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (skill_id, revision)
+);
+CREATE INDEX IF NOT EXISTS skill_revisions_skill_rev ON skill_revisions (skill_id, revision DESC);
+CREATE TABLE IF NOT EXISTS project_skills (
+  project TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  skill_id TEXT NOT NULL REFERENCES skills(id) ON DELETE CASCADE,
+  enabled_by TEXT NOT NULL,
+  enabled_at TEXT NOT NULL,
+  PRIMARY KEY (project, skill_id)
+);
+CREATE INDEX IF NOT EXISTS project_skills_skill ON project_skills (skill_id);
 `;
 
 function openProviderSessions(db: DatabaseSync): ProviderSessions {
@@ -1766,6 +1873,7 @@ export function openStore(path: string) {
           if (parsed.success) projectCandidates.add(parsed.data.file);
         }
         db.prepare('DELETE FROM project_apps WHERE project = ?').run(id);
+        if (hasTable('project_skills')) db.prepare('DELETE FROM project_skills WHERE project = ?').run(id);
         db.prepare('DELETE FROM rules WHERE project = ?').run(id);
         if (hasTable('canvas_grants')) db.prepare('DELETE FROM canvas_grants WHERE project = ?').run(id);
         db.prepare('DELETE FROM canvas_versions WHERE canvas_id IN (SELECT id FROM canvases WHERE project = ?)').run(id);
@@ -3158,6 +3266,212 @@ export function openStore(path: string) {
     },
     channelUsers(channelId: string): string[] {
       return channelUsersStmt.all(channelId).map(r => z.object({ from: z.string() }).parse(r).from);
+    },
+    listSkills(): SkillSummary[] {
+      const rows = db.prepare('SELECT id, slug, name, description, source_kind, source_ref, active_revision, created_by, created_at, updated_by, updated_at FROM skills ORDER BY updated_at DESC, slug ASC').all().map(r => skillRowSchema.parse(r));
+      if (!rows.length) return [];
+      const projMap = new Map<string, string[]>();
+      for (const r of db.prepare('SELECT skill_id, project FROM project_skills ORDER BY project ASC').all()) {
+        const parsed = z.object({ skill_id: z.string(), project: z.string() }).parse(r);
+        let list = projMap.get(parsed.skill_id);
+        if (!list) { list = []; projMap.set(parsed.skill_id, list); }
+        list.push(parsed.project);
+      }
+      const revCounts = new Map<string, number>();
+      for (const r of db.prepare('SELECT skill_id, COUNT(*) AS n FROM skill_revisions GROUP BY skill_id').all()) {
+        const parsed = z.object({ skill_id: z.string(), n: z.number() }).parse(r);
+        revCounts.set(parsed.skill_id, parsed.n);
+      }
+      return rows.map(s => ({
+        ...s,
+        enabled_projects: projMap.get(s.id) ?? [],
+        revision_count: revCounts.get(s.id) ?? 1,
+      }));
+    },
+    getSkillBySlug(slug: string): Skill | undefined {
+      const r = db.prepare('SELECT id, slug, name, description, source_kind, source_ref, active_revision, created_by, created_at, updated_by, updated_at FROM skills WHERE slug = ?').get(slug);
+      return r ? skillRowSchema.parse(r) : undefined;
+    },
+    getSkill(idOrSlug: string): SkillDetail | undefined {
+      const raw = db.prepare('SELECT id, slug, name, description, source_kind, source_ref, active_revision, created_by, created_at, updated_by, updated_at FROM skills WHERE id = ? OR slug = ?').get(idOrSlug, idOrSlug);
+      if (!raw) return undefined;
+      const skill = skillRowSchema.parse(raw);
+      const revisions = db.prepare('SELECT skill_id, revision, name, description, body, note, updated_by, updated_at FROM skill_revisions WHERE skill_id = ? ORDER BY revision DESC').all(skill.id).map(r => skillRevisionRowSchema.parse(r));
+      const active = revisions.find(rev => rev.revision === skill.active_revision) ?? revisions[0];
+      const enabled_projects = db.prepare('SELECT project FROM project_skills WHERE skill_id = ? ORDER BY project ASC').all(skill.id).map(r => z.object({ project: z.string() }).parse(r).project);
+      return {
+        ...skill,
+        body: active?.body ?? '',
+        enabled_projects,
+        revision_count: revisions.length,
+        revisions,
+      };
+    },
+    createSkill(input: { slug: string; name: string; description?: string; body: string; note?: string; source_kind?: SkillSourceKind; source_ref?: string | null; actor: string; now?: string }): SkillDetail {
+      const now = input.now ?? new Date().toISOString();
+      const id = `sk_${randomBytes(8).toString('hex')}`;
+      const description = input.description ?? '';
+      const note = input.note ?? '';
+      const sourceKind = input.source_kind ?? 'manual';
+      const sourceRef = input.source_ref ?? null;
+      transaction(() => {
+        db.prepare('INSERT INTO skills (id, slug, name, description, source_kind, source_ref, active_revision, created_by, created_at, updated_by, updated_at) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)').run(
+          id, input.slug, input.name, description, sourceKind, sourceRef, input.actor, now, input.actor, now,
+        );
+        db.prepare('INSERT INTO skill_revisions (skill_id, revision, name, description, body, note, updated_by, updated_at) VALUES (?, 1, ?, ?, ?, ?, ?, ?)').run(
+          id, input.name, description, input.body, note, input.actor, now,
+        );
+      });
+      bumpConfig();
+      return this.getSkill(id)!;
+    },
+    updateSkill(id: string, input: { name?: string; description?: string; body?: string; note?: string; source_kind?: SkillSourceKind; source_ref?: string | null; actor: string; now?: string }): SkillDetail | undefined {
+      const now = input.now ?? new Date().toISOString();
+      const updatedId = transaction(() => {
+        const raw = db.prepare('SELECT id, slug, name, description, source_kind, source_ref, active_revision, created_by, created_at, updated_by, updated_at FROM skills WHERE id = ? OR slug = ?').get(id, id);
+        if (!raw) return null;
+        const skill = skillRowSchema.parse(raw);
+        const curRevRaw = db.prepare('SELECT skill_id, revision, name, description, body, note, updated_by, updated_at FROM skill_revisions WHERE skill_id = ? AND revision = ?').get(skill.id, skill.active_revision);
+        const curRev = curRevRaw ? skillRevisionRowSchema.parse(curRevRaw) : undefined;
+        const maxRev = z.object({ m: z.number().nullable() }).parse(db.prepare('SELECT MAX(revision) AS m FROM skill_revisions WHERE skill_id = ?').get(skill.id)).m ?? skill.active_revision;
+        const nextRev = maxRev + 1;
+        const nextName = input.name ?? skill.name;
+        const nextDesc = input.description ?? skill.description;
+        const nextBody = input.body ?? curRev?.body ?? '';
+        const nextNote = input.note ?? '';
+        const nextSourceKind = input.source_kind ?? skill.source_kind;
+        const nextSourceRef = input.source_ref === undefined ? skill.source_ref : input.source_ref;
+        db.prepare('INSERT INTO skill_revisions (skill_id, revision, name, description, body, note, updated_by, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run(
+          skill.id, nextRev, nextName, nextDesc, nextBody, nextNote, input.actor, now,
+        );
+        db.prepare('UPDATE skills SET name = ?, description = ?, source_kind = ?, source_ref = ?, active_revision = ?, updated_by = ?, updated_at = ? WHERE id = ?').run(
+          nextName, nextDesc, nextSourceKind, nextSourceRef, nextRev, input.actor, now, skill.id,
+        );
+        // Keep active revision plus up to MAX_SKILL_REVISIONS - 1 newest non-active revisions.
+        db.prepare(`DELETE FROM skill_revisions
+          WHERE skill_id = ? AND revision <> ? AND revision NOT IN (
+            SELECT revision FROM skill_revisions WHERE skill_id = ? AND revision <> ? ORDER BY revision DESC LIMIT ?
+          )`).run(skill.id, nextRev, skill.id, nextRev, MAX_SKILL_REVISIONS - 1);
+        return skill.id;
+      });
+      if (!updatedId) return undefined;
+      bumpConfig();
+      return this.getSkill(updatedId);
+    },
+    activateSkillRevision(id: string, revision: number, actor: string, now = new Date().toISOString()): { status: 'not_found' } | { status: 'revision_not_found' } | { status: 'ok'; skill: SkillDetail } {
+      const outcome = transaction(() => {
+        const raw = db.prepare('SELECT id, slug, name, description, source_kind, source_ref, active_revision, created_by, created_at, updated_by, updated_at FROM skills WHERE id = ? OR slug = ?').get(id, id);
+        if (!raw) return { status: 'not_found' as const };
+        const skill = skillRowSchema.parse(raw);
+        const revRaw = db.prepare('SELECT skill_id, revision, name, description, body, note, updated_by, updated_at FROM skill_revisions WHERE skill_id = ? AND revision = ?').get(skill.id, revision);
+        if (!revRaw) return { status: 'revision_not_found' as const };
+        const rev = skillRevisionRowSchema.parse(revRaw);
+        db.prepare('UPDATE skills SET name = ?, description = ?, active_revision = ?, updated_by = ?, updated_at = ? WHERE id = ?').run(
+          rev.name, rev.description, rev.revision, actor, now, skill.id,
+        );
+        return { status: 'ok' as const, id: skill.id };
+      });
+      if (outcome.status !== 'ok') return outcome;
+      bumpConfig();
+      return { status: 'ok', skill: this.getSkill(outcome.id)! };
+    },
+    deleteSkill(id: string): { deleted: boolean; affected_projects: string[] } {
+      const res = transaction(() => {
+        const raw = db.prepare('SELECT id FROM skills WHERE id = ? OR slug = ?').get(id, id);
+        if (!raw) return { deleted: false, affected_projects: [] as string[] };
+        const skillId = z.object({ id: z.string() }).parse(raw).id;
+        const affected = db.prepare('SELECT project FROM project_skills WHERE skill_id = ? ORDER BY project ASC').all(skillId).map(r => z.object({ project: z.string() }).parse(r).project);
+        db.prepare('DELETE FROM project_skills WHERE skill_id = ?').run(skillId);
+        db.prepare('DELETE FROM skill_revisions WHERE skill_id = ?').run(skillId);
+        db.prepare('DELETE FROM skills WHERE id = ?').run(skillId);
+        return { deleted: true, affected_projects: affected };
+      });
+      if (res.deleted) bumpConfig();
+      return res;
+    },
+    listProjectSkills(proj: string, opts?: { enabledOnly?: boolean }): ProjectSkillView[] {
+      const enabledOnly = Boolean(opts?.enabledOnly);
+      const sql = enabledOnly
+        ? `SELECT s.id, s.slug, s.name, s.description, s.source_kind, s.source_ref, s.active_revision, s.updated_by, s.updated_at,
+            1 AS enabled, ps.enabled_by, ps.enabled_at
+           FROM skills s
+           INNER JOIN project_skills ps ON ps.skill_id = s.id AND ps.project = ?
+           ORDER BY s.name ASC, s.slug ASC`
+        : `SELECT s.id, s.slug, s.name, s.description, s.source_kind, s.source_ref, s.active_revision, s.updated_by, s.updated_at,
+            CASE WHEN ps.skill_id IS NOT NULL THEN 1 ELSE 0 END AS enabled, ps.enabled_by, ps.enabled_at
+           FROM skills s
+           LEFT JOIN project_skills ps ON ps.skill_id = s.id AND ps.project = ?
+           ORDER BY enabled DESC, s.name ASC, s.slug ASC`;
+      const schema = z.object({
+        id: z.string(),
+        slug: z.string(),
+        name: z.string(),
+        description: z.string(),
+        source_kind: z.enum(['manual', 'host_import']),
+        source_ref: z.string().nullable(),
+        active_revision: z.number(),
+        updated_by: z.string(),
+        updated_at: z.string(),
+        enabled: z.number(),
+        enabled_by: z.string().nullable(),
+        enabled_at: z.string().nullable(),
+      });
+      return db.prepare(sql).all(proj).map(r => {
+        const parsed = schema.parse(r);
+        return { ...parsed, enabled: parsed.enabled === 1 };
+      });
+    },
+    setProjectSkill(proj: string, skillIdOrSlug: string, enabled: boolean, actor: string, now = new Date().toISOString()): { status: 'project_not_found' } | { status: 'skill_not_found' } | { status: 'ok'; skill_id: string; changed: boolean; enabled: boolean } {
+      const res = transaction(() => {
+        if (!statements.getProject.get(proj)) return { status: 'project_not_found' as const };
+        const rawSkill = db.prepare('SELECT id FROM skills WHERE id = ? OR slug = ?').get(skillIdOrSlug, skillIdOrSlug);
+        if (!rawSkill) return { status: 'skill_not_found' as const };
+        const skillId = z.object({ id: z.string() }).parse(rawSkill).id;
+        if (enabled) {
+          const info = db.prepare('INSERT OR IGNORE INTO project_skills (project, skill_id, enabled_by, enabled_at) VALUES (?, ?, ?, ?)').run(proj, skillId, actor, now);
+          return { status: 'ok' as const, skill_id: skillId, changed: Number(info.changes) > 0, enabled: true };
+        }
+        const info = db.prepare('DELETE FROM project_skills WHERE project = ? AND skill_id = ?').run(proj, skillId);
+        return { status: 'ok' as const, skill_id: skillId, changed: Number(info.changes) > 0, enabled: false };
+      });
+      if (res.status === 'ok' && res.changed) bumpConfig();
+      return res;
+    },
+    getActiveProjectSkill(proj: string, idOrSlug: string): { status: 'not_found' } | { status: 'not_enabled' } | { status: 'ok'; skill: ActiveSkillRead } {
+      const raw = db.prepare('SELECT id, slug, name, description, source_kind, source_ref, active_revision, created_by, created_at, updated_by, updated_at FROM skills WHERE id = ? OR slug = ?').get(idOrSlug, idOrSlug);
+      if (!raw) return { status: 'not_found' };
+      const skill = skillRowSchema.parse(raw);
+      const enabledRow = db.prepare('SELECT 1 FROM project_skills WHERE project = ? AND skill_id = ?').get(proj, skill.id);
+      if (!enabledRow) return { status: 'not_enabled' };
+      const revRaw = db.prepare('SELECT skill_id, revision, name, description, body, note, updated_by, updated_at FROM skill_revisions WHERE skill_id = ? AND revision = ?').get(skill.id, skill.active_revision);
+      if (!revRaw) return { status: 'not_found' };
+      const rev = skillRevisionRowSchema.parse(revRaw);
+      return {
+        status: 'ok',
+        skill: {
+          id: skill.id,
+          slug: skill.slug,
+          name: rev.name,
+          description: rev.description,
+          revision: rev.revision,
+          body: rev.body,
+          updated_by: rev.updated_by,
+          updated_at: rev.updated_at,
+        },
+      };
+    },
+    listEnabledProjectSkillSummaries(proj: string): EnabledProjectSkillSummary[] {
+      const schema = z.object({
+        id: z.string(),
+        slug: z.string(),
+        name: z.string(),
+        description: z.string(),
+        active_revision: z.number(),
+      });
+      return db.prepare(`SELECT s.id, s.slug, s.name, s.description, s.active_revision
+        FROM skills s
+        INNER JOIN project_skills ps ON ps.skill_id = s.id AND ps.project = ?
+        ORDER BY s.name ASC, s.slug ASC`).all(proj).map(r => schema.parse(r));
     },
     close() {
       db.close();

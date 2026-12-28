@@ -313,7 +313,8 @@ export function createHostClaudeRuntime({ stateDir, providers, sessions, binary,
       writePrivate(mcp, mcpConfig(url, turn.token));
       const buildArgs = (mode: '--resume' | '--session-id', sessionUuid: string) => {
         const list = ['-p', '--output-format', 'stream-json', '--verbose', '--include-partial-messages', mode, sessionUuid,
-          '--model', turn.model, '--append-system-prompt', turn.system, '--mcp-config', mcp, '--permission-mode', 'bypassPermissions'];
+          '--model', turn.model, '--append-system-prompt', turn.system, '--mcp-config', mcp, '--permission-mode', 'bypassPermissions',
+          '--disable-slash-commands', '--system-prompt-snapshot', 'off'];
         if (turn.disableBuiltinTools) list.push('--tools', '', '--strict-mcp-config');
         if (turn.effort) list.push('--effort', turn.effort);
         if (provider.auth === 'api_key') list.push('--settings', join(dir, 'settings.json'), '--setting-sources', '');

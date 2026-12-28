@@ -1,7 +1,7 @@
 // 运行器：唤醒 Agent，每一轮交给提供商对应的运行器执行，daemon 代领消息放进提示，轮末判定结果。见 docs/design.md 第 8.2 节。
 import { messageAttachments } from './artifact.ts';
 import { eventAppInProject, type PendingEvent } from './events.ts';
-import { buildAppIndex, type AppAvailability } from './prompt-context.ts';
+import { buildAppIndex, buildSkillIndex, type AppAvailability } from './prompt-context.ts';
 import { safeActivityLine } from './agent-activity.ts';
 import { classifyResult, classifyError, deterministic, disabledModelPause, pauseReason, type PauseCode } from './turn-failure.ts';
 import type { ProxyFailure } from './model-proxy.ts';
@@ -29,6 +29,7 @@ export const READ_ONLY = [
   'asset.list', 'inbox.read', 'history.search', 'history.get', 'history.chain_stats', 'artifact.get', 'artifact.list', 'approval.list', 'rule.list', 'ui.show', 'ui.manifest', 'ui.version_list', 'ui.capability_list', 'ui.snapshot', 'canvas.list', 'canvas.get', 'canvas.grant_list', 'browser.screenshot', 'browser.snapshot', 'browser.wait_for', 'fs.list', 'fs.read', 'fs.grep', 'log.read', 'system.alerts', 'system.health', 'credential.list',
   'app.list', 'app.get', 'app.project_options', 'connector.list', 'account.fetch_models', 'account.token_list', 'account.node_access_get', 'peer.status',
   'schedule.list', 'schedule.get', 'event.types', 'event.list', 'event.read', 'event.subscriptions', 'browsers.engines', 'browsers.list',
+  'skill.list', 'skill.get', 'skill.scan_host', 'project.skills_list', 'skill.read',
 ];
 
 const text = z.string().trim().min(1);
@@ -561,7 +562,7 @@ const RUNTIME_ROLE_HINTS: Record<Agent['role'], readonly string[]> = {
     '常用命令签名（可直接 execute，无需先 discover/describe）：outbox.send({ to, body, chain_id?, reply_to? })；shell.exec({ host: "local", command, timeout_ms? })；fs.read({ host: "local", path })；fs.write({ host: "local", path, content })；fs.list({ host: "local", path? })；artifact.save({ path, name? })。',
   ],
 };
-export function systemPrompt(agent: Agent, duties = BUILTIN_DUTIES[agent.role].join('\n'), appContext?: string, autoRun = false) {
+export function systemPrompt(agent: Agent, duties = BUILTIN_DUTIES[agent.role].join('\n'), appContext?: string, autoRun = false, skillContext?: string) {
   const main = agentAddress('main', agent.channel, agent.host);
   const autoRunLines = autoRun
     ? agent.role === 'main'
@@ -573,6 +574,7 @@ export function systemPrompt(agent: Agent, duties = BUILTIN_DUTIES[agent.role].j
     'CLI 自带工具在宿主机上以当前用户权限运行。',
     `你是 Octopus 里的 Agent，地址 ${agent.address}，在频道 ${agent.channel}。本频道的 main 是 ${main}。`,
     ...(appContext ? [appContext] : []),
+    ...(skillContext ? [skillContext] : []),
   ].join('\n');
 }
 
@@ -1159,7 +1161,7 @@ export function createRunner({ store, mailbox, daemon, turns, models, providers,
             }
           : undefined;
         const execution = selected.start({
-          signal: abort.signal, disableBuiltinTools: false, agent, provider_id: resolved.provider.id, session_id: record.session_id, model: resolved.model, effort, system: systemPrompt(agent, duties, buildAppIndex(store, agent, appAvailability), autoRun), url: url(), token, prompt, revoke,
+          signal: abort.signal, disableBuiltinTools: false, agent, provider_id: resolved.provider.id, session_id: record.session_id, model: resolved.model, effort, system: systemPrompt(agent, duties, buildAppIndex(store, agent, appAvailability), autoRun, buildSkillIndex(store, agent.project)), url: url(), token, prompt, revoke,
           onReady,
           onOutput: line => { if (activity.get(agent.address) === live) output(agent.address, line); },
           onTextDelta,

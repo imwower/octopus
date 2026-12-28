@@ -1508,7 +1508,7 @@ describe('设置各页和项目设置都走真实的 cmd 入口', () => {
   }, { timeout: 60000 });
   after(async () => { for (const f of cleanups.reverse()) await f(); });
 
-  test("常规页、3 组 9 Tab 导航与旧路由兼容", { timeout: 30000 }, async () => {
+  test("常规页、3 组 10 Tab 导航与旧路由兼容", { timeout: 30000 }, async () => {
     await other('account.discover', {});
     go('general');
     await b.until(/已运行 0 天/, '常规页');
@@ -1521,9 +1521,9 @@ describe('设置各页和项目设置都走真实的 cmd 入口', () => {
     assert.match(b.html(), /github\.com\/imwower\/octopus/);
     // 页面的 CSP 不允许行内 style
     assert.doesNotMatch(b.html(), /\sstyle\s*=/);
-    // 3 组 9 项设置导航（基础含常规/用户/访问令牌）
+    // 3 组 10 项设置导航（基础含常规/用户/访问令牌，能力与安全含应用/技能/连接器/凭证）
     assert.deepEqual([...b.html().matchAll(/class="nav-grp-title[^"]*"[^>]*>([^<]+)</g)].map(m => m[1]), ['基础', '工作空间', '能力与安全']);
-    assert.deepEqual([...b.html().matchAll(/id="setting-tab-(\w+)"/g)].map(m => m[1]), ['general', 'users', 'tokens', 'projects', 'providers', 'roles', 'apps', 'connectors', 'credentials']);
+    assert.deepEqual([...b.html().matchAll(/id="setting-tab-(\w+)"/g)].map(m => m[1]), ['general', 'users', 'tokens', 'projects', 'providers', 'roles', 'apps', 'skills', 'connectors', 'credentials']);
     assert.match(b.html(), /id="setting-tab-tokens"[^>]*>访问令牌<\/button>/);
 
     // 旧路由平滑回退到常规 / 凭证 / 令牌
@@ -5972,12 +5972,12 @@ test('项目管理「管理」重命名、5 标签顺序、频道改名固定归
   const sideHtml = b.html().split('<div class="side-scroll">')[1].split('<div class="side-foot">')[0];
   assert.ok(sideHtml.indexOf(opsCh.id) < sideHtml.indexOf(defCh.id), '固定频道应排在未固定频道前面');
 
-  // 3) 进入「管理」页：标题与 5 个标签页严格按「频道、应用、资源、角色、动态」排序，无「删除频道」
+  // 3) 进入「管理」页：标题与 6 个标签页严格按「频道、应用、技能、资源、角色、动态」排序，无「删除频道」
   b.act('go', { view: 'project-settings', pid: 'acme-web' });
   await b.until(/acme-web<\/span> · 管理/, '进入管理页');
   assert.equal(b.win.document.title, 'Octopus · 管理');
   const tabLabelsFound = [...b.html().matchAll(/data-act="ps-tab" data-v="([^"]+)">([^<]+)<\/button>/g)].map(m => `${m[1]}:${m[2]}`);
-  assert.deepEqual(tabLabelsFound, ['ch:频道', 'app:应用', 'res:资源', 'role:角色', 'rec:动态']);
+  assert.deepEqual(tabLabelsFound, ['ch:频道', 'app:应用', 'skill:技能', 'res:资源', 'role:角色', 'rec:动态']);
   assert.doesNotMatch(b.html(), /删除频道/);
 
   // 4) 「管理 → 频道」改名默认频道（允许）与重名拦截
@@ -7431,7 +7431,7 @@ test('Batch B 端到端回归：预授权过滤、退登清 hash、member 路由
   await ownerUi.until(/id="login-user"/, 'owner 登出回到登录页');
   assert.equal(ownerUi.location.hash, '', '登出必须清空 location.hash');
 
-  // 2. member 访问 #project-settings、#browsers、#apps/browser 均重定向到可见频道，且侧栏隐藏计划与频道固定按钮
+  // 2. member 访问 #project-settings 仅落入只读项目技能页（零 owner-only 调用）；访问 #browsers、#apps/browser 重定向回可见频道，且侧栏隐藏计划与频道固定按钮
   const memberCmds = [];
   const memberUi = boot(base, {
     hash: '#project-settings/acme-web',
@@ -7444,9 +7444,12 @@ test('Batch B 端到端回归：预授权过滤、退登清 hash、member 路由
   memberUi.fields['#login-user'] = 'alice';
   memberUi.fields['#login-pass'] = 'alice-pass-123';
   memberUi.act('login');
-  await memberUi.until(/id="composer"/, 'member 被重定向回可见频道而非留在 project-settings');
-  assert.doesNotMatch(memberUi.location.hash, /^#(project-settings|browsers|apps\/browser)/);
+  await memberUi.until(/acme-web<\/span> · 技能/, 'member 进入只读项目技能页');
+  assert.equal(memberUi.location.hash, '#project-settings/acme-web/skill');
+  assert.doesNotMatch(memberUi.html(), /data-act="ps-skill-toggle"/, '普通成员项目技能页只读，无启用开关');
   assert.doesNotMatch(memberUi.html(), /data-ai-id="nav\.schedules"|class="icon ch-pin-btn"/, '普通成员侧栏隐藏计划入口与固定频道按钮');
+  assert.equal(memberCmds.some(([n]) => n === 'project.skills_list'), true, 'member 项目技能页应调用 project.skills_list');
+  assert.equal(memberCmds.some(([n]) => n === 'skill.list' || n === 'app.list' || n === 'resource.list'), false, 'member 项目技能页不得触发任何 owner-only 查询');
   memberUi.hash('#browsers');
   await memberUi.until(/id="composer"/, 'member 访问 #browsers 被拦截回频道');
   memberUi.hash('#apps/browser');

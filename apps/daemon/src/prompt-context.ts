@@ -6,6 +6,7 @@ import { fetchOptions } from './fetch-app.ts';
 import { DEFAULT_PROJECT_APPS, type App, type Store } from './store.ts';
 
 export const MAX_APP_INDEX_BYTES = 8 * 1024;
+export const MAX_SKILL_INDEX_BYTES = 4 * 1024;
 export const SAFE_OPTION_ALLOWLIST: ReadonlySet<string> = new Set([
   'repos',
   'allow_domains',
@@ -290,4 +291,36 @@ export function buildAppIndex(store: Store, agent: Agent, availability?: AppAvai
   }
 
   return [header, ...kept, ...disabledSummary, footer].join('\n');
+}
+
+export function buildSkillIndex(store: Store, project: string): string {
+  const enabled = store.listEnabledProjectSkillSummaries(project);
+  if (!enabled.length) return '';
+
+  const header = `当前项目（${truncate(project, MAX_NAME_CHARS)}）已启用技能索引：`;
+  const footer = '技能调用指南：仅在当前任务需要某技能时，先通过 execute 调用 skill.read({ id: "<标识>" }) 读取该技能完整正文并按其约束执行，不要一次性预读无关技能。';
+  const lines = enabled.map(skill => {
+    const safeName = truncate(skill.name, MAX_NAME_CHARS);
+    const safeSlug = truncate(skill.slug, MAX_NAME_CHARS);
+    const safeDesc = firstLine(skill.description, MAX_DESC_CHARS);
+    return safeDesc
+      ? `- ${safeName}（标识：${safeSlug}，v${skill.active_revision}）：${safeDesc}`
+      : `- ${safeName}（标识：${safeSlug}，v${skill.active_revision}）`;
+  });
+
+  const kept: string[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    const remaining = lines.length - (i + 1);
+    const overflow = remaining > 0 ? [`- …（另有 ${remaining} 个已启用技能未展开）`] : [];
+    const candidate = [header, ...kept, lines[i], ...overflow, footer].join('\n');
+    if (Buffer.byteLength(candidate, 'utf8') <= MAX_SKILL_INDEX_BYTES) {
+      kept.push(lines[i]);
+    } else {
+      const omitted = lines.length - kept.length;
+      kept.push(`- …（另有 ${omitted} 个已启用技能未展开）`);
+      break;
+    }
+  }
+
+  return [header, ...kept, footer].join('\n');
 }

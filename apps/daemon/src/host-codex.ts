@@ -19,8 +19,52 @@ export interface HostCliOptions {
   idleTtlMs?: number;
 }
 
+const codexSkillSuppressionSupport = new Map<string, Promise<boolean>>();
+
+function probeCodexSkipHostSkills(binary: string): Promise<boolean> {
+  const cached = codexSkillSuppressionSupport.get(binary);
+  if (cached) return cached;
+  const probe = new Promise<boolean>(resolveProbe => {
+    let settled = false;
+    let out = '';
+    const finish = (supported: boolean) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolveProbe(supported);
+    };
+    let child: ReturnType<typeof spawn>;
+    try {
+      child = spawn(binary, ['features', 'list'], { stdio: ['ignore', 'pipe', 'ignore'] });
+    } catch {
+      finish(false);
+      return;
+    }
+    const timer = setTimeout(() => {
+      try { child.kill('SIGKILL'); } catch {}
+      finish(false);
+    }, 2_000).unref();
+    child.stdout?.setEncoding('utf8');
+    child.stdout?.on('data', chunk => {
+      if (out.length < 64 * 1024) out += chunk;
+    });
+    child.once('error', () => finish(false));
+    child.once('close', code => {
+      finish(code === 0 && /\bskip_host_skill_discovery\b/.test(out));
+    });
+  });
+  codexSkillSuppressionSupport.set(binary, probe);
+  return probe;
+}
+
 export function createHostCodexRuntime(options: HostCliOptions): RunnerContainers {
-  return createHostCliRuntime('Codex', options, false, ['app-server', '--listen', 'stdio://'], async ({ fresh, rpc, request, cwd, mcp, turn, resume, interrupt, isRevoked, session, retryLostSession, setSession }) => {
+  return createHostCliRuntime('Codex', options, false, async (_turn, binary) => {
+    const args = ['app-server', '--listen', 'stdio://'];
+    if (await probeCodexSkipHostSkills(binary)) {
+      args.push('--enable', 'skip_host_skill_discovery');
+    }
+    return args;
+  }, async ({ fresh, rpc, request, cwd, mcp, turn, resume, interrupt, isRevoked, session, retryLostSession, setSession }) => {
     let threadId: string | undefined;
     let activeTurnId: string | undefined;
     const priorTurnId = session?.lastTurnId;
@@ -358,7 +402,7 @@ export function createHostCliRuntime(
   cli: string,
   options: HostCliOptions,
   jsonrpcField: boolean,
-  args: string[] | ((turn: TurnRequest) => string[]),
+  args: string[] | ((turn: TurnRequest, binary: string) => string[] | Promise<string[]>),
   run: (context: HostTurn) => Promise<TurnExit>,
 ): RunnerContainers {
   const registry = hostTurnRegistry(options.stateDir, jsonrpcField ? 'agy' : 'codex');
@@ -435,7 +479,7 @@ export function createHostCliRuntime(
           const cwd = await realpath(work);
           signal.throwIfAborted();
           const binary = typeof options.binary === 'string' ? options.binary : options.binary(turn.provider_id);
-          const argv = typeof args === 'function' ? args(turn) : args;
+          const argv = typeof args === 'function' ? await args(turn, binary) : args;
           const fingerprint = createHash('sha256').update(JSON.stringify([
             binary, argv, cwd, PROCESS_ENV.map(key => process.env[key]), turn.provider_id,
             ...(jsonrpcField ? [turn.effort === undefined] : [turn.model, turn.effort]), turn.disableBuiltinTools, turn.system,

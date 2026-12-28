@@ -619,6 +619,11 @@ export function createDaemon({ auth, mailbox, web, pingMs, turns, onMcpCall, onA
     );
   };
   const emitConnectorStatus = (connector: unknown) => sockets.push(JSON.stringify({ type: 'connector.status', connector }), caller => isOwner(caller));
+  const emitSkillsUpdated = () => sockets.push(JSON.stringify({ type: 'skills.updated' }), caller => isOwner(caller));
+  const emitProjectSkillsUpdated = (project: string) => sockets.push(
+    JSON.stringify({ type: 'project.skills_updated', project }),
+    caller => isOwner(caller) || (resolvedStore?.canUserSeeProject(caller, project) ?? false),
+  );
 
   // 带 Authorization 头时只认 Agent 令牌，否则看会话 cookie。Agent 的调用带上令牌的 signal，令牌作废即中止。
   function identify(request: IncomingMessage): { caller: string; signal?: AbortSignal } | undefined {
@@ -1638,7 +1643,7 @@ export function createDaemon({ auth, mailbox, web, pingMs, turns, onMcpCall, onA
   }
 
   const emitBrowserEngine = (event: BrowserEngineEvent) => sockets.push(JSON.stringify(event), caller => isOwner(caller));
-  return { server, register, catalog, agents, agentTools, sockets, settled, cmds, hasEnabledCmd, commandPolicy, registerSettingsCatalog, emitBrowserEngine, emitAsset, emitConn, emitCanvas, emitAlert, emitChannelUpdated, emitConnectorStatus };
+  return { server, register, catalog, agents, agentTools, sockets, settled, cmds, hasEnabledCmd, commandPolicy, registerSettingsCatalog, emitBrowserEngine, emitAsset, emitConn, emitCanvas, emitAlert, emitChannelUpdated, emitConnectorStatus, emitSkillsUpdated, emitProjectSkillsUpdated };
 }
 
 export type Daemon = ReturnType<typeof createDaemon>;

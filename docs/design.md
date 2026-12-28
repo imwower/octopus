@@ -212,6 +212,7 @@
 | `event` | `types` / `list` / `subscribe` / `unsubscribe` / `subscriptions` / `read` / `ack` / `ingest_key_issue` / `ingest_key_revoke` | 用户管理事件入站与订阅，见第 5.5 节。 |
 | `connector` | `list` / `read`（按 URL 自动探测协议并预览功能与选项）/ `install` / `update` / `uninstall` | daemon 的连接器管理模块，见第 6.2 节。设置类，只给 user |
 | `app` | `list` / `get` / `add` / `update` / `remove` / `project_options` | daemon 的应用管理模块，见第 6.2.4 节。设置类，只给 user；支持已添加应用（含内置 `peer` 连接器）与带 `options_schema` 的内置应用（如 `fetch`）编辑 |
+| `skill` | `list` / `get` / `create` / `update` / `activate` / `delete` / `scan_host` / `import_host` / `read` | daemon 的全局技能库与项目按需读取模块，见第 8.6 节。管理与导入类只给 owner；`skill.read` 仅给 Agent 读取当前项目已启用的技能生效版本；项目启停通过 `project.skills_list` / `project.skills_set` 管理 |
 | `account` | `token_issue` / `token_list` / `token_update` / `token_revoke` / `node_access_get` / `node_access_update` | daemon 的节点令牌与入站开关管理，见第 6.8 节。设置类，只给 user；签发令牌原值只在首次响应返回 |
 | `peer` | `delegate` / `status` / `cancel` | 内置对等节点连接器（`peer`），见第 6.8 节。节点应用的增删走 `app.*`（连接器 `peer`，配置 `config.endpoints` 并绑定对方纯 `token` 凭证），由项目 `main` 发起跨节点委派 |
 
@@ -1012,6 +1013,28 @@ daemon 从认证上下文解析调用者，不接受参数自报身份；按 `ho
   - `browsers.list({})` 返回 `{ apps }`。每个已启用且就绪的引擎对应一项 `{ name, label, engine, vnc_id, pages, status }`，其中 `vnc_id` 为 `svc:<name>`，列表状态为 `running` 或 `stopped`。`pages` 包含普通标签页和原生弹窗，每项含 `page_id`、`title`、`url` 和 `active`。停止或查询失败时返回空列表，回环地址隐藏标题、查询串和片段。
   - `browsers.activate_page({ target, page_id })` 将页面切到前景，返回 `{ activated: true }`。`browsers.close_page({ target, page_id })` 关闭页面，返回 `{ closed: true }`，同时清除 worker 的页面归属。`target` 为 `chrome` 或 `firefox`，`page_id` 来自 `browsers.list`。仅操作已运行的实例，不自动启动。Chrome 使用 CDP，Firefox 使用 Marionette。关闭最后一个页面前先创建空白页，保持浏览器进程运行。
   - `browsers.start({ name })`、`browsers.stop({ name })`、`browsers.clear_profile({ name })` 返回同形实例。清空登录态后实例停止。WebSocket 入口为 `/browser/vnc/svc:<name>`。
+
+### 8.6 全局技能库、项目启用与轻量修订（一期）
+
+Octopus 采用「**全局技能库统一安装 + 项目级按需启用 + 轻量修订记录**」模型，确保宿主机官方 CLI 与第三方 API 密钥模型在同一项目下看到一致且受项目边界约束的技能集合，避免宿主机私有技能越权外泄。
+
+- **存储模型（SQLite）**：
+  - `skills`：`id`（主标识）、`slug`（唯一短标识）、`name`、`description`、`source_kind`（`'manual' | 'host_import'`）、`source_ref`（仅存脱敏短标识如 `claude:<slug>`，不存宿主机绝对路径）、`active_revision`、`created_by`、`created_at`、`updated_by`、`updated_at`。
+  - `skill_revisions`：主键 `(skill_id, revision)`，记录 `name`、`description`、`body`、`note`、`updated_by`、`updated_at`。新建记为 `v1`，每次编辑或覆盖导入递增修订号并设为 `active_revision`；支持通过 `skill.activate` 将任意历史修订切换为全局生效版本；超出 50 条的非生效历史修订在事务内按最早顺序自动裁剪，生效版本永不删除。
+  - `project_skills`：主键 `(project, skill_id)`，记录 `enabled_by`、`enabled_at`（**不设项目级版本锁定字段**，全局生效版本对所有已启用项目统一生效，避免版本漂移）。删除技能或项目时级联清理 `project_skills`。
+  - 所有技能及项目启用变更均调用 `bumpConfig()` 推进配置版本，并通过 `/ws` 推送 `skills.updated`（仅 owner）与 `project.skills_updated`（owner 及该项目可见成员）。
+- **命令与权限边界**：
+  - 仅 owner：`skill.list`、`skill.get`、`skill.create`、`skill.update`、`skill.activate`、`skill.delete`、`skill.scan_host`、`skill.import_host`、`project.skills_set`。
+  - 登录用户（项目可见成员）：`project.skills_list({ project })`。owner 返回全局技能列表及本项目启用状态；非 owner 仅返回本项目已启用技能的只读摘要，不暴露全局未启用技能。
+  - Agent（`main` 与 `worker`，`grantable: false`）：`skill.read({ id })` 仅允许读取调用者所属项目**已启用**技能的当前生效修订正文；未启用或不存在时拒绝（`FORBIDDEN` / `NOT_FOUND`）；正文按 `MCP_MAX_TEXT = 48_000` 约束裁剪至安全长度并附带截断标记。
+  - 安全守卫：`READ_ONLY` 包含 `skill.list`、`skill.get`、`skill.scan_host`、`project.skills_list`、`skill.read`；`MEMBER_DIRECT_CMDS` 包含 `skill.read`；`FORBIDDEN_GRANT_WILDCARD_APPS` 包含 `skill`。
+- **宿主机技能安全扫描与导入**：
+  - `skill.scan_host` 与 `skill.import_host` 仅允许枚举固定 4 个宿主机根目录：`claude`（`~/.claude/skills`）、`codex`（`~/.codex/skills`）、`agents`（`~/.agents/skills`）、`agy`（`~/.gemini/antigravity/skills`），严禁接收客户端任意路径。
+  - 逐项使用 `realpathSync` 校验：目标须为目录、文件须为普通文件且基名为 `SKILL.md`、真实路径不得落入禁区目录（`stateDir()`/`~/.octopus`、`~/.ssh`、`~/.gnupg`、`~/.aws`、`~/.config/skill-secrets`、`~/.baa`、`/etc`、`/var`）；读取前校验 `stat.size <= 64 KiB`、拒绝包含 NUL 字节的二进制内容，并按 `realpath` 去重。
+  - 导入解析标准 YAML frontmatter（`name`、`description`）与正文，冲突时默认 `skip` 或按显式 `overwrite` 生成新修订；`source_ref` 仅记录 `<root>:<slug>`。
+- **渐进式提示注入与宿主 CLI 隐式技能抑制**：
+  - `prompt-context.ts` 的 `buildSkillIndex(store, project)` 在 4 KiB 预算内为 `main` 和 `worker` 的系统提示注入当前项目已启用技能的紧凑索引（`id`、`name`、单行摘要、`v<active_revision>`），并引导 Agent 按需调用 `skill.read({ "id": "<id>" })` 读取正文，不把全部正文塞入首轮提示。
+  - 在严守官方 CLI 宿主机 OAuth 登录红线的前提下，抑制宿主机全局技能的隐式加载：Claude CLI 启动参数增加 `--disable-slash-commands` 与 `--system-prompt-snapshot off`（沿用宿主机 OAuth `HOME`）；Agy CLI `acp` 启动参数增加 `--include-default-customizations=false`；Codex CLI 启动前按需探测一次 `codex features list`（结果缓存），仅在支持 `skip_host_skill_discovery` 时追加 `--enable skip_host_skill_discovery`。
 
 ## 9. 一次完整流程
 

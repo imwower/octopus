@@ -36,6 +36,7 @@ import { openLog, redactLogMessage } from './log.ts';
 import { ensureOctopusProject, registerManageCmds } from './manage.ts';
 import { createRunner, createTurns } from './runner.ts';
 import { createShell } from './shell.ts';
+import { registerSkillCmds } from './skills.ts';
 import { stateDir } from './state.ts';
 import { openStore } from './store.ts';
 import { registerSystemCmds } from './system-cmds.ts';
@@ -177,6 +178,10 @@ const clearRecoveredPauses = () => {
   if (runner.clearRecoveredNoModelPauses().length) daemon.emitAlert();
 };
 registerRoleCmds(daemon.register, config, { onChanged: clearRecoveredPauses });
+registerSkillCmds(daemon.register, store, {
+  emitSkillsUpdated: daemon.emitSkillsUpdated,
+  emitProjectSkillsUpdated: daemon.emitProjectSkillsUpdated,
+});
 registerManageCmds(daemon.register, store, desktops, config, daemon.sockets, { apps, mailbox, shell, browser, daemon, turns: runner, artifacts, commandPolicy: daemon.commandPolicy });
 registerAccountCmds(daemon.register, providers, claudeCheckRunner(), {
   references(id) {

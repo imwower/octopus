@@ -9,6 +9,7 @@
 - **Web 与 Gen UI**：`apps/web/` 是唯一前端源码。聊天交互块、个人小窗、沙盒画布受控直调、全视口 Gen Shell 及原生回退已实现（Batch 5A / 5B）；审批卡片展示脱敏内容和原因。`account.fetch_models` 仅供用户只读探测，不改配置；界面追加并默认勾选新模型，保留旧项，不标记远端消失。
 - **WASM**：`runtime:wasm`、按授权合成 CSP 与撤销销毁、`requestAssetBuffer` 的 Transferable 二进制桥（上限随单文件上传上限收敛且封顶 100 MiB）已合入当前基线。daemon 两项和 Web VM 一项定向单测通过，未做真实浏览器或 GPU 验收，未重跑全量测试或 M1 门禁。
 - **全局用户、多人群聊与统一授权（Batch A + B + 运维能力开放与交互打磨）**：已完成 daemon 与 Web 端双身份用户体系（`owner` / `member`）、原生多人群聊（`@` 补全、撤回与引用回复、发送者展示与 Bot 统一）、统一 `rules` 预授权与按需审批，并扩展开放定时任务（`schedules`）与非敏感运维能力（工作区维护 `desktop`、项目事件 `event`、项目日志 `log`、跨节点委派 `peer.delegate`、宿主机浏览器 `browsers` 非敏感操作）的成员申请与预授权（保持所有凭证/账号/提供商/令牌/治理/清登录态等严格 `ownerOnly`，并在计划创建/修改/定时与事件触发链路防提权）；补齐被拒/失效审批卡「重新申请」闭环、频道成员页「申请权限」入口，以及顶栏「动态」按钮与右侧抽屉联动微动效。
+- **全局技能库与项目按需启用（一期）**：已实现 SQLite 持久化技能库（`skills`、`skill_revisions`、`project_skills`）与轻量修订历史（最多 50 条修订（含当前生效版）、支持一键切换生效版本）、宿主机白名单目录安全扫描与导入（`claude`/`codex`/`agents`/`agy`）、Agent 渐进式技能索引注入（`buildSkillIndex`）与按项目校验的 `skill.read`、宿主机 CLI 隐式技能抑制参数（保持官方 CLI 宿主机 OAuth 登录红线），以及「系统设置 → 技能」管理页与「项目管理 → 技能」开关/只读视图。
 - **开源**：已以干净单提交重开公开历史，并采用 [0BSD](../LICENSE)。随附第三方代码的许可见 [第三方声明](../THIRD_PARTY_NOTICES.md)。
 
 ## 下一步

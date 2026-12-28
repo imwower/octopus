@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { Agent } from './address.ts';
-import { buildAppIndex, MAX_APP_INDEX_BYTES, safeAppOptions } from './prompt-context.ts';
+import { buildAppIndex, buildSkillIndex, MAX_APP_INDEX_BYTES, MAX_SKILL_INDEX_BYTES, safeAppOptions } from './prompt-context.ts';
 import { BUILTIN_DUTIES, systemPrompt } from './runner.ts';
 import { openStore } from './store.ts';
 
@@ -374,4 +374,46 @@ test('buildAppIndex 不泄露其他项目已禁用的应用，且全局禁用内
   assert.equal(disabledLines.length, 1);
   assert.match(disabledLines[0], /browser（全局已禁用）/);
   assert.match(disabledLines[0], /shell（全局已禁用）/);
+});
+
+test('buildSkillIndex 只注入当前项目已启用技能摘要，遵守 4KiB 预算并嵌入 systemPrompt', () => {
+  const store = openStore(':memory:');
+  store.addProject({ id: 'p1', name: '项目一', kind: 'user', auto_run: false, created_at: NOW });
+  store.addProject({ id: 'p2', name: '项目二', kind: 'user', auto_run: false, created_at: NOW });
+  assert.equal(buildSkillIndex(store, 'p1'), '');
+
+  const s1 = store.createSkill({
+    slug: 'code-style', name: '代码规范', description: '统一代码风格与测试要求', body: 'SECRET_BODY_DO_NOT_INJECT',
+    actor: 'admin',
+  });
+  const s2 = store.createSkill({
+    slug: 'other-only', name: '其他项目技能', description: '不应泄漏给 p1', body: 'BODY_2',
+    actor: 'admin',
+  });
+  store.setProjectSkill('p1', s1.id, true, 'admin');
+  store.setProjectSkill('p2', s2.id, true, 'admin');
+
+  const idx = buildSkillIndex(store, 'p1');
+  assert.match(idx, /当前项目（p1）已启用技能索引/);
+  assert.match(idx, /代码规范（标识：code-style，v1）：统一代码风格与测试要求/);
+  assert.match(idx, /skill\.read\(\{ id: "<标识>" \}\)/);
+  assert.ok(!idx.includes('SECRET_BODY_DO_NOT_INJECT'), '索引不得直接内联技能正文');
+  assert.ok(!idx.includes('other-only'), '不得泄漏其他项目技能');
+
+  const prompt = systemPrompt(agent('main', 'ch1', 'p1'), '项目职责', '', false, idx);
+  assert.ok(prompt.includes('代码规范（标识：code-style，v1）'));
+
+  for (let i = 0; i < 60; i++) {
+    const sk = store.createSkill({
+      slug: `bulk-skill-${String(i).padStart(2, '0')}`,
+      name: `批量技能 ${i}`,
+      description: '用于验证技能索引 4KiB 预算截断的较长描述文本'.repeat(4),
+      body: 'body',
+      actor: 'admin',
+    });
+    store.setProjectSkill('p1', sk.id, true, 'admin');
+  }
+  const bigIdx = buildSkillIndex(store, 'p1');
+  assert.ok(Buffer.byteLength(bigIdx, 'utf8') <= MAX_SKILL_INDEX_BYTES, '索引总字节不得超过 4KiB 预算');
+  assert.match(bigIdx, /另有 \d+ 个已启用技能未展开/);
 });

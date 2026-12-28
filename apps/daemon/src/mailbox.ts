@@ -177,6 +177,8 @@ const withId = z.object({ id: z.number() });
 const ids = (rows: { id: number }[]) => rows.map(r => r.id);
 // 查询类调用的执行记录只存摘要：结果里是别的频道、别的信箱的内容，原样存下会让能读这条记录的人看到更多，反复读取还会层层嵌套。
 // 摘要不超出记录读者本来能看到的范围：worker、chat 能读本频道 main 的记录，所以别的频道的 Agent 地址、项目的频道数都不进摘要。
+// 禁止回放的实时只读命令：不从 journal.find 回放，也不写入 replay 列。
+const noReplayCmds = new Set<string>(['skill.read']);
 // 原值只给签发的首次响应，执行记录和并发重试只用授权摘要。
 const oneTimeResults = new Map<string, (result: unknown) => unknown>([
   [EVENT_INGEST_KEY_ISSUE, r => z.object({ app: z.string() }).parse(r)],
@@ -268,6 +270,17 @@ const digests: Partial<Record<string, (result: unknown) => unknown>> = {
   'credential.list': r => {
     const x = z.object({ credentials: z.array(z.object({ id: z.string() })) }).parse(r);
     return { count: x.credentials.length, ids: x.credentials.map(c => c.id) };
+  },
+  // 技能正文按当前项目启用状态实时读取，记录里只留元信息摘要且不落 replay 缓存。
+  'skill.read': r => {
+    const x = z.object({
+      id: z.string(),
+      slug: z.string(),
+      name: z.string(),
+      revision: z.number(),
+      truncated: z.boolean(),
+    }).parse(r);
+    return { id: x.id, slug: x.slug, name: x.name, revision: x.revision, truncated: x.truncated };
   },
   // 记录只保存摘要，读取内容和附件元数据走各自的接口。
   'artifact.get': r => {
@@ -1274,6 +1287,7 @@ export function createMailbox({ store, turns, maxWorkers = 5, claimTimeoutMs = 1
           return summarize && !('error' in outcome) ? { result: summarize(outcome.result) } : outcome;
         },
         find(caller, name, request_id) {
+          if (noReplayCmds.has(name)) return undefined;
           const row = store.findCall(caller, name, request_id);
           if (!row) return undefined;
           const body = callBody.parse(JSON.parse(row.body));
@@ -1328,7 +1342,7 @@ export function createMailbox({ store, turns, maxWorkers = 5, claimTimeoutMs = 1
             const body = 'error' in outcome
               ? { arguments: publicArgs, ...scheduleFields(), ...authorizedBy(), error: outcome.error }
               : { arguments: publicArgs, ...scheduleFields(), ...authorizedBy(), result: digest ? digest(outcome.result) : outcome.result };
-            const replay = digest && request_id !== undefined && !('error' in outcome) && !oneTime ? JSON.stringify(outcome.result) : null;
+            const replay = digest && request_id !== undefined && !('error' in outcome) && !oneTime && !noReplayCmds.has(name) ? JSON.stringify(outcome.result) : null;
             const at = now().toISOString();
             store.finishCall(row.id, { body: JSON.stringify(body), replay, state: 'result', outcome: 'error' in outcome ? outcome.error.uncertain ? 'uncertain' : 'failed' : 'succeeded', finished_at: at });
             if (activeCredentialId && !('error' in outcome)) store.updateCredential(activeCredentialId, { last_used_at: at });

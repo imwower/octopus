@@ -18,6 +18,7 @@ import { userPages, appDisplayParts } from './pages/users.js';
 import { credentialPages } from './pages/credentials.js';
 import { connectorPages } from './pages/connectors.js';
 import { appPages } from './pages/apps.js';
+import { skillPages } from './pages/skills.js';
 import { projectPages, canDeleteProject } from './pages/project.js';
 import { schedulesPages } from './pages/schedules.js';
 import { approvalPages } from './pages/approvals.js';
@@ -448,6 +449,7 @@ const SOURCES = {
   engines: async () => (await cmd('browsers.engines')).engines,
   users: async () => (await cmd('user.list')).users,
   userDirectory: async () => (await cmd('user.directory')).users,
+  skills: async () => (await cmd('skill.list')).skills,
 };
 
 // ---------- 系统 UI 实时控制与千人千面运行时 ----------
@@ -1426,12 +1428,12 @@ function handleSandboxIntent(intent) {
 }
 
 // 与 ui.manifest 的意图白名单对应，不把通用 hash 兼容路由暴露给沙盒。
-const GEN_ROUTES = new Set(['#channel', '#approvals', '#rules', '#schedules', '#project-settings', '#system', '#agents', '#logs', '#projects', '#roles', '#config', '#apps', '#connectors', '#credentials', '#accounts', '#about']);
+const GEN_ROUTES = new Set(['#channel', '#approvals', '#rules', '#schedules', '#project-settings', '#system', '#agents', '#logs', '#projects', '#roles', '#config', '#apps', '#skills', '#connectors', '#credentials', '#accounts', '#about']);
 
 function resolveGenRoute(raw) {
   if (typeof raw !== 'string' || raw.length > 256) return 'INVALID_ROUTE';
   if (GEN_ROUTES.has(raw)) return null;
-  const m = /^(#view|#channel|#schedules|#project-settings)\/([^/?#]+)(?:\/(ch|app|res|role|rec))?$/.exec(raw);
+  const m = /^(#view|#channel|#schedules|#project-settings)\/([^/?#]+)(?:\/(ch|app|skill|res|role|rec))?$/.exec(raw);
   if (!m || (m[3] && m[1] !== '#project-settings')) return 'INVALID_ROUTE';
   const id = hashPart(m[2]);
   if (!id || /[/\\?#\s]/.test(id)) return 'INVALID_ROUTE';
@@ -2025,6 +2027,8 @@ const KEYED = {
   projectOptions: args => { const [project, name] = args.split(':'); return () => cmd('app.project_options', { name, project }); },
   peerApp: name => () => cmd('app.get', { name }),
   channelMembers: channel => () => cmd('channel.members', { channel }),
+  skill: id => async () => (await cmd('skill.get', { id })).skill,
+  projectSkills: project => () => cmd('project.skills_list', { project }),
 };
 const invalidateSchedules = project => invalidateData(...Object.keys(P.data).filter(key => project ? key === `schedules:${project}` || key.startsWith(`schedule:${project}:`) : /^schedules?:/.test(key)));
 const sourceOf = key => SOURCES[key] ?? KEYED[key.split(':')[0]]?.(key.slice(key.indexOf(':') + 1));
@@ -2720,6 +2724,16 @@ function connect(startupReads) {
         if (P.view === 'settings' && P.set === 'connectors') changed = true;
       }
       invalidateData('connectors', 'apps');
+    } else if (data.type === 'skills.updated' || data.type === 'project.skills_updated') {
+      const proj = data.type === 'project.skills_updated' && typeof data.project === 'string' ? data.project : '';
+      const keys = Object.keys(P.data).filter(k => k === 'skills' || k.startsWith('skill:') || (proj ? k === `projectSkills:${proj}` : k.startsWith('projectSkills:')));
+      if (keys.length) invalidateData(...keys);
+      if (P.view === 'settings' && P.set === 'skills') {
+        const refreshKeys = ['skills', ...(P.st.skills?.sel ? [`skill:${P.st.skills.sel}`] : [])];
+        void refresh(...refreshKeys);
+      } else if (P.view === 'project-settings' && P.psProject && (!proj || P.psProject === proj)) {
+        void refresh(`projectSkills:${P.psProject}`);
+      }
     } else if (data.type === 'ui.control.updated') {
       P.uiControlOwner = data.owner === 'user' ? 'user' : 'agent';
       P.uiControlChannelId = data.channel_id ?? null;
@@ -2834,9 +2848,9 @@ async function catchUp(socket) {
     const nowOwner = isOwner(P);
     if (prevOwner && !nowOwner) {
       P.alerts = null;
-      for (const key of ['users', 'apps', 'credentials', 'connectors', 'providers', 'roles', 'tokens', 'logs']) delete P.data[key];
+      for (const key of ['users', 'apps', 'skills', 'credentials', 'connectors', 'providers', 'roles', 'tokens', 'logs']) delete P.data[key];
       for (const key of Object.keys(P.data)) {
-        if (key.startsWith('roles:') || key.startsWith('uiCaps:')) delete P.data[key];
+        if (key.startsWith('roles:') || key.startsWith('uiCaps:') || key.startsWith('skill:')) delete P.data[key];
       }
       if (BROWSERS.overlayOpen()) BROWSERS.close();
       if (P.view === 'project-settings' || (P.view === 'settings' && P.set !== 'general')) {
@@ -3133,7 +3147,9 @@ function sidebar(entering = false, projPanelEntering = false, sideExpanding = fa
   const navMap = {
     approvals: !isHidden('sidebar.approvals') ? `<button class="nav-item" data-act="go" data-view="approvals" data-ai-id="nav.approvals" aria-current="${P.view === 'approvals' ? 'page' : 'false'}">${I.check}审批${n ? `<span class="count warn" aria-label="${n} 个待审批">${n}</span>` : ''}</button>` : '',
     schedules: p && owner && !isHidden('sidebar.schedules') ? `<button class="nav-item" data-act="go" data-view="schedules" data-ai-id="nav.schedules" aria-current="${P.view === 'schedules' ? 'page' : 'false'}">${I.listLeft}计划</button>` : '',
-    'project-settings': p && owner ? `<button class="nav-item" data-act="go" data-view="project-settings" data-ai-id="nav.project-settings" aria-current="${P.view === 'project-settings' && P.psProject === p.id ? 'page' : 'false'}">${I.sliders}管理</button>` : '',
+    'project-settings': p ? (owner
+      ? `<button class="nav-item" data-act="go" data-view="project-settings" data-ai-id="nav.project-settings" aria-current="${P.view === 'project-settings' && P.psProject === p.id ? 'page' : 'false'}">${I.sliders}管理</button>`
+      : `<button class="nav-item" data-act="go" data-view="project-settings" data-tab="skill" data-ai-id="nav.project-settings" aria-current="${P.view === 'project-settings' && P.psProject === p.id ? 'page' : 'false'}">${I.sliders}技能</button>`) : '',
   };
   for (const v of views) {
     navMap[`view:${v.id}`] = `<button class="nav-item" data-act="go" data-view="custom-view" data-view-id="${esc(v.id)}" data-ai-id="nav.view.${esc(v.id)}" aria-current="${P.view === 'custom-view' && P.viewId === v.id ? 'page' : 'false'}">${C.viewIcon(v.icon)}<span class="ellip" translate="no">${esc(v.title)}</span></button>`;
@@ -3691,7 +3707,7 @@ async function write(key, name, args) {
 const SET_GROUPS = [
   ['基础', [['general', '常规'], ['users', '用户'], ['tokens', '访问令牌']]],
   ['工作空间', [['projects', '项目'], ['providers', '模型'], ['roles', '角色']]],
-  ['能力与安全', [['apps', '应用'], ['connectors', '连接器'], ['credentials', '凭证']]],
+  ['能力与安全', [['apps', '应用'], ['skills', '技能'], ['connectors', '连接器'], ['credentials', '凭证']]],
 ];
 const SETS = SET_GROUPS.flatMap(([, items]) => items);
 const LEGACY_SET = {
@@ -4531,10 +4547,6 @@ async function controlAgents(mode, ch = P.active) {
 }
 
 function go({ dataset: d }) {
-  if (d.view === 'project-settings' && !isOwner(P)) {
-    if (!projectOf(P.projectId)) P.projectId = P.projects[0]?.id ?? null;
-    return go({ dataset: { view: 'channel' } });
-  }
   const nextSet = d.view === 'settings' && d.set ? normalizeSet(d.set) : null;
   const switching = P.view !== d.view
     || (nextSet && P.set !== nextSet)
@@ -4558,6 +4570,15 @@ function go({ dataset: d }) {
       if (pid) delete P.data[`projectAssets:${pid}`];
     }
     P.psProject = pid;
+    if (!isOwner(P)) {
+      if (P.st.project) P.st.project.tab = 'skill';
+      else P.psTab = 'skill';
+    } else if (d.tab && ['ch', 'app', 'skill', 'res', 'role', 'rec'].includes(d.tab)) {
+      if (P.st.project) P.st.project.tab = d.tab;
+      else P.psTab = d.tab;
+    } else {
+      P.psTab = null;
+    }
     if (P.view !== 'project-settings') P.back = P.view;
   }
   if (d.view === 'channel' && !P.active) {
@@ -4955,7 +4976,7 @@ const ctx = {
   floatDrawerBrowser: () => { ACTIVITY.floatTool(); render(); }, browserInstances: () => BROWSERS.instances(),
   openDrawerTool: (id, name) => ACTIVITY.openTool(id, name),
   hasProviderPause: ch => agentsOf(ch).some(a => agentState(a) === 'paused' && providerPause(a)),
-  S, get P() { return P; }, cmd, revealCredential: id => api.revealCredential(id), write, submit, render, queueRender, showToast, gone, state, data, refresh, need, time, fmtTime, failBlock, skeleton, prefsCard,
+  S, get P() { return P; }, cmd, revealCredential: id => api.revealCredential(id), write, submit, render, queueRender, showToast, gone, state, data, refresh, invalidateData, need, time, fmtTime, failBlock, skeleton, prefsCard,
   openModal, closeModal, readModal, failModal, openRequestGrantModal, refreshRoles, go: dataset => go({ dataset }), act: (name, el) => ACT[name](el), projectOf, channelOf, channelsOf, activeChannelsOf, isArchivedChannel, isPinnedChannel, isDefaultChannel, applyChannelUpdate, curProject, pendingList,
   addProject, openTab, deleteScope: api.deleteScope, applyDeletion, refreshAgents, refreshAlerts, refreshRules, refreshApprovals, sortProjects, pendingOf, needCall, tabOf,
   applyUiState, startUiPreview, exitUiPreview, slotWidgets, isHidden, maxUploadBytes, syncHealthLimits,
@@ -4967,7 +4988,7 @@ const DRAWER_TOOLS = {
 };
 const ACTIVITY = activityPanel(ctx, DRAWER_TOOLS);
 const ACCOUNTS = accountPages(ctx);
-const PAGES = [APPR, ACTIVITY, BROWSERS, ACCOUNTS, userPages(ctx), systemPages(ctx, ACCOUNTS), credentialPages(ctx), ...[configPages, connectorPages, appPages, projectPages].map(make => make(ctx)), schedulesPages(ctx, APPR.scheduleApprovals)];
+const PAGES = [APPR, ACTIVITY, BROWSERS, ACCOUNTS, userPages(ctx), systemPages(ctx, ACCOUNTS), credentialPages(ctx), ...[configPages, connectorPages, appPages, skillPages, projectPages].map(make => make(ctx)), schedulesPages(ctx, APPR.scheduleApprovals)];
 const VIEWS = Object.assign({}, ...PAGES.map(p => p.views));
 const MODALS = Object.assign({}, ...PAGES.map(p => p.modals ?? {}));
 const KEYS = Object.assign({}, ...PAGES.map(p => p.keys ?? {}));
@@ -6261,7 +6282,7 @@ function currentHash() {
   if (P.view === 'settings') return P.set === 'providers' ? '#config' : `#${P.set}`;
   if (P.view === 'schedules') return `#schedules/${enc(P.projectId)}`;
   if (P.view === 'approvals') return P.apprTab === 'rules' ? '#rules' : '#approvals';
-  if (P.view === 'project-settings') return P.psProject ? `#project-settings/${enc(P.psProject)}/${P.st.project?.tab ?? 'ch'}` : '#project-settings';
+  if (P.view === 'project-settings') return P.psProject ? `#project-settings/${enc(P.psProject)}/${isOwner(P) ? (P.st.project?.tab ?? P.psTab ?? 'ch') : 'skill'}` : '#project-settings';
   if (P.view === 'custom-view' && P.viewId) return `#view/${enc(P.viewId)}`;
   return P.active ? `#channel/${enc(P.active)}` : '';
 }
@@ -6290,12 +6311,9 @@ function route(hash) {
   else if (view === 'settings') open({ view: 'settings', set: normalizeSet(id || 'general') });
   else if (Object.hasOwn(LEGACY_SET, view) || SETS.some(([k]) => k === view)) open({ view: 'settings', set: normalizeSet(view) });
   else if (view === 'project-settings' && (!raw || projectOf(id))) {
-    if (!isOwner(P)) {
-      openDefault();
-    } else {
-      open({ view, pid: id || P.projects[0]?.id });
-      ACT['ps-tab']({ dataset: { v: ['ch', 'app', 'res', 'role', 'rec'].includes(tab) ? tab : 'ch' } });
-    }
+    const nextTab = isOwner(P) ? (['ch', 'app', 'skill', 'res', 'role', 'rec'].includes(tab) ? tab : 'ch') : 'skill';
+    open({ view, pid: id || P.projects[0]?.id, tab: nextTab });
+    if (isOwner(P)) ACT['ps-tab']({ dataset: { v: nextTab } });
   } else if (view === 'channel' && channelOf(id)) {
     openTab(id);
   } else if (view === 'channel-settings') {

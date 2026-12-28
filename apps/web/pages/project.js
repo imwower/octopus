@@ -18,13 +18,17 @@ const roleCount = m => { const own = ROLES.filter(r => roleTag(m, r) === '自定
 export const canDeleteProject = p => p && p.kind !== 'internal' && !['octopus', 'conductor'].includes(p.id);
 
 export function projectPages(ctx) {
-  const st = () => ctx.state('project', () => ({
-    tab: 'ch', busy: false, err: null, revokingCapId: null,
-    promptEdit: null, promptErr: null, promptOpen: new Set(), modelsOpen: new Set(), workerDraft: {}, saving: {}, roleErr: {},
-    rename: null, chErr: null,
-    res: { kind: 'all', q: '', query: '', timer: null, copied: null, copyFailed: false, append: false, pages: 1, generation: 0, value: null },
-    rec: { ch: 'all', kind: 'all', result: 'all' }, open: new Set(), help: false,
-  }));
+  const st = () => ctx.state('project', () => {
+    const tab = ctx.P.psTab || (isOwner(ctx.P) ? 'ch' : 'skill');
+    ctx.P.psTab = null;
+    return {
+      tab, busy: false, err: null, revokingCapId: null,
+      promptEdit: null, promptErr: null, promptOpen: new Set(), modelsOpen: new Set(), workerDraft: {}, saving: {}, roleErr: {},
+      rename: null, chErr: null,
+      res: { kind: 'all', q: '', query: '', timer: null, copied: null, copyFailed: false, append: false, pages: 1, generation: 0, value: null },
+      rec: { ch: 'all', kind: 'all', result: 'all' }, open: new Set(), help: false,
+    };
+  });
   const csModal = () => ctx.P.modal?.kind === 'channel-settings' ? ctx.P.modal : null;
   const cid = () => csModal()?.cid;
   const pid = () => cid() ? ctx.channelOf(cid()).project : ctx.P.psProject ?? ctx.P.projectId;
@@ -91,16 +95,52 @@ export function projectPages(ctx) {
 
   // ---------- 项目管理 ----------
   function settingsView() {
-    if (!isOwner(ctx.P)) return '<div class="scroll"><div class="pad"><div class="card-empty"><span>仅所有者可管理项目</span></div></div></div>';
+    const owner = isOwner(ctx.P);
     const p = ctx.projectOf(pid());
     if (!p) return `<div class="scroll"><div class="pad">${ctx.skeleton()}</div></div>`;
+    if (!owner) {
+      return `<div class="head"><h1><span translate="no">${esc(p.name)}</span>${internal(p)} · 技能</h1><button class="btn sm" data-act="ps-back">返回</button></div>
+        <div class="scroll"><div class="pad">${skillsCard(p, false)}</div></div>`;
+    }
     const S = st();
     const autoCard = `<section class="card"><div class="card-head"><div class="auto-title"><h2>自动执行</h2><button class="icon auto-info" id="auto-info" data-act="auto-info" aria-label="什么是自动执行" aria-expanded="${S.help}" aria-controls="auto-help">${I.info}</button></div><input type="checkbox" class="toggle" role="switch" data-ai-id="project.auto_run" id="auto-toggle" aria-label="自动执行" data-act="auto-toggle" ${p.auto_run ? 'checked' : ''}${S.busy ? ' disabled' : ''}></div>
       ${S.help ? `<div class="pad-s" id="auto-help"><p class="muted small">启用后，本项目 Agent 的普通操作直接执行，无需人工确认，每次执行仍会记在动态里。会中断 Agent 的操作（重启、回收工作台）没有规则时仍会询问。</p></div>` : ''}${S.err === 'auto' ? '<div class="pad-s"><span class="field-err" role="alert">无法保存，请重试。</span></div>' : ''}</section>`;
-    const tabs = `<div class="seg-tabs pg-tabs ps-tabs" role="tablist">${[['ch', '频道'], ['app', '应用'], ['res', '资源'], ['role', '角色'], ['rec', '动态']].map(([v, l]) => `<button role="tab" aria-selected="${S.tab === v}" data-act="ps-tab" data-v="${v}">${l}</button>`).join('')}</div>`;
-    const body = S.tab === 'ch' ? channelsCard(p) : S.tab === 'app' ? `${svcCard(p)}${uiCapsCard(p)}` : S.tab === 'res' ? resourcesCard(p) : S.tab === 'role' ? rolesCard(p) : recordsCard(p);
+    const tabs = `<div class="seg-tabs pg-tabs ps-tabs" role="tablist">${[['ch', '频道'], ['app', '应用'], ['skill', '技能'], ['res', '资源'], ['role', '角色'], ['rec', '动态']].map(([v, l]) => `<button role="tab" aria-selected="${S.tab === v}" data-act="ps-tab" data-v="${v}">${l}</button>`).join('')}</div>`;
+    const body = S.tab === 'ch' ? channelsCard(p) : S.tab === 'app' ? `${svcCard(p)}${uiCapsCard(p)}` : S.tab === 'skill' ? skillsCard(p, true) : S.tab === 'res' ? resourcesCard(p) : S.tab === 'role' ? rolesCard(p) : recordsCard(p);
     return `<div class="head"><h1><span translate="no">${esc(p.name)}</span>${internal(p)} · 管理</h1><button class="btn sm" data-act="ps-back">返回</button></div>
       <div class="scroll"><div class="pad">${ctx.slotWidgets?.('project.top', { projectId: p.id }) ?? ''}${autoCard}${tabs}${body}${canDeleteProject(p) ? `<div class="scope-delete"><button class="btn danger" id="project-delete" data-act="scope-delete" data-scope="project" data-id="${esc(p.id)}" data-ai-human-only="true">删除项目</button></div>` : ''}</div></div>`;
+  }
+  function skillsCard(p, owner) {
+    const S = st();
+    const d = ctx.data(`projectSkills:${p.id}`);
+    const head = `<div class="card-head"><h2>项目技能</h2>${owner ? '<button type="button" class="btn sm" data-act="go" data-view="settings" data-set="skills">管理技能库</button>' : ''}</div>`;
+    if (d.value === undefined) return `<section class="card">${head}<div class="pad-s">${d.failed ? ctx.failBlock('data-retry') : ctx.skeleton()}</div></section>`;
+    const list = Array.isArray(d.value?.skills) ? d.value.skills : [];
+    const err = S.err === 'skills' ? '<div class="pad-s"><span class="field-err" role="alert">无法保存，请重试。</span></div>' : '';
+    if (!list.length) {
+      const empty = owner
+        ? '<div class="card-empty"><span>还没有全局技能</span><button type="button" class="btn sm primary" data-act="go" data-view="settings" data-set="skills">前往技能库</button></div>'
+        : '<div class="card-empty"><span>当前项目暂未启用技能</span></div>';
+      return `<section class="card">${head}${err}${empty}</section>`;
+    }
+    const rows = list.map(sk => {
+      const busy = Boolean(ctx.P.busy[`ps-skill:${p.id}:${sk.id}`]);
+      const control = owner
+        ? `<input type="checkbox" class="toggle" role="switch" data-act="ps-skill-toggle" data-id="${esc(sk.id)}" aria-label="启用 ${esc(sk.name)}"${sk.enabled ? ' checked' : ''}${busy ? ' disabled' : ''}>`
+        : '<span class="pill s-ok">已启用</span>';
+      return `<li class="ps-skill-row">
+        <div class="ps-skill-main">
+          <div class="ps-skill-head">
+            <span class="ps-skill-name" translate="no">${esc(sk.name)}</span>
+            <code translate="no">${esc(sk.slug)}</code>
+            <span class="tag" translate="no">v${sk.active_revision}</span>
+          </div>
+          ${sk.description ? `<span class="muted small ps-skill-desc" translate="no">${esc(sk.description)}</span>` : ''}
+        </div>
+        <div class="ps-skill-ctrl">${control}</div>
+      </li>`;
+    }).join('');
+    return `<section class="card">${head}${err}<ul class="list ps-skill-list">${rows}</ul></section>`;
   }
   function uiCapsCard(p) {
     const S = st();
@@ -1198,7 +1238,7 @@ export function projectPages(ctx) {
 
   return {
     views: { 'project-settings': settingsView },
-    keys: { 'project-settings': () => (isOwner(ctx.P) ? ['apps', 'providers', 'roles', `roles:${pid()}`, `records:${pid()}`, `uiCaps:${pid()}`] : []) },
+    keys: { 'project-settings': () => (isOwner(ctx.P) ? ['apps', 'providers', 'roles', `roles:${pid()}`, `records:${pid()}`, `uiCaps:${pid()}`, `projectSkills:${pid()}`] : [`projectSkills:${pid()}`]) },
     modals: { newproj: newprojModal, auto: autoModal, psvc: psvcModal, 'project-options': projectOptionsModal, 'channel-settings': channelSettingsModal, 'scope-delete': deleteModal },
     enter: { 'f-projname': 'newproj-ok', 'pm-rename-input': 'ch-rename-save', 'f-qcAccount': 'cs-qc-submit', 'f-qcDisplayName': 'cs-qc-submit', 'f-qcPassword': 'cs-qc-submit' },
     acts: {
@@ -1270,10 +1310,32 @@ export function projectPages(ctx) {
       'ps-tab': el => {
         const S = st();
         Object.assign(S, { tab: el.dataset.v, promptEdit: null, promptErr: null, err: null, roleErr: {}, workerDraft: {}, rename: null, chErr: null });
+        if (el.dataset.v === 'skill') ctx.refresh(`projectSkills:${pid()}`);
         if (el.dataset.v === 'res') ctx.refresh(`projectAssets:${pid()}`);
         if (el.dataset.v === 'role') ctx.refresh(roleKey(), 'roles');
         if (el.dataset.v === 'rec') ctx.refresh(`records:${pid()}`);
         ctx.S.focus = `[data-act="ps-tab"][data-v="${el.dataset.v}"]`;
+      },
+      'ps-skill-toggle': el => {
+        const S = st(), project = pid(), skillId = el.dataset.id, page = ctx.P;
+        if (!isOwner(ctx.P) || !project || !skillId) return false;
+        const cur = (ctx.data(`projectSkills:${project}`).value?.skills ?? []).find(s => s.id === skillId);
+        const enabled = cur ? !cur.enabled : Boolean(el.checked);
+        S.err = null;
+        ctx.S.focus = `[data-act="ps-skill-toggle"][data-id="${CSS.escape(skillId)}"]`;
+        void (async () => {
+          try {
+            await ctx.write(`ps-skill:${project}:${skillId}`, 'project.skills_set', { project, skill_id: skillId, enabled });
+            if (ctx.P !== page) return;
+            ctx.invalidateData?.('skills', `skill:${skillId}`, `projectSkills:${project}`);
+            await ctx.refresh(`projectSkills:${project}`);
+          } catch (error) {
+            if (!ctx.gone(error, page)) S.err = 'skills';
+          } finally {
+            if (ctx.P === page) ctx.render();
+          }
+        })();
+        return false;
       },
       'ch-rename': el => {
         const id = el.dataset.id, c = ctx.channelOf(id);

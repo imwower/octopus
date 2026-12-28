@@ -85,7 +85,7 @@ test('Agy ACP permissions, resume and cancellation', { timeout: 10_000 }, async 
   const readLog = async () => (await readFile(`${binary}.log`, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
   const rows = await readLog();
   const [launch] = rows;
-  assert.deepEqual(launch.args, ['acp', '--process-per-session', '--disable-telemetry', '--dangerously-skip-permissions']);
+  assert.deepEqual(launch.args, ['acp', '--process-per-session', '--disable-telemetry', '--include-default-customizations=false', '--dangerously-skip-permissions']);
   assert.equal(launch.home, process.env.HOME);
   assert.deepEqual(await readdir(launch.cwd), []);
   assert.doesNotThrow(() => process.kill(launch.pid, 0));
@@ -143,7 +143,7 @@ test('Agy ACP permissions, resume and cancellation', { timeout: 10_000 }, async 
   const beforeChat = (await readLog()).length;
   assert.equal((await runtime.start({ ...turn, agent: { name: 'chat', channel: 'ch1' }, disableBuiltinTools: true })).code, 0);
   const chatRows = (await readLog()).slice(beforeChat);
-  assert.deepEqual(chatRows[0].args, ['acp', '--process-per-session', '--disable-telemetry']);
+  assert.deepEqual(chatRows[0].args, ['acp', '--process-per-session', '--disable-telemetry', '--include-default-customizations=false']);
   for (const id of ['mcp', 'describe', 'execute', 'shell', 'read', 'spoof', 'foreign']) {
     assert.equal(chatRows.find(row => row.id === id).result.outcome.optionId, ['mcp', 'describe', 'execute'].includes(id) ? 'allow' : 'deny');
   }

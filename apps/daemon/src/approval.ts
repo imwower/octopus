@@ -19,7 +19,7 @@ export type GrantCommandPolicy = (name: string) => { exists: boolean; ownerOnly:
 // 不允许使用通配符（* / *:read）对普通成员授权的内置系统/敏感/管理前缀。
 export const FORBIDDEN_GRANT_WILDCARD_APPS = new Set([
   'daemon', 'credential', 'user', 'rule', 'approval',
-  'account', 'app', 'connector', 'role',
+  'account', 'app', 'connector', 'role', 'skill',
   'system', 'node', 'token', 'provider', 'target', 'grant_token',
 ]);
 
@@ -111,6 +111,7 @@ export const MEMBER_DIRECT_CMDS = new Set([
   'agent.sleep', 'agent.progress', 'agent.list', 'agent.get',
   'worker.spawn', 'worker.update', 'worker.stop',
   'project.get', 'project.members', 'target.list',
+  'skill.read',
   'peer.complete',
 ]);
 

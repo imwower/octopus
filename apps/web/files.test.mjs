@@ -21,7 +21,7 @@ const here = new URL('./', import.meta.url);
 const read = file => readFileSync(new URL(file, here));
 
 test('apps/web 共享核心前端资产与 logo 均完整存在', () => {
-  for (const file of ['kit.css', 'app.css', 'i18n.js', 'gen-ui.js', 'capture.js', 'copilot.js', 'canvas.js', 'assets/logo.png', 'assets/logo-small.png', 'pages/apps.js', 'pages/connectors.js', 'pages/users.js']) {
+  for (const file of ['kit.css', 'app.css', 'i18n.js', 'gen-ui.js', 'capture.js', 'copilot.js', 'canvas.js', 'assets/logo.png', 'assets/logo-small.png', 'pages/apps.js', 'pages/skills.js', 'pages/connectors.js', 'pages/users.js']) {
     assert.ok(existsSync(new URL(file, here)), `缺少 apps/web/${file}`);
   }
 });
@@ -82,7 +82,15 @@ test('界面文字：静态文案和动态文案在 en、ja 下都有翻译', ()
     ['暂无其他已有账号', 'No other existing accounts', '追加できる既存アカウントがありません'],
     ['暂无消息', 'No messages yet', 'メッセージはまだありません'],
     ['刷新', 'Refresh', '更新'], ['刷新中…', 'Refreshing…', '更新中…'],
+    ['新建技能', 'New skill', '新規スキル'],
+    ['从本机导入', 'Import from host', 'ホストからインポート'],
+    ['修订历史', 'Revision history', 'リビジョン履歴'],
+    ['管理技能库', 'Manage skill library', 'スキルライブラリを管理'],
+    ['当前项目暂未启用技能', 'No skills enabled in this project', 'このプロジェクトで有効なスキルはありません'],
   ]) assert.deepEqual(['zh', 'en', 'ja'].map(lang => tr(zh, lang)), [zh, en, ja]);
+  assert.deepEqual(['zh', 'en', 'ja'].map(lang => tr('查看 v2 正文', lang)), ['查看 v2 正文', 'View v2 content', 'v2 の本文を表示']);
+  assert.deepEqual(['zh', 'en', 'ja'].map(lang => tr('设为生效 v1', lang)), ['设为生效 v1', 'Activate v1', 'v1 を有効にする']);
+  assert.deepEqual(['zh', 'en', 'ja'].map(lang => tr('导入 (3)', lang)), ['导入 (3)', 'Import (3)', 'インポート (3)']);
   // 表头「启用」/「模型」及 data-pl 容器里的「模型」/「令牌」/「成员」在 en 下用复数/状态词，角色单选标签「模型」与角色徽章「成员」保持单数
   const makeNode = (text, ctxSel = '') => ({
     nodeValue: text,

@@ -7,6 +7,8 @@ export interface Cmd<S extends z.ZodType = z.ZodType> {
   description: string;
   schema: S;
   transactional?: true;
+  // 禁用幂等回放：每次调用实时执行（如按项目启用状态动态授权的读取），不复用在途或历史 request_id 缓存。
+  noReplay?: true;
   execute(args: z.output<S>, call: Call): unknown;
 }
 
@@ -196,10 +198,11 @@ export function createCatalog({ journal = memoryJournal(), allows = () => true, 
       try {
         const found = get(name, caller, scope);
         if ('error' in found) return found;
+        const useIdempotency = request_id !== undefined && !found.noReplay;
         const key = JSON.stringify([caller, name, request_id]);
         const recorded = journal.recorded ? journal.recorded(name, args) : args;
-        const active = request_id === undefined ? undefined : inflight.get(key);
-        const prior = request_id === undefined ? undefined : active ?? journal.find(caller, name, request_id);
+        const active = useIdempotency ? inflight.get(key) : undefined;
+        const prior = useIdempotency ? active ?? journal.find(caller, name, request_id) : undefined;
         if (prior) {
           if (!isDeepStrictEqual(prior.args, recorded)) return fail('IDEMPOTENCY_CONFLICT', `request_id ${request_id} 已用于不同参数`);
           if (prior.outcome) {
@@ -218,7 +221,7 @@ export function createCatalog({ journal = memoryJournal(), allows = () => true, 
         if (signal?.aborted) return fail('FORBIDDEN', '这次调用已失效，没有执行');
         // 从查记录到写记录之间没有 await，并发的同一 request_id 只会执行一次。
         // 执行失败也记下：失败时副作用可能已发生，同一 request_id 不再重跑，调用方先查状态再换新 request_id。
-        const { finish, gate } = journal.begin({ caller, name, request_id, arguments: args, signal });
+        const { finish, gate } = journal.begin({ caller, name, request_id: useIdempotency ? request_id : undefined, arguments: args, signal });
         const call = { caller, request_id, signal };
         const start = () => run(() => found.execute(parsed.data, call));
         // 等确认期间调用资格或授权可能已作废：放行了也不再执行。
@@ -229,7 +232,7 @@ export function createCatalog({ journal = memoryJournal(), allows = () => true, 
           return start();
         }) : start();
         const outcome = started.then(result => { finish(result); return result; });
-        if (request_id !== undefined) {
+        if (useIdempotency) {
           inflight.set(key, { args: structuredClone(recorded), outcome });
           const forget = () => inflight.delete(key);
           outcome.then(forget, forget);

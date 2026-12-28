@@ -4156,3 +4156,70 @@ body[data-gen-shell] #root > .scrim { z-index: 110; }
 .gen-shell-view > .cview-sandbox:only-child { margin: 0; border: 0; border-radius: 0; }
 .gen-shell-view .cview-sandbox.is-viewport { height: 100dvh; display: flex; flex-direction: column; }
 .gen-shell-view .cview-sandbox.is-viewport .cview-sandbox-frame { flex: 1; min-height: 0; }
+
+/* 全局技能库与项目技能 */
+.skill-list-btn { align-items: center; justify-content: space-between; gap: 8px; }
+.skill-row-main { display: grid; gap: 2px; min-width: 0; text-align: left; }
+.skill-row-slug { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.skill-empty-actions { display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; }
+.skill-body {
+  margin: 0; padding: 12px 14px;
+  border: 1px solid var(--line); border-radius: var(--r-box-md); background: var(--sunken);
+  color: var(--ink); font-family: var(--mono); font-size: 12.5px; line-height: 1.55;
+  white-space: pre-wrap; word-break: break-word; overflow: auto; max-height: 460px;
+}
+.skill-body-input { font-family: var(--mono); font-size: 12.5px; line-height: 1.5; min-height: 200px; }
+.skill-rev-list { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
+.skill-rev-list > .skill-rev-item {
+  display: grid; gap: 8px; padding: 10px 12px;
+  border: 1px solid var(--line); border-radius: var(--r-box-md); background: var(--surface);
+}
+.skill-rev-list > .skill-rev-item:first-child { border-top: 1px solid var(--line); }
+.skill-rev-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+.skill-rev-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; min-width: 0; }
+.skill-rev-note { overflow-wrap: anywhere; }
+.skill-rev-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; flex: none; }
+.skill-rev-body { max-height: 280px; }
+.skill-import-bar {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
+  margin-bottom: 10px;
+}
+.skill-root-chips { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.skill-root-chip {
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 4px 10px; border: 1px solid var(--line); border-radius: var(--r-sm);
+  background: var(--surface); cursor: pointer;
+}
+.skill-import-opts {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
+  margin-bottom: 10px;
+}
+.skill-pick-actions { display: flex; align-items: center; gap: 10px; }
+.skill-import-list {
+  display: grid; gap: 8px; margin: 0; padding: 0; list-style: none;
+  max-height: 320px; overflow: auto;
+}
+.skill-import-list > li { padding: 0; border-top: 0; }
+.skill-import-row {
+  display: flex; align-items: flex-start; gap: 10px; padding: 10px 12px;
+  border: 1px solid var(--line); border-radius: var(--r-box-md); background: var(--surface);
+  cursor: pointer;
+}
+.skill-import-row input { margin-top: 2px; flex: none; }
+.skill-import-main { display: grid; gap: 3px; min-width: 0; flex: 1; }
+.skill-import-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
+.skill-import-name { font-weight: 600; color: var(--ink); overflow-wrap: anywhere; }
+.ps-skill-list { margin: 0; padding: 0; list-style: none; }
+.ps-skill-list > .ps-skill-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  padding: 12px 16px; border-top: 1px solid var(--line); min-width: 0;
+}
+.ps-skill-list > .ps-skill-row:first-child { border-top: 0; }
+.ps-skill-main { display: grid; gap: 4px; min-width: 0; flex: 1; }
+.ps-skill-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; min-width: 0; }
+.ps-skill-name { font-weight: 600; color: var(--ink); overflow-wrap: anywhere; }
+.ps-skill-desc { overflow-wrap: anywhere; }
+.ps-skill-ctrl { flex: none; display: flex; align-items: center; }
+@media (max-width: 640px) {
+  .ps-skill-list > .ps-skill-row { align-items: flex-start; }
+}

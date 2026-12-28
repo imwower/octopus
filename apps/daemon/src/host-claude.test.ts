@@ -146,6 +146,8 @@ test('OAuth 保留 HOME，启用内置工具并接 MCP，按角色和提供商�
   assert.equal(arg('--effort'), 'high');
   assert.equal(arg('--append-system-prompt'), 'system');
   assert.equal(arg('--permission-mode'), 'bypassPermissions');
+  assert.ok(first.args.includes('--disable-slash-commands'));
+  assert.equal(arg('--system-prompt-snapshot'), 'off');
   for (const flag of ['--bare', '--tools', '--strict-mcp-config', '--setting-sources', '--resume']) assert.ok(!first.args.includes(flag));
   await f.runtime.start(f.turn());
   const second = f.read();
@@ -153,6 +155,7 @@ test('OAuth 保留 HOME，启用内置工具并接 MCP，按角色和提供商�
   assert.equal(second.mcp, first.mcp);
   assert.deepEqual(f.calls, ['/mcp']);
   assert.equal(second.args[second.args.indexOf('--resume') + 1], arg('--session-id'));
+  assert.equal(second.args[second.args.indexOf('--system-prompt-snapshot') + 1], 'off');
   await f.runtime.start(f.turn({ agent: { name: 'chat', channel: 'test' }, disableBuiltinTools: true }));
   assert.notEqual(f.read().cwd, first.cwd);
   const chatArgs = f.read().args;
@@ -181,6 +184,8 @@ test('API Key 模式隔离 HOME 与配置目录，只通过 loopback 代理使�
   });
   assert.equal(args[args.indexOf('--setting-sources') + 1], '');
   assert.equal(args[args.indexOf('--permission-mode') + 1], 'bypassPermissions');
+  assert.ok(args.includes('--disable-slash-commands'));
+  assert.equal(args[args.indexOf('--system-prompt-snapshot') + 1], 'off');
   assert.ok(!args.includes('--tools'));
   assert.ok(!args.includes('--strict-mcp-config'));
   assert.ok(!args.includes(token));
