@@ -454,6 +454,21 @@ const SOURCES = {
 
 // ---------- 系统 UI 实时控制与千人千面运行时 ----------
 const cursorLayer = C?.createCursorLayer?.({ doc: document, win: window }) ?? null;
+const spotlight = C?.createSpotlightController?.({ doc: document, win: window }) ?? null;
+let activeActController = null;
+const userFocusTracker = C?.createUserFocusTracker?.({
+  doc: document,
+  onUserActivity: () => abortActiveUiAct(),
+}) ?? null;
+function isUserFocusedElement(el) {
+  return Boolean(userFocusTracker?.isUserFocused?.(el));
+}
+function abortActiveUiAct() {
+  if (activeActController) {
+    try { activeActController.abort(); } catch { /* ignore */ }
+    activeActController = null;
+  }
+}
 const liveControl = C?.createLiveControl?.({
   doc: document,
   win: window,
@@ -475,9 +490,11 @@ const liveControl = C?.createLiveControl?.({
 
 function takeOverUiControl(ch = null) {
   const channelId = ch || P.uiControlChannelId || dockChannel() || P.active || null;
+  abortActiveUiAct();
   P.uiControlOwner = 'user';
   P.uiControlChannelId = channelId;
   P.uiControlAt = new Date().toISOString();
+  spotlight?.hide?.({ immediate: true });
   cursorLayer?.setSuppressed?.(true);
   liveControl?.setControlOwner?.('user', { channelId });
   sendWs({
@@ -504,6 +521,8 @@ function handBackUiControl(ch = null) {
 }
 
 function stopFromLiveControl(ch = null) {
+  abortActiveUiAct();
+  spotlight?.hide?.({ immediate: true });
   const channel = ch || P.uiControlChannelId || dockChannel() || P.active || null;
   const active = liveControl?.getActiveAgent?.()
     || cursorLayer?.listActive?.().find(p => !channel || !p.channel_id || p.channel_id === channel)
@@ -992,6 +1011,8 @@ const copilotDock = C?.createCopilotDock?.({
       P.copilotActive = false;
       P.canvasMenuOpen = false;
       copilotDock?.setMode('minimized');
+      abortActiveUiAct();
+      spotlight?.hide?.({ immediate: true });
       cursorLayer?.clearAll?.();
       if (ch) openTab(ch);
       else go({ dataset: { view: 'channel' } });
@@ -1630,10 +1651,13 @@ async function handleUiRpc(frame) {
         reply(false, null, { code: 'CONFLICT', message: '用户正在输入法组字，已暂停导航' });
         return;
       }
+      abortActiveUiAct();
+      spotlight?.hide?.({ immediate: true });
       if (params.route) route(params.route);
       if (params.modal === 'channel-settings' && P.active) ACT['run-model']?.({ id: 'run-model', dataset: { cid: P.active } });
       else if (params.modal === 'newch') openModal({ kind: 'newch', pid: P.projectId });
       else if (params.modal === 'password') openModal({ kind: 'password' });
+      else if (params.modal === 'provider' && S.me?.role === 'owner') ACT['prov-add']?.({});
       bumpUiRev();
       render(true);
       const snap = C.collectUiSnapshot({
@@ -1653,16 +1677,43 @@ async function handleUiRpc(frame) {
         reply(false, null, { code: 'CONFLICT', message: '已接管界面，等待交还控制权' });
         return;
       }
-      const res = C.executeUiAct(params, {
-        doc: document,
-        win: window,
-        currentRev: P.uiRev,
-        activeComposingEl: activeComposing(),
-        cursorLayer,
-        onMutate: () => { bumpUiRev(); return P.uiRev; },
-      });
-      if (res.ok) reply(true, res.result);
-      else reply(false, null, res.error);
+      abortActiveUiAct();
+      const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : { signal: { aborted: false, addEventListener() {}, removeEventListener() {} }, abort() { this.signal.aborted = true; } };
+      activeActController = ctrl;
+      const onUserTakeoverInput = ev => {
+        if (ev && ev.isTrusted === false) return;
+        const t = ev?.target;
+        if (t?.closest?.('#copilot-live-pill, #copilot-dock')) return;
+        takeOverUiControl();
+      };
+      document.addEventListener?.('pointerdown', onUserTakeoverInput, true);
+      document.addEventListener?.('keydown', onUserTakeoverInput, true);
+      document.addEventListener?.('beforeinput', onUserTakeoverInput, true);
+      document.addEventListener?.('input', onUserTakeoverInput, true);
+      try {
+        const res = await C.executeUiAct(params, {
+          doc: document,
+          win: window,
+          currentRev: P.uiRev,
+          getCurrentRev: () => P.uiRev,
+          activeComposingEl: activeComposing(),
+          getActiveComposingEl: activeComposing,
+          cursorLayer,
+          spotlight,
+          signal: ctrl.signal,
+          isTakenOver: () => P.uiControlOwner === 'user',
+          isUserFocused: isUserFocusedElement,
+          onMutate: () => { bumpUiRev(); return P.uiRev; },
+        });
+        if (res.ok) reply(true, res.result);
+        else reply(false, null, res.error);
+      } finally {
+        document.removeEventListener?.('pointerdown', onUserTakeoverInput, true);
+        document.removeEventListener?.('keydown', onUserTakeoverInput, true);
+        document.removeEventListener?.('beforeinput', onUserTakeoverInput, true);
+        document.removeEventListener?.('input', onUserTakeoverInput, true);
+        if (activeActController === ctrl) activeActController = null;
+      }
       return;
     }
     reply(false, null, { code: 'INVALID_ARGUMENTS', message: `未知的界面操作方法：${method}` });
@@ -2803,6 +2854,8 @@ function connect(startupReads) {
     P.socket = null;
     P.streams.clear();
     P.heldStreams.clear();
+    abortActiveUiAct();
+    spotlight?.hide?.({ immediate: true });
     cursorLayer?.clearAll?.();
     liveControl?.onPresence?.({ state: 'idle', reason: 'interrupted' });
     P.offline = true;
@@ -3186,7 +3239,7 @@ function sidebar(entering = false, projPanelEntering = false, sideExpanding = fa
     </div>` : ''}
     <nav class="nav" aria-label="区域">${navHtml}</nav>
     <div class="side-scroll">
-      ${p ? `<div class="nav-sect"><span>频道</span><button class="icon" id="newch-btn" data-act="newch" aria-label="新建频道">${I.plus}</button></div>
+      ${p ? `<div class="nav-sect"><span>频道</span><button class="icon" id="newch-btn" data-act="newch" data-ai-id="sidebar.new_channel" data-ai-safe-click="open_form" aria-label="新建频道">${I.plus}</button></div>
       ${activeChannelsOf(p.id).map(c => {
         const pinned = isPinnedChannel(c);
         const groupBadge = (c.member_count ?? 0) > 1 ? `<span class="ch-badge" aria-label="${c.member_count} 位成员">${c.member_count}人</span>` : '';
@@ -3201,7 +3254,7 @@ function sidebar(entering = false, projPanelEntering = false, sideExpanding = fa
       })()}` : ''}
     </div>
     <div class="side-foot">
-      <button class="nav-item" data-act="go" data-view="settings" data-ai-id="nav.settings" aria-current="${P.view === 'settings' ? 'page' : 'false'}">${I.gear}设置</button>
+      <button class="nav-item" data-act="go" data-view="settings" data-ai-id="nav.settings" data-ai-safe-click="switch_tab" aria-current="${P.view === 'settings' ? 'page' : 'false'}">${I.gear}设置</button>
     </div>
   </aside>`;
 }
@@ -3739,11 +3792,11 @@ const normalizeSet = k => {
   const mapped = Object.hasOwn(LEGACY_SET, k) ? LEGACY_SET[k] : k;
   return SETS.some(([id]) => id === mapped) ? mapped : 'general';
 };
-const langSelect = id => `<label class="pref">语言<select class="sel" id="${id}">${LANGS.map(([v, l]) => `<option value="${v}" lang="${HTML_LANG[v]}" translate="no" ${S.lang === v ? 'selected' : ''}>${l}</option>`).join('')}</select></label>`;
+const langSelect = id => `<label class="pref">语言<select class="sel" id="${id}"${id === 'lang-select' ? ' data-ai-id="settings.lang" data-ai-autosave="true"' : ''}>${LANGS.map(([v, l]) => `<option value="${v}" lang="${HTML_LANG[v]}" translate="no" ${S.lang === v ? 'selected' : ''}>${l}</option>`).join('')}</select></label>`;
 // 个人偏好在常规页最上面，页面加载中或读取失败时也可用。
 const prefsCard = () => `<section class="card"><div class="card-head"><h2>个人偏好</h2></div>
     <div class="prefs">${langSelect('lang-select')}
-      <div class="pref">主题<div class="seg">${THEMES.map(([v, l]) => `<button data-act="theme" data-v="${v}" aria-pressed="${S.theme === v}">${l}</button>`).join('')}</div></div>
+      <div class="pref">主题<div class="seg">${THEMES.map(([v, l]) => `<button data-act="theme" data-v="${v}" data-ai-id="settings.theme.${v}" data-ai-safe-click="select_option" aria-pressed="${S.theme === v}">${l}</button>`).join('')}</div></div>
     </div></section>`;
 function settingsView(navEntering = false) {
   const groups = visibleSetGroups();
@@ -3752,7 +3805,7 @@ function settingsView(navEntering = false) {
   const cur = SETS.find(([k]) => k === set)[1];
   const nav = `<nav class="settings-nav${P.navOpen ? ' open' : ''}" aria-label="设置" data-pl>
     <button class="settings-nav-btn" id="settings-nav-btn" data-act="set-nav" aria-expanded="${P.navOpen}" aria-controls="settings-nav-list"><span>${cur}</span><span class="role-caret" aria-hidden="true"></span></button>
-    <ul id="settings-nav-list" class="settings-nav-list${navEntering ? ' is-entering' : ''}">${groups.map(([grp, items], gi) => `<li class="nav-grp-title${gi ? ' nav-grp' : ''}" role="presentation">${grp}</li>${items.map(([k, l]) => `<li><button id="setting-tab-${k}" data-act="go" data-view="settings" data-set="${k}" data-ai-id="settings.${k}" aria-current="${set === k ? 'page' : 'false'}">${l}</button></li>`).join('')}`).join('')}</ul></nav>`;
+    <ul id="settings-nav-list" class="settings-nav-list${navEntering ? ' is-entering' : ''}">${groups.map(([grp, items], gi) => `<li class="nav-grp-title${gi ? ' nav-grp' : ''}" role="presentation">${grp}</li>${items.map(([k, l]) => `<li><button id="setting-tab-${k}" data-act="go" data-view="settings" data-set="${k}" data-ai-id="settings.${k}" data-ai-safe-click="switch_tab" aria-current="${set === k ? 'page' : 'false'}">${l}</button></li>`).join('')}`).join('')}</ul></nav>`;
   return `<div class="settings-layout">${nav}<div class="settings-content">${VIEWS[set]()}</div></div>`;
 }
 
@@ -4126,15 +4179,15 @@ async function submitRequestGrant() {
 }
 function modal(m, entering = false) {
   const r = m.kind === 'newch'
-    ? { title: '新建频道', body: field('chname', '频道名称', { req: true }, m), actions: `<button class="btn primary" data-act="newch-ok" ${m.busy ? 'disabled' : ''}>创建</button>` }
+    ? { title: '新建频道', body: field('chname', '频道名称', { req: true, aiId: 'modal.newch.name' }, m), actions: `<button class="btn primary" data-act="newch-ok" data-ai-id="modal.newch.submit" data-ai-human-only="true" ${m.busy ? 'disabled' : ''}>创建</button>` }
     : m.kind === 'request-grant' ? requestGrantModal(m)
     : m.kind === 'alerts' ? alertsModal()
     : MODALS[m.kind](m);
   const err = !r.foot && m.errs._ ? `<p class="field-err" role="alert">${esc(m.errs._)}</p>` : '';
-  const actions = `${r.cancel === false ? '' : `<button class="btn" data-act="modal-close"${m.busy ? ' disabled' : ''}>取消</button>`}${r.actions}`;
+  const actions = `${r.cancel === false ? '' : `<button class="btn" data-ai-id="modal.cancel" data-ai-safe-click="close_panel" data-act="modal-close"${m.busy ? ' disabled' : ''}>取消</button>`}${r.actions}`;
   const classes = (r.wide ? ` modal-wide${typeof r.wide === 'string' ? ` ${r.wide}` : ''}` : r.modalClass ? ` ${r.modalClass}` : '') + (r.fixed ? ' modal-fixed' : '');
   const heading = `<h2 id="m-title">${esc(r.title)}</h2>`;
-  const head = r.close ? `<div class="modal-head">${heading}${r.meta ? `<span class="modal-meta">${esc(r.meta)}</span>` : ''}<button class="icon modal-x" data-act="modal-close" aria-label="关闭"${m.busy ? ' disabled' : ''}>${I.x}</button></div>` : heading;
+  const head = r.close ? `<div class="modal-head">${heading}${r.meta ? `<span class="modal-meta">${esc(r.meta)}</span>` : ''}<button class="icon modal-x" data-ai-id="modal.close" data-ai-safe-click="close_panel" data-act="modal-close" aria-label="关闭"${m.busy ? ' disabled' : ''}>${I.x}</button></div>` : heading;
   const body = r.body + err;
   const foot = r.foot ? `<div class="modal-foot">${r.foot}<div class="modal-actions">${actions}</div></div>` : `<div class="modal-actions">${actions}</div>`;
   return `<div class="scrim${entering ? ' is-entering' : ''}" data-act="scrim"><div class="modal${classes}" role="dialog" aria-modal="true" aria-labelledby="m-title">

@@ -35,20 +35,94 @@ const CUSTOM_CSS_FORBIDDEN = /(@import\b|(?:-webkit-)?image-set\s*\(|expression\
 const STRICT_CAP_ORIGIN_RE = /^https?:\/\/([a-z0-9-]+(?:\.[a-z0-9-]+)*|\[[0-9a-f:]+\])(?::[0-9]{1,5})?$/;
 const SAFE_STATIC_MEDIA_EXTS = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'avif', 'ico', 'bmp', 'woff', 'woff2', 'ttf', 'otf']);
 const FORBIDDEN_MEDIA_EXT_RE = /\.(?:svgz?|html?|xhtml|xml|m?js|cjs|css|php|jsp)(?:$|[/?#])/i;
-const PROTECTED_SELECTOR_RE = /(#copilot-dock\b|#copilot-layer\b|#copilot-aura\b|#copilot-live-pill\b|data-ui-escape|data-ui-host-safe)/i;
+const PROTECTED_SELECTOR_RE = /(#copilot-dock\b|#copilot-layer\b|#copilot-spotlight\b|#copilot-aura\b|#copilot-live-pill\b|data-ui-escape|data-ui-host-safe)/i;
 export const SYSTEM_UI_MAX_CAPABILITIES = 16;
 
-// 服务端拦截明显属于 human-only 的高危提交/敏感动作目标，要求改走 ui.confirm。
-const HUMAN_ONLY_TARGET_RE = /(submit|delete|remove|publish|rollback|reset|approve|reject|confirm|password|credential|token|revoke|uninstall|logout|emergency|stop-all|human-only|schedules\.toggle|schedule[-_.]?(?:toggle|run|delete))/i;
+export const SAFE_CLICK_KINDS = [
+  'open_form',
+  'switch_tab',
+  'filter',
+  'select_option',
+  'view_detail',
+  'expand',
+  'close_panel',
+] as const;
+export type SafeClickKind = typeof SAFE_CLICK_KINDS[number];
+const SAFE_CLICK_KIND_SET = new Set<string>(SAFE_CLICK_KINDS);
+const SAFE_CLICK_ROLE_SET = new Set<string>(['tab', 'radio', 'option', 'switch']);
+export const UI_ACT_FORM_MAX_STEPS = 20;
+export const UI_ACT_WAIT_MAX_MS = 3000;
+
+// 服务端拦截明显属于 human-only 或敏感密码的目标，要求由用户自行操作或改走 ui.confirm。
+const SENSITIVE_TARGET_RE = /(password|passwd|pw[A-Z_.-]|secret|token|passphrase|private[-_.]?key|api[-_.]?key|sensitive|(?:^|[._-])key$)/i;
+const HUMAN_ONLY_TARGET_RE = /(submit|delete|remove|publish|rollback|reset|approve|reject|confirm|password|credential|token|revoke|uninstall|logout|emergency|stop-all|human-only|schedules\.toggle|schedule[-_.]?(?:toggle|run|delete)|settings\.role\.(?:model|effort))/i;
+// 服务端与前端共用的破坏性/提交类按钮文案黑名单（ZH/EN/JA）。
+export const DESTRUCTIVE_CLICK_LABEL_RE = /(保存|提交|删除|移除|清空|确认|批准|同意|拒绝|发布|部署|重置|吊销|退出|撤销|停止|送信|削除|クリア|確認|承認|却下|公開|デプロイ|リセット|失効|ログアウト|\b(?:save|submit|delete|remove|clear|confirm|approve|reject|publish|deploy|reset|revoke|logout|sign\s*out|uninstall|stop)\b)/i;
 
 export const HOST_PROTECTED_SELECTORS = [
   '#copilot-dock',
   '#copilot-layer',
+  '#copilot-spotlight',
   '#copilot-aura',
   '#copilot-live-pill',
   '[data-ui-escape]',
   '[data-ui-host-safe]',
 ] as const;
+
+export const UI_TARGET_REGISTRY = {
+  routes: {
+    '#channel': {
+      safe_clicks: ['sidebar.new_channel', 'channel.activity', 'activity.close', 'activity.tab.*', 'activity.role.*', 'modal.cancel', 'modal.close'],
+      modals: {
+        newch: {
+          trigger: 'sidebar.new_channel',
+          fields: ['modal.newch.name'],
+          confirm_target: 'modal.newch.submit',
+        },
+      },
+    },
+    '#approvals': {
+      safe_clicks: ['nav.approvals', 'approvals.tab.pending', 'approvals.tab.rules', 'approvals.item.*', 'approvals.back'],
+      human_only: ['approvals.once', 'approvals.grant_user', 'approvals.grant_channel', 'approvals.deny', 'approvals.rule_revoke'],
+    },
+    '#schedules': {
+      safe_clicks: ['nav.schedules', 'schedules.item.*', 'schedules.run_toggle.*'],
+      human_only: ['schedules.toggle.*'],
+    },
+    '#settings/general': {
+      safe_clicks: ['nav.settings', 'settings.general', 'settings.theme.*'],
+      fields: ['settings.lang'],
+    },
+    '#settings/roles': {
+      safe_clicks: ['settings.roles', 'settings.role.toggle.*', 'settings.role.edit.*'],
+      human_only: ['settings.role.model.*', 'settings.role.effort.*'],
+    },
+    '#settings/providers': {
+      safe_clicks: ['settings.providers', 'settings.providers.add', 'settings.providers.add_empty', 'settings.providers.edit.*', 'modal.provider.select_all', 'modal.provider.select_none', 'modal.provider.add_model', 'modal.cancel', 'modal.close'],
+      human_only: ['settings.providers.toggle.*', 'modal.provider.save', 'modal.provider.delete', 'modal.provider.delete_confirm'],
+      modals: {
+        provider: {
+          trigger: 'settings.providers.add',
+          fields: ['modal.provider.name', 'modal.provider.url', 'modal.provider.filter'],
+          sensitive_fields: ['modal.provider.key'],
+          confirm_target: 'modal.provider.save',
+        },
+      },
+    },
+    '#settings/apps': {
+      safe_clicks: ['settings.apps', 'settings.apps.add', 'settings.apps.add_empty', 'settings.apps.edit', 'settings.apps.item.*', 'settings.apps.tab.*', 'modal.app.more', 'modal.app.step.*', 'modal.app.next', 'modal.cancel', 'modal.close'],
+      fields: ['settings.apps.search', 'settings.apps.cmd_search', 'modal.app.name', 'modal.app.connector', 'modal.app.credential', 'modal.app.config.*'],
+      human_only: ['settings.apps.toggle', 'settings.apps.delete', 'modal.app.save'],
+      modals: {
+        app: {
+          trigger: 'settings.apps.add',
+          fields: ['modal.app.name', 'modal.app.connector', 'modal.app.credential', 'modal.app.config.*'],
+          confirm_target: 'modal.app.save',
+        },
+      },
+    },
+  },
+} as const;
 
 // 与 apps/web/kit.css 真实主题变量保持 1:1 一致。
 export const HOST_THEME_TOKENS = [
@@ -1430,9 +1504,63 @@ const clientMsgSchema = z.discriminatedUnion('type', [
   }),
 ]);
 
+interface CachedSnapshotControl {
+  id: string;
+  tag?: string;
+  type?: string;
+  role?: string;
+  label?: string;
+  disabled?: boolean;
+  human_only?: boolean;
+  safe_click?: string;
+  sensitive?: boolean;
+  duplicate?: boolean;
+  options?: Array<{ value: string; label?: string }>;
+}
+
+interface CachedUiSnapshot {
+  rev: number | null;
+  controls: Map<string, CachedSnapshotControl>;
+  at: number;
+}
+
 export function createUiBridge({ now = () => Date.now() }: { now?: () => number } = {}) {
   const connections = new Map<string, BridgeConn>();
   const pending = new Map<string, PendingRpc>();
+  const lastSnapshots = new Map<string, CachedUiSnapshot>();
+
+  function cacheSnapshotFromResult(userId: string, result: unknown) {
+    if (!result || typeof result !== 'object') return;
+    const obj = result as Record<string, unknown>;
+    if (!Array.isArray(obj.controls)) return;
+    const controls = new Map<string, CachedSnapshotControl>();
+    for (const raw of obj.controls) {
+      if (!raw || typeof raw !== 'object') continue;
+      const item = raw as Record<string, unknown>;
+      const id = typeof item.id === 'string' ? item.id : '';
+      if (!id) continue;
+      const options = Array.isArray(item.options)
+        ? item.options
+          .filter((o): o is Record<string, unknown> => Boolean(o && typeof o === 'object' && typeof (o as Record<string, unknown>).value === 'string'))
+          .map(o => ({ value: String(o.value), ...(typeof o.label === 'string' ? { label: o.label } : {}) }))
+        : undefined;
+      controls.set(id, {
+        id,
+        ...(typeof item.tag === 'string' ? { tag: item.tag } : {}),
+        ...(typeof item.type === 'string' ? { type: item.type } : {}),
+        ...(typeof item.role === 'string' ? { role: item.role } : {}),
+        ...(typeof item.label === 'string' ? { label: item.label } : {}),
+        ...(typeof item.disabled === 'boolean' ? { disabled: item.disabled } : {}),
+        ...(typeof item.human_only === 'boolean' ? { human_only: item.human_only } : {}),
+        ...(typeof item.safe_click === 'string' ? { safe_click: item.safe_click } : {}),
+        ...(typeof item.sensitive === 'boolean' ? { sensitive: item.sensitive } : {}),
+        ...(typeof item.duplicate === 'boolean' ? { duplicate: item.duplicate } : {}),
+        ...(options ? { options } : {}),
+      });
+    }
+    const rev = typeof obj.rev === 'number' && Number.isInteger(obj.rev) ? obj.rev : null;
+    lastSnapshots.set(userId, { rev, controls, at: now() });
+  }
 
   function toInfo(conn: BridgeConn): UiSessionInfo {
     return {
@@ -1631,6 +1759,15 @@ export function createUiBridge({ now = () => Date.now() }: { now?: () => number 
       pending.delete(msg.rpc_id);
       clearTimeout(waiter.timer);
       if (msg.ok) {
+        if (waiter.method === 'ui.snapshot' || waiter.method === 'ui.navigate') {
+          cacheSnapshotFromResult(waiter.userId, msg.result);
+        } else if (waiter.method === 'ui.act' && msg.result && typeof msg.result === 'object') {
+          const nextRev = (msg.result as Record<string, unknown>).rev;
+          const snap = lastSnapshots.get(waiter.userId);
+          if (snap && typeof nextRev === 'number' && Number.isInteger(nextRev)) {
+            snap.rev = nextRev;
+          }
+        }
         waiter.resolve(msg.result);
       } else {
         const code = msg.error?.code === 'CONFLICT'
@@ -1733,6 +1870,10 @@ export function createUiBridge({ now = () => Date.now() }: { now?: () => number 
       });
     },
 
+    getCachedSnapshot(userId: string): CachedUiSnapshot | null {
+      return lastSnapshots.get(userId) ?? null;
+    },
+
     listSessions(userId: string): UiSessionInfo[] {
       const result: UiSessionInfo[] = [];
       for (const conn of connections.values()) {
@@ -1804,6 +1945,10 @@ export function buildUiManifest() {
       },
     },
     protected_selectors: [...HOST_PROTECTED_SELECTORS],
+    safe_click_kinds: [...SAFE_CLICK_KINDS],
+    form_max_steps: UI_ACT_FORM_MAX_STEPS,
+    wait_max_ms: UI_ACT_WAIT_MAX_MS,
+    target_registry: UI_TARGET_REGISTRY,
     routes: [...ALLOWED_SYSTEM_ROUTES, '#view/<view_id>'],
     hidden_sections_whitelist: [...ALLOWED_HIDDEN_SECTIONS],
     nav_items_whitelist: [...ALLOWED_NAV_ITEMS, 'view:<view_id>'],
@@ -2931,13 +3076,68 @@ export function registerUiCopilotCmds(
     },
   });
 
+  const uiActStepSchema = z.strictObject({
+    action: z.enum(['focus', 'fill', 'select', 'toggle', 'click']),
+    target: text.max(160),
+    value: z.union([z.string().max(MAX_LONG), z.boolean()]).optional(),
+    label: text.max(120).optional(),
+    instant: z.boolean().optional(),
+  });
+
+  function validateUiActStep(
+    step: { target: string; action: 'focus' | 'fill' | 'select' | 'toggle' | 'click'; value?: string | boolean; label?: string },
+    cached: CachedUiSnapshot | null,
+  ) {
+    const { target, action, value, label } = step;
+    const ctrl = cached?.controls.get(target);
+    if (action !== 'focus' && (ctrl?.sensitive === true || ctrl?.type === 'password' || SENSITIVE_TARGET_RE.test(target))) {
+      throw new CmdError('FORBIDDEN', `目标 ${target} 为敏感或密码字段，禁止 AI 写入或操作，请由用户自行填写`);
+    }
+    if (action !== 'focus' && (HUMAN_ONLY_TARGET_RE.test(target) || ctrl?.human_only === true)) {
+      throw new CmdError('FORBIDDEN', `目标 ${target} 属于真人审批门禁操作，请改用 ui.confirm 交由用户确认`);
+    }
+    if (action === 'click') {
+      if ((label && DESTRUCTIVE_CLICK_LABEL_RE.test(label)) || (ctrl?.label && DESTRUCTIVE_CLICK_LABEL_RE.test(ctrl.label))) {
+        throw new CmdError('FORBIDDEN', `目标 ${target} 命中高危或提交类文案拦截规则，禁止 AI 点击`);
+      }
+      if (ctrl) {
+        if (ctrl.type === 'submit') {
+          throw new CmdError('FORBIDDEN', `目标 ${target} 为提交按钮，禁止 AI 点击，请由用户确认`);
+        }
+        const safeByAttr = typeof ctrl.safe_click === 'string' && SAFE_CLICK_KIND_SET.has(ctrl.safe_click);
+        const safeByRole = typeof ctrl.role === 'string' && SAFE_CLICK_ROLE_SET.has(ctrl.role) && ctrl.human_only !== true;
+        if (!safeByAttr && !safeByRole) {
+          throw new CmdError('FORBIDDEN', `目标 ${target} 未声明安全点击白名单，仅允许点击安全交互控件`);
+        }
+        if (ctrl.duplicate === true) {
+          throw new CmdError('CONFLICT', `目标 ${target} 存在多个同名控件，已阻止歧义点击`);
+        }
+        if (ctrl.disabled === true) {
+          throw new CmdError('CONFLICT', `目标 ${target} 当前已禁用，无法点击`);
+        }
+      }
+    }
+    if (action === 'select' && ctrl?.options && ctrl.options.length > 0 && value !== undefined) {
+      const strVal = String(value);
+      const allowed = ctrl.options.map(o => o.value);
+      if (!allowed.includes(strVal)) {
+        const preview = allowed.slice(0, 8).join(', ');
+        throw new CmdError('INVALID_ARGUMENTS', `目标 ${target} 的下拉值 "${strVal}" 不在可选项内（可选：${preview}）`);
+      }
+    }
+  }
+
   register({
     name: 'ui.act',
-    description: '在当前用户活跃浏览器中执行白名单页面操作（focus/fill/select/toggle/click），须携带 base_rev 供前端 CAS 乐观锁与 Focus/IME 锁校验。禁止绕过真人执行高危提交类动作（请改用 ui.confirm）。',
+    description: '在当前用户活跃浏览器中执行白名单页面操作（focus/fill/select/toggle/click/fill_form），须携带 base_rev 供前端 CAS 乐观锁与 Focus/IME 锁校验。click 仅允许显式声明安全白名单的控件；禁止绕过真人执行高危提交类动作（请改用 confirm_target 或 ui.confirm）。',
     schema: z.strictObject({
-      target: text.max(160),
-      action: z.enum(['focus', 'fill', 'select', 'toggle', 'click']),
+      target: text.max(160).optional(),
+      action: z.enum(['focus', 'fill', 'select', 'toggle', 'click', 'fill_form']),
       value: z.union([z.string().max(MAX_LONG), z.boolean()]).optional(),
+      steps: z.array(uiActStepSchema).min(1).max(UI_ACT_FORM_MAX_STEPS).optional(),
+      confirm_target: text.max(160).optional(),
+      instant: z.boolean().optional(),
+      wait_ms: z.int().min(0).max(UI_ACT_WAIT_MAX_MS).optional(),
       base_rev: z.int().nonnegative(),
       label: text.max(120).optional(),
       human_only: z.boolean().optional(),
@@ -2945,33 +3145,58 @@ export function registerUiCopilotCmds(
     }),
     roles: ['user', 'main', 'worker'],
     risk: 'internal',
-    async execute({ target, action, value, base_rev, label, human_only, fx }, { caller }) {
-      if (human_only === true || ((action === 'click' || action === 'toggle') && HUMAN_ONLY_TARGET_RE.test(target))) {
-        throw new CmdError('FORBIDDEN', `目标 ${target} 属于真人审批门禁操作，请改用 ui.confirm 交由用户确认`);
+    async execute({ target, action, value, steps, confirm_target, instant, wait_ms, base_rev, label, human_only, fx }, { caller }) {
+      if (human_only === true) {
+        throw new CmdError('FORBIDDEN', `目标 ${target ?? 'fill_form'} 属于真人审批门禁操作，请改用 ui.confirm 交由用户确认`);
+      }
+      if (action === 'fill_form') {
+        if (!steps || steps.length === 0) {
+          throw new CmdError('INVALID_ARGUMENTS', 'fill_form 必须提供非空 steps 列表');
+        }
+      } else if (!target) {
+        throw new CmdError('INVALID_ARGUMENTS', `操作 ${action} 必须提供 target`);
       }
       const { userId, channelId, role } = resolveTargetUser(caller, { strictMultiUser: true });
       assertAgentUiControl(userId, role);
+      const cached = bridge.getCachedSnapshot(userId);
+      if (cached && cached.rev !== null && base_rev < cached.rev) {
+        throw new CmdError('CONFLICT', `页面状态已更新（期望 rev=${base_rev}，已知最新 rev=${cached.rev}），请重新获取快照`);
+      }
+      if (action === 'fill_form' && steps) {
+        for (const step of steps) validateUiActStep(step, cached);
+      } else if (target) {
+        validateUiActStep({ target, action: action as 'focus' | 'fill' | 'select' | 'toggle' | 'click', value, label }, cached);
+      }
       const presenceFx = normalizePresenceFx(fx);
+      const primaryTarget = action === 'fill_form' ? (steps?.[0]?.target ?? confirm_target ?? 'form') : target!;
       bridge.emitPresence(userId, {
         agent: caller,
         role,
         channel_id: channelId,
         state: 'acting',
         action,
-        target,
-        label: label ?? `${action} ${target}`,
+        target: primaryTarget,
+        label: label ?? (action === 'fill_form' ? `填写表单（${steps?.length ?? 0} 步）` : `${action} ${primaryTarget}`),
         ...(presenceFx ? { fx: presenceFx } : {}),
         at: now().toISOString(),
       });
+      const callTimeoutMs = action === 'fill_form' && rpcTimeoutMs >= 1000
+        ? Math.max(rpcTimeoutMs, Math.min(30000, 6000 + (steps?.length ?? 1) * 1800))
+        : rpcTimeoutMs;
       return await bridge.callClient(userId, 'ui.act', {
-        target,
+        ...(target !== undefined ? { target } : {}),
         action,
         ...(value !== undefined ? { value } : {}),
+        ...(steps !== undefined ? { steps } : {}),
+        ...(confirm_target !== undefined ? { confirm_target } : {}),
+        ...(instant !== undefined ? { instant } : {}),
+        ...(wait_ms !== undefined ? { wait_ms } : {}),
+        ...(label !== undefined ? { label } : {}),
         base_rev,
         agent: caller,
         role,
         channel_id: channelId,
-      }, rpcTimeoutMs);
+      }, callTimeoutMs);
     },
   });
 

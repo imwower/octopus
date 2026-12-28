@@ -56,9 +56,10 @@ export const opt = (v, l, cur, no) => `<option value="${esc(v)}" ${cur === v ? '
 export const ask = (text, act, id, label, danger = true) => `<div class="inline-ask">${text}<button class="btn sm ${danger ? 'danger-solid' : 'primary'}" data-act="${act}" data-id="${esc(id)}">${label}</button><button class="btn sm" data-act="confirm-cancel">取消</button></div>`;
 
 // 弹窗里的一个字段。密码和凭证内容（secret）不写进 HTML，渲染后由 app.js 从弹窗状态写回输入框。
-export function field(key, label, { req = false, type = 'text', hint = '', multi = false, secret = false, ac = 'off', disabled = false } = {}, m) {
+export function field(key, label, { req = false, type = 'text', hint = '', multi = false, secret = false, ac = 'off', disabled = false, aiId = '', sensitive = false, autosave = false } = {}, m) {
   const err = m.errs[key];
-  const a = `id="f-${key}" data-field="${key}"${secret ? ' data-secret="1"' : ''}${disabled ? ' disabled' : ''} ${err ? `aria-invalid="true" aria-describedby="e-${key}"` : ''}`;
+  const aiAttrs = `${aiId ? ` data-ai-id="${esc(aiId)}"` : ''}${sensitive || secret ? ' data-ai-sensitive="true"' : ''}${autosave ? ' data-ai-autosave="true"' : ''}`;
+  const a = `id="f-${key}" data-field="${key}"${secret ? ' data-secret="1"' : ''}${aiAttrs}${disabled ? ' disabled' : ''} ${err ? `aria-invalid="true" aria-describedby="e-${key}"` : ''}`;
   const v = secret ? '' : esc(m.form[key] ?? '');
   const input = multi
     ? `<textarea class="txt area${secret ? ' secret' : ''}" ${a} autocomplete="off" spellcheck="false" placeholder="${esc(hint)}">${v}</textarea>`
@@ -402,12 +403,12 @@ export function lightbox(a, entering = false) {
 }
 
 // 应用与连接器共用同一个搜索列表与详情布局，保留各组原有顺序。
-export function resourceList({ head, items, state, searchId, searchLabel, select, matches, rowTag, rowClass, empty, noMatch, detail }) {
+export function resourceList({ head, items, state, searchId, searchLabel, searchAiId = '', rowAiPrefix = '', select, matches, rowTag, rowClass, empty, noMatch, detail }) {
   const q = state.q.trim().toLowerCase(), custom = [], builtin = [];
   for (const item of items) {
     if (!q || matches(item, q)) (item.builtin ? builtin : custom).push(item);
   }
   const list = custom.concat(builtin), selected = list.find(item => item.name === state.sel) ?? list[0];
-  const rows = list.map(item => `<li class="pg-row"><button class="grp-item conn-item${rowClass?.(item) ?? ''}" data-act="${select}" data-v="${esc(item.name)}" aria-current="${selected === item}"><code translate="no">${esc(item.name)}</code>${rowTag?.(item) || (item.builtin ? '<span class="tag">内置</span>' : '')}</button></li>`).join('');
-  return `${head}<div class="scroll"><div class="pad"><div class="split prog-split"><div class="card prog-list conn-list"><div class="search"><input class="txt" id="${searchId}" value="${esc(state.q)}" placeholder="${searchLabel}" aria-label="${searchLabel}"></div><ul>${rows || (items.length ? `<li class="pad-s muted small">${noMatch}</li>` : empty)}</ul></div>${selected ? detail(selected) : ''}</div></div></div>`;
+  const rows = list.map(item => `<li class="pg-row"><button class="grp-item conn-item${rowClass?.(item) ?? ''}" data-act="${select}" data-v="${esc(item.name)}"${rowAiPrefix ? ` data-ai-id="${esc(rowAiPrefix)}.${esc(item.name)}" data-ai-safe-click="view_detail"` : ''} aria-current="${selected === item}"><code translate="no">${esc(item.name)}</code>${rowTag?.(item) || (item.builtin ? '<span class="tag">内置</span>' : '')}</button></li>`).join('');
+  return `${head}<div class="scroll"><div class="pad"><div class="split prog-split"><div class="card prog-list conn-list"><div class="search"><input class="txt" id="${searchId}"${searchAiId ? ` data-ai-id="${esc(searchAiId)}"` : ''} value="${esc(state.q)}" placeholder="${searchLabel}" aria-label="${searchLabel}"></div><ul>${rows || (items.length ? `<li class="pad-s muted small">${noMatch}</li>` : empty)}</ul></div>${selected ? detail(selected) : ''}</div></div></div>`;
 }

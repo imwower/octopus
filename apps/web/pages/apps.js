@@ -35,13 +35,13 @@ export function appPages(ctx) {
   const acceptedCred = (schema, id) => schema && acceptsAppCredential(schema.auth, credOf(id)) ? id : null;
 
   function view() {
-    const head = '<div class="head"><h1>应用</h1><button class="btn sm" id="svc-add" data-act="svc-add">添加</button></div>';
+    const head = '<div class="head"><h1>应用</h1><button class="btn sm" data-ai-id="settings.apps.add" data-ai-safe-click="open_form" id="svc-add" data-act="svc-add">添加</button></div>';
     const got = ctx.need('apps', 'connectors', 'credentials');
     if (got.block) return `${head}<div class="scroll"><div class="pad">${got.block}</div></div>`;
-    return resourceList({ head, items: apps(), state: st(), searchId: 'svc-q', searchLabel: '搜索应用、凭证或功能', select: 'svc-sel', detail,
+    return resourceList({ head, items: apps(), state: st(), searchId: 'svc-q', searchLabel: '搜索应用、凭证或功能', searchAiId: 'settings.apps.search', rowAiPrefix: 'settings.apps.item', select: 'svc-sel', detail,
       matches: (a, q) => a.name.toLowerCase().includes(q) || a.credential?.name.toLowerCase().includes(q) || a.cmds.some(c => c.name.toLowerCase().includes(q)),
       rowClass: a => a.enabled === false ? ' is-off' : '', rowTag: a => legacyTag(a) || needTag(a) || disabledTag(a),
-      noMatch: '没有匹配的应用或功能', empty: '<li class="card-empty"><span>还没有应用</span><button class="btn sm primary" id="svc-add-empty" data-act="svc-add">添加应用</button></li>',
+      noMatch: '没有匹配的应用或功能', empty: '<li class="card-empty"><span>还没有应用</span><button class="btn sm primary" id="svc-add-empty" data-act="svc-add" data-ai-id="settings.apps.add_empty" data-ai-safe-click="open_form">添加应用</button></li>',
     });
   }
 
@@ -77,7 +77,7 @@ export function appPages(ctx) {
     const descInfo = rawDesc ? connectorDescription(conn, rawDesc) : null;
     const ingest = a.event_ingest_key_set;
     const ingestFact = typeof ingest !== 'boolean' || (schema?.ws && !schema?.workspace) ? ''
-      : `<dt>HTTP 入站令牌</dt><dd class="svc-chips"><span>${ingest ? '已签发' : '未签发'}</span><button class="btn sm" id="svc-ingest-issue" data-act="svc-ingest-issue" data-v="${id}">${ingest ? '重置入站令牌' : '生成入站令牌'}</button>${ingest ? `<button class="btn sm danger" id="svc-ingest-revoke" data-act="svc-ingest-revoke" data-v="${id}">吊销令牌</button>` : ''}</dd>`;
+      : `<dt>HTTP 入站令牌</dt><dd class="svc-chips"><span>${ingest ? '已签发' : '未签发'}</span><button class="btn sm" id="svc-ingest-issue" data-act="svc-ingest-issue" data-v="${id}" data-ai-human-only="true">${ingest ? '重置入站令牌' : '生成入站令牌'}</button>${ingest ? `<button class="btn sm danger" id="svc-ingest-revoke" data-act="svc-ingest-revoke" data-v="${id}" data-ai-human-only="true">吊销令牌</button>` : ''}</dd>`;
     const facts = `${a.connector ? `<dt>连接器</dt><dd><button class="link" data-act="pg-goto" data-v="${esc(a.connector)}">${peer ? '节点' : `<code translate="no">${esc(a.connector)}</code>`}</button></dd>` : ''}
       ${schema && schema.auth.mode !== 'none' ? `<dt>凭证</dt><dd>${c ? `<button class="link" data-act="svc-cred" data-id="${esc(c.id)}"><code translate="no">${esc(c.name)}</code></button>` : '—'}</dd>` : ''}
       ${(schema?.fields ?? []).map(f => [f, a.config[f.name] ?? f.default]).filter(([f, v]) => configured(v) || a.name === 'fetch').map(([f, v]) => `<dt>${appFieldLabel(f, official)}</dt><dd translate="no">${configured(v) ? esc(Array.isArray(v) ? v.join(', ') : String(v)) : '—'}</dd>`).join('')}
@@ -108,11 +108,11 @@ export function appPages(ctx) {
       : events.length;
     const eventCount = eventTotal ? `<span class="pg-count muted small">${eventTotal}</span>` : '';
     const tabs = [['opts', '选项', ''], ['cmds', '功能', cmdCount], ['events', '事件', eventCount]]
-      .map(([key, label, badge]) => `<button type="button" role="tab" id="svc-detail-tab-${key}" aria-selected="${tab === key}"${tab === key ? '' : ' tabindex="-1"'} aria-controls="svc-detail-panel-${key}" data-act="svc-detail-tab" data-v="${key}"><span>${label}</span>${badge}</button>`).join('');
-    const search = tab === 'cmds' && long ? `<input class="txt pg-cq" type="search" id="app-cq" aria-label="搜索功能" placeholder="搜索功能" value="${esc(S.cq)}">` : '';
+      .map(([key, label, badge]) => `<button type="button" role="tab" id="svc-detail-tab-${key}" aria-selected="${tab === key}"${tab === key ? '' : ' tabindex="-1"'} aria-controls="svc-detail-panel-${key}" data-act="svc-detail-tab" data-v="${key}" data-ai-id="settings.apps.tab.${key}" data-ai-safe-click="switch_tab"><span>${label}</span>${badge}</button>`).join('');
+    const search = tab === 'cmds' && long ? `<input class="txt pg-cq" type="search" id="app-cq" data-ai-id="settings.apps.cmd_search" aria-label="搜索功能" placeholder="搜索功能" value="${esc(S.cq)}">` : '';
     const optsBody = `${facts.trim() ? `<dl class="svc-facts">${facts}</dl>` : ''}${browser ? `${ctx.browserInstances()}${enginesCard()}` : ''}` || '<span class="muted small">该应用无需额外配置</span>';
     return `<div class="prog-detail-col"><div class="card prog-detail">
-      <div class="item-row"><h2 class="item-main"><code translate="no">${id}</code></h2><span class="tag">${a.builtin ? '内置' : '自定义'}</span>${a.enabled === false ? '<span class="pill s-idle">已禁用</span>' : ''}${needTag(a)}${a.toggleable !== false ? `<input class="toggle" id="svc-enable" type="checkbox" role="switch" data-act="svc-enable" data-v="${id}" aria-label="启用 ${id}"${a.enabled !== false ? ' checked' : ''}${S.busy === a.name ? ' disabled' : ''}>` : ''}${!a.builtin || schema?.fields?.length ? `<button class="btn sm" id="svc-edit" data-act="svc-edit" data-v="${id}">编辑</button>` : ''}${a.builtin ? '' : `<button class="btn sm danger" id="svc-del" data-act="svc-del" data-v="${id}">删除</button>`}</div>
+      <div class="item-row"><h2 class="item-main"><code translate="no">${id}</code></h2><span class="tag">${a.builtin ? '内置' : '自定义'}</span>${a.enabled === false ? '<span class="pill s-idle">已禁用</span>' : ''}${needTag(a)}${a.toggleable !== false ? `<input class="toggle" id="svc-enable" type="checkbox" role="switch" data-act="svc-enable" data-v="${id}" data-ai-id="settings.apps.toggle" data-ai-human-only="true" aria-label="启用 ${id}"${a.enabled !== false ? ' checked' : ''}${S.busy === a.name ? ' disabled' : ''}>` : ''}${!a.builtin || schema?.fields?.length ? `<button class="btn sm" id="svc-edit" data-act="svc-edit" data-v="${id}" data-ai-id="settings.apps.edit" data-ai-safe-click="open_form">编辑</button>` : ''}${a.builtin ? '' : `<button class="btn sm danger" id="svc-del" data-act="svc-del" data-v="${id}" data-ai-id="settings.apps.delete" data-ai-human-only="true">删除</button>`}</div>
       ${S.err === a.name && tab !== 'cmds' ? '<span class="field-err" role="alert">无法保存，请重试。</span>' : ''}
       ${descInfo ? `<p class="muted small"${descInfo.translatable ? '' : ' translate="no"'}>${esc(descInfo.text)}</p>` : ''}
       <div class="pg-tabbar"><div class="seg-tabs" role="tablist">${tabs}</div>${search}</div>
@@ -317,7 +317,7 @@ export function appPages(ctx) {
   function configField(f, m, official = false) {
     const key = `config:${f.name}`, value = m.form[key] ?? f.default ?? '';
     const error = m.errs[key];
-    const attrs = `id="f-${esc(key)}" data-field="${esc(key)}"${error ? ' aria-invalid="true"' : ''}`;
+    const attrs = `id="f-${esc(key)}" data-field="${esc(key)}" data-ai-id="modal.app.config.${esc(f.name)}"${error ? ' aria-invalid="true"' : ''}`;
     const text = Array.isArray(value) ? value.join('\n') : String(value);
     const options = f.type === 'boolean' ? [['true', '是'], ['false', '否']] : (f.options ?? []).map(x => [x, esc(x)]);
     const control = f.type === 'select' || f.type === 'boolean'
@@ -329,7 +329,7 @@ export function appPages(ctx) {
 
   const stepLabels = ['选择连接器', '认证与选项', '选择功能'];
   const stepMarks = ['①', '②', '③'];
-  const stepButton = (step, label) => `<button class="btn" data-act="svc-step" data-v="${step}">${label}</button>`;
+  const stepButton = (step, label) => `<button class="btn" data-act="svc-step" data-v="${step}" data-ai-id="modal.app.step.${step}" data-ai-safe-click="switch_tab">${label}</button>`;
   const stepBar = m => `<ol class="app-steps">${stepLabels.map((label, i) => {
     const step = i + 1, text = `<span aria-hidden="true">${stepMarks[i]}</span> <span>${label}</span>`;
     return `<li>${step < m.step ? `<button class="btn ghost" data-act="svc-step" data-v="${step}"${m.busy ? ' disabled' : ''}>${text}</button>` : `<span class="app-step-label"${step === m.step ? ' id="svc-step-current" aria-current="step" tabindex="-1"' : ''}>${text}</span>`}</li>`;
@@ -347,29 +347,29 @@ export function appPages(ctx) {
 
   function appOptions(m, schema, official = false) {
     const required = schema.fields.filter(f => f.required), optional = schema.fields.filter(f => !f.required);
-    const credentials = schema.auth.mode === 'none' ? '' : `<label class="field"><span>认证</span><select class="sel" id="svc-credential"${m.errs.cred ? ' aria-invalid="true" aria-describedby="svc-cred-error"' : ''}><option value="">${schema.auth.mode === 'required' ? '请选择凭证' : '不使用凭证'}</option>${creds().filter(c => acceptsAppCredential(schema.auth, c)).map(c => opt(c.id, esc(c.name), m.cred, true)).join('')}</select>${m.errs.cred ? `<span class="field-err" id="svc-cred-error">${esc(m.errs.cred)}</span>` : ''}</label>`;
-    const extra = optional.length ? `<div class="app-options"><button class="btn ghost sm" id="svc-more" data-act="svc-more" aria-expanded="${!!m.more}" aria-controls="svc-optional"><span>更多选项</span><span class="role-caret" aria-hidden="true"></span></button><div id="svc-optional"${m.more ? '' : ' hidden'}>${optional.map(f => configField(f, m, official)).join('')}</div></div>` : '';
+    const credentials = schema.auth.mode === 'none' ? '' : `<label class="field"><span>认证</span><select class="sel" id="svc-credential" data-ai-id="modal.app.credential"${m.errs.cred ? ' aria-invalid="true" aria-describedby="svc-cred-error"' : ''}><option value="">${schema.auth.mode === 'required' ? '请选择凭证' : '不使用凭证'}</option>${creds().filter(c => acceptsAppCredential(schema.auth, c)).map(c => opt(c.id, esc(c.name), m.cred, true)).join('')}</select>${m.errs.cred ? `<span class="field-err" id="svc-cred-error">${esc(m.errs.cred)}</span>` : ''}</label>`;
+    const extra = optional.length ? `<div class="app-options"><button class="btn ghost sm" id="svc-more" data-act="svc-more" data-ai-id="modal.app.more" data-ai-safe-click="expand" aria-expanded="${!!m.more}" aria-controls="svc-optional"><span>更多选项</span><span class="role-caret" aria-hidden="true"></span></button><div id="svc-optional"${m.more ? '' : ' hidden'}>${optional.map(f => configField(f, m, official)).join('')}</div></div>` : '';
     return credentials + (required.length ? `<fieldset class="field app-required"><legend>必填项</legend>${required.map(f => configField(f, m, official)).join('')}</fieldset>` : '') + extra;
   }
 
   function appModal(m) {
     const editing = byName(m.id), schema = schemaOf(m);
-    const name = field('name', '名称', { req: true }, m);
+    const name = field('name', '名称', { req: true, aiId: 'modal.app.name' }, m);
     if (!editing) {
       const installed = connectors().filter(c => c.state !== 'stopped' && c.state !== 'starting');
       const official = isOfficialConnector(connectorOf(m.connector));
-      const connector = `<label class="field"><span>连接器 <span class="req" aria-hidden="true">*</span></span><select class="sel" id="svc-connector"${installed.length ? '' : ' disabled'}${m.errs.connector ? ' aria-invalid="true" aria-describedby="svc-connector-error"' : ''}><option value="">${installed.length ? '请选择连接器' : '暂无已安装连接器'}</option>${installed.map(c => opt(c.name, c.name === 'peer' ? '节点' : esc(c.name), m.connector, !c.builtin)).join('')}</select>${m.errs.connector ? `<span class="field-err" id="svc-connector-error">${esc(m.errs.connector)}</span>` : ''}</label>`;
+      const connector = `<label class="field"><span>连接器 <span class="req" aria-hidden="true">*</span></span><select class="sel" id="svc-connector" data-ai-id="modal.app.connector"${installed.length ? '' : ' disabled'}${m.errs.connector ? ' aria-invalid="true" aria-describedby="svc-connector-error"' : ''}><option value="">${installed.length ? '请选择连接器' : '暂无已安装连接器'}</option>${installed.map(c => opt(c.name, c.name === 'peer' ? '节点' : esc(c.name), m.connector, !c.builtin)).join('')}</select>${m.errs.connector ? `<span class="field-err" id="svc-connector-error">${esc(m.errs.connector)}</span>` : ''}</label>`;
       const content = m.step === 1 ? `<div class="app-identity">${name}${connector}</div>`
         : m.step === 2 ? appOptions(m, schema, official) || '<p class="muted small">该连接器无需额外配置</p>' : wizardCommands(m);
-      const next = m.step === 3 ? `<button class="btn primary" id="svc-save" data-act="svc-save"${m.busy || (m.connector === 'peer' && m.off.length === connectorOf(m.connector).cmds.length) ? ' disabled' : ''}>完成</button>`
-        : `<button class="btn primary" id="svc-next" data-act="svc-next"${installed.length ? '' : ' disabled'}>下一步</button>`;
+      const next = m.step === 3 ? `<button class="btn primary" id="svc-save" data-act="svc-save" data-ai-id="modal.app.save" data-ai-human-only="true"${m.busy || (m.connector === 'peer' && m.off.length === connectorOf(m.connector).cmds.length) ? ' disabled' : ''}>完成</button>`
+        : `<button class="btn primary" id="svc-next" data-act="svc-next" data-ai-id="modal.app.next" data-ai-safe-click="switch_tab"${installed.length ? '' : ' disabled'}>下一步</button>`;
       return { title: '添加应用', modalClass: 'modal-md modal-app app-wizard', fixed: true, close: true, cancel: m.step === 1, body: stepBar(m) + content,
         actions: (m.step === 1 ? '' : stepButton(m.step - 1, '上一步')) + next };
     }
     const official = Boolean(editing.builtin) || isOfficialConnector(connectorOf(editing.connector));
     const staticName = `<dl class="kv"><dt>名称</dt><dd><code translate="no">${esc(editing.name)}</code></dd></dl>`;
     const connector = editing.builtin ? '' : `<dl class="kv"><dt>连接器</dt><dd>${isPeer(editing) ? '节点' : `<code translate="no">${esc(editing.connector)}</code>`}</dd></dl>`;
-    return { title: `编辑 ${editing.name}`, modalClass: 'modal-md modal-app', fixed: true, close: true, body: `<div class="app-identity">${staticName}${connector}</div>${appOptions(m, schema, official)}`, actions: `<button class="btn primary" id="svc-save" data-act="svc-save"${m.busy ? ' disabled' : ''}>保存</button>` };
+    return { title: `编辑 ${editing.name}`, modalClass: 'modal-md modal-app', fixed: true, close: true, body: `<div class="app-identity">${staticName}${connector}</div>${appOptions(m, schema, official)}`, actions: `<button class="btn primary" id="svc-save" data-act="svc-save" data-ai-id="modal.app.save" data-ai-human-only="true"${m.busy ? ' disabled' : ''}>保存</button>` };
   }
 
   function goStep(m, step) {
@@ -442,7 +442,7 @@ export function appPages(ctx) {
     return {
       title, modalClass: 'modal-sm',
       body: m.reset || m.revoke ? '<p>当前令牌将立即失效。</p>' : '',
-      actions: `<button class="btn ${m.revoke ? 'danger-solid' : 'primary'}" id="svc-ingest-ok" data-act="svc-ingest-ok"${m.busy ? ' disabled' : ''}>${m.revoke ? '吊销令牌' : m.reset ? '重置入站令牌' : '生成入站令牌'}</button>`,
+      actions: `<button class="btn ${m.revoke ? 'danger-solid' : 'primary'}" id="svc-ingest-ok" data-act="svc-ingest-ok" data-ai-human-only="true"${m.busy ? ' disabled' : ''}>${m.revoke ? '吊销令牌' : m.reset ? '重置入站令牌' : '生成入站令牌'}</button>`,
     };
   }
   async function changeIngestKey(m) {

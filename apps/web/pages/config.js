@@ -25,18 +25,18 @@ export function configPages(ctx) {
       const { model, models, prompt, effort } = cfg.roles[r];
       const editing = S.edit === r, open = editing || S.open.has(r), custom = prompt.configured != null;
       const bad = r === 'worker' ? models.invalid.some(i => BAD_MODEL.includes(i.error)) : model.configured != null && BAD_MODEL.includes(model.error);
-      const select = r === 'worker' ? '' : roleModelSelect(r, `sys-model-${r}`, `data-role-model="${r}"${S.saving[r] ? ' disabled' : ''}`, model.configured == null ? '<option value="" selected>—</option>' : '', providers, model.configured, model.error);
+      const select = r === 'worker' ? '' : roleModelSelect(r, `sys-model-${r}`, `data-role-model="${r}" data-ai-id="settings.role.model.${r}" data-ai-autosave="true" data-ai-human-only="true"${S.saving[r] ? ' disabled' : ''}`, model.configured == null ? '<option value="" selected>—</option>' : '', providers, model.configured, model.error);
       const duty = editing
         ? `${roleDutyDraft(r, 'role-edit', 'data-draft="role"', S.draft)}${roleDraftActions('role-save', 'role-cancel', S.saving[r])}`
-        : `${dutyHtml(prompt)}<div class="row"><button class="btn sm" id="role-edit-${r}" data-act="role-edit" data-role="${r}">编辑</button>${custom ? `<button class="btn sm" data-act="role-builtin" data-role="${r}">恢复内置职责</button>` : ''}</div>`;
+        : `${dutyHtml(prompt)}<div class="row"><button class="btn sm" id="role-edit-${r}" data-act="role-edit" data-role="${r}" data-ai-id="settings.role.edit.${r}" data-ai-safe-click="open_form">编辑</button>${custom ? `<button class="btn sm" data-act="role-builtin" data-role="${r}" data-ai-human-only="true">恢复内置职责</button>` : ''}</div>`;
       const err = S.err[r] ? `<span class="field-err" role="alert">${S.err[r]}</span>` : bad ? '<span class="field-err">这个模型已不可用，请重新选择</span>'
         : (r === 'worker' ? !models.effective.length : model.configured == null) ? '<span class="field-err">请选择模型</span>' : '';
-      const pool = r === 'worker' ? `<div class="role-pool" role="group" aria-labelledby="role-models-worker">${modelChecks(providers, S.workerDraft ?? models.configured ?? [], 'data-pool-pick', !!S.saving.worker, models.invalid)}${S.workerDraft ? '<div class="row"><span class="field-err">取消勾选已禁用模型后保存</span><button class="btn sm" data-act="role-pool-cancel">取消</button></div>' : ''}</div>` : '';
+      const pool = r === 'worker' ? `<div class="role-pool" role="group" aria-labelledby="role-models-worker" data-ai-human-only="true">${modelChecks(providers, S.workerDraft ?? models.configured ?? [], 'data-pool-pick', !!S.saving.worker, models.invalid)}${S.workerDraft ? '<div class="row"><span class="field-err">取消勾选已禁用模型后保存</span><button class="btn sm" data-act="role-pool-cancel">取消</button></div>' : ''}</div>` : '';
       return `<li class="role-cfg role-row"><h3>${r}</h3><div class="role-body">
         <div class="role-line">
           <span class="role-model"><span class="cfg-k" id="role-models-${r}">${r === 'worker' ? '可用模型' : '模型'}</span>${select}</span>
-          <label class="role-model"><span class="cfg-k">思考强度</span>${effortSelect(`sys-effort-${r}`, r, effort.configured, `data-role-effort="${r}" ${S.saving[r] ? 'disabled' : ''}`)}</label>
-          <button class="link role-toggle" id="role-toggle-${r}" data-act="role-toggle" data-role="${r}" aria-expanded="${open}" aria-controls="role-duty-${r}" ${editing ? 'disabled' : ''}><span class="role-caret" aria-hidden="true"></span>职责提示词</button>${custom ? '<span class="tag">自定义</span>' : ''}</div>
+          <label class="role-model"><span class="cfg-k">思考强度</span>${effortSelect(`sys-effort-${r}`, r, effort.configured, `data-role-effort="${r}" data-ai-id="settings.role.effort.${r}" data-ai-autosave="true" data-ai-human-only="true" ${S.saving[r] ? 'disabled' : ''}`)}</label>
+          <button class="link role-toggle" id="role-toggle-${r}" data-act="role-toggle" data-role="${r}" data-ai-id="settings.role.toggle.${r}" data-ai-safe-click="expand" aria-expanded="${open}" aria-controls="role-duty-${r}" ${editing ? 'disabled' : ''}><span class="role-caret" aria-hidden="true"></span>职责提示词</button>${custom ? '<span class="tag">自定义</span>' : ''}</div>
         ${pool}${r === 'worker' ? '<p class="muted small" id="role-net">网络：开启</p>' : ''}${err}
         <div class="role-duty" id="role-duty-${r}" ${open ? '' : 'hidden'}>${duty}</div>
       </div></li>`;
@@ -110,19 +110,19 @@ export function configPages(ctx) {
       const statusHtml = !enabled
         ? '<span class="pill s-idle">已禁用</span>'
         : (cooldown || `<span class="prov-status-wrap">${pillHtml}${cli && hint ? `<span class="muted small">${hint}</span>` : ''}${tipHtml}</span>`);
-      const check = cli ? refresh(p.id, !enabled) : `<button class="btn sm" id="prov-check-${id}" data-act="prov-check" data-id="${id}"${!enabled || S.checking.has(p.id) || refreshingAll ? ' disabled' : ''}>刷新</button>`;
-      const enableSwitch = `<input type="checkbox" class="toggle" role="switch" id="prov-enable-${id}" data-act="prov-toggle" data-id="${id}" aria-label="启用 ${esc(p.name)}"${enabled ? ' checked' : ''}${toggling ? ' disabled' : ''}>`;
+      const check = cli ? refresh(p.id, !enabled) : `<button class="btn sm" data-ai-human-only="true" id="prov-check-${id}" data-act="prov-check" data-id="${id}"${!enabled || S.checking.has(p.id) || refreshingAll ? ' disabled' : ''}>刷新</button>`;
+      const enableSwitch = `<input type="checkbox" class="toggle" role="switch" data-ai-id="settings.providers.toggle.${id}" data-ai-human-only="true" id="prov-enable-${id}" data-act="prov-toggle" data-id="${id}" aria-label="启用 ${esc(p.name)}"${enabled ? ' checked' : ''}${toggling ? ' disabled' : ''}>`;
       return `<li class="item-row prov-row${enabled ? '' : ' is-off'}" role="row">
         <div class="item-main" role="rowheader"><span class="item-name" translate="no">${esc(p.name)}</span></div>
         <span class="prov-kind muted" role="cell">${provKind(p)}${cli && p.cli_version ? ` <code translate="no">${esc(p.cli_version)}</code>` : ''}</span>
         <span class="prov-model-tags" role="cell">${tags}${countBtn}</span>
         <div class="prov-status" role="cell">${statusHtml}</div>
         <div class="prov-enable" role="cell">${enableSwitch}</div>
-        <div class="prov-acts" role="cell">${check}${clearQuota}<button class="btn sm" id="prov-edit-${id}" data-act="prov-edit" data-id="${id}">编辑</button></div></li>`;
+        <div class="prov-acts" role="cell">${check}${clearQuota}<button class="btn sm" data-ai-id="settings.providers.edit.${id}" data-ai-safe-click="open_form" id="prov-edit-${id}" data-act="prov-edit" data-id="${id}">编辑</button></div></li>`;
     }).join('');
     const columns = '<li class="prov-head muted small" role="row"><span role="columnheader">名称</span><span role="columnheader">接入方式</span><span role="columnheader">模型</span><span role="columnheader">状态</span><span role="columnheader">启用</span><span role="columnheader">操作</span></li>';
-    const body = rows ? `<ul class="list prov-list" role="table" aria-label="AI 提供商">${columns}${rows}</ul>` : '<div class="card-empty"><span>还没有 AI 提供商</span><button class="btn sm primary" id="prov-add-empty" data-act="prov-add">添加提供商</button></div>';
-    return `${head}<div class="scroll"><div class="pad">${S.quotaError ? '<p class="field-err" role="alert">无法清除冷却，请重试。</p>' : ''}${S.providerError ? '<p class="field-err" role="alert">无法检查，请重试。</p>' : ''}${S.toggleError ? '<p class="field-err" role="alert">无法保存，请重试。</p>' : ''}<section class="card"><div class="card-head prov-card-head">${refresh('', false, '全部刷新')}<button class="btn sm" id="prov-add" data-act="prov-add">添加</button></div>${body}</section></div></div>`;
+    const body = rows ? `<ul class="list prov-list" role="table" aria-label="AI 提供商">${columns}${rows}</ul>` : '<div class="card-empty"><span>还没有 AI 提供商</span><button class="btn sm primary" data-ai-id="settings.providers.add_empty" data-ai-safe-click="open_form" id="prov-add-empty" data-act="prov-add">添加提供商</button></div>';
+    return `${head}<div class="scroll"><div class="pad">${S.quotaError ? '<p class="field-err" role="alert">无法清除冷却，请重试。</p>' : ''}${S.providerError ? '<p class="field-err" role="alert">无法检查，请重试。</p>' : ''}${S.toggleError ? '<p class="field-err" role="alert">无法保存，请重试。</p>' : ''}<section class="card"><div class="card-head prov-card-head">${refresh('', false, '全部刷新')}<button class="btn sm" data-ai-id="settings.providers.add" data-ai-safe-click="open_form" id="prov-add" data-act="prov-add">添加</button></div>${body}</section></div></div>`;
   }
   function refreshProviders() {
     st().workerDraft = null;
@@ -287,16 +287,16 @@ export function configPages(ctx) {
     const busy = Boolean(m.busy || m.readingModels);
     const conn = cli
       ? `<div class="field"><span class="field-label">类型</span><span>${provKind(p)}${p.cli_version ? ` <code translate="no">${esc(p.cli_version)}</code>` : ''}</span></div>`
-      : field('name', '名称', { req: true, hint: editing ? '' : 'DeepSeek', disabled: busy }, m)
-        + field('url', '接口地址', { req: true, type: 'url', hint: 'https://', disabled: busy }, m)
-        + field('key', 'API 密钥', { req: !editing, type: 'password', secret: true, hint: editing && p.key_set ? '已配置，留空表示不更换' : '', disabled: busy }, m);
+      : field('name', '名称', { req: true, hint: editing ? '' : 'DeepSeek', disabled: busy, aiId: 'modal.provider.name' }, m)
+        + field('url', '接口地址', { req: true, type: 'url', hint: 'https://', disabled: busy, aiId: 'modal.provider.url' }, m)
+        + field('key', 'API 密钥', { req: !editing, type: 'password', secret: true, sensitive: true, hint: editing && p.key_set ? '已配置，留空表示不更换' : '', disabled: busy, aiId: 'modal.provider.key' }, m);
     const count = m.models.filter(x => x.on && x.name.trim()).length;
     const total = m.models.filter(x => !x.manual || x.name.trim()).length;
     const showProbe = shouldShowProbeBtn(m, p);
     const fetchBtn = cli
-      ? `<button type="button" class="btn sm" id="prov-cli-refresh" data-act="prov-cli-refresh"${busy || p.enabled === false ? ' disabled' : ''}>${m.readingModels ? '刷新中…' : '刷新'}</button>`
-      : `<button type="button" class="btn sm" id="prov-read" data-act="prov-read"${busy ? ' disabled' : ''}${showProbe ? '' : ' hidden'}>${m.readingModels ? '探测中…' : '探测模型'}</button>`;
-    const selectActs = m.models.some(x => !x.manual) ? `<div class="row prov-model-actions"><button type="button" class="link" id="prov-select-all" data-act="prov-select-all"${busy ? ' disabled' : ''}>全选</button><button type="button" class="link" id="prov-select-none" data-act="prov-select-none"${busy ? ' disabled' : ''}>全不选</button></div>` : '';
+      ? `<button type="button" class="btn sm" data-ai-human-only="true" id="prov-cli-refresh" data-act="prov-cli-refresh"${busy || p.enabled === false ? ' disabled' : ''}>${m.readingModels ? '刷新中…' : '刷新'}</button>`
+      : `<button type="button" class="btn sm" data-ai-human-only="true" id="prov-read" data-act="prov-read"${busy ? ' disabled' : ''}${showProbe ? '' : ' hidden'}>${m.readingModels ? '探测中…' : '探测模型'}</button>`;
+    const selectActs = m.models.some(x => !x.manual) ? `<div class="row prov-model-actions"><button type="button" class="link" data-ai-id="modal.provider.select_all" data-ai-safe-click="select_option" id="prov-select-all" data-act="prov-select-all"${busy ? ' disabled' : ''}>全选</button><button type="button" class="link" data-ai-id="modal.provider.select_none" data-ai-safe-click="select_option" id="prov-select-none" data-act="prov-select-none"${busy ? ' disabled' : ''}>全不选</button></div>` : '';
     const rows = visibleModels(m).map(({ model: x, index: j }) => {
       if (cli) {
         return `<li class="prov-m"><div class="pm-row${x.on ? '' : ' pm-off'}"><label class="pm-pick"><input type="checkbox" id="pm-on-${j}" data-pm-on="${j}"${x.on ? ' checked' : ''}${busy ? ' disabled' : ''}><code translate="no">${esc(x.name)}</code></label></div></li>`;
@@ -308,13 +308,13 @@ export function configPages(ctx) {
     }).join('');
     const models = `<fieldset class="prov-edit" aria-labelledby="prov-models-l">
       <div class="prov-pane-head"><span class="field-label" id="prov-models-l" data-pl>模型${cli ? '' : ' <span class="req" aria-hidden="true">*</span>'}</span>${total ? `<span class="tag">已启用 ${count} / ${total}</span>` : ''}
-        ${m.models.length > 6 ? `<input class="txt" id="prov-filter" type="text" aria-label="筛选模型" placeholder="筛选模型" value="${esc(m.filter ?? '')}">` : ''}
+        ${m.models.length > 6 ? `<input class="txt" id="prov-filter" type="text" data-ai-id="modal.provider.filter" aria-label="筛选模型" placeholder="筛选模型" value="${esc(m.filter ?? '')}">` : ''}
         ${selectActs}${fetchBtn}</div>
       ${rows ? `<ul class="pool-list prov-models">${rows}</ul>` : (cli ? '' : '<div class="prov-empty">未探测模型</div>')}
-      ${cli ? '' : `<div class="row"><button type="button" class="btn sm" id="pm-add" data-act="pm-add"${busy ? ' disabled' : ''}>手动添加模型</button></div>`}
+      ${cli ? '' : `<div class="row"><button type="button" class="btn sm" data-ai-id="modal.provider.add_model" data-ai-safe-click="open_form" id="pm-add" data-act="pm-add"${busy ? ' disabled' : ''}>手动添加模型</button></div>`}
       ${m.errs.models ? `<span class="field-err" id="e-models" role="alert">${esc(m.errs.models)}</span>` : ''}</fieldset>`;
-    const delBtn = editing && !cli ? `<button class="btn danger modal-left" id="prov-del" data-act="prov-del" data-id="${esc(p.id)}"${busy ? ' disabled' : ''}>删除提供商</button>` : '';
-    const actions = `${delBtn}<button class="btn primary" id="prov-save" data-act="prov-save"${busy ? ' disabled' : ''}>保存</button>`;
+    const delBtn = editing && !cli ? `<button class="btn danger modal-left" data-ai-id="modal.provider.delete" data-ai-human-only="true" id="prov-del" data-act="prov-del" data-id="${esc(p.id)}"${busy ? ' disabled' : ''}>删除提供商</button>` : '';
+    const actions = `${delBtn}<button class="btn primary" data-ai-id="modal.provider.save" data-ai-human-only="true" id="prov-save" data-act="prov-save"${busy ? ' disabled' : ''}>保存</button>`;
     return {
       title: editing ? `编辑 ${p.name}` : '添加提供商',
       modalClass: 'modal-md',
@@ -328,7 +328,7 @@ export function configPages(ctx) {
     return {
       title: `删除 ${p?.name ?? m.id}？`,
       body: '<p>删除后将同时移除该提供商的密钥。</p>',
-      actions: `<button class="btn danger-solid" id="prov-del-ok" data-act="prov-del-ok" data-id="${esc(m.id)}"${m.busy ? ' disabled' : ''}>删除</button>`,
+      actions: `<button class="btn danger-solid" data-ai-id="modal.provider.delete_confirm" data-ai-human-only="true" id="prov-del-ok" data-act="prov-del-ok" data-id="${esc(m.id)}"${m.busy ? ' disabled' : ''}>删除</button>`,
     };
   }
   function mergeDisabledModels(serverDisabled, overrides) {
@@ -615,16 +615,19 @@ export function configPages(ctx) {
       }
       const effort = e.target.dataset?.roleEffort;
       if (effort) {
+        if (e && e.isTrusted === false) return false;
         saveRole(effort, { effort: e.target.value || null });
         return false;
       }
       const role = e.target.dataset?.roleModel;
       if (role) {
+        if (e && e.isTrusted === false) return false;
         if (e.target.value) saveRole(role, { model: e.target.value });
         return false;
       }
       const pick = e.target.dataset?.poolPick;
       if (pick) {
+        if (e && e.isTrusted === false) return false;
         const { configured, invalid } = ctx.data('roles').value.roles.worker.models;
         const providers = ctx.data('providers').value ?? [];
         const S = st();

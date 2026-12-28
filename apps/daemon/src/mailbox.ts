@@ -456,8 +456,33 @@ const digests: Partial<Record<string, (result: unknown) => unknown>> = {
   },
 };
 
+const SENSITIVE_UI_TARGET_RE = /(password|passwd|pw[A-Z_.-]|secret|token|passphrase|private[-_.]?key|api[-_.]?key|sensitive|credential|(?:^|[._-])key$)/i;
+
+function sanitizeUiActStep(step: unknown): unknown {
+  if (typeof step !== 'object' || step === null || Array.isArray(step)) return step;
+  const rec = step as Record<string, unknown>;
+  const target = typeof rec.target === 'string' ? rec.target : '';
+  if (rec.value !== undefined && SENSITIVE_UI_TARGET_RE.test(target)) {
+    return { ...rec, value: '[REDACTED]' };
+  }
+  return rec;
+}
+
 function sanitizeUiArgs(name: string, args: unknown): unknown {
-  if (name !== 'ui.draft_save' || typeof args !== 'object' || args === null || Array.isArray(args)) return args;
+  if (typeof args !== 'object' || args === null || Array.isArray(args)) return args;
+  if (name === 'ui.act') {
+    const record = args as Record<string, unknown>;
+    const target = typeof record.target === 'string' ? record.target : '';
+    const next: Record<string, unknown> = { ...record };
+    if (next.value !== undefined && SENSITIVE_UI_TARGET_RE.test(target)) {
+      next.value = '[REDACTED]';
+    }
+    if (Array.isArray(next.steps)) {
+      next.steps = next.steps.map(sanitizeUiActStep);
+    }
+    return next;
+  }
+  if (name !== 'ui.draft_save') return args;
   const record = args as Record<string, unknown>;
   const spec = record.spec;
   const specSummary = typeof spec === 'object' && spec !== null && !Array.isArray(spec)

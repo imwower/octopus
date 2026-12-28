@@ -19,17 +19,22 @@ import {
   buildUiManifest,
   channelSourceKind,
   createUiBridge,
+  DESTRUCTIVE_CLICK_LABEL_RE,
   HOST_PROTECTED_SELECTORS,
   HOST_THEME_TOKENS,
   isAllowedSameOriginArtifactUrl,
   parseUiCapability,
   registerUiCopilotCmds,
   resolveEffectiveSystemUiSpec,
+  SAFE_CLICK_KINDS,
   scopeCustomCss,
   synthesizeSandboxCsp,
   SYSTEM_UI_CUSTOM_CSS_MAX_BYTES,
   SYSTEM_UI_MAX_BYTES,
   SYSTEM_UI_SANDBOX_HTML_MAX_BYTES,
+  UI_ACT_FORM_MAX_STEPS,
+  UI_ACT_WAIT_MAX_MS,
+  UI_TARGET_REGISTRY,
   validateSystemUiSpec,
 } from './ui-copilot.ts';
 
@@ -756,6 +761,238 @@ test('普通 Gen UI 表单绑定：先校验字段和当前频道，再启停计
   assert.equal(answer?.event_type, 'ui_answer');
   assert.match(answer?.body ?? '', /无需再次调用 schedule.update/);
 });
+
+test('ui.manifest 暴露 safe_click_kinds、form_max_steps、target_registry 与 #copilot-spotlight 宿主保护', () => {
+  const manifest = buildUiManifest();
+  assert.deepEqual(manifest.safe_click_kinds, [...SAFE_CLICK_KINDS]);
+  assert.equal(manifest.form_max_steps, UI_ACT_FORM_MAX_STEPS);
+  assert.equal(manifest.wait_max_ms, UI_ACT_WAIT_MAX_MS);
+  assert.ok(manifest.protected_selectors.includes('#copilot-spotlight'));
+  assert.ok(HOST_PROTECTED_SELECTORS.includes('#copilot-spotlight'));
+  assert.deepEqual(manifest.target_registry, UI_TARGET_REGISTRY);
+  assert.ok(DESTRUCTIVE_CLICK_LABEL_RE.test('保存设置'));
+  assert.ok(DESTRUCTIVE_CLICK_LABEL_RE.test('Delete item'));
+  assert.equal(DESTRUCTIVE_CLICK_LABEL_RE.test('关闭面板'), false);
+});
+
+test('ui.act 5 层安全点击门禁、过期 base_rev、下拉选项校验与 fill_form 多步编排', { timeout: 10000 }, async t => {
+  const { daemon, port, cookie } = await setupEnv(t);
+  const user = 'user:admin';
+  const chat = 'main.ch1.local';
+  const ws = await connectWs(port, cookie);
+  t.after(() => ws.close());
+
+  const nextOfType = async (type: string) => {
+    for (let i = 0; i < 20; i++) {
+      const msg = await ws.nextJson();
+      if (msg.type === type) return msg;
+    }
+    throw new Error(`未收到 ${type}`);
+  };
+
+  await daemon.catalog.execute({ name: 'channel.post', arguments: { channel: 'ch1', body: '打开设置并填表' } }, user);
+  ws.sendJson({ type: 'ui.hello', session_id: 's1', route: '#settings/providers', rev: 5, copilot_active: true, focused: true });
+  await nextOfType('ui.control.updated');
+
+  // 1. 先采集一次 ui.snapshot，写入 daemon 侧缓存（rev = 5）
+  const snapCall = daemon.catalog.execute({ name: 'ui.snapshot', arguments: { include_elements: true } }, chat);
+  const snapRpc = await nextOfType('ui.rpc');
+  assert.equal(snapRpc.method, 'ui.snapshot');
+  ws.sendJson({
+    type: 'ui.rpc.result',
+    rpc_id: snapRpc.rpc_id,
+    ok: true,
+    result: {
+      rev: 5,
+      route: '#settings/providers',
+      controls: [
+        { id: 'settings.providers.add', tag: 'button', label: '添加提供商', safe_click: 'open_form', human_only: false },
+        { id: 'settings.apps', tag: 'button', label: '应用', safe_click: 'switch_tab', human_only: false },
+        { id: 'unlisted.btn', tag: 'button', label: '普通按钮', human_only: false },
+        { id: 'fake.destructive', tag: 'button', label: '保存设置', safe_click: 'open_form', human_only: false },
+        { id: 'modal.provider.save', tag: 'button', label: '保存', safe_click: 'open_form', human_only: true },
+        { id: 'dup.tab', tag: 'button', label: '重复标签', safe_click: 'switch_tab', duplicate: true },
+        { id: 'settings.lang', tag: 'select', label: '语言', options: [{ value: 'zh', label: '中文' }, { value: 'en', label: 'English' }] },
+        { id: 'settings.role.model.main', tag: 'select', label: '模型', human_only: true, options: [{ value: 'p1/m1', label: 'm1' }] },
+        { id: 'settings.role.effort.main', tag: 'select', label: '思考深度', human_only: true, options: [{ value: 'low', label: '低' }, { value: 'high', label: '高' }] },
+        { id: 'modal.provider.name', tag: 'input', type: 'text', label: '名称' },
+        { id: 'modal.provider.url', tag: 'input', type: 'url', label: '地址' },
+        { id: 'modal.provider.key', tag: 'input', type: 'password', label: 'API Key', sensitive: true },
+        { id: 'custom.vault', tag: 'input', type: 'text', label: '密文框', sensitive: true },
+      ],
+    },
+  });
+  const snapRes = await snapCall;
+  assert.ok('result' in snapRes);
+
+  // 2. 允许的 safe_click（open_form / switch_tab）通过服务端门禁并下发到浏览器
+  const safeClickCall = daemon.catalog.execute({
+    name: 'ui.act',
+    arguments: { target: 'settings.providers.add', action: 'click', base_rev: 5 },
+  }, chat);
+  await nextOfType('ui.presence');
+  const safeClickRpc = await nextOfType('ui.rpc');
+  assert.equal(safeClickRpc.method, 'ui.act');
+  ws.sendJson({ type: 'ui.rpc.result', rpc_id: safeClickRpc.rpc_id, ok: true, result: { ok: true, rev: 6 } });
+  const safeClickRes = await safeClickCall;
+  assert.ok('result' in safeClickRes, JSON.stringify(safeClickRes));
+
+  // 3. 缺 safe_click、标了 human_only、命中破坏性文案均被服务端 FORBIDDEN 拦截；重复目标被 CONFLICT 拦截
+  const unlisted = await daemon.catalog.execute({
+    name: 'ui.act',
+    arguments: { target: 'unlisted.btn', action: 'click', base_rev: 6 },
+  }, chat);
+  assert.ok('error' in unlisted && unlisted.error.code === 'FORBIDDEN');
+
+  const destructive = await daemon.catalog.execute({
+    name: 'ui.act',
+    arguments: { target: 'fake.destructive', action: 'click', base_rev: 6 },
+  }, chat);
+  assert.ok('error' in destructive && destructive.error.code === 'FORBIDDEN');
+
+  const humanOnly = await daemon.catalog.execute({
+    name: 'ui.act',
+    arguments: { target: 'modal.provider.save', action: 'click', base_rev: 6 },
+  }, chat);
+  assert.ok('error' in humanOnly && humanOnly.error.code === 'FORBIDDEN');
+
+  const dupClick = await daemon.catalog.execute({
+    name: 'ui.act',
+    arguments: { target: 'dup.tab', action: 'click', base_rev: 6 },
+  }, chat);
+  assert.ok('error' in dupClick && dupClick.error.code === 'CONFLICT');
+
+  // 4. 过期 base_rev < cached.rev（当前缓存 rev=6）被 CONFLICT 拒绝
+  const stale = await daemon.catalog.execute({
+    name: 'ui.act',
+    arguments: { target: 'modal.provider.name', action: 'fill', value: 'demo', base_rev: 4 },
+  }, chat);
+  assert.ok('error' in stale && stale.error.code === 'CONFLICT');
+
+  // 5. select 选项不匹配给出可选值提示
+  const badSelect = await daemon.catalog.execute({
+    name: 'ui.act',
+    arguments: { target: 'settings.lang', action: 'select', value: 'fr', base_rev: 6 },
+  }, chat);
+  assert.ok('error' in badSelect && badSelect.error.code === 'INVALID_ARGUMENTS');
+  assert.match(badSelect.error.message, /zh.*en/);
+
+  // 5b. 自动保存系统配置（role.model / role.effort）与敏感/密码字段一律被服务端 FORBIDDEN 拦截
+  const roleModelBlocked = await daemon.catalog.execute({
+    name: 'ui.act',
+    arguments: { target: 'settings.role.model.main', action: 'select', value: 'p1/m1', base_rev: 6 },
+  }, chat);
+  assert.ok('error' in roleModelBlocked && roleModelBlocked.error.code === 'FORBIDDEN');
+
+  const roleEffortBlocked = await daemon.catalog.execute({
+    name: 'ui.act',
+    arguments: { target: 'settings.role.effort.main', action: 'select', value: 'high', base_rev: 6 },
+  }, chat);
+  assert.ok('error' in roleEffortBlocked && roleEffortBlocked.error.code === 'FORBIDDEN');
+
+  const pwBlocked = await daemon.catalog.execute({
+    name: 'ui.act',
+    arguments: { target: 'modal.provider.key', action: 'fill', value: 'sk-test-never-persist-123', base_rev: 6 },
+  }, chat);
+  assert.ok('error' in pwBlocked && pwBlocked.error.code === 'FORBIDDEN');
+
+  const sensitiveBlocked = await daemon.catalog.execute({
+    name: 'ui.act',
+    arguments: { target: 'custom.vault', action: 'fill', value: 'vault-secret-456', base_rev: 6 },
+  }, chat);
+  assert.ok('error' in sensitiveBlocked && sensitiveBlocked.error.code === 'FORBIDDEN');
+
+  const formPwBlocked = await daemon.catalog.execute({
+    name: 'ui.act',
+    arguments: {
+      action: 'fill_form',
+      base_rev: 6,
+      steps: [
+        { target: 'modal.provider.name', action: 'fill', value: 'Safe' },
+        { target: 'modal.provider.key', action: 'fill', value: 'sk-form-secret-789' },
+      ],
+    },
+  }, chat);
+  assert.ok('error' in formPwBlocked && formPwBlocked.error.code === 'FORBIDDEN');
+
+  // 5c. 历史/mailbox 执行记录中，敏感目标对应的 ui.act 参数值必须脱敏，不得落库明文
+  const readCh = await daemon.catalog.execute({ name: 'channel.read', arguments: { channel: 'ch1', limit: 50 } }, user);
+  assert.ok('result' in readCh);
+  const actCalls = (readCh.result as { messages: { id: number; kind?: string; cmd?: string }[] }).messages
+    .filter(m => m.kind === 'call' && m.cmd === 'ui.act');
+  assert.ok(actCalls.length >= 2);
+  const callBodies: string[] = [];
+  for (const c of actCalls) {
+    const h = await daemon.catalog.execute({ name: 'history.get', arguments: { id: c.id } }, user);
+    assert.ok('result' in h);
+    callBodies.push(JSON.stringify(h.result));
+  }
+  const allBodies = callBodies.join('\n');
+  assert.doesNotMatch(allBodies, /sk-test-never-persist-123/);
+  assert.doesNotMatch(allBodies, /sk-form-secret-789/);
+  assert.ok((allBodies.match(/\[REDACTED\]/g) ?? []).length >= 2, '敏感单步与 fill_form 步骤参数均应脱敏落库');
+
+  // 6. fill_form 多步编排：允许携带 human-only confirm_target（仅高亮不自动点击）
+  const formCall = daemon.catalog.execute({
+    name: 'ui.act',
+    arguments: {
+      action: 'fill_form',
+      base_rev: 6,
+      wait_ms: 1200,
+      confirm_target: 'modal.provider.save',
+      steps: [
+        { target: 'modal.provider.name', action: 'fill', value: 'Anthropic' },
+        { target: 'modal.provider.url', action: 'fill', value: 'https://api.example.com' },
+      ],
+    },
+  }, chat);
+  await nextOfType('ui.presence');
+  const formRpc = await nextOfType('ui.rpc');
+  assert.equal(formRpc.method, 'ui.act');
+  assert.equal((formRpc.params as { action: string }).action, 'fill_form');
+  assert.equal((formRpc.params as { confirm_target: string }).confirm_target, 'modal.provider.save');
+  ws.sendJson({
+    type: 'ui.rpc.result',
+    rpc_id: formRpc.rpc_id,
+    ok: true,
+    result: { ok: true, rev: 7, completed_steps: 2, confirm_target: 'modal.provider.save' },
+  });
+  const formRes = await formCall;
+  assert.ok('result' in formRes, JSON.stringify(formRes));
+
+  // 7. fill_form 超出 20 步、wait_ms 超过 3000ms、或步骤内含 human-only 目标均拒绝
+  const tooMany = await daemon.catalog.execute({
+    name: 'ui.act',
+    arguments: {
+      action: 'fill_form',
+      base_rev: 7,
+      steps: Array.from({ length: UI_ACT_FORM_MAX_STEPS + 1 }, (_, i) => ({
+        target: `field.${i}`, action: 'fill', value: 'x',
+      })),
+    },
+  }, chat);
+  assert.ok('error' in tooMany && tooMany.error.code === 'INVALID_ARGUMENTS');
+
+  const tooLongWait = await daemon.catalog.execute({
+    name: 'ui.act',
+    arguments: { target: 'modal.provider.name', action: 'fill', value: 'x', wait_ms: UI_ACT_WAIT_MAX_MS + 1, base_rev: 7 },
+  }, chat);
+  assert.ok('error' in tooLongWait && tooLongWait.error.code === 'INVALID_ARGUMENTS');
+
+  const formHumanStep = await daemon.catalog.execute({
+    name: 'ui.act',
+    arguments: {
+      action: 'fill_form',
+      base_rev: 7,
+      steps: [
+        { target: 'modal.provider.name', action: 'fill', value: 'demo' },
+        { target: 'modal.provider.save', action: 'click' },
+      ],
+    },
+  }, chat);
+  assert.ok('error' in formHumanStep && formHumanStep.error.code === 'FORBIDDEN');
+});
+
 
 test('P1 回归：CSS 注释与转义绕过、schedule toggle 拦截、单在线用户不猜测、跨频道越权、CAS 409、审计脱敏与 /ui 端点', async t => {
   const { store, daemon, bridge, port, cookie } = await setupEnv(t);

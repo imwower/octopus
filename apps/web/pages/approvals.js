@@ -173,7 +173,7 @@ export function approvalPages(ctx) {
     if (outcome === 'pending' && !owner) {
       foot = '<div class="appr-foot appr-readonly"><span>等待所有者审批</span></div>';
     } else if (where === 'schedules') {
-      foot = `<div class="appr-actions"><button class="btn sm primary" data-act="appr-once" data-id="${a.id}" ${busy}>批准</button><button class="btn sm danger" data-act="schedule-reject" data-id="${a.id}" ${busy}>拒绝</button>${err}</div>`;
+      foot = `<div class="appr-actions"><button class="btn sm primary" data-act="appr-once" data-id="${a.id}" data-ai-human-only="true" ${busy}>批准</button><button class="btn sm danger" data-act="schedule-reject" data-id="${a.id}" data-ai-human-only="true" ${busy}>拒绝</button>${err}</div>`;
     } else if (outcome === 'pending') {
       const mg = memberReq && ctx.P.memberGrant?.[a.id];
       const sc = !memberReq && !a.source && a.peer == null && ctx.P.scope[a.id];
@@ -184,7 +184,7 @@ export function approvalPages(ctx) {
           <div>选择授权粒度${a.app ? ` · <code translate="no">${esc(a.app)}</code>` : ''}</div>
           <div class="seg" role="group" aria-label="授权粒度">${GRANT_SCOPE_MODES.map(([v, l]) => `<button type="button" id="mgrant-${where}-${a.id}-${v}" data-act="mgrant-mode" data-id="${a.id}" data-v="${v}" aria-pressed="${mg.mode === v}">${l}</button>`).join('')}</div>
         </div>`;
-        actions = `<div class="appr-actions"><button class="btn sm primary" data-act="mgrant-ok" data-id="${a.id}" ${busy}>${grantLabel}</button><button class="btn sm" data-act="mgrant-back" data-id="${a.id}">返回</button>${err}</div>`;
+        actions = `<div class="appr-actions"><button class="btn sm primary" data-act="mgrant-ok" data-id="${a.id}" data-ai-human-only="true" ${busy}>${grantLabel}</button><button class="btn sm" data-act="mgrant-back" data-id="${a.id}">返回</button>${err}</div>`;
       } else if (sc) {
         const also = alsoReleased(pendingList(), a, sc);
         const label = sc === 'project' ? `同意项目内 · ${p?.name ?? ''}` : '始终同意 · 所有项目';
@@ -195,18 +195,18 @@ export function approvalPages(ctx) {
           </fieldset>
           ${also.length ? `<div class="also"><span class="muted small">同时放行这些等待中的请求</span>${also.map(o => `<div class="also-item"><span>${esc(approvalTitle(o))}</span><span class="muted small">${sourceLocation(o)}${o.project !== a.project ? ` · <span translate="no">${esc(projectOf(o.project)?.name ?? '')}</span>` : ''} · ${time(o.created_at)}</span></div>`).join('')}</div>` : ''}
         </div>`;
-        actions = `<div class="appr-actions"><button class="btn sm primary" data-act="scope-ok" data-id="${a.id}" ${busy}>${esc(label)}</button><button class="btn sm" data-act="scope-back" data-id="${a.id}">返回</button>${err}</div>`;
+        actions = `<div class="appr-actions"><button class="btn sm primary" data-act="scope-ok" data-id="${a.id}" data-ai-human-only="true" ${busy}>${esc(label)}</button><button class="btn sm" data-act="scope-back" data-id="${a.id}">返回</button>${err}</div>`;
       } else if (ctx.P.deny[a.id] != null) {
         const denyLabel = memberReq ? '拒绝原因（可选）' : `给 ${esc(runner)} 的说明（可选）`;
         foot = `<div class="appr-deny"><label for="deny-${where}-${a.id}">${denyLabel}</label>
           <input class="txt" id="deny-${where}-${a.id}" data-deny="${a.id}" value="${esc(ctx.P.deny[a.id])}" maxlength="500" autocomplete="off"></div>`;
-        actions = `<div class="appr-actions"><button class="btn sm danger-solid" data-act="deny-ok" data-id="${a.id}" ${busy}>拒绝</button><button class="btn sm" data-act="deny-back" data-id="${a.id}">返回</button>${err}</div>`;
+        actions = `<div class="appr-actions"><button class="btn sm danger-solid" data-act="deny-ok" data-id="${a.id}" data-ai-human-only="true" ${busy}>拒绝</button><button class="btn sm" data-act="deny-back" data-id="${a.id}">返回</button>${err}</div>`;
       } else if (memberReq) {
         const allowChannelGrant = Boolean(a.channel && a.cmd !== 'project.create' && !isBrowsersReq);
         const allowUserLabel = isBrowsersReq ? '允许该成员（全局）' : '允许该成员';
-        foot = `<div class="appr-actions">${isGrantOnly ? '' : `<button class="btn sm primary" data-act="appr-once" data-id="${a.id}" ${busy}>仅这次</button>`}<button class="btn sm${isGrantOnly ? ' primary' : ''}" data-act="appr-grant-user" data-id="${a.id}" ${busy}>${allowUserLabel}</button>${allowChannelGrant ? `<button class="btn sm" data-act="appr-grant-channel" data-id="${a.id}" ${busy}>允许本频道</button>` : ''}<button class="btn sm danger" data-act="appr-deny" data-id="${a.id}" ${busy}>拒绝</button>${err}</div>`;
+        foot = `<div class="appr-actions">${isGrantOnly ? '' : `<button class="btn sm primary" data-act="appr-once" data-id="${a.id}" data-ai-human-only="true" ${busy}>仅这次</button>`}<button class="btn sm${isGrantOnly ? ' primary' : ''}" data-act="appr-grant-user" data-id="${a.id}" data-ai-human-only="true" ${busy}>${allowUserLabel}</button>${allowChannelGrant ? `<button class="btn sm" data-act="appr-grant-channel" data-id="${a.id}" data-ai-human-only="true" ${busy}>允许本频道</button>` : ''}<button class="btn sm danger" data-act="appr-deny" data-id="${a.id}" data-ai-human-only="true" ${busy}>拒绝</button>${err}</div>`;
       } else {
-        foot = `<div class="appr-actions"><button class="btn sm primary" data-act="appr-once" data-id="${a.id}" ${busy}>仅这次</button>${a.source || a.peer != null ? '' : `<button class="btn sm" data-act="appr-long" data-id="${a.id}" ${busy}>长期同意</button>`}<button class="btn sm danger" data-act="appr-deny" data-id="${a.id}" ${busy}>拒绝</button>${err}</div>`;
+        foot = `<div class="appr-actions"><button class="btn sm primary" data-act="appr-once" data-id="${a.id}" data-ai-human-only="true" ${busy}>仅这次</button>${a.source || a.peer != null ? '' : `<button class="btn sm" data-act="appr-long" data-id="${a.id}" data-ai-human-only="true" ${busy}>长期同意</button>`}<button class="btn sm danger" data-act="appr-deny" data-id="${a.id}" data-ai-human-only="true" ${busy}>拒绝</button>${err}</div>`;
       }
     } else {
       const reReqApp = inferAppFromCmd(a.cmd, a.app) ?? '';
@@ -303,7 +303,7 @@ export function approvalPages(ctx) {
     } else {
       metaInner = `${requester ? `<span class="tag" translate="no">${esc(requester)}</span>` : ''}${peerOf(a) !== null ? peerLabel(a) : `<span translate="no">${esc(approvalRunner(a))}</span>${a.channel ? ` · ${sourceLocation(a)}` : ''}`}${a.target ? ` · <code>${esc(a.target)}</code>` : ''}`;
     }
-    return `<li><button class="appr-item" id="appr-i-${a.id}" data-act="appr-sel" data-id="${a.id}" data-appr-item="1" aria-current="${a.id === selId}">
+    return `<li><button class="appr-item" id="appr-i-${a.id}" data-act="appr-sel" data-id="${a.id}" data-appr-item="1" data-ai-id="approvals.item.${a.id}" data-ai-safe-click="view_detail" aria-current="${a.id === selId}">
       <span class="ai-what">${a.schedule_summary ? scheduleApprovalHeading(a) : esc(approvalTitle(a))}</span>${side}
       ${metaInner ? `<span class="ai-meta">${metaInner}</span>` : ''}
     </button></li>`;
@@ -314,8 +314,8 @@ export function approvalPages(ctx) {
     const all = pendingList();
     const recent = ctx.P.recent.map(id => ctx.P.decided.get(id)).filter(Boolean);
     const tabs = `<div class="seg-tabs" role="tablist">
-      <button role="tab" aria-selected="${ctx.P.apprTab === 'pending'}" data-act="appr-tab" data-v="pending">待确认${all.length ? ` <span class="count">${all.length}</span>` : ''}</button>
-      <button role="tab" aria-selected="${ctx.P.apprTab === 'rules'}" data-act="appr-tab" data-v="rules">规则${ctx.P.rules?.length ? ` <span class="count muted-count">${ctx.P.rules.length}</span>` : ''}</button></div>`;
+      <button role="tab" aria-selected="${ctx.P.apprTab === 'pending'}" data-act="appr-tab" data-v="pending" data-ai-id="approvals.tab.pending" data-ai-safe-click="switch_tab">待确认${all.length ? ` <span class="count">${all.length}</span>` : ''}</button>
+      <button role="tab" aria-selected="${ctx.P.apprTab === 'rules'}" data-act="appr-tab" data-v="rules" data-ai-id="approvals.tab.rules" data-ai-safe-click="switch_tab">规则${ctx.P.rules?.length ? ` <span class="count muted-count">${ctx.P.rules.length}</span>` : ''}</button></div>`;
     const autoHint = owner && proj ? `<div class="auto-hint">自动执行 <span translate="no">${esc(proj.name)}</span><span class="pill ${proj.auto_run ? 's-ok' : 's-idle'}">${proj.auto_run ? '已启用' : '已禁用'}</span></div>` : '';
     let body;
     if (ctx.P.apprTab === 'rules') body = rulesView();
@@ -329,7 +329,7 @@ export function approvalPages(ctx) {
       const sections = approvalGroups(all, ctx.P.projects, ctx.P.projectId).map(g => `<section class="appr-proj"><h2 class="sub-h">${g.project ? `<span translate="no">${esc(projectOf(g.project)?.name ?? g.project)}</span>` : '<span>全局</span>'} <span class="count">${g.items.length}</span></h2><ul class="appr-list card">${g.items.map(a => apprItem({ a, outcome: 'pending' }, ctx.P.apprSel)).join('')}</ul></section>`).join('');
       const lists = (sections || '<div class="card-empty"><span>没有待确认的请求</span></div>')
         + (recent.length ? `<section class="appr-proj"><h2 class="sub-h">刚处理的</h2><ul class="appr-list card">${recent.map(c => apprItem(c, ctx.P.apprSel)).join('')}</ul></section>` : '');
-      const detail = sel ? `<section class="appr-detail" id="appr-detail" aria-label="请求详情"><div class="appr-detail-head"><button class="btn sm appr-back" id="appr-back" data-act="appr-back">返回</button>
+      const detail = sel ? `<section class="appr-detail" id="appr-detail" aria-label="请求详情"><div class="appr-detail-head"><button class="btn sm appr-back" id="appr-back" data-act="appr-back" data-ai-id="approvals.back" data-ai-safe-click="close_panel">返回</button>
         <h2 class="sub-h appr-detail-h">${sel.a.project ? `<span translate="no">${esc(projectOf(sel.a.project)?.name ?? sel.a.project)}</span>` : '<span>全局</span>'}${sourceLocation(sel.a, true) ? ` · ${sourceLocation(sel.a, true)}` : ''}</h2></div>${approvalCard(sel, 'page')}</section>` : '';
       body = `<div class="appr-split${sel ? ' has-detail' : ''}${sel && ctx.P.apprDetail ? ' show-detail' : ''}"><div class="appr-lists">${lists}</div>${detail}</div>`;
     }
@@ -374,8 +374,8 @@ export function approvalPages(ctx) {
       return `<li class="rule-row">
         <span class="r-cmd">${cmdCell}</span><span class="r-target">${r.target ? `<code>${esc(r.target)}</code>` : '—'}</span><span class="r-grantee">${grantee}</span><span class="r-scope">${scope}</span>
         <span class="r-meta">${sourceText}${expiryHtml} · ${time(r.created_at)}</span><span class="r-meta">${r.last_used_at ? time(r.last_used_at) : '还没用过'}</span>
-        <span class="r-act">${owner ? `<button class="btn sm danger" id="rule-revoke-${r.id}" data-act="rule-revoke" data-id="${r.id}">撤销</button>` : ''}</span>
-        ${ask ? `<div class="r-ask"><div class="inline-ask">${ruleCode(r.cmd, r.target)} 会重新询问。<button class="btn sm danger-solid" data-act="rule-revoke-ok" data-id="${r.id}">撤销</button><button class="btn sm" data-act="confirm-cancel">取消</button></div>${ctx.P.ruleErr === r.id ? '<span class="field-err" role="alert">无法撤销，请重试。</span>' : ''}</div>` : ''}
+        <span class="r-act">${owner ? `<button class="btn sm danger" id="rule-revoke-${r.id}" data-act="rule-revoke" data-id="${r.id}" data-ai-human-only="true">撤销</button>` : ''}</span>
+        ${ask ? `<div class="r-ask"><div class="inline-ask">${ruleCode(r.cmd, r.target)} 会重新询问。<button class="btn sm danger-solid" data-act="rule-revoke-ok" data-id="${r.id}" data-ai-human-only="true">撤销</button><button class="btn sm" data-act="confirm-cancel">取消</button></div>${ctx.P.ruleErr === r.id ? '<span class="field-err" role="alert">无法撤销，请重试。</span>' : ''}</div>` : ''}
       </li>`;
     }).join('');
     return `<div class="rules-wrap"><ul class="rules card">

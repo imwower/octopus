@@ -17,7 +17,7 @@ window.OCTO_COPILOT = (() => {
   const MAX_ARTIFACT_BUFFER_BYTES = 100 * 1024 * 1024;
   const SANDBOX_MIN_HEIGHT = 120;
   const SANDBOX_MAX_HEIGHT = 900;
-  const PROTECTED_RE = /(#copilot-dock\b|#copilot-layer\b|#copilot-aura\b|#copilot-live-pill\b|data-ui-escape|data-ui-host-safe)/i;
+  const PROTECTED_RE = /(#copilot-dock\b|#copilot-layer\b|#copilot-aura\b|#copilot-live-pill\b|#copilot-spotlight\b|data-ui-escape|data-ui-host-safe)/i;
 
   const AURA_EFFECT_STYLES = new Set(['aurora', 'neon', 'pulse', 'prism', 'minimal', 'none']);
   const BACKDROP_EFFECT_STYLES = new Set(['none', 'aurora-mesh', 'grid-glow', 'spotlight', 'vignette']);
@@ -293,8 +293,91 @@ window.OCTO_COPILOT = (() => {
     if (!rawUrls || !decodedUrls || rawUrls.length !== decodedUrls.length) return false;
     return rawUrls.every((u, i) => isAllowedSameOriginArtifactUrl(u) && isAllowedSameOriginArtifactUrl(decodedUrls[i]));
   }
-  const HUMAN_ONLY_RE = /(submit|delete|remove|publish|rollback|reset|approve|reject|confirm|password|credential|token|revoke|uninstall|logout|emergency|stop-all|human-only|schedules\.toggle|schedule[-_.]?(?:toggle|run|delete))/i;
+  const HUMAN_ONLY_RE = /(submit|delete|remove|publish|rollback|reset|approve|reject|confirm|password|credential|token|revoke|uninstall|logout|emergency|stop-all|human-only|schedules\.toggle|schedule[-_.]?(?:toggle|run|delete)|settings\.role\.(?:model|effort))/i;
+  const SAFE_CLICK_KINDS = new Set(['open_form', 'switch_tab', 'filter', 'select_option', 'view_detail', 'expand', 'close_panel']);
+  const SAFE_CLICK_ROLES = new Set(['tab', 'radio', 'option', 'switch']);
+  const DESTRUCTIVE_CLICK_LABEL_RE = /(保存|提交|删除|移除|清空|确认|批准|同意|拒绝|发布|部署|重置|吊销|退出|撤销|停止|送信|削除|クリア|確認|承認|却下|公開|デプロイ|リセット|失効|ログアウト|\b(?:save|submit|delete|remove|clear|confirm|approve|reject|publish|deploy|reset|revoke|logout|sign\s*out|uninstall|stop)\b)/i;
+  const ANIMATED_FILL_INPUT_TYPES = new Set(['', 'text', 'search', 'url', 'email', 'tel', 'number']);
+  const UI_ACT_FORM_MAX_STEPS = 20;
+  const UI_ACT_WAIT_MAX_MS = 3000;
   const SNAPSHOT_MAX_BYTES = 40 * 1024;
+  const SPOTLIGHT_SPRING = { stiffness: 90, damping: 16, mass: 1, maxDt: 0.05, settlePx: 0.35, pad: 4 };
+  function copilotTr(text, doc = typeof document !== 'undefined' ? document : null) {
+    const lang = normLang(doc?.documentElement?.lang);
+    return window.OCTO_I18N?.tr?.(text, lang) || text;
+  }
+  function isReducedMotion(win = typeof window !== 'undefined' ? window : null) {
+    try {
+      return win?.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches === true;
+    } catch {
+      return false;
+    }
+  }
+  function isSubmitLikeButton(el) {
+    if (!el) return false;
+    const tag = String(el.tagName || '').toLowerCase();
+    const rawType = String(el.getAttribute?.('type') ?? '').toLowerCase();
+    if (rawType === 'submit') return true;
+    if (tag === 'button' && !rawType && Boolean(el.closest?.('form'))) return true;
+    return false;
+  }
+  function isSensitiveElement(el) {
+    if (!el) return false;
+    const type = String(el.getAttribute?.('type') ?? '').toLowerCase();
+    return type === 'password'
+      || Boolean(el.hasAttribute?.('data-secret'))
+      || el.dataset?.aiSensitive === 'true'
+      || el.getAttribute?.('data-ai-sensitive') === 'true'
+      || Boolean(el.closest?.('[data-ai-sensitive="true"], [data-secret]'));
+  }
+  function isAutosaveElement(el) {
+    if (!el) return false;
+    return el.dataset?.aiAutosave === 'true' || el.getAttribute?.('data-ai-autosave') === 'true';
+  }
+  function isInstantFillElement(el) {
+    if (!el) return false;
+    return el.dataset?.aiInstantFill === 'true' || el.getAttribute?.('data-ai-instant-fill') === 'true';
+  }
+  function isHumanOnlyElement(el, targetId = '') {
+    if (!el) return HUMAN_ONLY_RE.test(String(targetId || ''));
+    if (el.dataset?.aiHumanOnly === 'true' || el.getAttribute?.('data-ai-human-only') === 'true') return true;
+    if (el.closest?.('[data-ai-human-only="true"]')) return true;
+    return HUMAN_ONLY_RE.test(String(targetId || el.dataset?.aiId || ''));
+  }
+  function safeClickKindOf(el) {
+    if (!el) return '';
+    const kind = String(el.dataset?.aiSafeClick || el.getAttribute?.('data-ai-safe-click') || '').trim();
+    return SAFE_CLICK_KINDS.has(kind) ? kind : '';
+  }
+  function escapeAttrVal(val) {
+    const s = String(val ?? '');
+    return typeof CSS !== 'undefined' && CSS.escape ? CSS.escape(s) : s.replace(/["\\]/g, '\\$&');
+  }
+  function queryVisibleTargets(doc, win, target) {
+    const sel = `[data-ai-id="${escapeAttrVal(target)}"]`;
+    let nodes = [];
+    if (typeof doc?.querySelectorAll === 'function') {
+      nodes = Array.from(doc.querySelectorAll(sel));
+    } else if (typeof doc?.querySelector === 'function') {
+      const one = doc.querySelector(sel);
+      if (one) nodes = [one];
+    }
+    const visible = nodes.filter(el => isVisibleElement(el, win));
+    return { el: visible[0] || null, count: visible.length, matches: visible };
+  }
+  function formatSpotlightPill(action, label, confirmMode, doc) {
+    if (confirmMode) return copilotTr('请确认提交', doc);
+    const clean = String(label || '').trim().slice(0, 36);
+    const prefixMap = {
+      fill: '正在填写',
+      select: '正在选择',
+      click: '正在点击',
+      toggle: '正在切换',
+      focus: '正在聚焦',
+    };
+    const prefix = prefixMap[action] || '正在操作';
+    return clean ? copilotTr(`${prefix} · ${clean}`, doc) : copilotTr(prefix, doc);
+  }
   function utf8Bytes(str) {
     if (typeof TextEncoder !== 'undefined') return new TextEncoder().encode(str).length;
     if (typeof Buffer !== 'undefined') return Buffer.byteLength(str, 'utf8');
@@ -1537,25 +1620,50 @@ window.OCTO_COPILOT = (() => {
   function collectUiSnapshot({ doc = document, win = typeof window !== 'undefined' ? window : null, route = '#channel', rev = 0, copilotActive = false, focused = true, imeComposing = false, includeElements = true } = {}) {
     const controls = [];
     if (includeElements && doc?.querySelectorAll) {
+      const visibleEls = [];
+      const idCounts = new Map();
       for (const el of doc.querySelectorAll('[data-ai-id]')) {
         if (!isVisibleElement(el, win)) continue;
         const id = el.dataset?.aiId || el.getAttribute?.('data-ai-id');
         if (!id) continue;
+        visibleEls.push({ el, id });
+        idCounts.set(id, (idCounts.get(id) || 0) + 1);
+      }
+      for (const { el, id } of visibleEls) {
         const tag = String(el.tagName || '').toLowerCase();
         const type = el.getAttribute?.('type') || '';
-        const isSecret = type === 'password' || el.hasAttribute?.('data-secret');
-        const humanOnly = el.dataset?.aiHumanOnly === 'true' || el.getAttribute?.('data-ai-human-only') === 'true' || HUMAN_ONLY_RE.test(id);
+        const role = String(el.getAttribute?.('role') || '').trim().toLowerCase();
+        const sensitive = isSensitiveElement(el);
+        const autosave = isAutosaveElement(el);
+        const humanOnly = isHumanOnlyElement(el, id);
+        const rawSafeClick = safeClickKindOf(el);
+        const safeClick = (!humanOnly && !isSubmitLikeButton(el) && rawSafeClick) ? rawSafeClick : '';
+        const isDup = (idCounts.get(id) || 0) > 1;
         const item = {
           id,
           tag,
           ...(type ? { type } : {}),
+          ...(role ? { role } : {}),
           label: controlLabel(el, doc).slice(0, 120),
-          disabled: Boolean(el.disabled),
+          disabled: Boolean(el.disabled || el.getAttribute?.('aria-disabled') === 'true'),
           human_only: humanOnly,
+          ...(safeClick ? { safe_click: safeClick } : {}),
+          ...(sensitive ? { sensitive: true } : {}),
+          ...(autosave ? { autosave: true } : {}),
+          ...(isDup ? { duplicate: true } : {}),
         };
-        if (!isSecret && (tag === 'input' || tag === 'textarea' || tag === 'select')) {
+        if (!sensitive && (tag === 'input' || tag === 'textarea' || tag === 'select')) {
           if (type === 'checkbox' || type === 'radio') item.checked = Boolean(el.checked);
           else item.value = String(el.value ?? '').slice(0, 400);
+        }
+        if (tag === 'input' || tag === 'textarea') {
+          const minAttr = el.getAttribute?.('min');
+          const maxAttr = el.getAttribute?.('max');
+          const maxLenAttr = el.getAttribute?.('maxlength');
+          if (minAttr != null && minAttr !== '') item.min = minAttr;
+          if (maxAttr != null && maxAttr !== '') item.max = maxAttr;
+          if (maxLenAttr != null && maxLenAttr !== '' && Number(maxLenAttr) > 0) item.maxlength = Number(maxLenAttr);
+          if (el.required || el.hasAttribute?.('required')) item.required = true;
         }
         if (tag === 'select' && el.options) {
           item.options = Array.from(el.options).slice(0, 40).map(o => ({ value: o.value, label: (o.textContent?.trim() || o.value).slice(0, 80) }));
@@ -1610,56 +1718,987 @@ window.OCTO_COPILOT = (() => {
     return snap;
   }
 
-  function executeUiAct(params, { doc = document, win = typeof window !== 'undefined' ? window : null, currentRev = 0, activeComposingEl = null, onMutate = null, cursorLayer = null } = {}) {
-    const { target, action, value, base_rev, agent = 'main', role = 'main', label } = params || {};
-    if (typeof base_rev !== 'number' || !Number.isInteger(base_rev) || base_rev !== currentRev) {
-      return { ok: false, error: { code: 'CONFLICT', message: `页面状态已更新（期望 rev=${base_rev ?? '缺失'}，当前 rev=${currentRev}），请重新获取快照` } };
-    }
-    if (activeComposingEl) {
-      return { ok: false, error: { code: 'CONFLICT', message: '正在使用输入法组字，已阻止抢占焦点' } };
-    }
-    const escId = typeof CSS !== 'undefined' && CSS.escape ? CSS.escape(String(target ?? '')) : String(target ?? '').replace(/["\\]/g, '\\$&');
-    const el = doc?.querySelector?.(`[data-ai-id="${escId}"]`);
+  function verifySafeClickTarget(el, target, { doc = document, win = typeof window !== 'undefined' ? window : null, matchCount = 1 } = {}) {
     if (!el || !isVisibleElement(el, win)) {
       return { ok: false, error: { code: 'INVALID_ARGUMENTS', message: `未找到可见目标控件：${target}` } };
     }
-    const isHumanOnly = el.dataset?.aiHumanOnly === 'true' || el.getAttribute?.('data-ai-human-only') === 'true' || ((action === 'click' || action === 'toggle') && HUMAN_ONLY_RE.test(String(target)));
-    if (isHumanOnly) {
+    // Layer 2: Sensitive & human-only gate & destructive styling guard
+    if (isSensitiveElement(el)) {
+      return { ok: false, error: { code: 'FORBIDDEN', message: `目标 ${target} 为敏感或密码字段，仅允许真人操作` } };
+    }
+    if (isHumanOnlyElement(el, target)) {
       return { ok: false, error: { code: 'FORBIDDEN', message: `目标 ${target} 仅允许真人点击确认，请改用 ui.confirm` } };
     }
-    if ((action === 'fill' || action === 'select') && doc.activeElement === el) {
-      return { ok: false, error: { code: 'CONFLICT', message: '目标输入框正由用户聚焦编辑，已跳过覆盖' } };
+    if (el.classList?.contains?.('danger')) {
+      return { ok: false, error: { code: 'FORBIDDEN', message: `危险操作按钮 ${target} 仅允许真人点击确认` } };
     }
-    el.scrollIntoView?.({ block: 'center', behavior: 'smooth' });
-    cursorLayer?.updatePresence?.({ agent, role, state: 'acting', action, ripple: action === 'click', target, label: label || `${action} ${target}` });
+    // Layer 1: Explicit safe-click allowlist (always block submit buttons)
+    if (isSubmitLikeButton(el)) {
+      return { ok: false, error: { code: 'FORBIDDEN', message: `提交按钮 ${target} 仅允许真人点击确认，请改用 ui.confirm` } };
+    }
+    const kind = safeClickKindOf(el);
+    const role = String(el.getAttribute?.('role') || '').trim().toLowerCase();
+    const inModalFootPrimary = Boolean(el.closest?.('.modal-foot')) && Boolean(el.classList?.contains?.('primary'));
+    if (inModalFootPrimary && kind !== 'switch_tab') {
+      return { ok: false, error: { code: 'FORBIDDEN', message: `弹窗主确认按钮 ${target} 仅允许真人点击确认` } };
+    }
+    const allowedByRole = SAFE_CLICK_ROLES.has(role);
+    if (!kind && !allowedByRole) {
+      return { ok: false, error: { code: 'FORBIDDEN', message: `目标 ${target} 未声明允许 AI 点击的安全类型（data-ai-safe-click），已阻止点击` } };
+    }
+    // Layer 3: Uniqueness & interactability
+    if (matchCount > 1) {
+      return { ok: false, error: { code: 'CONFLICT', message: `检测到多个同名控件 ${target}，已阻止歧义点击` } };
+    }
+    if (el.disabled || el.getAttribute?.('aria-disabled') === 'true') {
+      return { ok: false, error: { code: 'CONFLICT', message: `目标控件 ${target} 当前不可用` } };
+    }
+    // Layer 4: Destructive / commit label blocklist
+    const labelText = controlLabel(el, doc);
+    if (labelText && DESTRUCTIVE_CLICK_LABEL_RE.test(labelText)) {
+      return { ok: false, error: { code: 'FORBIDDEN', message: `目标 ${target}（${labelText}）命中高风险提交/破坏词拦截，仅允许真人点击` } };
+    }
+    return { ok: true, kind: kind || role, label: labelText };
+  }
 
-    const fire = type => {
-      try {
-        const Ev = win?.Event || (typeof Event !== 'undefined' ? Event : null);
-        if (Ev && el.dispatchEvent) el.dispatchEvent(new Ev(type, { bubbles: true }));
-      } catch { /* ignore */ }
+  function validateFieldContract(el, action, value, target) {
+    if (!el) return { ok: false, error: { code: 'INVALID_ARGUMENTS', message: `未找到目标控件：${target}` } };
+    if (el.disabled || el.getAttribute?.('aria-disabled') === 'true') {
+      return { ok: false, error: { code: 'CONFLICT', message: `目标控件 ${target} 当前不可用` } };
+    }
+    const tag = String(el.tagName || '').toLowerCase();
+    if (action === 'fill') {
+      if (el.readOnly || el.hasAttribute?.('readonly')) {
+        return { ok: false, error: { code: 'CONFLICT', message: `目标输入框 ${target} 为只读状态` } };
+      }
+      const strVal = String(value ?? '');
+      const type = String(el.getAttribute?.('type') || '').toLowerCase();
+      if (type === 'number' && strVal !== '') {
+        const num = Number(strVal);
+        if (!Number.isFinite(num)) {
+          return { ok: false, error: { code: 'INVALID_ARGUMENTS', message: `字段 ${target} 需要有效数字`, hint: { type: 'number' } } };
+        }
+        const minAttr = el.getAttribute?.('min');
+        const maxAttr = el.getAttribute?.('max');
+        const minNum = minAttr != null && minAttr !== '' ? Number(minAttr) : null;
+        const maxNum = maxAttr != null && maxAttr !== '' ? Number(maxAttr) : null;
+        if (minNum != null && Number.isFinite(minNum) && num < minNum) {
+          return { ok: false, error: { code: 'INVALID_ARGUMENTS', message: `字段 ${target} 不能小于 ${minNum}`, hint: { min: minNum, max: maxNum } } };
+        }
+        if (maxNum != null && Number.isFinite(maxNum) && num > maxNum) {
+          return { ok: false, error: { code: 'INVALID_ARGUMENTS', message: `字段 ${target} 不能大于 ${maxNum}`, hint: { min: minNum, max: maxNum } } };
+        }
+      }
+      const maxLenRaw = el.getAttribute?.('maxlength');
+      const maxLen = maxLenRaw != null && maxLenRaw !== '' ? Number(maxLenRaw) : (typeof el.maxLength === 'number' && el.maxLength > 0 ? el.maxLength : 0);
+      if (maxLen > 0 && strVal.length > maxLen) {
+        return { ok: false, error: { code: 'INVALID_ARGUMENTS', message: `字段 ${target} 超出最大长度 ${maxLen}`, hint: { maxlength: maxLen, actual: strVal.length } } };
+      }
+    } else if (action === 'select' && tag === 'select' && el.options && el.options.length > 0) {
+      const strVal = String(value ?? '');
+      const opts = Array.from(el.options);
+      const matched = opts.find(o => o.value === strVal && !o.disabled);
+      if (!matched) {
+        const validOptions = opts.filter(o => !o.disabled).slice(0, 20).map(o => ({ value: o.value, label: (o.textContent?.trim() || o.value).slice(0, 60) }));
+        return { ok: false, error: { code: 'INVALID_ARGUMENTS', message: `下拉框 ${target} 不包含可选值「${strVal}」`, hint: { valid_options: validOptions } } };
+      }
+    }
+    return { ok: true };
+  }
+
+  function shouldAnimateFill(el, { instant = false, win = null } = {}) {
+    if (instant || isReducedMotion(win)) return false;
+    if (!el) return false;
+    const tag = String(el.tagName || '').toLowerCase();
+    if (tag !== 'input' && tag !== 'textarea') return false;
+    if (tag === 'input') {
+      const type = String(el.getAttribute?.('type') ?? '').toLowerCase();
+      if (!ANIMATED_FILL_INPUT_TYPES.has(type)) return false;
+    }
+    if (isSensitiveElement(el) || isAutosaveElement(el) || isInstantFillElement(el)) return false;
+    return true;
+  }
+
+  function buildTypingChunks(strVal) {
+    const chars = Array.from(strVal);
+    if (chars.length === 0) return [];
+    if (chars.length <= 24) {
+      const n = chars.length;
+      return chars.map((ch, idx) => {
+        const t = n > 1 ? idx / (n - 1) : 1;
+        const easeOut = 1 - (1 - t) * (1 - t);
+        const delayMs = Math.round(45 + 40 * easeOut);
+        return { text: ch, delayMs };
+      });
+    }
+    // >24 chars: adaptive chunking totaling ~420-820ms
+    const chunkCount = Math.min(18, Math.max(10, Math.ceil(chars.length / 8)));
+    const chunks = [];
+    let cursor = 0;
+    for (let i = 0; i < chunkCount && cursor < chars.length; i++) {
+      const remainingChars = chars.length - cursor;
+      const remainingSteps = chunkCount - i;
+      const size = Math.ceil(remainingChars / remainingSteps);
+      const t = chunkCount > 1 ? i / (chunkCount - 1) : 1;
+      const easeOut = 1 - (1 - t) * (1 - t);
+      const delayMs = Math.round(32 + 22 * easeOut);
+      chunks.push({ text: chars.slice(cursor, cursor + size).join(''), delayMs });
+      cursor += size;
+    }
+    return chunks;
+  }
+
+  function abortableSleep(ms, { signal = null, sleep = null } = {}) {
+    if (!(ms > 0)) return Promise.resolve();
+    if (typeof sleep === 'function') return Promise.resolve(sleep(ms, signal));
+    return new Promise(resolve => {
+      if (signal?.aborted) { resolve(); return; }
+      let timer = null;
+      const done = () => {
+        if (timer != null) { clrT(timer); timer = null; }
+        signal?.removeEventListener?.('abort', done);
+        resolve();
+      };
+      signal?.addEventListener?.('abort', done, { once: true });
+      timer = setT(done, ms);
+    });
+  }
+
+  function waitForVisibleTarget(target, waitMs, { doc, win, isAborted, isComposing, signal, sleep }) {
+    const first = queryVisibleTargets(doc, win, target);
+    const clampedWait = Math.min(UI_ACT_WAIT_MAX_MS, Math.max(0, Number(waitMs) || 0));
+    if (first.count > 0 || clampedWait <= 0) return first;
+    return (async () => {
+      const deadline = Date.now() + clampedWait;
+      while (Date.now() < deadline) {
+        if (isAborted() || isComposing()) return { el: null, count: 0, matches: [], interrupted: true };
+        await abortableSleep(Math.min(50, Math.max(10, deadline - Date.now())), { signal, sleep });
+        if (isAborted() || isComposing()) return { el: null, count: 0, matches: [], interrupted: true };
+        const res = queryVisibleTargets(doc, win, target);
+        if (res.count > 0) return res;
+      }
+      return queryVisibleTargets(doc, win, target);
+    })();
+  }
+
+  function dispatchDomEvent(el, type, win) {
+    try {
+      const Ev = win?.Event || (typeof Event !== 'undefined' ? Event : null);
+      if (Ev && el.dispatchEvent) el.dispatchEvent(new Ev(type, { bubbles: true }));
+    } catch { /* ignore */ }
+  }
+
+  function captureUiContext(doc, win) {
+    const hash = String(win?.location?.hash || '');
+    let modalTitle = null;
+    const modals = typeof doc?.querySelectorAll === 'function'
+      ? Array.from(doc.querySelectorAll('.modal'))
+      : (doc?.querySelector?.('.modal') ? [doc.querySelector('.modal')] : []);
+    const visibleModal = modals.find(m => isVisibleElement(m, win));
+    if (visibleModal) {
+      const heading = visibleModal.querySelector?.('#m-title, h2, h3, .modal-head');
+      modalTitle = heading ? String(heading.textContent || '').trim() : '__modal__';
+    }
+    return { hash, modalTitle };
+  }
+
+  function executeUiAct(params, {
+    doc = document,
+    win = typeof window !== 'undefined' ? window : null,
+    currentRev = 0,
+    getCurrentRev = null,
+    activeComposingEl = null,
+    getActiveComposingEl = null,
+    onMutate = null,
+    cursorLayer = null,
+    spotlight = null,
+    signal = null,
+    isTakenOver = null,
+    isUserFocused = null,
+    sleep = null,
+  } = {}) {
+    const {
+      target,
+      action,
+      value,
+      base_rev,
+      agent = 'main',
+      role = 'main',
+      label,
+      instant = false,
+      wait_ms = 0,
+      steps,
+      confirm_target,
+      channel_id = null,
+    } = params || {};
+
+    const isComposing = () => (typeof getActiveComposingEl === 'function' ? Boolean(getActiveComposingEl()) : Boolean(activeComposingEl));
+    const isAborted = () => Boolean(signal?.aborted) || (typeof isTakenOver === 'function' && Boolean(isTakenOver()));
+    const isElUserFocused = el => (typeof isUserFocused === 'function' ? Boolean(isUserFocused(el)) : doc.activeElement === el);
+
+    if (typeof base_rev !== 'number' || !Number.isInteger(base_rev) || base_rev !== currentRev) {
+      return { ok: false, error: { code: 'CONFLICT', message: `页面状态已更新（期望 rev=${base_rev ?? '缺失'}，当前 rev=${currentRev}），请重新获取快照` } };
+    }
+    if (isAborted()) {
+      return { ok: false, error: { code: 'CONFLICT', message: '已接管界面，等待交还控制权' } };
+    }
+    if (isComposing()) {
+      return { ok: false, error: { code: 'CONFLICT', message: '正在使用输入法组字，已阻止抢占焦点' } };
+    }
+
+    let latestRev = currentRev;
+    let expectedRev = currentRev;
+    let expectedCtx = captureUiContext(doc, win);
+    const readLiveRev = () => (typeof getCurrentRev === 'function' ? getCurrentRev() : latestRev);
+    const checkContextStable = () => {
+      const liveRev = readLiveRev();
+      if (typeof liveRev === 'number' && liveRev !== expectedRev) {
+        return { code: 'CONFLICT', message: `页面状态在多步操作期间已变更（期望 rev=${expectedRev}，当前 rev=${liveRev}），已中止继续填写` };
+      }
+      const curCtx = captureUiContext(doc, win);
+      if (curCtx.hash !== expectedCtx.hash || curCtx.modalTitle !== expectedCtx.modalTitle) {
+        return { code: 'CONFLICT', message: '页面路由或弹窗在多步操作期间已切换，已中止继续填写' };
+      }
+      return null;
+    };
+    const commitMutation = () => {
+      latestRev = typeof onMutate === 'function' ? onMutate() : latestRev + 1;
+      expectedRev = latestRev;
+      return latestRev;
     };
 
-    if (action === 'focus') {
-      el.focus?.();
-    } else if (action === 'fill') {
-      el.value = String(value ?? '');
-      fire('input');
-      fire('change');
-    } else if (action === 'select') {
-      el.value = String(value ?? '');
-      fire('change');
-    } else if (action === 'toggle') {
-      if (typeof value === 'boolean') el.checked = value;
-      else el.checked = !el.checked;
-      fire('change');
-    } else if (action === 'click') {
-      el.click?.();
-    } else {
+    const runStep = (step, { keepSpotlight = false, checkDrift = null } = {}) => {
+      const sTarget = step.target;
+      const sAction = step.action;
+      const sValue = step.value;
+      const sInstant = Boolean(step.instant || instant);
+      const sWait = step.wait_ms != null ? step.wait_ms : wait_ms;
+
+      const resolvedOrPromise = waitForVisibleTarget(sTarget, sWait, { doc, win, isAborted, isComposing, signal, sleep });
+      const applyResolved = found => {
+        if (found?.interrupted || isAborted()) {
+          spotlight?.hide?.({ immediate: true });
+          return { ok: true, interrupted: true, reason: isComposing() ? 'ime_composing' : 'user_interrupted' };
+        }
+        const driftBefore = checkDrift ? checkDrift() : null;
+        if (driftBefore) {
+          spotlight?.hide?.({ immediate: true });
+          return { ok: false, error: driftBefore };
+        }
+        const el = found?.el || null;
+        if (!el) {
+          return { ok: false, error: { code: 'INVALID_ARGUMENTS', message: `未找到可见目标控件：${sTarget}` } };
+        }
+        const elLabel = step.label || controlLabel(el, doc) || sTarget;
+
+        if (sAction !== 'focus' && isSensitiveElement(el)) {
+          return { ok: false, error: { code: 'FORBIDDEN', message: `目标 ${sTarget} 为敏感或密码字段，禁止 AI 写入或操作，请由用户自行填写` } };
+        }
+
+        if (sAction === 'click') {
+          const check = verifySafeClickTarget(el, sTarget, { doc, win, matchCount: found.count });
+          if (!check.ok) return check;
+        } else {
+          const isHumanOnly = isHumanOnlyElement(el, sTarget);
+          if (isHumanOnly) {
+            return { ok: false, error: { code: 'FORBIDDEN', message: `目标 ${sTarget} 仅允许真人点击确认，请改用 ui.confirm` } };
+          }
+          if (found.count > 1) {
+            return { ok: false, error: { code: 'CONFLICT', message: `检测到多个同名控件 ${sTarget}，请刷新快照` } };
+          }
+          const contract = validateFieldContract(el, sAction, sValue, sTarget);
+          if (!contract.ok) return contract;
+        }
+
+        if ((sAction === 'fill' || sAction === 'select') && isElUserFocused(el)) {
+          return { ok: false, error: { code: 'CONFLICT', message: '目标输入框正由用户聚焦编辑，已跳过覆盖' } };
+        }
+
+        el.scrollIntoView?.({ block: 'center', behavior: isReducedMotion(win) ? 'auto' : 'smooth' });
+        spotlight?.focus?.(el, { action: sAction, label: elLabel, confirm: false, autoFadeMs: keepSpotlight ? 0 : 1200 });
+        cursorLayer?.updatePresence?.({
+          agent,
+          role,
+          channel_id,
+          state: 'acting',
+          action: sAction,
+          ripple: sAction === 'click',
+          target: sTarget,
+          label: elLabel,
+        });
+
+        if (sAction === 'focus') {
+          el.focus?.();
+          commitMutation();
+          return { ok: true, target: sTarget, action: sAction };
+        }
+        if (sAction === 'select') {
+          if (isAborted() || isComposing() || el.isConnected === false || isElUserFocused(el)) {
+            spotlight?.hide?.({ immediate: true });
+            return {
+              ok: true,
+              interrupted: true,
+              reason: isComposing() ? 'ime_composing' : (el.isConnected === false ? 'detached' : (isElUserFocused(el) ? 'user_focused' : 'user_interrupted')),
+            };
+          }
+          el.value = String(sValue ?? '');
+          dispatchDomEvent(el, 'input', win);
+          dispatchDomEvent(el, 'change', win);
+          commitMutation();
+          return { ok: true, target: sTarget, action: sAction };
+        }
+        if (sAction === 'toggle') {
+          if (isAborted() || isComposing() || el.isConnected === false || isElUserFocused(el)) {
+            spotlight?.hide?.({ immediate: true });
+            return {
+              ok: true,
+              interrupted: true,
+              reason: isComposing() ? 'ime_composing' : (el.isConnected === false ? 'detached' : (isElUserFocused(el) ? 'user_focused' : 'user_interrupted')),
+            };
+          }
+          if (typeof sValue === 'boolean') el.checked = sValue;
+          else el.checked = !el.checked;
+          dispatchDomEvent(el, 'change', win);
+          commitMutation();
+          return { ok: true, target: sTarget, action: sAction };
+        }
+        if (sAction === 'click') {
+          el.click?.();
+          commitMutation();
+          return { ok: true, target: sTarget, action: sAction };
+        }
+        if (sAction === 'fill') {
+          const strVal = String(sValue ?? '');
+          if (!shouldAnimateFill(el, { instant: sInstant, win }) || strVal.length === 0) {
+            el.value = strVal;
+            dispatchDomEvent(el, 'input', win);
+            dispatchDomEvent(el, 'change', win);
+            commitMutation();
+            return { ok: true, target: sTarget, action: sAction };
+          }
+          // Animated damped progressive fill (async)
+          return (async () => {
+            const settleMs = 140;
+            const checkSafe = expectedVal => {
+              if (isAborted()) return 'user_interrupted';
+              if (isComposing()) return 'ime_composing';
+              if (el.isConnected === false) return 'detached';
+              if (isElUserFocused(el)) return 'user_focused';
+              if (expectedVal !== null && String(el.value ?? '') !== expectedVal) return 'user_edited';
+              return null;
+            };
+            await abortableSleep(settleMs, { signal, sleep });
+            const preDrift = checkDrift ? checkDrift() : null;
+            if (preDrift) {
+              spotlight?.hide?.({ immediate: true });
+              return { ok: false, error: preDrift };
+            }
+            const preErr = checkSafe(null);
+            if (preErr) {
+              spotlight?.hide?.({ immediate: true });
+              return { ok: true, interrupted: true, reason: preErr };
+            }
+            const chunks = buildTypingChunks(strVal);
+            let written = '';
+            el.value = '';
+            for (let i = 0; i < chunks.length; i++) {
+              const stepDrift = checkDrift ? checkDrift() : null;
+              if (stepDrift) {
+                spotlight?.hide?.({ immediate: true });
+                return { ok: false, error: stepDrift };
+              }
+              const tickErr = checkSafe(written);
+              if (tickErr) {
+                spotlight?.hide?.({ immediate: true });
+                return { ok: true, interrupted: true, reason: tickErr };
+              }
+              written += chunks[i].text;
+              el.value = written;
+              spotlight?.retrack?.();
+              if (i < chunks.length - 1) {
+                await abortableSleep(chunks[i].delayMs, { signal, sleep });
+              }
+            }
+            const finalDrift = checkDrift ? checkDrift() : null;
+            if (finalDrift) {
+              spotlight?.hide?.({ immediate: true });
+              return { ok: false, error: finalDrift };
+            }
+            const finalErr = checkSafe(written);
+            if (finalErr) {
+              spotlight?.hide?.({ immediate: true });
+              return { ok: true, interrupted: true, reason: finalErr };
+            }
+            // Safe event timing: emit normalized input + change once full value lands
+            dispatchDomEvent(el, 'input', win);
+            dispatchDomEvent(el, 'change', win);
+            commitMutation();
+            if (!keepSpotlight) spotlight?.scheduleFade?.(1200);
+            return { ok: true, target: sTarget, action: sAction };
+          })();
+        }
+        return { ok: false, error: { code: 'INVALID_ARGUMENTS', message: `不支持的操作类型：${sAction}` } };
+      };
+
+      if (resolvedOrPromise && typeof resolvedOrPromise.then === 'function') {
+        return resolvedOrPromise.then(applyResolved);
+      }
+      return applyResolved(resolvedOrPromise);
+    };
+
+    // Multi-step sequential form orchestration
+    if (action === 'fill_form') {
+      if (!Array.isArray(steps) || steps.length < 1 || steps.length > UI_ACT_FORM_MAX_STEPS) {
+        return { ok: false, error: { code: 'INVALID_ARGUMENTS', message: `fill_form 须提供 1~${UI_ACT_FORM_MAX_STEPS} 个有效步骤` } };
+      }
+      return (async () => {
+        const completed_steps = [];
+        const reduced = isReducedMotion(win) || Boolean(instant);
+        const interFieldMs = reduced ? 0 : (steps.length <= 4 ? 360 : 210);
+        for (let i = 0; i < steps.length; i++) {
+          if (isAborted() || isComposing()) {
+            spotlight?.hide?.({ immediate: true });
+            return {
+              ok: true,
+              result: {
+                action: 'fill_form',
+                interrupted: true,
+                reason: isComposing() ? 'ime_composing' : 'user_interrupted',
+                completed_steps,
+                total_steps: steps.length,
+                rev: latestRev,
+              },
+            };
+          }
+          const driftBeforeStep = checkContextStable();
+          if (driftBeforeStep) {
+            spotlight?.hide?.({ immediate: true });
+            return {
+              ok: false,
+              error: { ...driftBeforeStep, step_index: i, completed_steps },
+            };
+          }
+          const step = steps[i];
+          const stepOut = await runStep(step, { keepSpotlight: true, checkDrift: checkContextStable });
+          if (!stepOut.ok) {
+            spotlight?.hide?.({ immediate: true });
+            return {
+              ok: false,
+              error: { ...stepOut.error, step_index: i, completed_steps },
+            };
+          }
+          if (stepOut.interrupted) {
+            spotlight?.hide?.({ immediate: true });
+            return {
+              ok: true,
+              result: {
+                action: 'fill_form',
+                interrupted: true,
+                reason: stepOut.reason || 'user_interrupted',
+                completed_steps,
+                total_steps: steps.length,
+                rev: latestRev,
+              },
+            };
+          }
+          if (step.action === 'click') {
+            expectedCtx = captureUiContext(doc, win);
+            expectedRev = readLiveRev();
+          }
+          completed_steps.push({ target: step.target, action: step.action });
+          if (i < steps.length - 1 && interFieldMs > 0) {
+            await abortableSleep(interFieldMs, { signal, sleep });
+          }
+        }
+        // Optional handoff onto confirm_target (NEVER auto-click)
+        if (confirm_target) {
+          if (isAborted() || isComposing()) {
+            spotlight?.hide?.({ immediate: true });
+            return {
+              ok: true,
+              result: {
+                action: 'fill_form',
+                interrupted: true,
+                reason: isComposing() ? 'ime_composing' : 'user_interrupted',
+                completed_steps,
+                total_steps: steps.length,
+                rev: latestRev,
+              },
+            };
+          }
+          const driftBeforeConfirm = checkContextStable();
+          if (driftBeforeConfirm) {
+            spotlight?.hide?.({ immediate: true });
+            return {
+              ok: false,
+              error: { ...driftBeforeConfirm, step_index: steps.length, completed_steps },
+            };
+          }
+          const confirmFound = await waitForVisibleTarget(confirm_target, wait_ms, { doc, win, isAborted, isComposing, signal, sleep });
+          const driftAfterConfirmWait = checkContextStable();
+          if (driftAfterConfirmWait) {
+            spotlight?.hide?.({ immediate: true });
+            return {
+              ok: false,
+              error: { ...driftAfterConfirmWait, step_index: steps.length, completed_steps },
+            };
+          }
+          if (confirmFound?.el) {
+            const confirmEl = confirmFound.el;
+            confirmEl.scrollIntoView?.({ block: 'center', behavior: isReducedMotion(win) ? 'auto' : 'smooth' });
+            spotlight?.focus?.(confirmEl, { action: 'confirm', label: controlLabel(confirmEl, doc) || confirm_target, confirm: true, autoFadeMs: 0 });
+            cursorLayer?.updatePresence?.({
+              agent,
+              role,
+              channel_id,
+              state: 'confirming',
+              target: confirm_target,
+              label: copilotTr('请确认提交', doc),
+            });
+            return {
+              ok: true,
+              result: {
+                action: 'fill_form',
+                interrupted: false,
+                completed_steps,
+                total_steps: steps.length,
+                confirm_target,
+                awaiting_confirm: true,
+                rev: latestRev,
+              },
+            };
+          }
+        }
+        spotlight?.scheduleFade?.(1200);
+        return {
+          ok: true,
+          result: {
+            action: 'fill_form',
+            interrupted: false,
+            completed_steps,
+            total_steps: steps.length,
+            rev: latestRev,
+          },
+        };
+      })();
+    }
+
+    // Single action
+    if (!['focus', 'fill', 'select', 'toggle', 'click'].includes(action)) {
       return { ok: false, error: { code: 'INVALID_ARGUMENTS', message: `不支持的操作类型：${action}` } };
     }
-    const nextRev = typeof onMutate === 'function' ? onMutate() : currentRev + 1;
-    return { ok: true, result: { target, action, rev: nextRev } };
+    const singleOut = runStep({ target, action, value, label, instant, wait_ms }, { keepSpotlight: false });
+    const wrapSingle = out => {
+      if (!out.ok) return out;
+      if (out.interrupted) {
+        return { ok: true, result: { target, action, interrupted: true, reason: out.reason || 'user_interrupted', completed_steps: [], rev: latestRev } };
+      }
+      return { ok: true, result: { target, action, rev: latestRev } };
+    };
+    if (singleOut && typeof singleOut.then === 'function') {
+      return singleOut.then(wrapSingle);
+    }
+    return wrapSingle(singleOut);
+  }
+
+  function createUserFocusTracker({ doc = document, onUserActivity = null, now = () => Date.now() } = {}) {
+    let lastTrustedGestureAt = 0;
+    let userFocusedEl = null;
+    const MODIFIER_KEYS = new Set(['Shift', 'Control', 'Alt', 'Meta', 'Escape', 'Tab']);
+    const isEditableEl = el => {
+      if (!el) return false;
+      const tag = String(el.tagName || '').toLowerCase();
+      return tag === 'input' || tag === 'textarea' || tag === 'select' || Boolean(el.isContentEditable);
+    };
+    const isInsideCopilotChrome = el => Boolean(el?.closest?.('#copilot-live-pill, #copilot-dock'));
+    const resolveEditableTarget = e => {
+      if (isEditableEl(e?.target)) return e.target;
+      if (isEditableEl(doc?.activeElement)) return doc.activeElement;
+      return null;
+    };
+    const onPointerDown = e => {
+      if (e && e.isTrusted === false) return;
+      lastTrustedGestureAt = now();
+    };
+    const onTypingEvent = e => {
+      if (e && e.isTrusted === false) return;
+      lastTrustedGestureAt = now();
+      if (e?.type === 'keydown' && MODIFIER_KEYS.has(String(e.key || ''))) return;
+      const target = resolveEditableTarget(e);
+      if (target && !isInsideCopilotChrome(target)) {
+        userFocusedEl = target;
+        onUserActivity?.(e);
+      }
+    };
+    const onFocusIn = e => {
+      userFocusedEl = (now() - lastTrustedGestureAt < 250) ? (e?.target ?? null) : null;
+    };
+    const onFocusOut = e => {
+      if (e?.target && e.target === userFocusedEl) userFocusedEl = null;
+    };
+    doc?.addEventListener?.('pointerdown', onPointerDown, true);
+    doc?.addEventListener?.('keydown', onTypingEvent, true);
+    doc?.addEventListener?.('beforeinput', onTypingEvent, true);
+    doc?.addEventListener?.('input', onTypingEvent, true);
+    doc?.addEventListener?.('focusin', onFocusIn, true);
+    doc?.addEventListener?.('focusout', onFocusOut, true);
+    return {
+      isUserFocused: el => Boolean(el && doc?.activeElement === el && userFocusedEl === el),
+      getUserFocused: () => userFocusedEl,
+      destroy() {
+        doc?.removeEventListener?.('pointerdown', onPointerDown, true);
+        doc?.removeEventListener?.('keydown', onTypingEvent, true);
+        doc?.removeEventListener?.('beforeinput', onTypingEvent, true);
+        doc?.removeEventListener?.('input', onTypingEvent, true);
+        doc?.removeEventListener?.('focusin', onFocusIn, true);
+        doc?.removeEventListener?.('focusout', onFocusOut, true);
+      },
+    };
+  }
+
+  // ---------- 全视口 SVG 镂空聚光灯与弹簧物理追踪（#copilot-spotlight） ----------
+  function createSpotlightController({
+    doc = document,
+    win = typeof window !== 'undefined' ? window : null,
+    onConfirmDismiss = null,
+    raf = null,
+    caf = null,
+    now = null,
+  } = {}) {
+    const reqAF = raf || (fn => (typeof win?.requestAnimationFrame === 'function' ? win.requestAnimationFrame(fn) : null));
+    const canAF = caf || (id => { if (id != null && typeof win?.cancelAnimationFrame === 'function') win.cancelAnimationFrame(id); });
+    const getNow = now || (() => (typeof win?.performance?.now === 'function' ? win.performance.now() : Date.now()));
+
+    let rootEl = null;
+    let cutoutRectEl = null;
+    let ringEl = null;
+    let pillEl = null;
+    let pillTextEl = null;
+    let targetEl = null;
+    let targetId = '';
+    let visible = false;
+    let confirmMode = false;
+    let pillText = '';
+    let rafId = null;
+    let lastTs = 0;
+    let fadeTimer = null;
+    let resizeObs = null;
+    let listenersBound = false;
+    let confirmDismissBoundEl = null;
+
+    const cur = { x: 0, y: 0, w: 0, h: 0 };
+    const vel = { x: 0, y: 0, w: 0, h: 0 };
+    const goal = { x: 0, y: 0, w: 0, h: 0 };
+    let radius = 8;
+    let initialized = false;
+
+    function ensureMounted() {
+      if (rootEl && rootEl.isConnected !== false) return rootEl;
+      if (!doc?.body) return null;
+      const existing = doc.getElementById?.('copilot-spotlight');
+      if (existing) {
+        rootEl = existing;
+        cutoutRectEl = existing.querySelector?.('.copilot-spotlight-cutout') || null;
+        ringEl = existing.querySelector?.('.copilot-spotlight-ring') || null;
+        pillEl = existing.querySelector?.('.copilot-spotlight-pill') || null;
+        pillTextEl = existing.querySelector?.('.copilot-spotlight-text') || null;
+        return rootEl;
+      }
+      const el = doc.createElement('div');
+      el.id = 'copilot-spotlight';
+      el.className = 'copilot-spotlight is-hidden';
+      el.setAttribute('data-ui-host-safe', 'true');
+      el.setAttribute('aria-hidden', 'true');
+      el.innerHTML = `<svg class="copilot-spotlight-svg" aria-hidden="true" focusable="false">
+        <defs>
+          <mask id="copilot-spotlight-mask">
+            <rect class="copilot-spotlight-mask-bg" x="0" y="0" width="100%" height="100%" />
+            <rect class="copilot-spotlight-cutout" x="0" y="0" width="0" height="0" rx="8" ry="8" />
+          </mask>
+        </defs>
+        <rect class="copilot-spotlight-scrim" x="0" y="0" width="100%" height="100%" mask="url(#copilot-spotlight-mask)" />
+      </svg>
+      <div class="copilot-spotlight-ring" aria-hidden="true"></div>
+      <div class="copilot-spotlight-pill" role="status" aria-live="polite">
+        <span class="copilot-spotlight-dot" aria-hidden="true"></span>
+        <span class="copilot-spotlight-text"></span>
+      </div>`;
+      doc.body.appendChild(el);
+      rootEl = el;
+      cutoutRectEl = el.querySelector?.('.copilot-spotlight-cutout') || null;
+      ringEl = el.querySelector?.('.copilot-spotlight-ring') || null;
+      pillEl = el.querySelector?.('.copilot-spotlight-pill') || null;
+      pillTextEl = el.querySelector?.('.copilot-spotlight-text') || null;
+      return rootEl;
+    }
+
+    function measureGoal() {
+      if (!targetEl || targetEl.isConnected === false || typeof targetEl.getBoundingClientRect !== 'function') return false;
+      const r = targetEl.getBoundingClientRect();
+      if (!r || (r.width === 0 && r.height === 0)) return false;
+      const pad = SPOTLIGHT_SPRING.pad;
+      goal.x = r.left - pad;
+      goal.y = r.top - pad;
+      goal.w = Math.max(0, r.width + pad * 2);
+      goal.h = Math.max(0, r.height + pad * 2);
+      try {
+        const cs = win?.getComputedStyle?.(targetEl);
+        const br = parseFloat(cs?.borderRadius || '6');
+        radius = Number.isFinite(br) ? Math.min(16, Math.max(6, Math.round(br + 3))) : 8;
+      } catch {
+        radius = 8;
+      }
+      return true;
+    }
+
+    function applyGeometry() {
+      if (!rootEl) return;
+      const x = Math.round(cur.x * 10) / 10;
+      const y = Math.round(cur.y * 10) / 10;
+      const w = Math.max(0, Math.round(cur.w * 10) / 10);
+      const h = Math.max(0, Math.round(cur.h * 10) / 10);
+      if (cutoutRectEl) {
+        cutoutRectEl.setAttribute?.('x', String(x));
+        cutoutRectEl.setAttribute?.('y', String(y));
+        cutoutRectEl.setAttribute?.('width', String(w));
+        cutoutRectEl.setAttribute?.('height', String(h));
+        cutoutRectEl.setAttribute?.('rx', String(radius));
+        cutoutRectEl.setAttribute?.('ry', String(radius));
+      }
+      if (ringEl?.style?.setProperty) {
+        ringEl.style.setProperty('--sp-x', `${x}px`);
+        ringEl.style.setProperty('--sp-y', `${y}px`);
+        ringEl.style.setProperty('--sp-w', `${w}px`);
+        ringEl.style.setProperty('--sp-h', `${h}px`);
+        ringEl.style.setProperty('--sp-r', `${radius}px`);
+      }
+      if (pillEl?.style?.setProperty) {
+        const vw = Math.max(320, Number(win?.innerWidth) || 1280);
+        const vh = Math.max(240, Number(win?.innerHeight) || 800);
+        const pillRect = typeof pillEl.getBoundingClientRect === 'function' ? pillEl.getBoundingClientRect() : null;
+        const pillW = pillRect && pillRect.width > 20 ? pillRect.width : 156;
+        const pillH = pillRect && pillRect.height > 12 ? pillRect.height : 30;
+        const gap = 10;
+        const preferAbove = y - pillH - gap >= 12;
+        const belowFits = y + h + gap + pillH <= vh - 12;
+        const placeAbove = preferAbove || !belowFits;
+        const rawPillY = placeAbove ? (y - pillH - gap) : (y + h + gap);
+        const pillY = Math.round(clampNum(rawPillY, 12, Math.max(12, vh - pillH - 12)));
+        const rawPillX = x + w / 2 - pillW / 2;
+        const pillX = Math.round(clampNum(rawPillX, 12, Math.max(12, vw - pillW - 12)));
+        pillEl.style.setProperty('--pill-x', `${pillX}px`);
+        pillEl.style.setProperty('--pill-y', `${pillY}px`);
+        pillEl.classList?.toggle?.('is-below', !placeAbove);
+      }
+    }
+
+    function stopLoop() {
+      if (rafId != null) {
+        canAF(rafId);
+        rafId = null;
+      }
+    }
+
+    function stepFrame(ts) {
+      rafId = null;
+      if (!visible) return;
+      if (!measureGoal()) {
+        hide({ immediate: true });
+        return;
+      }
+      const nowMs = typeof ts === 'number' && Number.isFinite(ts) ? ts : getNow();
+      const dt = lastTs > 0 ? Math.min(SPOTLIGHT_SPRING.maxDt, Math.max(0.001, (nowMs - lastTs) / 1000)) : 0.016;
+      lastTs = nowMs;
+
+      const { stiffness, damping, mass, settlePx } = SPOTLIGHT_SPRING;
+      let maxDelta = 0;
+      let maxVel = 0;
+      for (const k of ['x', 'y', 'w', 'h']) {
+        const force = -stiffness * (cur[k] - goal[k]) - damping * vel[k];
+        vel[k] += (force / mass) * dt;
+        cur[k] += vel[k] * dt;
+        maxDelta = Math.max(maxDelta, Math.abs(cur[k] - goal[k]));
+        maxVel = Math.max(maxVel, Math.abs(vel[k]));
+      }
+      if (maxDelta < settlePx && maxVel < settlePx) {
+        cur.x = goal.x; cur.y = goal.y; cur.w = goal.w; cur.h = goal.h;
+        vel.x = 0; vel.y = 0; vel.w = 0; vel.h = 0;
+        applyGeometry();
+        return;
+      }
+      applyGeometry();
+      rafId = reqAF(stepFrame);
+    }
+
+    function startLoop() {
+      if (!visible) return;
+      if (isReducedMotion(win) || typeof win?.requestAnimationFrame !== 'function' && !raf) {
+        cur.x = goal.x; cur.y = goal.y; cur.w = goal.w; cur.h = goal.h;
+        vel.x = 0; vel.y = 0; vel.w = 0; vel.h = 0;
+        initialized = true;
+        applyGeometry();
+        return;
+      }
+      if (rafId == null) {
+        lastTs = getNow();
+        rafId = reqAF(stepFrame);
+      }
+    }
+
+    function onRelayout() {
+      if (!visible) return;
+      if (!measureGoal()) {
+        hide({ immediate: true });
+        return;
+      }
+      if (isReducedMotion(win)) {
+        cur.x = goal.x; cur.y = goal.y; cur.w = goal.w; cur.h = goal.h;
+        applyGeometry();
+      } else {
+        startLoop();
+      }
+    }
+
+    function unbindConfirmDismiss() {
+      if (confirmDismissBoundEl) {
+        confirmDismissBoundEl.removeEventListener?.('click', onConfirmElClick, true);
+        confirmDismissBoundEl = null;
+      }
+    }
+
+    function onConfirmElClick() {
+      hide({ immediate: false });
+      onConfirmDismiss?.();
+    }
+
+    function bindTracking() {
+      if (!listenersBound && win?.addEventListener) {
+        win.addEventListener('scroll', onRelayout, true);
+        win.addEventListener('resize', onRelayout);
+        listenersBound = true;
+      }
+      if (resizeObs) {
+        resizeObs.disconnect();
+        resizeObs = null;
+      }
+      const RO = win?.ResizeObserver || (typeof ResizeObserver !== 'undefined' ? ResizeObserver : null);
+      if (RO && targetEl) {
+        try {
+          resizeObs = new RO(() => onRelayout());
+          resizeObs.observe(targetEl);
+        } catch {
+          resizeObs = null;
+        }
+      }
+    }
+
+    function unbindTracking() {
+      if (listenersBound && win?.removeEventListener) {
+        win.removeEventListener('scroll', onRelayout, true);
+        win.removeEventListener('resize', onRelayout);
+        listenersBound = false;
+      }
+      if (resizeObs) {
+        resizeObs.disconnect();
+        resizeObs = null;
+      }
+      unbindConfirmDismiss();
+    }
+
+    function clearFadeTimer() {
+      if (fadeTimer != null) {
+        clrT(fadeTimer);
+        fadeTimer = null;
+      }
+    }
+
+    function scheduleFade(ms = 1200) {
+      clearFadeTimer();
+      if (!(ms > 0) || !visible || confirmMode) return;
+      fadeTimer = setT(() => {
+        fadeTimer = null;
+        hide({ immediate: false });
+      }, ms);
+    }
+
+    function focus(el, { action = 'fill', label = '', confirm = false, autoFadeMs = 0 } = {}) {
+      if (!el) return false;
+      clearFadeTimer();
+      unbindConfirmDismiss();
+      if (!ensureMounted()) return false;
+      targetEl = el;
+      targetId = el.dataset?.aiId || el.getAttribute?.('data-ai-id') || '';
+      confirmMode = Boolean(confirm);
+      if (!measureGoal()) {
+        hide({ immediate: true });
+        return false;
+      }
+      const wasVisible = visible;
+      visible = true;
+      if (!wasVisible || !initialized || isReducedMotion(win)) {
+        cur.x = goal.x; cur.y = goal.y; cur.w = goal.w; cur.h = goal.h;
+        vel.x = 0; vel.y = 0; vel.w = 0; vel.h = 0;
+        initialized = true;
+      }
+      pillText = formatSpotlightPill(action, label, confirmMode, doc);
+      if (pillTextEl) pillTextEl.textContent = pillText;
+      rootEl.classList?.remove?.('is-hidden');
+      rootEl.classList?.add?.('is-visible');
+      rootEl.classList?.toggle?.('is-confirm', confirmMode);
+      rootEl.removeAttribute?.('aria-hidden');
+      applyGeometry();
+      bindTracking();
+      if (confirmMode && el.addEventListener) {
+        confirmDismissBoundEl = el;
+        el.addEventListener('click', onConfirmElClick, true);
+      }
+      if (!isReducedMotion(win) && (wasVisible || rafId != null)) {
+        startLoop();
+      }
+      if (autoFadeMs > 0 && !confirmMode) scheduleFade(autoFadeMs);
+      return true;
+    }
+
+    function retrack() {
+      onRelayout();
+    }
+
+    function hide({ immediate = false } = {}) {
+      clearFadeTimer();
+      stopLoop();
+      unbindTracking();
+      visible = false;
+      confirmMode = false;
+      targetEl = null;
+      targetId = '';
+      if (immediate) initialized = false;
+      if (rootEl) {
+        rootEl.classList?.remove?.('is-visible', 'is-confirm');
+        rootEl.classList?.add?.('is-hidden');
+        rootEl.setAttribute?.('aria-hidden', 'true');
+      }
+    }
+
+    function getState() {
+      return {
+        visible,
+        confirm: confirmMode,
+        pillText,
+        targetId,
+        rect: { ...cur },
+        goal: { ...goal },
+        running: rafId != null,
+      };
+    }
+
+    return {
+      focus,
+      retrack,
+      scheduleFade,
+      hide,
+      destroy: () => hide({ immediate: true }),
+      getState,
+    };
   }
 
   // ---------- Figma 风格多 Agent 光标层（#copilot-layer） ----------
@@ -3991,9 +5030,14 @@ window.OCTO_COPILOT = (() => {
     isAllowedSameOriginArtifactUrl,
     isAllowedArtifactBlobMime,
     renderUiVersionsCard,
+    SAFE_CLICK_KINDS: [...SAFE_CLICK_KINDS],
     isVisibleElement,
     collectUiSnapshot,
+    verifySafeClickTarget,
+    validateFieldContract,
     executeUiAct,
+    createUserFocusTracker,
+    createSpotlightController,
     createCursorLayer,
     createLiveControl,
     createCopilotDock,

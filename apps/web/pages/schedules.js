@@ -37,7 +37,7 @@ function schedulePage({ schedules, selected, runs, channels, time, error, approv
   const channel = id => scheduleText(channels.find(entry => entry.id === id)?.name ?? '—');
   const list = schedules.map(item => {
     const active = item.id === selected?.id;
-    return `<li class="schedule-item${active ? ' is-selected' : ''}"><button type="button" class="schedule-select" data-act="schedule-select" data-id="${esc(item.id)}" aria-current="${active}"><span class="schedule-name">${scheduleText(item.name)}</span><span class="schedule-meta small"><span class="tag">${scheduleKinds[item.trigger_kind]}</span>${channel(item.channel_id)}${schedulePill(item.last_status)}${item.next_run_at != null ? when(item.next_run_at) : ''}</span></button>${owner ? `<label class="schedule-switch"><input class="toggle" type="checkbox" role="switch" data-ai-id="schedules.toggle.${esc(item.id)}" data-ai-human-only="true" aria-label="启用计划 ${esc(item.name)}" data-act="schedule-toggle" data-id="${esc(item.id)}"${item.enabled ? ' checked' : ''}></label>` : ''}</li>`;
+    return `<li class="schedule-item${active ? ' is-selected' : ''}"><button type="button" class="schedule-select" data-act="schedule-select" data-id="${esc(item.id)}" aria-current="${active}" data-ai-id="schedules.item.${esc(item.id)}" data-ai-safe-click="view_detail"><span class="schedule-name">${scheduleText(item.name)}</span><span class="schedule-meta small"><span class="tag">${scheduleKinds[item.trigger_kind]}</span>${channel(item.channel_id)}${schedulePill(item.last_status)}${item.next_run_at != null ? when(item.next_run_at) : ''}</span></button>${owner ? `<label class="schedule-switch"><input class="toggle" type="checkbox" role="switch" data-ai-id="schedules.toggle.${esc(item.id)}" data-ai-human-only="true" aria-label="启用计划 ${esc(item.name)}" data-act="schedule-toggle" data-id="${esc(item.id)}"${item.enabled ? ' checked' : ''}></label>` : ''}</li>`;
   }).join('');
   let details = '';
   if (selected) {
@@ -50,7 +50,7 @@ function schedulePage({ schedules, selected, runs, channels, time, error, approv
       const long = run.summary ? isLongSummary(run.summary) : false;
       const expanded = long && expandedRuns?.has(key);
       const summary = run.summary
-        ? `<div class="schedule-run-body"><div class="md schedule-run-md${long && !expanded ? ' is-clamped' : ''}" translate="no">${markdown(run.summary)}</div>${long ? `<button type="button" class="link schedule-run-toggle" data-act="schedule-run-toggle" data-key="${esc(key)}" aria-expanded="${expanded}">${expanded ? '收起' : '展开'}</button>` : ''}</div>`
+        ? `<div class="schedule-run-body"><div class="md schedule-run-md${long && !expanded ? ' is-clamped' : ''}" translate="no">${markdown(run.summary)}</div>${long ? `<button type="button" class="link schedule-run-toggle" data-ai-id="schedules.run_toggle.${esc(key)}" data-ai-safe-click="expand" data-act="schedule-run-toggle" data-key="${esc(key)}" aria-expanded="${expanded}">${expanded ? '收起' : '展开'}</button>` : ''}</div>`
         : '';
       return `<li class="schedule-run"><div class="schedule-run-head">${when(run.started_at)}${schedulePill(run.status)}</div>${summary}</li>`;
     }).join('');

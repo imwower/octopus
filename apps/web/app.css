@@ -2052,6 +2052,122 @@ button.msg-quote:focus-visible { outline: 2px solid var(--accent); outline-offse
   opacity: 1 !important;
 }
 
+/* 0. 全视口 SVG 镂空聚光灯与紧凑状态胶囊（#copilot-spotlight） */
+.copilot-spotlight {
+  --sp-accent: var(--fx-aura-c1, var(--aura-act));
+  --sp-accent-2: var(--fx-aura-c2, var(--aura-act-2));
+  position: fixed !important;
+  inset: 0 !important;
+  z-index: 94 !important;
+  pointer-events: none !important;
+  opacity: 0;
+  visibility: hidden;
+  transition: opacity var(--t-mid) var(--ease-decel), visibility 0s linear var(--t-mid);
+  contain: layout style;
+}
+#copilot-spotlight:not(.is-visible),
+#copilot-spotlight.is-hidden {
+  opacity: 0 !important;
+  visibility: hidden !important;
+}
+#copilot-spotlight.is-visible {
+  opacity: 1 !important;
+  visibility: visible !important;
+  transition: opacity var(--t-mid) var(--ease-decel), visibility 0s linear 0s;
+}
+.copilot-spotlight.is-confirm {
+  --sp-accent: var(--fx-aura-c1, var(--aura-confirm));
+  --sp-accent-2: var(--fx-aura-c2, var(--aura-confirm-2));
+}
+.copilot-spotlight-svg {
+  position: fixed;
+  inset: 0;
+  width: 100vw;
+  height: 100vh;
+  display: block;
+  pointer-events: none;
+}
+.copilot-spotlight-mask-bg {
+  fill: white;
+}
+.copilot-spotlight-cutout {
+  fill: black;
+}
+.copilot-spotlight-scrim {
+  fill: var(--scrim);
+}
+.copilot-spotlight-ring {
+  position: fixed;
+  top: 0;
+  left: 0;
+  width: var(--sp-w, 0px);
+  height: var(--sp-h, 0px);
+  transform: translate3d(var(--sp-x, 0px), var(--sp-y, 0px), 0);
+  border-radius: var(--sp-r, 8px);
+  border: 2px solid var(--sp-accent);
+  box-shadow:
+    0 0 0 3px color-mix(in oklch, var(--sp-accent) 26%, transparent),
+    0 0 20px 2px color-mix(in oklch, var(--sp-accent-2) 38%, transparent);
+  pointer-events: none;
+  will-change: transform, width, height;
+}
+.copilot-spotlight.is-confirm .copilot-spotlight-ring {
+  animation: copilot-spotlight-confirm-pulse 1.6s ease-in-out infinite;
+}
+.copilot-spotlight-pill {
+  position: fixed;
+  top: 0;
+  left: 0;
+  transform: translate3d(var(--pill-x, 12px), var(--pill-y, 12px), 0);
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  max-width: min(280px, calc(100vw - 24px));
+  height: 28px;
+  padding: 0 11px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in oklch, var(--sp-accent) 44%, var(--pill-border));
+  background: var(--pill-bg);
+  color: var(--pill-ink);
+  backdrop-filter: var(--glass-blur);
+  box-shadow: var(--pill-highlight), var(--pill-shadow);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  pointer-events: none;
+  will-change: transform;
+}
+.copilot-spotlight-dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--sp-accent-2);
+  box-shadow: 0 0 8px var(--sp-accent);
+  animation: copilot-gen-dot 1.4s ease-in-out infinite;
+}
+.copilot-spotlight-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+@keyframes copilot-spotlight-confirm-pulse {
+  0%, 100% {
+    box-shadow:
+      0 0 0 3px color-mix(in oklch, var(--sp-accent) 24%, transparent),
+      0 0 16px 2px color-mix(in oklch, var(--sp-accent-2) 34%, transparent);
+  }
+  50% {
+    box-shadow:
+      0 0 0 5px color-mix(in oklch, var(--sp-accent) 36%, transparent),
+      0 0 26px 4px color-mix(in oklch, var(--sp-accent-2) 52%, transparent);
+  }
+}
+
 /* 全视口氛围光、多 Agent 虚拟光标与底部实时控制胶囊（顶层独立持久化 DOM） */
 .copilot-layer {
   position: fixed !important;
@@ -3058,6 +3174,8 @@ button.msg-quote:focus-visible { outline: 2px solid var(--accent); outline-offse
   .copilot-aura-sweep::before,
   .copilot-backdrop::before,
   .copilot-backdrop::after,
+  .copilot-spotlight.is-confirm .copilot-spotlight-ring,
+  .copilot-spotlight-dot,
   .copilot-live-pill::before,
   .copilot-live-pill.is-active .copilot-pill-ring,
   .copilot-live-pill.is-active .copilot-pill-core,
@@ -3079,6 +3197,7 @@ button.msg-quote:focus-visible { outline: 2px solid var(--accent); outline-offse
   }
   .copilot-aura,
   .copilot-backdrop,
+  .copilot-spotlight,
   .copilot-live-pill,
   .copilot-cursor,
   .copilot-gen-frame { transition: none; }
