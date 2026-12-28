@@ -53,7 +53,7 @@ export function enlistAgent(store: Store, address: string, { grants = [], target
   if (!parsed) throw new Error(`Agent 地址不合法：${address}`);
   const record = {
     address, channel: parsed.channel, role: parsed.role, session_id: randomUUID(), model, grants, targets,
-    failures: 0, retries: 0, unhandled_count: 0, paused_report: null, pause_code: null, pause_message: null, created_at: now.toISOString(), stopped_at: null, sweep_failed_at: null, emergency_locked: false,
+    failures: 0, retries: 0, unhandled_count: 0, paused_report: null, pause_code: null, pause_message: null, created_at: now.toISOString(), stopped_at: null, sweep_failed_at: null, sweep_failed_reason: null, emergency_locked: false,
   };
   store.addAgent(record);
   return record;
@@ -334,24 +334,25 @@ export function registerWorkerCmds(add: Register, { store, mailbox, models, prov
       daemon.agents.revoke(address);
 
       turns?.changed?.(address);
-      const markSweepFailed = () => {
-        store.updateAgent(address, { sweep_failed_at: now().toISOString() });
+      const markSweepFailed = (reason: string) => {
+        store.updateAgent(address, { sweep_failed_at: now().toISOString(), sweep_failed_reason: reason });
         turns?.changed?.(address);
       };
       async function step(what: string, work: () => Promise<unknown>) {
         try {
           await work();
         } catch (e) {
-          markSweepFailed();
+          const reason = sanitizeCleanupReason(e, what);
+          markSweepFailed(reason);
           console.error(`worker.stop ${address} ${what}失败：${e instanceof Error ? e.message : typeof e}`);
-          throw new Error(`${address} 已停止，但${what}没有完成；再调用一次 worker.stop 继续`);
+          throw new Error(`${address} 已停止，但${what}没有完成（${reason}）；再调用一次 worker.stop 继续`);
         }
       }
       if (turns) await step('结束正在运行的一轮', () => turns.kill(address));
       await step('结束 shell 命令', () => shell.end(address));
       // 在途的调用可能还卡在 desktops.ensure，提前删了 desktop 会被它重新建出来。
       if (!await daemon.settled(address, settleMs)) {
-        markSweepFailed();
+        markSweepFailed('仍有进行中的调用未结束，请稍后重试清理');
         throw new Error(`${address} 已停止，但还有调用没有结束，desktop 还在；稍后再调用一次 worker.stop 继续`);
       }
       await step('关闭浏览器会话', () => browser.closeFor(address));
@@ -363,11 +364,46 @@ export function registerWorkerCmds(add: Register, { store, mailbox, models, prov
         else await desktops.removeWorkspace(id);
       });
       if (turns) await step('清理工作目录', () => turns.removeVolume(address));
-      if (store.getAgent(address)?.sweep_failed_at !== null) {
-        store.updateAgent(address, { sweep_failed_at: null });
+      const latest = store.getAgent(address);
+      if (latest?.sweep_failed_at !== null || latest?.sweep_failed_reason !== null) {
+        store.updateAgent(address, { sweep_failed_at: null, sweep_failed_reason: null });
         turns?.changed?.(address);
       }
       return { address, stopped: true };
     },
   });
+}
+
+// 白名单映射停止/清理失败的脱敏原因，绝不透出宿主机绝对路径、令牌或原始堆栈。
+export function sanitizeCleanupReason(error: unknown, stepLabel?: string): string {
+  const msg = error instanceof Error ? error.message : typeof error === 'string' ? error : '';
+  const stderr = error instanceof Error && 'stderr' in error ? String(error.stderr) : '';
+  const code = error instanceof Error && 'code' in error ? String(error.code) : '';
+  const combined = `${msg}\n${stderr}`;
+  if (/desktop 镜像\s+octopus-desktop:\d+\s+未准备|No such image|Unable to find image/i.test(combined)) {
+    return '缺少工作区镜像 octopus-desktop:1，请管理员运行 pnpm desktop-image 后重试清理';
+  }
+  if (/本机没有可用的 Docker/i.test(combined) || (code === 'ENOENT' && /docker/i.test(combined))) {
+    return '本机没有可用的 Docker，请安装并启动 Docker 后重试清理';
+  }
+  if (/工作区卷不属于当前数据库/.test(combined)) {
+    return '工作区卷不属于当前实例，请管理员检查 Docker 卷配置';
+  }
+  if (/Docker 无法管理|Cannot connect to the Docker daemon|docker daemon|Docker 不在/i.test(combined)) {
+    return 'Docker 服务不可用，请确认 Docker 已运行后重试清理';
+  }
+  if (['EACCES', 'EPERM', 'EROFS'].includes(code) || /\b(?:EACCES|EPERM|EROFS)\b|Permission denied|Read-only file system/i.test(combined)) {
+    return '工作区目录权限不足，请检查目录权限或 Docker 服务后重试清理';
+  }
+  if (['EBUSY', 'ETIMEDOUT', 'ABORT_ERR'].includes(code) || /\b(?:EBUSY|ETIMEDOUT)\b|timed out|操作已取消/i.test(combined)) {
+    return '工作区清理超时或资源被占用，请稍后重试清理';
+  }
+  switch (stepLabel) {
+    case '结束正在运行的一轮': return '未能结束正在运行的任务，请重试清理';
+    case '结束 shell 命令': return '未能结束终端命令，请重试清理';
+    case '关闭浏览器会话': return '关闭浏览器会话失败，请重试清理';
+    case '删除 desktop': return '清理工作区容器或目录失败，请检查 Docker 后重试清理';
+    case '清理工作目录': return '清理工作目录失败，请重试清理';
+    default: return '工作区清理未完成，请重试清理';
+  }
 }

@@ -5,7 +5,7 @@ import { createApi, ApiError, SessionEnded } from './api.js';
 import {
   HTML_LANG, uuid, digest, decisionsOf, normName, channelNameError, loginError, timelineKind, countsUnread, canRecallMessage, agentName,
   fmtDur, firstUnreadId, tabLabels, approvalTitle, approvalTargetLabel, agentState, groupAlertErrors, alertSummary,
-  isIsoTimestamp, maxIsoTimestamp, visibleAlerts, isAlertBannerDismissed, workerStopErrorText,
+  isIsoTimestamp, maxIsoTimestamp, visibleAlerts, isAlertBannerDismissed, workerStopErrorText, resolveWorkerAlertMessages,
   isOwner, myCallerOf, detectMentions, parseMentionQuery, mentionCandidates, applyMentionPick,
 } from './model.js';
 import { esc, I, field, markdown, streamMarkdown, attachmentList, composerSize, syncAttrs, lightbox } from './ui.js';
@@ -3983,11 +3983,18 @@ function alertsModal() {
   const alerts = visibleAlerts(P.alerts, P.alertDismissedAt, P.alertDismissedKeys);
   const paused = alerts?.paused_agents ?? [];
   const errors = groupAlertErrors(alerts?.recent_errors);
+  const translateAlertReason = text => {
+    if (!text) return '';
+    const translated = pauseReasonText(text, S.lang);
+    return translated !== text ? translated : (L.tr(text, S.lang) ?? text);
+  };
   const pausedHtml = alertSection('已暂停的 Agent', paused, a => {
     const ch = channelOf(a.channel);
     const proj = ch ? projectOf(ch.project)?.name : a.project;
     const chLabel = ch ? `${proj ? `${proj} / ` : ''}#${ch.name}` : a.channel;
-    const reasonText = a.reason ? pauseReasonText(a.reason, S.lang) : '';
+    const resolved = resolveWorkerAlertMessages(a.reason, P.workerStopErr[a.address]);
+    const reasonText = translateAlertReason(resolved.message);
+    const extraErrText = translateAlertReason(resolved.extraErr);
     const goBtn = ch ? `<button class="btn sm" data-act="alert-go-channel" data-ch="${esc(a.channel)}">前往频道</button>` : '';
     const dismissBtn = a.key
       ? `<button class="btn sm" id="alert-dismiss-${esc(a.address)}" data-act="alert-dismiss-item" data-key="${esc(a.key)}"${P.alertDismissingKeys.has(a.key) || P.alertDismissingAll ? ' disabled' : ''}>忽略</button>`
@@ -4003,8 +4010,13 @@ function alertsModal() {
     const askHtml = !needsRetry && P.confirm?.kind === 'worker-stop' && P.confirm.addr === a.address && P.confirm.scope === 'alerts'
       ? `<div class="inline-ask">停止后将清理工作区文件且不可恢复。<button type="button" class="btn sm danger-solid" data-act="worker-stop-ok" data-addr="${esc(a.address)}" data-ch="${esc(a.channel)}"${stopping ? ' disabled' : ''}>确认停止</button><button type="button" class="btn sm" data-act="confirm-cancel">取消</button></div>`
       : '';
-    const errHtml = P.workerStopErr[a.address] ? `<p class="field-err" role="alert">${esc(P.workerStopErr[a.address])}</p>` : '';
-    return `<li class="alert-item"><div class="alert-item-head"><div class="alert-item-meta"><code translate="no">${esc(a.address)}</code><span class="tag" translate="no">${esc(chLabel)}</span></div>${actsHtml}</div>${reasonText ? `<div class="alert-msg" translate="no">${esc(reasonText)}</div>` : ''}${askHtml}${errHtml}</li>`;
+    const msgHtml = reasonText
+      ? resolved.messageIsErr
+        ? `<div class="alert-msg is-err" role="alert" translate="no">${esc(reasonText)}</div>`
+        : `<div class="alert-msg" translate="no">${esc(reasonText)}</div>`
+      : '';
+    const errHtml = extraErrText ? `<p class="field-err" role="alert" translate="no">${esc(extraErrText)}</p>` : '';
+    return `<li class="alert-item"><div class="alert-item-head"><div class="alert-item-meta"><code translate="no">${esc(a.address)}</code><span class="tag" translate="no">${esc(chLabel)}</span></div>${actsHtml}</div>${msgHtml}${askHtml}${errHtml}</li>`;
   });
   const errorsHtml = alertSection('近期异常', errors, e => {
     const countTag = e.count > 1 ? `<span class="tag" translate="no">×${e.count}</span>` : '';

@@ -1690,7 +1690,7 @@ export function createRunner({ store, mailbox, daemon, turns, models, providers,
             }
             outcome = 'paused';
           } else {
-            store.updateAgent(address, { sweep_failed_at: null });
+            store.updateAgent(address, { sweep_failed_at: null, sweep_failed_reason: null });
           }
         }
       }
@@ -1831,7 +1831,7 @@ export function createRunner({ store, mailbox, daemon, turns, models, providers,
           const report = markSweepFailed(agent, now().toISOString());
           if (report) mailbox.publish(report);
         } else if (agent.role === 'worker' && store.getAgent(agent.address)?.paused_report === null) {
-          store.updateAgent(agent.address, { sweep_failed_at: null });
+          store.updateAgent(agent.address, { sweep_failed_at: null, sweep_failed_reason: null });
         }
         await judge(agent, open, 'restart');
       }
@@ -1843,7 +1843,7 @@ export function createRunner({ store, mailbox, daemon, turns, models, providers,
           const agent = locateAgent(store, record.address);
           if (!agent) continue;
           if (await sweepLeftovers(agent.address)) {
-            store.updateAgent(agent.address, { sweep_failed_at: null });
+            store.updateAgent(agent.address, { sweep_failed_at: null, sweep_failed_reason: null });
           } else {
             const report = markSweepFailed(agent, now().toISOString());
             if (report) mailbox.publish(report);
@@ -2104,7 +2104,7 @@ export function createRunner({ store, mailbox, daemon, turns, models, providers,
             }
             const records = paused();
             const resumed = records.filter(a => checked.has(a.address) && settled(a.address)).map(a => a.address);
-            for (const address of resumed) store.updateAgent(address, { paused_report: null, pause_code: null, pause_message: null, retries: 0, unhandled_count: 0, sweep_failed_at: null, emergency_locked: false });
+            for (const address of resumed) store.updateAgent(address, { paused_report: null, pause_code: null, pause_message: null, retries: 0, unhandled_count: 0, sweep_failed_at: null, sweep_failed_reason: null, emergency_locked: false });
             return { resumed, waiting: records.length - resumed.length };
           });
           for (const address of outcome.resumed) {

@@ -604,14 +604,49 @@ export function isAlertBannerDismissed(alerts, dismissedAt, dismissedKeys) {
   const visible = visibleAlerts(alerts, dismissedAt, dismissedKeys);
   return !visible || visible.count === 0;
 }
+const GENERIC_CLEANUP_REASON = '工作区清理未完成，请重试清理';
+const CLEANUP_ERROR_REASONS = new Set([
+  GENERIC_CLEANUP_REASON,
+  '缺少工作区镜像 octopus-desktop:1，请管理员运行 pnpm desktop-image 后重试清理',
+  '本机没有可用的 Docker，请安装并启动 Docker 后重试清理',
+  'Docker 服务不可用，请确认 Docker 已运行后重试清理',
+  '工作区卷不属于当前实例，请管理员检查 Docker 卷配置',
+  '工作区目录权限不足，请检查目录权限或 Docker 服务后重试清理',
+  '工作区清理超时或资源被占用，请稍后重试清理',
+  '仍有进行中的调用未结束，请稍后重试清理',
+  '未能结束正在运行的任务，请重试清理',
+  '未能结束终端命令，请重试清理',
+  '关闭浏览器会话失败，请重试清理',
+  '清理工作区容器或目录失败，请检查 Docker 后重试清理',
+  '清理工作目录失败，请重试清理',
+]);
+
 export function workerStopErrorText(error) {
   const code = error?.code;
   if (code === 'NETWORK') return '网络连接异常，请重试';
   if (code === 'FORBIDDEN') return '没有权限停止该 worker';
   if (code === 'NOT_FOUND' || code === 'INVALID_ARGUMENTS') return '未找到该 worker';
   const detail = typeof error?.detail === 'string' ? error.detail : '';
-  if (/已停止，但.*(?:没有完成|desktop 还在)/.test(detail)) return '工作区清理未完成，请重试清理';
+  const match = detail.match(/已停止，但[^；（）]*没有完成（([^（）]+)）/);
+  if (match?.[1] && CLEANUP_ERROR_REASONS.has(match[1])) return match[1];
+  if (/已停止，但.*desktop 还在/.test(detail)) return '仍有进行中的调用未结束，请稍后重试清理';
+  if (/已停止，但.*没有完成/.test(detail)) return GENERIC_CLEANUP_REASON;
   return '停止失败，请重试';
+}
+
+export function resolveWorkerAlertMessages(persistedReason, retryErr) {
+  const reason = typeof persistedReason === 'string' ? persistedReason.trim() : '';
+  const err = typeof retryErr === 'string' ? retryErr.trim() : '';
+  if (!err) return { message: reason, messageIsErr: false, extraErr: '' };
+  if (!reason) return { message: '', messageIsErr: false, extraErr: err };
+  if (reason === err) return { message: reason, messageIsErr: true, extraErr: '' };
+  if (err === GENERIC_CLEANUP_REASON && CLEANUP_ERROR_REASONS.has(reason)) {
+    return { message: reason, messageIsErr: true, extraErr: '' };
+  }
+  if (reason === GENERIC_CLEANUP_REASON && CLEANUP_ERROR_REASONS.has(err)) {
+    return { message: err, messageIsErr: true, extraErr: '' };
+  }
+  return { message: reason, messageIsErr: false, extraErr: err };
 }
 export function alertSummary(alerts) {
   if (!alerts || !alerts.count) return '';

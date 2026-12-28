@@ -3373,3 +3373,51 @@ test('规则表展示优化：内置能力与已知指令人性化显示、自�
   assert.equal(tr('还没用过', 'en'), 'Never used');
   assert.equal(tr('还没用过', 'ja'), '未使用');
 });
+
+test('动态面板 roleRow：清理失败 worker 展示具体原因且重试同错时不重复渲染，并支持 en/ja 翻译', () => {
+  const i18nSrc = readFileSync(new URL('./i18n.js', import.meta.url), 'utf8');
+  const prevWin = globalThis.window;
+  const ctxWin = { window: {}, console, Intl };
+  vm.runInNewContext(i18nSrc, ctxWin);
+  globalThis.window = ctxWin.window;
+  try {
+    const missingImg = '缺少工作区镜像 octopus-desktop:1，请管理员运行 pnpm desktop-image 后重试清理';
+    const actP = {
+      st: {}, active: 'c1', tabs: [{ id: 'c1', panel: true }],
+      agents: new Map([[
+        'w1.c1.local',
+        {
+          address: 'w1.c1.local', channel: 'c1', role: 'worker', model: 'gpt', inbox: 0,
+          stopped_at: '2026-12-28T06:00:00.000Z', sweep_failed_at: '2026-12-28T06:00:05.000Z',
+          sweep_failed_reason: missingImg,
+        },
+      ]]),
+      agentsFailed: {}, stoppingWorkers: new Set(), workerStopErr: { 'w1.c1.local': missingImg }, confirm: null,
+    };
+    const S = { focus: null, lang: 'zh' };
+    const act = activityPanel({
+      P: actP, S,
+      state: (k, init) => (actP.st[k] ??= init()),
+      data: () => ({ value: [] }),
+      channelOf: () => ({ id: 'c1', name: 'default', project: 'octopus' }),
+      projectOf: () => ({ id: 'octopus', name: 'octopus' }),
+      tabOf: () => actP.tabs[0],
+      pendingList: () => [],
+      needCall: () => null,
+      skeleton: () => '',
+      failBlock: () => '',
+      time: () => '刚刚', fmtTime: () => '12:00',
+      cmd: async () => ({}), render() {}, queueRender() {}, refresh() {}, refreshAgents() {}, gone: () => false,
+    }, {});
+    const zhHtml = act.panel('c1');
+    assert.equal((zhHtml.match(/缺少工作区镜像 octopus-desktop:1/g) ?? []).length, 1);
+    assert.match(zhHtml, /class="field-err role-err" role="alert" translate="no">缺少工作区镜像 octopus-desktop:1，请管理员运行 pnpm desktop-image 后重试清理<\/p>/);
+
+    S.lang = 'en';
+    const enHtml = act.panel('c1');
+    assert.match(enHtml, /Workspace image octopus-desktop:1 is missing\. Ask an admin to run pnpm desktop-image, then retry cleanup\./);
+    assert.doesNotMatch(enHtml, /缺少工作区镜像/);
+  } finally {
+    globalThis.window = prevWin;
+  }
+});

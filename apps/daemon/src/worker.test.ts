@@ -18,7 +18,7 @@ import { createMailbox } from './mailbox.ts';
 import { registerManageCmds } from './manage.ts';
 import { createShell } from './shell.ts';
 import { openStore } from './store.ts';
-import { registerWorkerCmds, type WorkerOptions } from './worker.ts';
+import { registerWorkerCmds, sanitizeCleanupReason, type WorkerOptions } from './worker.ts';
 import { callAs, failed, ok } from './testing.ts';
 
 
@@ -926,4 +926,37 @@ test('提供商禁用后从 worker 候选和 describe 排除，重新启用后�
   w.providers.repository.save({ ...w.providers.repository.get('prov')!, enabled: true });
   const createdProv = spawned.parse(ok(await w.main('worker.spawn', { grants: ['shell'], model: 'prov/m1' })));
   assert.equal(createdProv.model, 'prov/m1');
+});
+
+test('worker.stop：清理失败持久化脱敏原因且不泄露路径或凭据，重试成功后清空', async t => {
+  const w = world(t);
+  await w.spawnWorker();
+  w.fake.desktops.add('w1.ch1');
+  w.fake.removeFailure = new Error('desktop 镜像 octopus-desktop:1 未准备，请管理员运行 pnpm desktop-image');
+
+  const err = failed(await w.user('worker.stop', { address: 'w1.ch1.local' }));
+  assert.match(err.message, /缺少工作区镜像 octopus-desktop:1，请管理员运行 pnpm desktop-image 后重试清理/);
+  const failedAgent = w.store.getAgent('w1.ch1.local');
+  assert.ok(failedAgent?.sweep_failed_at);
+  assert.equal(failedAgent?.sweep_failed_reason, '缺少工作区镜像 octopus-desktop:1，请管理员运行 pnpm desktop-image 后重试清理');
+
+  const listed = z.object({
+    agents: z.array(z.object({ address: z.string(), sweep_failed_reason: z.string().nullable() })),
+  }).parse(ok(await w.user('agent.list', { channel: 'ch1' })));
+  assert.equal(
+    listed.agents.find(a => a.address === 'w1.ch1.local')?.sweep_failed_reason,
+    '缺少工作区镜像 octopus-desktop:1，请管理员运行 pnpm desktop-image 后重试清理',
+  );
+
+  // 重试成功后清空 sweep_failed_at 与 sweep_failed_reason
+  w.fake.removeFailure = undefined;
+  ok(await w.user('worker.stop', { address: 'w1.ch1.local' }));
+  assert.equal(w.store.getAgent('w1.ch1.local')?.sweep_failed_at, null);
+  assert.equal(w.store.getAgent('w1.ch1.local')?.sweep_failed_reason, null);
+
+  // sanitizeCleanupReason 白名单兜底：绝不透出宿主机路径、token 或原始堆栈
+  const leaky = new Error('boom at /Users/alice/.octopus/secret token=sk-abc123456\n    at remove (/app/desktop.ts:42:1)');
+  const sanitized = sanitizeCleanupReason(leaky, '删除 desktop');
+  assert.equal(sanitized, '清理工作区容器或目录失败，请检查 Docker 后重试清理');
+  assert.doesNotMatch(sanitized, /\/Users\/|sk-abc|desktop\.ts/);
 });

@@ -389,6 +389,7 @@ body:has(.scrim:not(.is-leaving)) .scroll { overflow: hidden; }
 .alert-item-acts { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; flex-shrink: 0; max-width: 100%; }
 .alert-time { font-variant-numeric: tabular-nums; flex: none; }
 .alert-msg { font-size: 13px; line-height: 1.5; overflow-wrap: anywhere; }
+.alert-msg.is-err { color: var(--bad); }
 .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 /* 隐藏元素就近定位，否则以 body 为参照，长内容里会把页面撑高、整页可被滚动。 */
 :has(> .sr) { position: relative; }

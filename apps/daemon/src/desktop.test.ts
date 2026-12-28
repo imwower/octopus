@@ -459,3 +459,104 @@ test('createDesktops 未显式传入 docker 时按 resolveDockerBinary 解析 DO
   assert.match(logged, /volume ls/);
   assert.match(logged, /volume create/);
 });
+
+test('removeWorkspace 通过当前 Docker 引擎清理卷：缺卷跳过、非本库卷拒绝、主镜像优先、缺主镜像回退本地辅助镜像、全缺失清晰报错', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'oct-ws-fallback-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const database = 'db-ws-fallback';
+  const id = 'w1.ch1';
+  const key = workspaceKey(database, id);
+  const volume = workspacesVolume(dir, database);
+
+  const logFile = join(dir, 'docker.log');
+  const modeFile = join(dir, 'mode.txt');
+  const fakeDocker = join(dir, 'fake-docker');
+  writeFileSync(fakeDocker, `#!/bin/sh
+printf '%s\\n' "$*" >> '${logFile}'
+mode=$(cat '${modeFile}')
+case "$1 $2" in
+  'volume ls')
+    if [ "$mode" = no-volume ]; then exit 0; fi
+    case " $* " in
+      *" label=octopus.managed=true "*)
+        if [ "$mode" = unowned ]; then exit 0; fi
+        printf '%s\\n' '${volume}'
+        exit 0
+        ;;
+      *)
+        printf '%s\\n' '${volume}'
+        exit 0
+        ;;
+    esac
+    ;;
+  'image inspect')
+    if [ "$mode" = fallback ] && [ "$3" = 'octopus-connector-git:latest' ]; then exit 0; fi
+    echo "Error: No such image: $3" >&2
+    exit 1
+    ;;
+  'run --rm')
+    case " $* " in
+      *" ${DESKTOP_IMAGE} "*)
+        if [ "$mode" = primary ]; then exit 0; fi
+        echo "Unable to find image '${DESKTOP_IMAGE}' locally" >&2
+        exit 125
+        ;;
+      *" octopus-connector-git:latest "*)
+        if [ "$mode" = fallback ]; then exit 0; fi
+        echo "Unable to find image 'octopus-connector-git:latest' locally" >&2
+        exit 125
+        ;;
+    esac
+    exit 1
+    ;;
+  *) exit 1 ;;
+esac
+`, { mode: 0o755 });
+
+  // 1) 工作区卷不存在：跳过清理，不启动容器也不查宿主机挂载点
+  writeFileSync(logFile, '');
+  writeFileSync(modeFile, 'no-volume');
+  await createDesktops({ instance: dir, database, docker: fakeDocker }).removeWorkspace(id);
+  const noVolumeLog = readFileSync(logFile, 'utf8');
+  assert.doesNotMatch(noVolumeLog, /run --rm/);
+  assert.doesNotMatch(noVolumeLog, /volume inspect/);
+
+  // 2) 存在同名但非本库标签的卷：直接拒绝，不启动清理容器
+  writeFileSync(logFile, '');
+  writeFileSync(modeFile, 'unowned');
+  await assert.rejects(
+    createDesktops({ instance: dir, database, docker: fakeDocker }).removeWorkspace(id),
+    /工作区卷不属于当前数据库/,
+  );
+  const unownedLog = readFileSync(logFile, 'utf8');
+  assert.doesNotMatch(unownedLog, /run --rm/);
+  assert.doesNotMatch(unownedLog, /volume inspect/);
+
+  const desktops = createDesktops({ instance: dir, database, docker: fakeDocker });
+
+  // 3) 主镜像 octopus-desktop:1 可用：经统一参数直接清理，不探测辅助镜像也不查宿主机挂载点
+  writeFileSync(logFile, '');
+  writeFileSync(modeFile, 'primary');
+  await desktops.removeWorkspace(id);
+  const primaryLog = readFileSync(logFile, 'utf8');
+  assert.match(primaryLog, new RegExp(`--entrypoint sh ${DESKTOP_IMAGE} -ec [\\s\\S]* sh ${key}`));
+  assert.doesNotMatch(primaryLog, /image inspect/);
+  assert.doesNotMatch(primaryLog, /volume inspect/);
+
+  // 4) 缺少 octopus-desktop:1 但本机已有辅助镜像：自动回退本地辅助镜像清理
+  writeFileSync(logFile, '');
+  writeFileSync(modeFile, 'fallback');
+  await desktops.removeWorkspace(id);
+  const fallbackLog = readFileSync(logFile, 'utf8');
+  assert.match(fallbackLog, new RegExp(`--entrypoint sh octopus-connector-git:latest -ec [\\s\\S]* sh ${key}`));
+  assert.doesNotMatch(fallbackLog, /volume inspect/);
+
+  // 5) 所有可用镜像都缺失：抛出清晰可执行的缺镜像错误
+  writeFileSync(logFile, '');
+  writeFileSync(modeFile, 'none');
+  await assert.rejects(
+    desktops.removeWorkspace(id),
+    /desktop 镜像 octopus-desktop:1 未准备，请管理员运行 pnpm desktop-image/,
+  );
+  assert.doesNotMatch(readFileSync(logFile, 'utf8'), /volume inspect/);
+});

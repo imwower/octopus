@@ -17,5 +17,17 @@ const PAUSE_MESSAGES = {
   '用户暂停了对话': ['Conversation paused by user', 'ユーザーが会話を一時停止しました'],
   '用户紧急暂停了频道': ['Channel emergency-stopped by user', 'ユーザーがチャンネルを緊急停止しました'],
   '工作区清理未完成，请重试清理': ['Workspace cleanup incomplete. Please retry cleanup.', 'ワークスペースのクリーンアップが未完了です。再試行してください。'],
+  '缺少工作区镜像 octopus-desktop:1，请管理员运行 pnpm desktop-image 后重试清理': ['Workspace image octopus-desktop:1 is missing. Ask an admin to run pnpm desktop-image, then retry cleanup.', 'ワークスペースイメージ octopus-desktop:1 がありません。管理者が pnpm desktop-image を実行してから再試行してください。'],
+  '本机没有可用的 Docker，请安装并启动 Docker 后重试清理': ['Docker is not available on this host. Install and start Docker, then retry cleanup.', 'このホストで Docker を利用できません。Docker をインストールして起動してから再試行してください。'],
+  'Docker 服务不可用，请确认 Docker 已运行后重试清理': ['Docker service is unavailable. Make sure Docker is running, then retry cleanup.', 'Docker サービスを利用できません。Docker が起動していることを確認してから再試行してください。'],
+  '工作区卷不属于当前实例，请管理员检查 Docker 卷配置': ['Workspace volume does not belong to this instance. Ask an admin to check Docker volume settings.', 'ワークスペースボリュームはこのインスタンスに属していません。管理者に Docker ボリューム設定の確認を依頼してください。'],
+  '工作区目录权限不足，请检查目录权限或 Docker 服务后重试清理': ['Insufficient permissions for the workspace directory. Check directory permissions or Docker, then retry cleanup.', 'ワークスペースディレクトリの権限が不足しています。権限または Docker サービスを確認してから再試行してください。'],
+  '工作区清理超时或资源被占用，请稍后重试清理': ['Workspace cleanup timed out or the resource is busy. Retry cleanup shortly.', 'ワークスペースのクリーンアップがタイムアウトしたか、リソースが使用中です。しばらくしてから再試行してください。'],
+  '仍有进行中的调用未结束，请稍后重试清理': ['In-flight calls are still finishing. Retry cleanup shortly.', '実行中の呼び出しがまだ完了していません。しばらくしてから再試行してください。'],
+  '未能结束正在运行的任务，请重试清理': ['Could not stop the active run. Retry cleanup.', '実行中のタスクを終了できませんでした。クリーンアップを再試行してください。'],
+  '未能结束终端命令，请重试清理': ['Could not end the shell command. Retry cleanup.', 'シェルコマンドを終了できませんでした。クリーンアップを再試行してください。'],
+  '关闭浏览器会话失败，请重试清理': ['Could not close the browser session. Retry cleanup.', 'ブラウザセッションを閉じられませんでした。クリーンアップを再試行してください。'],
+  '清理工作区容器或目录失败，请检查 Docker 后重试清理': ['Could not remove the workspace container or directory. Check Docker, then retry cleanup.', 'ワークスペースのコンテナまたはディレクトリを削除できませんでした。Docker を確認してから再試行してください。'],
+  '清理工作目录失败，请重试清理': ['Could not clean up the working directory. Retry cleanup.', '作業ディレクトリをクリーンアップできませんでした。再試行してください。'],
 };
 export const pauseReasonText = (reason, lang) => PAUSE_MESSAGES[reason]?.[lang === 'en' ? 0 : lang === 'ja' ? 1 : -1] ?? reason;

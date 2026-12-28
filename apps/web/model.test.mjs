@@ -5,7 +5,7 @@ import {
   normName, channelNameError, projectNameError, loginError, timelineKind, countsUnread, agentName, httpUrlError, fmtDur, waitMinutes,
   firstUnreadId, tabLabels, approvalTitle, alsoReleased, scopeLine, approvalGroups, nextStep, callOutcome, decisionsOf, uuid,
   digest, agentState, recordResult, recordSource, peerResult, credentialNameError, appNameError, connectorNameError, passwordErrors,
-  alertSummary, alertDismissKey, visibleAlerts, isAlertBannerDismissed, workerStopErrorText, redactApprovalText, redactApprovalValue, approvalPreview,
+  alertSummary, alertDismissKey, visibleAlerts, isAlertBannerDismissed, workerStopErrorText, resolveWorkerAlertMessages, redactApprovalText, redactApprovalValue, approvalPreview,
 } from './model.js';
 
 test('名称：规范化后校验频道和项目名', () => {
@@ -260,7 +260,62 @@ test('顶部告警条：摘要拼装与按 latest_at 生成关闭键', () => {
     workerStopErrorText({ code: 'EXECUTION_FAILED', message: 'EXECUTION_FAILED', detail: 'w1.ch1.local 已停止，但删除 desktop没有完成；再调用一次 worker.stop 继续' }),
     '工作区清理未完成，请重试清理',
   );
+  assert.equal(
+    workerStopErrorText({
+      code: 'EXECUTION_FAILED',
+      message: 'EXECUTION_FAILED',
+      detail: 'w1.ch1.local 已停止，但删除 desktop没有完成（缺少工作区镜像 octopus-desktop:1，请管理员运行 pnpm desktop-image 后重试清理）；再调用一次 worker.stop 继续',
+    }),
+    '缺少工作区镜像 octopus-desktop:1，请管理员运行 pnpm desktop-image 后重试清理',
+  );
+  assert.equal(
+    workerStopErrorText({
+      code: 'EXECUTION_FAILED',
+      message: 'EXECUTION_FAILED',
+      detail: 'w1.ch1.local 已停止，但删除 desktop没有完成（/Users/secret/path）；再调用一次 worker.stop 继续',
+    }),
+    '工作区清理未完成，请重试清理',
+  );
+  assert.equal(
+    workerStopErrorText({
+      code: 'EXECUTION_FAILED',
+      message: 'EXECUTION_FAILED',
+      detail: 'w1.ch1.local 已停止，但还有调用没有结束，desktop 还在；稍后再调用一次 worker.stop 继续',
+    }),
+    '仍有进行中的调用未结束，请稍后重试清理',
+  );
   assert.equal(workerStopErrorText({ code: 'EXECUTION_FAILED', message: 'EXECUTION_FAILED', detail: '' }), '停止失败，请重试');
+
+  // 系统异常弹窗与角色状态卡片去重：同文案/笼统覆盖具体/具体覆盖笼统均合并为单行高亮，不同错误（如网络故障）才并列显示
+  assert.deepEqual(
+    resolveWorkerAlertMessages('工作区清理未完成，请重试清理', '工作区清理未完成，请重试清理'),
+    { message: '工作区清理未完成，请重试清理', messageIsErr: true, extraErr: '' },
+  );
+  assert.deepEqual(
+    resolveWorkerAlertMessages(
+      '缺少工作区镜像 octopus-desktop:1，请管理员运行 pnpm desktop-image 后重试清理',
+      '工作区清理未完成，请重试清理',
+    ),
+    { message: '缺少工作区镜像 octopus-desktop:1，请管理员运行 pnpm desktop-image 后重试清理', messageIsErr: true, extraErr: '' },
+  );
+  assert.deepEqual(
+    resolveWorkerAlertMessages(
+      '工作区清理未完成，请重试清理',
+      '缺少工作区镜像 octopus-desktop:1，请管理员运行 pnpm desktop-image 后重试清理',
+    ),
+    { message: '缺少工作区镜像 octopus-desktop:1，请管理员运行 pnpm desktop-image 后重试清理', messageIsErr: true, extraErr: '' },
+  );
+  assert.deepEqual(
+    resolveWorkerAlertMessages(
+      '缺少工作区镜像 octopus-desktop:1，请管理员运行 pnpm desktop-image 后重试清理',
+      '网络连接异常，请重试',
+    ),
+    {
+      message: '缺少工作区镜像 octopus-desktop:1，请管理员运行 pnpm desktop-image 后重试清理',
+      messageIsErr: false,
+      extraErr: '网络连接异常，请重试',
+    },
+  );
 });
 
 test('P0-1 & P1-2：前端审批脱敏覆盖空用户名 URL、Cookie/头/驼峰键、保留 query 后续参数与环检测', () => {

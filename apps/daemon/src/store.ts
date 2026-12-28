@@ -185,6 +185,8 @@ const agentSchema = z.object({
   stopped_at: z.string().nullable(),
   // 启动时没能清掉 desktop 里上次遗留的命令的时间：不为空时继续之前要先清理成功
   sweep_failed_at: z.string().nullable(),
+  // 停止/清理失败时的脱敏可读原因，供系统异常与重试界面展示
+  sweep_failed_reason: z.string().nullable(),
   // 急停施加的仅用户可解除门禁：保留原暂停原因展示，但 main 不可绕过急停恢复
   emergency_locked: z.number().transform(n => n === 1),
 });
@@ -569,7 +571,7 @@ export type App = z.output<typeof appSchema>;
 export type NewApp = Omit<App, 'enabled'> & { enabled?: boolean };
 export type AppCmd = z.output<typeof appCmdSchema>;
 export type AgentRecord = z.output<typeof agentSchema>;
-export type AgentChange = Partial<Pick<AgentRecord, 'session_id' | 'model' | 'grants' | 'targets' | 'pause_code' | 'pause_message' | 'failures' | 'retries' | 'unhandled_count' | 'paused_report' | 'stopped_at' | 'sweep_failed_at' | 'emergency_locked'>>;
+export type AgentChange = Partial<Pick<AgentRecord, 'session_id' | 'model' | 'grants' | 'targets' | 'pause_code' | 'pause_message' | 'failures' | 'retries' | 'unhandled_count' | 'paused_report' | 'stopped_at' | 'sweep_failed_at' | 'sweep_failed_reason' | 'emergency_locked'>>;
 export type Sleep = { address: string; until: string };
 export type SleepContext = { chain_id: string | null; peer_run_id: string | null; triggered_by?: string | null };
 export type Turn = z.output<typeof turnSchema>;
@@ -664,6 +666,7 @@ const COLUMN_MIGRATIONS: readonly [string, string, string][] = [
   ['channels', 'pinned_at', 'INTEGER'],
   ['channels', 'is_default', 'INTEGER NOT NULL DEFAULT 0'],
   ['agents', 'emergency_locked', 'INTEGER NOT NULL DEFAULT 0'],
+  ['agents', 'sweep_failed_reason', 'TEXT'],
   ['agent_sleep', 'settled_ids', 'TEXT'],
   ['agent_sleep', 'chain_id', 'TEXT'],
   ['agent_sleep', 'peer_run_id', 'TEXT'],
@@ -849,6 +852,7 @@ CREATE TABLE IF NOT EXISTS agents (
   created_at TEXT NOT NULL,
   stopped_at TEXT,
   sweep_failed_at TEXT,
+  sweep_failed_reason TEXT,
   emergency_locked INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS agents_channel ON agents (channel);
@@ -2287,7 +2291,7 @@ export function openStore(path: string) {
     closeInbox(to: string) {
       statements.closeInbox.run(to);
     },
-    addAgent({ address, channel: ch, role, session_id, model, grants, targets, failures, retries, paused_report, created_at, stopped_at, sweep_failed_at }: Omit<AgentRecord, 'pause_code' | 'pause_message' | 'unhandled_count' | 'emergency_locked'>) {
+    addAgent({ address, channel: ch, role, session_id, model, grants, targets, failures, retries, paused_report, created_at, stopped_at, sweep_failed_at }: Omit<AgentRecord, 'pause_code' | 'pause_message' | 'unhandled_count' | 'emergency_locked' | 'sweep_failed_reason'>) {
       statements.addAgent.run(address, ch, role, session_id, model, JSON.stringify(grants), JSON.stringify(targets), failures, retries, paused_report, created_at, stopped_at, sweep_failed_at);
     },
     getAgent(address: string): AgentRecord | undefined {

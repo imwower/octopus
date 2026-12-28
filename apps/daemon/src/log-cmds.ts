@@ -76,13 +76,14 @@ function rawPausedAgents(store: Store): Array<{ item: PausedAgentAlert; at: stri
   return store.listChannels().flatMap(channel => store.listAgents(channel.id).flatMap(agent => {
     if (agent.stopped_at !== null) {
       if (agent.role !== 'worker' || agent.sweep_failed_at === null) return [];
-      const key = pausedAlertKey([agent.address, 'stopped_sweep_failed', agent.stopped_at, agent.sweep_failed_at]);
+      const reason = agent.sweep_failed_reason ? redactLogMessage(agent.sweep_failed_reason) : '工作区清理未完成，请重试清理';
+      const key = pausedAlertKey([agent.address, 'stopped_sweep_failed', agent.stopped_at, agent.sweep_failed_at, reason]);
       return [{
         at: agent.sweep_failed_at,
         item: {
           key,
           project: channel.project, channel: channel.id, address: agent.address, role: agent.role,
-          reason: '工作区清理未完成，请重试清理', stopped_at: agent.stopped_at, sweep_failed_at: agent.sweep_failed_at,
+          reason, stopped_at: agent.stopped_at, sweep_failed_at: agent.sweep_failed_at,
         },
       }];
     }

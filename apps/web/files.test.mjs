@@ -186,14 +186,30 @@ test('真实暂停原因有中英日显示，未知文本原样保留', () => {
   assert.equal(pauseReasonText(disabled, 'ja'), 'ロールのモデルが無効です。別のモデルを選ぶか、再度有効にしてください');
   const desktop = pauseReason('sweep_failed', true).pause_message;
   for (const lang of ['en', 'ja']) assert.notEqual(pauseReasonText(desktop, lang), desktop);
-  const sweepIncomplete = '工作区清理未完成，请重试清理';
-  assert.equal(pauseReasonText(sweepIncomplete, 'zh'), sweepIncomplete);
-  for (const lang of ['en', 'ja']) {
-    const translated = pauseReasonText(sweepIncomplete, lang);
-    assert.equal(translated, context.window.OCTO_I18N.tr(sweepIncomplete, lang));
-    assert.notEqual(translated, sweepIncomplete);
+  const sweepReasons = [
+    '工作区清理未完成，请重试清理',
+    '缺少工作区镜像 octopus-desktop:1，请管理员运行 pnpm desktop-image 后重试清理',
+    '本机没有可用的 Docker，请安装并启动 Docker 后重试清理',
+    'Docker 服务不可用，请确认 Docker 已运行后重试清理',
+    '工作区卷不属于当前实例，请管理员检查 Docker 卷配置',
+    '工作区目录权限不足，请检查目录权限或 Docker 服务后重试清理',
+    '工作区清理超时或资源被占用，请稍后重试清理',
+    '仍有进行中的调用未结束，请稍后重试清理',
+    '未能结束正在运行的任务，请重试清理',
+    '未能结束终端命令，请重试清理',
+    '关闭浏览器会话失败，请重试清理',
+    '清理工作区容器或目录失败，请检查 Docker 后重试清理',
+    '清理工作目录失败，请重试清理',
+  ];
+  for (const reason of sweepReasons) {
+    assert.equal(pauseReasonText(reason, 'zh'), reason);
+    for (const lang of ['en', 'ja']) {
+      const translated = pauseReasonText(reason, lang);
+      assert.equal(translated, context.window.OCTO_I18N.tr(reason, lang), `${lang}: ${reason}`);
+      assert.notEqual(translated, reason, `${lang}: ${reason}`);
+    }
+    assert.doesNotMatch(pauseReasonText(reason, 'en'), /[一-鿿　-〿＀-￯]/, `en contains CJK: ${reason}`);
   }
-  assert.doesNotMatch(pauseReasonText(sweepIncomplete, 'en'), /[一-鿿　-〿＀-￯]/);
   assert.equal(pauseReasonText('Agent has paused', 'ja'), 'Agent has paused');
 });
 

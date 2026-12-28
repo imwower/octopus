@@ -313,7 +313,7 @@ export function registerManageCmds(
       address, role: name, project: channel.project, channel: channel.id,
       inbox: batch ? (batch.inboxCounts.get(address) ?? 0) : store.inbox(address).length,
       model: config.model(name, channel.project, channel.id) ?? null,
-      grants: record?.grants ?? [], paused_report: record?.paused_report ?? null, pause_code: record?.pause_code ?? null, pause_message: record?.pause_message ?? null, stopped_at: record?.stopped_at ?? null, sweep_failed_at: record?.sweep_failed_at ?? null,
+      grants: record?.grants ?? [], paused_report: record?.paused_report ?? null, pause_code: record?.pause_code ?? null, pause_message: record?.pause_message ?? null, stopped_at: record?.stopped_at ?? null, sweep_failed_at: record?.sweep_failed_at ?? null, sweep_failed_reason: record?.sweep_failed_reason ?? null,
       running_since: runningSince,
       sleep_until: batch ? (batch.sleepers.get(address) ?? null) : (store.sleepUntil(address) ?? null),
       retry_at: runningSince ? null : computeRetryAt(store, record, backoffMs, batch ? batch.nowMs : now().getTime()), desktop: null,
@@ -322,12 +322,12 @@ export function registerManageCmds(
 
   // worker 不会 sleep（agent.sleep 只给 main），sleep_until 恒为空，字段和 main 保持一致。
   function workerView(record: AgentRecord, channel: Channel, batch?: AgentListBatch) {
-    const { address, grants, model, paused_report, pause_code, pause_message, stopped_at, sweep_failed_at } = record;
+    const { address, grants, model, paused_report, pause_code, pause_message, stopped_at, sweep_failed_at, sweep_failed_reason } = record;
     const runningSince = batch ? (batch.openTurns.get(address) ?? null) : (store.openTurn(address)?.started_at ?? null);
     return {
       address, role: 'worker' as const, project: channel.project, channel: channel.id,
       inbox: batch ? (batch.inboxCounts.get(address) ?? 0) : store.inbox(address).length,
-      model, grants, paused_report, pause_code, pause_message, stopped_at, sweep_failed_at,
+      model, grants, paused_report, pause_code, pause_message, stopped_at, sweep_failed_at, sweep_failed_reason,
       running_since: runningSince, sleep_until: null,
       retry_at: runningSince ? null : computeRetryAt(store, record, backoffMs, batch ? batch.nowMs : now().getTime()), desktop: null,
     };

@@ -4658,6 +4658,72 @@ test('系统告警弹窗在 en 与 ja 下翻译暂停原因与 daemon 错误模�
   }
 });
 
+test('系统异常弹窗：重试清理失败时去重单行高亮具体原因，网络等不同错误并列展示且支持 en 翻译', { timeout: 20000 }, async t => {
+  const { base, other } = await startDaemon(t, { seedApprovals: false });
+  const { channels } = await other('channel.list', {});
+  const missingImg = '缺少工作区镜像 octopus-desktop:1，请管理员运行 pnpm desktop-image 后重试清理';
+  const payload = {
+    count: 1,
+    paused_agents: [
+      {
+        key: 'k-img',
+        project: 'acme-web',
+        channel: channels[0].id,
+        address: 'w1.ch.local',
+        role: 'worker',
+        reason: missingImg,
+        stopped_at: '2026-12-28T06:00:00.000Z',
+        sweep_failed_at: '2026-12-28T06:00:05.000Z',
+      },
+    ],
+    recent_errors: [],
+    latest_at: '2026-12-28T06:00:05.000Z',
+    dismissed_at: null,
+  };
+  let stopMode = 'same';
+  const b = boot(base, {
+    lang: 'zh',
+    async intercept(name, response) {
+      if (name === 'system.alerts') {
+        return new Response(JSON.stringify({ ok: true, result: payload }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      if (name === 'worker.stop') {
+        if (stopMode === 'same') {
+          return new Response(JSON.stringify({
+            error: {
+              code: 'EXECUTION_FAILED',
+              message: `w1.ch.local 已停止，但删除 desktop没有完成（${missingImg}）；再调用一次 worker.stop 继续`,
+            },
+          }), { status: 500, headers: { 'content-type': 'application/json' } });
+        }
+        return new Response(JSON.stringify({
+          error: { code: 'FORBIDDEN', message: 'forbidden' },
+        }), { status: 403, headers: { 'content-type': 'application/json' } });
+      }
+      return response;
+    },
+  });
+  await b.until(/id="login-user"/, '登录页');
+  b.fields['#login-pass'] = PASSWORD;
+  b.act('login');
+  await b.until(/id="sys-alert-open"/, '显示系统告警条');
+  b.act('alert-open');
+  await b.until(/<div class="alert-msg" translate="no">缺少工作区镜像 octopus-desktop:1，请管理员运行 pnpm desktop-image 后重试清理<\/div>/, '初始态展示具体缺镜像原因');
+  assert.doesNotMatch(b.html(), /class="field-err"/);
+
+  // 点击「重试清理」返回相同缺镜像原因：合并为单行标红，不重复出现第二条错误
+  b.act('worker-stop-retry', { addr: 'w1.ch.local', ch: channels[0].id });
+  await b.until(/<div class="alert-msg is-err" role="alert" translate="no">缺少工作区镜像 octopus-desktop:1，请管理员运行 pnpm desktop-image 后重试清理<\/div>/, '重试同错时单行标红');
+  assert.equal((b.html().match(/缺少工作区镜像 octopus-desktop:1/g) ?? []).length, 1, '不应重复展示相同清理失败文案');
+  assert.doesNotMatch(b.html(), /class="field-err"/);
+
+  // 点击「重试清理」返回权限错误等不同原因：保留原清理原因并列展示新错误
+  stopMode = 'forbidden';
+  b.act('worker-stop-retry', { addr: 'w1.ch.local', ch: channels[0].id });
+  await b.until(/<p class="field-err" role="alert" translate="no">没有权限停止该 worker<\/p>/, '不同错误并列展示');
+  assert.match(b.html(), /<div class="alert-msg" translate="no">缺少工作区镜像 octopus-desktop:1，请管理员运行 pnpm desktop-image 后重试清理<\/div>/);
+});
+
 test('Batch 3A：固定画布、一键请 Agent 修复、资源画布分类、消息跳转运行记录与 uncertain 展示', { timeout: 30000 }, async t => {
   const { base, other, dir } = await startDaemon(t, { seedApprovals: false });
   const store = openStore(join(dir, 'octopus.sqlite'));

@@ -1,6 +1,6 @@
 // 动态面板（docs/ui.md 第 3.4 节）：当前频道的角色、运行记录和运行连接。
 // 用到的 cmd：agent.list（经外壳的 refreshAgents）、history.search/get、history.chain_stats（记录、原文和执行链统计）、conn.list/close（活跃 shell 连接）、desktop.list（工作台）。
-import { recordResult, recordSource, peerSource, peerResult, peerCommand, agentName, AGENT_STATE, agentState, isOwner, myCallerOf } from '../model.js';
+import { recordResult, recordSource, peerSource, peerResult, peerCommand, agentName, AGENT_STATE, agentState, isOwner, myCallerOf, resolveWorkerAlertMessages } from '../model.js';
 import { scheduleApprovalDetails, scheduleApprovalHeading } from './approvals.js';
 import { esc, I, RESOURCE_KINDS, renderResourceRow, recordResultPill, recordResultError, fetchPeerArtifact, syncAttrs } from '../ui.js';
 import { recordWithPeerResult, recordCallLabel, recordRuleTag, runRecordRow } from './run-record.js';
@@ -164,17 +164,33 @@ export function activityPanel(ctx, tools) {
   function roleRow(a, desktops) {
     const st = agentState(a);
     const activity = st === 'running' && ctx.P.agentActivity.get(a.channel)?.get(a.address);
-    const note = st === 'paused' ? pauseReasonText(a.pause_message, ctx.S.lang) : activity?.summary;
+    const needsRetry = a.role === 'worker' && st === 'recycled' && Boolean(a.sweep_failed_at);
+    const translate = text => window.OCTO_I18N.tr(text, ctx.S.lang) ?? text;
+    const translateReason = text => {
+      if (!text) return '';
+      const translated = pauseReasonText(text, ctx.S.lang);
+      return translated !== text ? translated : translate(text);
+    };
+    const persistedReason = needsRetry
+      ? (a.sweep_failed_reason || '工作区清理未完成，请重试清理')
+      : st === 'paused' ? a.pause_message : '';
+    const stopErrRaw = ctx.P.workerStopErr[a.address];
+    const resolvedErr = stopErrRaw ? resolveWorkerAlertMessages(persistedReason, stopErrRaw) : null;
+    const stopErr = resolvedErr
+      ? translateReason(resolvedErr.extraErr || (resolvedErr.messageIsErr ? resolvedErr.message : ''))
+      : '';
+    const note = st === 'paused'
+      ? (resolvedErr?.messageIsErr ? '' : translateReason(a.pause_message))
+      : needsRetry
+        ? (stopErr ? '' : translateReason(persistedReason))
+        : activity?.summary;
     const desk = a.role === 'worker' && desktops?.find(d => d.owner === a.address);
     const wake = st === 'sleeping' ? fmtTime(a.sleep_until) : '';
     const desktopStatus = desk ? (desk.status === 'running' ? '工作台运行中' : '工作台已停止') : '';
-    const translate = text => window.OCTO_I18N.tr(text, ctx.S.lang) ?? text;
     const details = [note, wake && `${wake} ${translate('唤醒')}`, desktopStatus && translate(desktopStatus)].filter(Boolean).join(' · ');
     const expanded = openRoles.has(`${a.channel}:${a.address}`);
-    const needsRetry = a.role === 'worker' && st === 'recycled' && Boolean(a.sweep_failed_at);
     const canStop = a.role === 'worker' && st !== 'recycled';
     const stopping = ctx.P.stoppingWorkers.has(a.address);
-    const stopErr = ctx.P.workerStopErr[a.address];
     const askStop = canStop && ctx.P.confirm?.kind === 'worker-stop' && ctx.P.confirm.addr === a.address && ctx.P.confirm.scope === 'activity';
     const row = details ? `button type="button" id="activity-role-${esc(a.address)}" data-act="activity-role" data-v="${esc(a.address)}" aria-expanded="${expanded}" title="${esc(details)}"` : 'div';
     const stopBtn = needsRetry
@@ -192,7 +208,7 @@ export function activityPanel(ctx, tools) {
         <span class="pill s-${st}">${AGENT_STATE[st]}</span></${details ? 'button' : 'div'}>${stopBtn}</div>
       ${details ? `<div class="octo-collapse${expanded ? ' is-open' : ''}" data-collapse-key="role:${esc(a.address)}"${expanded ? '' : ' aria-hidden="true" inert'}><div class="octo-collapse-inner">${expanded ? `<div class="role-sub">${note ? `<span translate="no">${esc(note)}</span>` : ''}${wake ? `<span><span translate="no">${esc(wake)}</span> 唤醒</span>` : ''}${desktopStatus ? `<span>${desktopStatus}</span>` : ''}</div>` : ''}</div></div>` : ''}
       ${askHtml}
-      ${stopErr ? `<p class="field-err role-err" role="alert">${esc(stopErr)}</p>` : ''}
+      ${stopErr ? `<p class="field-err role-err" role="alert" translate="no">${esc(stopErr)}</p>` : ''}
     </div>`;
   }
 

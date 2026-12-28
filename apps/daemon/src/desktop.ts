@@ -10,6 +10,18 @@ import { agentAddress, type Agent } from './address.ts';
 
 // 改镜像内容时同步改这个标签和 package.json 的 desktop-image。已有的 desktop 用旧镜像直到回收。
 export const DESKTOP_IMAGE = 'octopus-desktop:1';
+const WORKSPACE_CLEANUP_FALLBACK_IMAGES = [
+  'octopus-connector-git:latest',
+  'octopus-connector-ssh:latest',
+  'octopus-browser-chrome:2',
+  'octopus-browser-firefox:2',
+] as const;
+const WORKSPACE_REMOVE_SCRIPT = `case "$1" in ''|*[!0-9a-f]*) exit 2 ;; esac
+[ ! -L /workspaces ] && [ ! -L /workspaces/.git-data ] || exit 2
+rm -rf -- "/workspaces/$1" "/workspaces/.git-data/$1"`;
+const SHARED_REMOVE_SCRIPT = `case "$1" in ''|*[!0-9a-f]*) exit 2 ;; esac
+[ ! -L /workspaces ] && [ ! -L /workspaces/.shared ] || exit 2
+rm -rf -- "/workspaces/.shared/$1"`;
 export const DESKTOP_HOME = '/home/desktop';
 export const DESKTOP_WORKSPACE = `${DESKTOP_HOME}/workspace`;
 export const DESKTOP_SHARED = `${DESKTOP_HOME}/shared`;
@@ -331,6 +343,12 @@ export function desktopId(agent: Agent) {
   return `${agent.name}.${agent.channel}`;
 }
 
+function isMissingImageError(e: unknown): boolean {
+  const stderr = e instanceof Error && 'stderr' in e ? String(e.stderr) : '';
+  const msg = e instanceof Error ? e.message : '';
+  return /No such image|Unable to find image/i.test(stderr) || /desktop 镜像 .* 未准备/.test(msg);
+}
+
 function dockerError(e: unknown) {
   if (e instanceof Error && 'code' in e && e.code === 'ENOENT') return new Error('本机没有可用的 Docker，desktop 无法使用');
   const stderr = e instanceof Error && 'stderr' in e ? String(e.stderr) : '';
@@ -346,22 +364,29 @@ function containers({ instance, docker = resolveDockerBinary() }: { instance: st
   const tag = instanceTag(instance);
   const nameOf = (id: string) => `octopus-desktop-${tag}-${id}`;
 
-  async function cli(args: string[], options?: { signal?: AbortSignal; timeout?: number }) {
+  async function probe(args: string[], options?: { signal?: AbortSignal; timeout?: number }): Promise<{ ok: true; stdout: string } | { ok: false; error: unknown }> {
     if (options?.signal?.aborted) {
       throw Object.assign(new Error('操作已取消'), { code: 'ABORT_ERR' });
     }
     try {
-      return (await run(docker, args, {
+      const { stdout } = await run(docker, args, {
         env,
         ...(options?.signal ? { signal: options.signal } : {}),
         ...(options?.timeout !== undefined ? { timeout: options.timeout, killSignal: 'SIGKILL' as const } : {}),
-      })).stdout;
+      });
+      return { ok: true, stdout };
     } catch (e) {
       if (options?.signal?.aborted || (e instanceof Error && 'code' in e && e.code === 'ABORT_ERR')) {
         throw Object.assign(new Error('操作已取消'), { code: 'ABORT_ERR' });
       }
-      throw dockerError(e);
+      return { ok: false, error: e };
     }
+  }
+
+  async function cli(args: string[], options?: { signal?: AbortSignal; timeout?: number }) {
+    const result = await probe(args, options);
+    if (!result.ok) throw dockerError(result.error);
+    return result.stdout;
   }
 
   async function list() {
@@ -373,10 +398,15 @@ function containers({ instance, docker = resolveDockerBinary() }: { instance: st
     });
   }
 
-  return { docker, env, tag, nameOf, cli, list };
+  return { docker, env, tag, nameOf, cli, probe, list };
 }
 
-function workspaces(instance: string, database: string, cli: ReturnType<typeof containers>['cli']) {
+function workspaces(
+  instance: string,
+  database: string,
+  cli: ReturnType<typeof containers>['cli'],
+  probe: ReturnType<typeof containers>['probe'],
+) {
   const volume = workspacesVolume(instance, database);
   const labels = ['octopus.managed=true', 'octopus.kind=workspaces', `octopus.instance=${database}`];
   let volumeOwned = false;
@@ -403,6 +433,26 @@ function workspaces(instance: string, database: string, cli: ReturnType<typeof c
     return cli(['run', '--rm', '--pull', 'never', '--network', 'none', '--read-only', '--user', '0:0',
       '--cap-drop', 'ALL', '--cap-add', 'CHOWN', '--cap-add', 'DAC_OVERRIDE', '--security-opt', 'no-new-privileges',
       '--mount', rootMount, DESKTOP_IMAGE, 'sh', '-ec', script, 'sh', ...args]);
+  }
+  function cleanupArgs(image: string, script: string, key: string) {
+    return ['run', '--rm', '--pull', 'never', '--network', 'none', '--read-only', '--user', '0:0',
+      '--cap-drop', 'ALL', '--cap-add', 'DAC_OVERRIDE', '--security-opt', 'no-new-privileges',
+      '--mount', rootMount, '--entrypoint', 'sh', image, '-ec', script, 'sh', key];
+  }
+  async function removeVolumePaths(script: string, key: string) {
+    if (!await owned()) return;
+    const primary = await probe(cleanupArgs(DESKTOP_IMAGE, script, key));
+    if (primary.ok) return;
+    if (!isMissingImageError(primary.error)) throw dockerError(primary.error);
+
+    for (const image of WORKSPACE_CLEANUP_FALLBACK_IMAGES) {
+      const hasImage = await probe(['image', 'inspect', image], { timeout: 5_000 });
+      if (!hasImage.ok) continue;
+      const fallback = await probe(cleanupArgs(image, script, key));
+      if (fallback.ok) return;
+      if (!isMissingImageError(fallback.error)) throw dockerError(fallback.error);
+    }
+    throw dockerError(primary.error);
   }
   return {
     ensureVolume,
@@ -456,13 +506,11 @@ function workspaces(instance: string, database: string, cli: ReturnType<typeof c
     },
     async remove(id: string) {
       prepared.delete(id);
-      if (!await owned()) return;
-      await modify('rm -rf --one-file-system -- "/workspaces/$1" "/workspaces/.git-data/$1"', workspaceKey(database, id));
+      await removeVolumePaths(WORKSPACE_REMOVE_SCRIPT, workspaceKey(database, id));
     },
     async removeShared(project: string) {
       preparedShared.delete(project);
-      if (!await owned()) return;
-      await modify('rm -rf --one-file-system -- "/workspaces/.shared/$1"', projectSharedKey(database, project));
+      await removeVolumePaths(SHARED_REMOVE_SCRIPT, projectSharedKey(database, project));
     },
   };
 }
@@ -472,7 +520,7 @@ async function removeDesktopAndWorkspace(docker: ReturnType<typeof containers>, 
   const owned = found && (database === undefined || found.database === database) ? found : undefined;
   if (owned?.status === 'running') await docker.cli(['stop', owned.name]);
   const owner = database ?? owned?.database;
-  if (owner) await workspaces(instance, owner, docker.cli).remove(id);
+  if (owner) await workspaces(instance, owner, docker.cli, docker.probe).remove(id);
   if (owned) await docker.cli(['rm', '-f', owned.name]);
   return owned !== undefined;
 }
@@ -488,7 +536,7 @@ export function createDesktops({ instance, database, docker: dockerPath, fsBridg
 }) {
   const dockerOps = containers({ instance, docker: dockerPath });
   const { docker, env, tag, nameOf, cli, list: listAll } = dockerOps;
-  const workspace = workspaces(instance, database, cli);
+  const workspace = workspaces(instance, database, cli, dockerOps.probe);
   const preparing = new Map<string, Promise<{ key: string; sharedKey?: string }>>();
   let prepareQueue: Promise<unknown> = Promise.resolve();
   function ensureWorkspace(id: string, project?: string) {

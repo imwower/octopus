@@ -489,3 +489,27 @@ test('system.alerts_dismiss 按 keys 与 at 精确批量忽略：不吞掉并发
   assert.deepEqual(afterDismissAll.paused_agents, []);
   assert.deepEqual(afterDismissAll.recent_errors, []);
 });
+
+test('system.alerts 对清理失败 worker 透出持久化脱敏原因并在原因变化时刷新事件键', async t => {
+  const { store, business, worker, user, setTime } = fixture(t);
+  const dirty = worker(business.id, 'dirty');
+  setTime('2026-12-06T09:50:00.000Z');
+  store.updateAgent(dirty, {
+    stopped_at: '2026-12-06T09:50:00.000Z',
+    sweep_failed_at: '2026-12-06T09:50:05.000Z',
+    sweep_failed_reason: '缺少工作区镜像 octopus-desktop:1，请管理员运行 pnpm desktop-image 后重试清理',
+  });
+  const schema = z.object({
+    paused_agents: z.array(z.object({ key: z.string(), address: z.string(), reason: z.string().nullable() })),
+  });
+  const first = schema.parse(ok(await user('system.alerts', {})));
+  assert.equal(first.paused_agents.length, 1);
+  assert.equal(first.paused_agents[0].reason, '缺少工作区镜像 octopus-desktop:1，请管理员运行 pnpm desktop-image 后重试清理');
+
+  store.updateAgent(dirty, {
+    sweep_failed_reason: 'Docker 服务不可用，请确认 Docker 已运行后重试清理',
+  });
+  const second = schema.parse(ok(await user('system.alerts', {})));
+  assert.equal(second.paused_agents[0].reason, 'Docker 服务不可用，请确认 Docker 已运行后重试清理');
+  assert.notEqual(second.paused_agents[0].key, first.paused_agents[0].key);
+});
