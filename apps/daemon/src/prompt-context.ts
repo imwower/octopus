@@ -1,5 +1,6 @@
 // 动态应用摘要索引：为 main / worker 的系统提示生成当前项目与频道已启用应用的精简索引与调用指南。
 import type { Agent } from './address.ts';
+import { sanitizeApprovalText } from './approval.ts';
 import { builtinAppSchemas, isAppConfigValid, PEER_CONNECTOR, type AppSchema, type ConfigValue } from './connector.ts';
 import { connectorEventDetails } from './events.ts';
 import { fetchOptions } from './fetch-app.ts';
@@ -34,6 +35,12 @@ const MAX_EVENTS = 5;
 const MAX_APP_LINE_CHARS = 360;
 
 const SENSITIVE_VALUE_RE = /https?:\/\/|\b(?:Bearer|Basic|Token)\s+\S+|\b(?:sk-|gh[pousr]_|ntk_|oct_|eyJ|AKIA|xox[baprs]-)\S+|-----BEGIN\s|[a-z0-9+.-]+:\/\/[^\s]*@|\b(?:password|passwd|secret|token|api[_-]?key|authorization)\s*[:=]\s*\S+/i;
+const ANSI_ESCAPE_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
+const CONTROL_CHARS_RE = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g;
+const DESC_URL_RE = /(?<![a-zA-Z0-9+.-])[a-z][a-z0-9+.-]*:\/\/[^\s"'`<>()[\]{}，。；、！？（）【】《》]+|(?<![a-zA-Z0-9._+-])git@[^\s"'`<>()[\]{}，。；、！？（）【】《》]+/gi;
+const DESC_TOKEN_SCHEME_RE = /\b(Token)([ \t]+)[\w.~+/-]+=*/gi;
+const DESC_EXTRA_SECRET_RE = /\b(?:gh[pousr]_|ntk_|eyJ|AKIA|xox[baprs]-)[\w.~+/-]+|-----BEGIN\b[^\r\n]*/gi;
+const PROMPT_MD_PREFIX_RE = /^(?:[#>*`~-]+\s*)+/;
 
 export interface AppAvailability {
   isAppValid?: (service: App) => boolean;
@@ -50,6 +57,30 @@ function firstLine(text: string | null | undefined, max: number): string {
   if (!text) return '';
   const line = text.split('\n').map(s => s.trim()).find(Boolean) ?? '';
   return truncate(line, max);
+}
+
+// 统一脱敏应用/连接器说明：去控制字符、取首个非空行、抹除 URL 与常见凭据/令牌并限长。
+export function sanitizeAppDescription(raw: string | null | undefined, maxChars: number): string {
+  if (!raw) return '';
+  const normalized = raw
+    .replace(/\r\n?/g, '\n')
+    .replace(ANSI_ESCAPE_RE, '')
+    .replace(CONTROL_CHARS_RE, '');
+  const line = normalized.split('\n').map(s => s.trim()).find(Boolean) ?? '';
+  if (!line) return '';
+  const redacted = sanitizeApprovalText(line.replace(DESC_URL_RE, '[REDACTED]'))
+    .replace(DESC_TOKEN_SCHEME_RE, '$1$2[REDACTED]')
+    .replace(DESC_EXTRA_SECRET_RE, '[REDACTED]');
+  return truncate(redacted, maxChars);
+}
+
+function promptAppDescription(raw: string | null | undefined, maxChars: number): string {
+  const clean = sanitizeAppDescription(raw, maxChars)
+    .replace(PROMPT_MD_PREFIX_RE, '')
+    .replace(/`+/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return truncate(clean, maxChars);
 }
 
 function isSafeString(raw: string): boolean {
@@ -213,7 +244,8 @@ export function buildAppIndex(store: Store, agent: Agent, availability?: AppAvai
       if (!on) { pushDisabled(safeName, service.enabled); continue; }
       if (!isAppValid(service)) continue;
       const commands = store.listAppCmds(service.name).filter(cmd => cmd.enabled).map(cmd => cmd.cmd);
-      if (commands.length) lines.push(truncate(`- ${safeName}：对等节点；命令：${commands.join('、')}（host="${safeName}"）`, MAX_APP_LINE_CHARS));
+      const peerDesc = promptAppDescription(service.description, MAX_DESC_CHARS) || '对等节点';
+      if (commands.length) lines.push(truncate(`- ${safeName}：说明=${JSON.stringify(peerDesc)}；命令：${commands.join('、')}（host="${safeName}"）`, MAX_APP_LINE_CHARS));
       continue;
     }
     const connectorName = service.connector ?? service.name;
@@ -229,7 +261,7 @@ export function buildAppIndex(store: Store, agent: Agent, availability?: AppAvai
     if (!enabledCmds.length) continue;
 
     const connector = store.getConnector(connectorName);
-    const desc = firstLine(connector?.description, MAX_DESC_CHARS) || `${connector?.protocol ?? 'connector'} 应用`;
+    const desc = promptAppDescription(service.description, MAX_DESC_CHARS) || promptAppDescription(connector?.description, MAX_DESC_CHARS) || `${connector?.protocol ?? 'connector'} 应用`;
     const safePrefix = truncate(connectorName, MAX_NAME_CHARS);
     const shortSamples = enabledCmds
       .filter(c => c.name.length <= MAX_CMD_NAME_CHARS)
@@ -262,7 +294,7 @@ export function buildAppIndex(store: Store, agent: Agent, availability?: AppAvai
         eventsSummary = activeEvents.length > MAX_EVENTS ? `${shown} 等 ${activeEvents.length} 项` : shown;
       }
     }
-    const parts = [`- ${safeName}：${desc}`, `命令：${cmdSummary}`];
+    const parts = [`- ${safeName}：说明=${JSON.stringify(desc)}`, `命令：${cmdSummary}`];
     if (opts) parts.push(`配置：${opts}`);
     if (eventsSummary) parts.push(`事件：${eventsSummary}`);
     lines.push(truncate(parts.join('；'), MAX_APP_LINE_CHARS));

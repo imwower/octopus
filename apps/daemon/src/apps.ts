@@ -715,7 +715,7 @@ export function createApps({ store, connectors, managedConnectors, cmds = () => 
           : !valid ? 'invalid_config'
           : null;
         return {
-          name: service.name, builtin: service.kind === 'builtin', kind: service.kind, connector: service.connector, config: service.config, options_schema: schema, needs_config: !valid,
+          name: service.name, builtin: service.kind === 'builtin', kind: service.kind, connector: service.connector, config: service.config, description: service.description, options_schema: schema, needs_config: !valid,
           enabled: service.enabled, toggleable: true,
           grantable: !FORBIDDEN_GRANT_WILDCARD_APPS.has(service.name.toLowerCase()) && !FORBIDDEN_GRANT_WILDCARD_APPS.has(appConnector(service).toLowerCase()),
           credential: record ? { id: record.id, name: record.name, type: record.type, status: record.status } : null,
@@ -865,11 +865,21 @@ export function createApps({ store, connectors, managedConnectors, cmds = () => 
         },
       });
 
+      const MAX_APP_DESCRIPTION_CHARS = 500;
+      function normalizeDescription(raw: string | undefined): string | undefined {
+        if (raw === undefined) return undefined;
+        const trimmed = raw.trim();
+        if (trimmed.length > MAX_APP_DESCRIPTION_CHARS) {
+          throw new CmdError('INVALID_ARGUMENTS', `应用说明最多 ${MAX_APP_DESCRIPTION_CHARS} 字`);
+        }
+        return trimmed;
+      }
+
       add({
         name: 'app.add', description: '选择程序，填写配置（含服务地址 base_url），按需绑定纯凭证并保存指令开关。',
-        schema: z.strictObject({ name: serviceName, kind: z.literal('connector').default('connector'), connector: text, credential: text.optional(), config: configInput.default({}), cmds: z.array(text).default([]) }),
+        schema: z.strictObject({ name: serviceName, kind: z.literal('connector').default('connector'), connector: text, credential: text.optional(), config: configInput.default({}), description: z.string().optional(), cmds: z.array(text).default([]) }),
         roles: ['user'], ownerOnly: true, risk: 'internal',
-        execute({ name, kind, connector, credential: id, config, cmds: chosen }) {
+        execute({ name, kind, connector, credential: id, config, description, cmds: chosen }) {
           if (DEFAULT_PROJECT_APPS.includes(name)) throw new CmdError('INVALID_ARGUMENTS', '该名称由内置应用使用');
           if (managedConnectors?.isManaged(connector) && !managedConnectors.isRunning(connector)) {
             throw new CmdError('INVALID_ARGUMENTS', '请先启动该官方连接器');
@@ -878,11 +888,12 @@ export function createApps({ store, connectors, managedConnectors, cmds = () => 
             throw new CmdError('INVALID_ARGUMENTS', '请选择有效的应用来源');
           }
           if (connector !== PEER_CONNECTOR && !NAME.test(name)) throw new CmdError('INVALID_ARGUMENTS', '服务名无效');
+          const nextDescription = normalizeDescription(description) ?? '';
           const created = store.transaction(() => {
             if (store.getApp(name)) throw new CmdError('INVALID_ARGUMENTS', `服务已存在：${name}`);
             const next = validated(connector, id ?? null, config, name);
             const at = now().toISOString();
-            store.addApp({ name, kind, connector, credential: id ?? null, config: next, created_at: at, updated_at: at });
+            store.addApp({ name, kind, connector, credential: id ?? null, config: next, description: nextDescription, created_at: at, updated_at: at });
             store.setAppCmds(name, plan(connector, connector === PEER_CONNECTOR && !chosen.length ? [...peerCommands] : chosen));
             return view(userApp(name));
           });
@@ -892,16 +903,19 @@ export function createApps({ store, connectors, managedConnectors, cmds = () => 
       });
 
       add({
-        name: 'app.update', description: '更新应用的启用状态、凭证、配置或整组指令开关。核心调度模块不可禁用。',
-        schema: z.strictObject({ name: serviceName, enabled: z.boolean().optional(), credential: text.nullable().optional(), config: configInput.optional(), cmds: z.array(text).optional() }),
+        name: 'app.update', description: '更新应用的启用状态、说明、凭证、配置或整组指令开关。核心调度模块不可禁用。',
+        schema: z.strictObject({ name: serviceName, enabled: z.boolean().optional(), credential: text.nullable().optional(), config: configInput.optional(), description: z.string().optional(), cmds: z.array(text).optional() }),
         roles: ['user'], ownerOnly: true, risk: 'internal',
-        async execute({ name, enabled: nextEnabled, credential: id, config, cmds: chosen }, { signal }) {
+        async execute({ name, enabled: nextEnabled, credential: id, config, description, cmds: chosen }, { signal }) {
           if (CORE_NON_DISABLEABLE.has(name)) {
             throw new CmdError('FORBIDDEN', `核心调度模块 ${name} 不可禁用`);
           }
-          if (name === FETCH) return updateFetch(config, id, chosen, nextEnabled);
+          if (name === FETCH) {
+            if (description !== undefined) throw new CmdError('INVALID_ARGUMENTS', '内置应用不支持修改说明');
+            return updateFetch(config, id, chosen, nextEnabled);
+          }
           if (name === BROWSER) {
-            if (id !== undefined || (config === undefined && chosen === undefined && nextEnabled === undefined)) {
+            if (id !== undefined || description !== undefined || (config === undefined && chosen === undefined && nextEnabled === undefined)) {
               throw new CmdError('INVALID_ARGUMENTS', '浏览器服务仅可修改启用状态、配置或指令开关');
             }
             const result = store.transaction(() => {
@@ -929,7 +943,7 @@ export function createApps({ store, connectors, managedConnectors, cmds = () => 
             return finish({ ...browserView(), rules_removed: result.rules_removed }, result.expired, { appsChanged: result.enabledChanged ? 'all' : undefined });
           }
           if (TOGGLEABLE_BUILTIN.has(name)) {
-            if (id !== undefined || config !== undefined || chosen !== undefined || nextEnabled === undefined) {
+            if (id !== undefined || config !== undefined || chosen !== undefined || description !== undefined || nextEnabled === undefined) {
               throw new CmdError('INVALID_ARGUMENTS', `内置应用 ${name} 仅支持修改启用状态`);
             }
             const result = store.transaction(() => {
@@ -942,18 +956,23 @@ export function createApps({ store, connectors, managedConnectors, cmds = () => 
             });
             return finish(builtinView(name), result.expired, { appsChanged: result.enabledChanged ? 'all' : undefined });
           }
-          if (nextEnabled !== undefined && id === undefined && config === undefined && chosen === undefined) {
+          const nextDescription = normalizeDescription(description);
+          if ((nextEnabled !== undefined || nextDescription !== undefined) && id === undefined && config === undefined && chosen === undefined) {
             const result = store.transaction(() => {
               const before = userApp(name);
               if (before.kind === 'node') throw new CmdError('INVALID_ARGUMENTS', '旧版节点应用已退役，仅支持删除');
-              store.updateApp(name, { enabled: nextEnabled, updated_at: now().toISOString() });
-              const expired = !nextEnabled && before.enabled
+              const finalEnabled = nextEnabled ?? before.enabled;
+              const finalDescription = nextDescription ?? before.description;
+              const enabledChanged = finalEnabled !== before.enabled;
+              const descriptionChanged = finalDescription !== before.description;
+              store.updateApp(name, { enabled: finalEnabled, description: finalDescription, updated_at: now().toISOString() });
+              const expired = !finalEnabled && before.enabled
                 ? mailbox.expireTarget(appTargetId(name), `应用 ${name} 已全局禁用`)
                 : { expired: [] as number[], after: () => {} };
               return {
                 expired,
-                node: appConnector(before) === PEER_CONNECTOR && nextEnabled !== before.enabled,
-                projects: nextEnabled !== before.enabled ? store.appProjects(name) : undefined,
+                node: appConnector(before) === PEER_CONNECTOR && enabledChanged,
+                projects: (enabledChanged || descriptionChanged) ? store.appProjects(name) : undefined,
               };
             });
             return finish({ ...view(userApp(name)), rules_removed: 0 }, result.expired, {
@@ -979,12 +998,14 @@ export function createApps({ store, connectors, managedConnectors, cmds = () => 
             const off = switches?.filter(s => !s.enabled && store.listAppCmds(name).some(c => c.cmd === s.cmd && c.enabled)) ?? [];
             const bindingChanged = nextId !== before.credential || !isDeepStrictEqual(before.config, next);
             const finalEnabled = nextEnabled ?? before.enabled;
+            const finalDescription = nextDescription ?? before.description;
+            const descriptionChanged = finalDescription !== before.description;
             const nodeBinding = appConnector(before) === PEER_CONNECTOR && (bindingChanged || finalEnabled !== before.enabled);
             if (bindingChanged || off.length) store.revokeTarget(target);
             const rules_removed = bindingChanged
               ? store.deleteRulesFor(target)
               : off.reduce((total, c) => total + store.deleteRulesFor(target, c.cmd), 0);
-            store.updateApp(name, { credential: nextId, config: next, enabled: finalEnabled, updated_at: now().toISOString() });
+            store.updateApp(name, { credential: nextId, config: next, description: finalDescription, enabled: finalEnabled, updated_at: now().toISOString() });
             if (switches) store.setAppCmds(name, switches);
             const expired = bindingChanged
               ? mailbox.expireTarget(target, `服务 ${name} 的配置或凭证已变更`)
@@ -997,7 +1018,7 @@ export function createApps({ store, connectors, managedConnectors, cmds = () => 
               expired,
               nodeBinding,
               previousGrant: typeof grant === 'string' ? grant : undefined,
-              projects: finalEnabled !== before.enabled ? store.appProjects(name) : undefined,
+              projects: (finalEnabled !== before.enabled || descriptionChanged) ? store.appProjects(name) : undefined,
             };
           });
           return finish({ ...view(userApp(name)), rules_removed: result.rules_removed }, result.expired, {

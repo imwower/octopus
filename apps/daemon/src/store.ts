@@ -446,7 +446,9 @@ const connectorCmdSchema = z.object({
 });
 const appSchema = z.object({
   name: z.string(), kind: z.enum(['connector', 'builtin', 'node']), connector: z.string().nullable(),
-  credential: z.string().nullable(), config: json(z.record(z.string(), configValue)), created_at: epoch, updated_at: epoch,
+  credential: z.string().nullable(), config: json(z.record(z.string(), configValue)),
+  description: z.string().default(''),
+  created_at: epoch, updated_at: epoch,
   enabled: z.number().transform(n => n === 1),
 });
 const appCmdSchema = z.object({ cmd: z.string(), enabled: z.number().transform(n => n === 1) });
@@ -705,7 +707,7 @@ export type Connector = z.output<typeof connectorSchema>;
 export type ConnectorCmd = z.output<typeof connectorCmdSchema>;
 export type PutConnectorCmdInput = Omit<ConnectorCmd, 'canvas_readable' | 'timeout_ms'> & { canvas_readable?: boolean; timeout_ms?: number | null };
 export type App = z.output<typeof appSchema>;
-export type NewApp = Omit<App, 'enabled'> & { enabled?: boolean };
+export type NewApp = Omit<App, 'enabled' | 'description'> & { enabled?: boolean; description?: string };
 export type AppCmd = z.output<typeof appCmdSchema>;
 export type AgentRecord = z.output<typeof agentSchema>;
 export type AgentChange = Partial<Pick<AgentRecord, 'session_id' | 'model' | 'grants' | 'targets' | 'pause_code' | 'pause_message' | 'failures' | 'retries' | 'unhandled_count' | 'paused_report' | 'stopped_at' | 'sweep_failed_at' | 'sweep_failed_reason' | 'emergency_locked'>>;
@@ -847,6 +849,7 @@ const COLUMN_MIGRATIONS: readonly [string, string, string][] = [
   ['messages', 'recalled_by', 'TEXT'],
   ['agent_turns', 'triggered_by', 'TEXT'],
   ['agent_sleep', 'triggered_by', 'TEXT'],
+  ['apps', 'description', "TEXT NOT NULL DEFAULT ''"],
 ];
 
 const SCHEMA = `
@@ -1077,6 +1080,7 @@ CREATE TABLE IF NOT EXISTS connector_cmds (
 CREATE UNIQUE INDEX IF NOT EXISTS connector_cmds_name ON connector_cmds (name);
 CREATE TABLE IF NOT EXISTS apps (
   name TEXT PRIMARY KEY, kind TEXT NOT NULL, connector TEXT, credential TEXT, config TEXT NOT NULL DEFAULT '{}',
+  description TEXT NOT NULL DEFAULT '',
   enabled INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS app_cmds (
@@ -1621,7 +1625,7 @@ export function openStore(path: string) {
       op = excluded.op, read_only = excluded.read_only, supported = excluded.supported, canvas_readable = excluded.canvas_readable, timeout_ms = excluded.timeout_ms`),
     deleteConnectorCmd: db.prepare('DELETE FROM connector_cmds WHERE name = ?'),
     deleteCmdSwitches: db.prepare('DELETE FROM app_cmds WHERE cmd = ?'),
-    addApp: db.prepare('INSERT INTO apps (name, kind, connector, credential, config, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'),
+    addApp: db.prepare('INSERT INTO apps (name, kind, connector, credential, config, description, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'),
     getApp: db.prepare('SELECT * FROM apps WHERE name = ?'),
     listApps: db.prepare('SELECT * FROM apps ORDER BY name'),
     deleteApp: db.prepare('DELETE FROM apps WHERE name = ?'),
@@ -2634,14 +2638,14 @@ export function openStore(path: string) {
       bumpConfig();
     },
     addApp(s: NewApp) {
-      statements.addApp.run(s.name, s.kind, s.connector, s.credential, JSON.stringify(s.config), s.enabled === false ? 0 : 1, Date.parse(s.created_at), Date.parse(s.updated_at));
+      statements.addApp.run(s.name, s.kind, s.connector, s.credential, JSON.stringify(s.config), s.description ?? '', s.enabled === false ? 0 : 1, Date.parse(s.created_at), Date.parse(s.updated_at));
       bumpConfig();
     },
     getApp,
     listApps(): App[] {
       return statements.listApps.all().map(r => appSchema.parse(r));
     },
-    updateApp(name: string, change: Partial<Pick<App, 'credential' | 'config' | 'updated_at' | 'enabled'>>) {
+    updateApp(name: string, change: Partial<Pick<App, 'credential' | 'config' | 'description' | 'updated_at' | 'enabled'>>) {
       updateByKey('apps', 'name', name, change, { parseDates: true, bump: true });
     },
     deleteApp(name: string) {

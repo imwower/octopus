@@ -357,6 +357,8 @@ export function projectPages(ctx) {
     const titleHtml = item.name !== item.id
       ? `<span class="item-name">${esc(item.name)}</span><code class="muted small" translate="no">${esc(item.id)}</code>`
       : `<code class="item-name" translate="no">${esc(item.name)}</code>`;
+    const desc = String(item.description ?? '').trim();
+    const descHtml = desc ? `<span class="cs-app-desc muted small" translate="no">${esc(desc)}</span>` : '';
     const offTag = item.enabled ? '' : '<span class="tag cs-app-off-tag">已停用</span>';
     const cmdsHtml = item.status === 'partial' && Array.isArray(item.granted_commands) && item.granted_commands.length
       ? `<span class="cs-app-cmds">${item.granted_commands.map(cmd => `<code translate="no">${esc(cmd)}</code>`).join('')}</span>`
@@ -367,6 +369,7 @@ export function projectPages(ctx) {
     return `<li class="cs-app-row${item.enabled ? '' : ' is-off'}">
       <div class="cs-app-main">
         <div class="cs-app-title">${titleHtml}${offTag}</div>
+        ${descHtml}
         ${cmdsHtml}
       </div>
       <div class="cs-app-meta">${memberAppStatusPill(item)}${reqBtn}</div>
@@ -399,9 +402,11 @@ export function projectPages(ctx) {
     const own = m.appsDraft ?? {}, off = p.disabled_apps ?? [];
     const rows = (p.apps ?? []).map(name => {
       const app = known.get(name);
-      if (app?.kind === 'node') return `<li class="psvc-item"><code class="psvc-name" translate="no">${esc(name)}</code>${appTag(app)}</li>`;
+      const desc = app && !app.builtin ? String(app.description ?? '').trim() : '';
+      const descHtml = desc ? `<span class="cs-app-desc muted small" translate="no">${esc(desc)}</span>` : '';
+      if (app?.kind === 'node') return `<li class="psvc-item"><div class="cs-svc-main"><code class="psvc-name" translate="no">${esc(name)}</code>${descHtml}</div>${appTag(app)}</li>`;
       const set = Object.hasOwn(own, name), on = set ? own[name] : !off.includes(name);
-      return `<li class="psvc-item${on ? '' : ' is-off'}"><code class="psvc-name">${esc(name)}</code>${set ? `<span class="tag">频道设置</span><button type="button" class="btn sm" data-act="cs-inherit" data-v="${esc(name)}"${m.busy ? ' disabled' : ''}>沿用项目</button>` : ''}
+      return `<li class="psvc-item${on ? '' : ' is-off'}"><div class="cs-svc-main"><code class="psvc-name" translate="no">${esc(name)}</code>${descHtml}</div>${set ? `<span class="tag">频道设置</span><button type="button" class="btn sm" data-act="cs-inherit" data-v="${esc(name)}"${m.busy ? ' disabled' : ''}>沿用项目</button>` : ''}
         <input type="checkbox" class="toggle" role="switch" aria-label="启用 ${esc(name)}" data-act="cs-toggle" data-v="${esc(name)}"${on ? ' checked' : ''}${m.busy ? ' disabled' : ''}></li>`;
     }).join('');
     return rows ? `<ul class="list psvc-list cs-svc">${rows}</ul>`

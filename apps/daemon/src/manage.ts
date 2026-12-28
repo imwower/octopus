@@ -13,6 +13,7 @@ import type { Daemon, Register } from './index.ts';
 import type { Mailbox } from './mailbox.ts';
 import type { Shell } from './shell.ts';
 import { appTargetId, staticAppOf, type Apps } from './apps.ts';
+import { sanitizeAppDescription } from './prompt-context.ts';
 import { computeRetryAt, DEFAULT_BACKOFF_MS } from './runner.ts';
 import { channelTriggerModes, DEFAULT_PROJECT_APPS, normalizeExpiresAt, projectKinds, type AgentRecord, type Channel, type Project, type Row, type Rule, type App, type Store } from './store.ts';
 
@@ -771,6 +772,7 @@ export function registerManageCmds(
   const BUILTIN_PROJECT_TOOL_ORDER = ['browser', 'fetch', 'artifact', 'ui', 'canvas', 'fs', 'shell'] as const;
   const OPERATIONAL_SET = new Set<string>(OPERATIONAL_CAPABILITY_APPS);
   const BUILTIN_TOOL_SET = new Set<string>(BUILTIN_PROJECT_TOOL_ORDER);
+  const MAX_CHANNEL_APP_DESC_CHARS = 120;
 
   function buildChannelAppsStatus(
     project: Project,
@@ -825,6 +827,10 @@ export function registerManageCmds(
       inProject: boolean,
     ) => {
       const { enabled, disabled_reason } = computeEnabled(id, inProject);
+      const rec = isCustomApp ? appByName.get(id) : undefined;
+      const description = isCustomApp
+        ? (sanitizeAppDescription(rec?.description, MAX_CHANNEL_APP_DESC_CHARS) || sanitizeAppDescription(rec?.connector ? store.getConnector(rec.connector)?.description : '', MAX_CHANNEL_APP_DESC_CHARS))
+        : '';
       const perm = evaluateMemberAppPermission(rules, {
         actorId,
         isOwner,
@@ -837,6 +843,7 @@ export function registerManageCmds(
       return {
         id,
         name: isCustomApp ? id : (BUILTIN_APP_DISPLAY_NAMES[id] ?? id),
+        description,
         kind,
         enabled,
         disabled_reason,

@@ -616,7 +616,7 @@ daemon 内部使用统一的协议解析与执行接口承载 `http` 与 `mcp` �
 
 - **已添加应用（`builtin: false`）**：
   - 基于一个已安装连接器（`kind: 'connector'`，含内置 `peer`）创建。旧 `kind: 'node'` 记录保留可删除，不再运行。设置页的「添加应用」只选择已安装的外部连接器，按「选择连接器 → 认证与选项 → 选择功能」创建。认证只绑定已有凭证。向导默认选中所有支持的功能，通过 `app.add` 的 `cmds` 列表一次保存选中的功能。
-  - 字段：名称 *（小写字母、数字和 `_`，字母开头，全局唯一，保存后不改）、来源连接器（创建后固定）、可选纯凭证（当 `options_schema.auth.mode === 'none'` 时隐藏）、业务配置 `config`（按连接器 `options_schema.fields` 渲染必填项与默认折叠的非必填项）、功能开关 `cmds`（每条功能独立启停，新增功能默认关闭并标“新增”）。
+  - 字段：名称 *（小写字母、数字和 `_`，字母开头，全局唯一，保存后不改）、来源连接器（创建后固定）、可选说明 `description`（自定义业务说明，最长 500 字符，留空时展示与 AI 上下文自动回退连接器默认说明，编辑传入空串可清空回退）、可选纯凭证（当 `options_schema.auth.mode === 'none'` 时隐藏）、业务配置 `config`（按连接器 `options_schema.fields` 渲染必填项与默认折叠的非必填项）、功能开关 `cmds`（每条功能独立启停，新增功能默认关闭并标“新增”）。
   - 同一连接器和同一条纯凭证可被多个应用复用，各应用目标（`app:<name>`）的命令开关、规则、审批和 worker 目标授予完全隔离。
   - 若所属连接器更新后新增了必填项且当前应用尚未填写，应用自动带 `needs_config: true`（界面显示「待补充配置」）。
 - **内置应用（`builtin: true`）**：
@@ -638,9 +638,9 @@ daemon 内部使用统一的协议解析与执行接口承载 `http` 与 `mcp` �
   - **Agent 分级暴露禁用状态**：`prompt-context` 不再彻底隐藏禁用应用，仅输出 1 行极简摘要（应用名 + 原因：全局已禁用 / 当前项目未开启，不展开命令细节）；`discover` / `describe` 统一保留禁用应用（含 `browser`）并带 `enabled: false` 与 `disabled_reason: 'app_disabled' | 'project_disabled' | 'cmd_disabled'`；`execute` 仍硬拦截返回 `CMD_DISABLED`（403）并附 `disabled_reason`，且不向普通项目暴露其他项目私密配置或内部系统管理应用。
 - **RPC 接口（均只给 user）**：
   - `app.get({ name })`：返回指定应用的同一详情结构，找不到时返回 `NOT_FOUND`。
-  - `app.list()`：返回「已添加」与「内置」全部应用（含 `name`、`builtin`、`kind`、`connector`、`credential`、`config`、`options_schema`、`needs_config`、`cmds`、`projects`）。
-  - `app.add({ name, connector, credential?, config?, cmds? })`：创建已添加应用（已安装连接器或内置 `peer`；不再新建旧 `kind: 'node'`，历史库中的旧记录仅保留只读列举与 `app.remove` 删除）。
-  - `app.update({ name, credential?, config?, cmds? })`：编辑已添加应用或带 `options_schema` 的内置应用（如 `fetch`）。
+  - `app.list()`：返回「已添加」与「内置」全部应用（含 `name`、`builtin`、`kind`、`connector`、`description`、`credential`、`config`、`options_schema`、`needs_config`、`cmds`、`projects`）。
+  - `app.add({ name, connector, description?, credential?, config?, cmds? })`：创建已添加应用（已安装连接器或内置 `peer`；不再新建旧 `kind: 'node'`，历史库中的旧记录仅保留只读列举与 `app.remove` 删除）。
+  - `app.update({ name, enabled?, description?, credential?, config?, cmds? })`：编辑已添加应用或带 `options_schema` 的内置应用（如 `fetch`，内置应用拒绝修改 `description`；仅修改 `description` 不触发凭证/配置失效或规则清理）。
   - `app.remove({ name })`：删除已添加应用（内置应用拒绝删除），连同其功能开关与规则一并清理，等待中的请求失效，凭证与连接器保留，并从各项目/频道移除。
   - `app.project_options({ name, project })`：查询应用的项目级字段、当前值及动态候选项。`peer` 的连接和能力摘要见 `app.get` 及第 6.8 节。
 - **目标锚定与失效规则**：
@@ -650,7 +650,7 @@ daemon 内部使用统一的协议解析与执行接口承载 `http` 与 `mcp` �
   - `connectors`：已安装外部连接器元数据（`name`, `protocol`, `spec`, `version`, `description`, `options_schema`, `read_at`, `created_at`, `updated_at`）。
   - `connector_cmds`：连接器功能快照（`connector`, `name`, `description`, `input_schema`, `op`, `read_only`, `supported`，列表由说明生成摘要）。
   - `credentials`：纯认证凭证元数据（移除旧 `targets` 列，仅存 `id`, `name`, `type`, `fields`, `version`, `has_secret`, `header_names`, `status`, `last_used_at`, `created_at`, `updated_at`）。
-  - `apps`：应用记录（`name`, `kind`, `connector`, `credential`, `config`, `enabled`, `created_at`, `updated_at` — 无 `engine` / `persist` 遗留列）。
+  - `apps`：应用记录（`name`, `kind`, `connector`, `credential`, `config`, `description`, `enabled`, `created_at`, `updated_at` — 无 `engine` / `persist` 遗留列，旧库启动时幂等迁移补齐 `description` 列）。
   - `app_cmds`：应用级功能开关（`app`, `cmd`, `enabled`，缺少记录表示新增并默认停用）。
   - `project_apps` / `channel_apps`：项目与频道的应用选用与启停覆盖。
 
@@ -864,7 +864,7 @@ daemon 从认证上下文解析调用者，不接受参数自报身份；按 `ho
 - **双身份用户模型（`users`）**：全系统仅设两种用户身份——`owner`（管理员）与 `member`（普通成员），不引入复杂 RBAC 角色矩阵，也不引入多 Agent 群聊（每个频道固定 1 个可见 `main` + 后台 `worker` + 跨节点 `peer`）。首次启动时将默认账号 `admin` 及 `admin-password.json` 无缝迁移为首位 `owner`。认证支持分账号密码哈希与独立暴力破解限流桶；`/login` 返回 `{ account, user_id, display_name, role, expires_at }`；`user.disable` 与 `user.reset_password` 立即作废目标会话并断开其活跃 `/ws` 连接；系统保护最后一名活跃 `owner` 不可被禁用或降级，且不允许 `owner` 禁用自己。
 - **用户与成员命令**：
   - 仅 `owner`（永不可预授权、永不可按需申请、永不被通配规则匹配）：`user.list`、`user.create`（支持事务内原子写入 `pregrants`）、`user.update`、`user.reset_password`、`user.disable`、`user.enable`、`rule.grant`、`rule.revoke`、`approval.decide`、`project.update`、`project.delete`、`role.get`、`role.update`、`ui.capability_revoke`、`system.config_update`、`event.ingest_key_*`、`browsers.clear_profile`、`browsers.engine_install`、`browsers.engine_update`、`peer.add`/`update`/`remove`/`probe`/`discover`、`account.*`/`provider.*`/`credential.*`/`token.grant_*`、以及含密钥配置的应用与连接器管理（`app.add/update/remove`、`connector.install/update/uninstall`）；HTTP 敏感端点（`POST /api/credentials/:id/reveal`、`DELETE /api/projects/:id`、`/browser/vnc/:id`）同样严格限于 `owner`。
-  - 活跃登录用户：`user.me`、`user.set_password`、`approval.request_grant`、`channel.members`、`channel.apps_status`；`user.directory` 向 `owner` 及已创建项目的普通成员开放。其中 `channel.apps_status({ channel })` 为只读脱敏摘要接口（需具备目标频道读取权），按当前用户与频道规则实时计算项目应用及非敏感运维能力的启用状态（全局 > 频道覆盖 > 项目停用）与有效授权状态（`owner` / `allowed_all` / `allowed_read` / `partial` / `needs_approval`、作用域 `user`/`channel`/`global`、`granted_commands`、`can_request`、`global_only`；非自定义应用的目标级通配规则归纳为 `partial` 并附脱敏目标标签），严格剔除凭证、接口地址、请求头、密钥与连接器配置；`project.list` / `project.get` 对非 `owner` 用户及非 `owner` 触发轮次的 `main` 隐藏 `project_options`；规则变更（审批落库、`rule.grant`、`rule.revoke`）经 `/ws` 向 `owner` 推送完整 `rule.updated`，对有目标项目/频道可见性的活跃受影响成员仅推送最小脱敏信号 `{ type: 'rule.updated' }`；项目应用增删停用及应用全局启停/删除向可见连接推送最小脱敏信号 `{ type: 'channel.apps_updated' }`。
+  - 活跃登录用户：`user.me`、`user.set_password`、`approval.request_grant`、`channel.members`、`channel.apps_status`；`user.directory` 向 `owner` 及已创建项目的普通成员开放。其中 `channel.apps_status({ channel })` 为只读脱敏摘要接口（需具备目标频道读取权），按当前用户与频道规则实时计算项目应用及非敏感运维能力的启用状态（全局 > 频道覆盖 > 项目停用）与有效授权状态（`owner` / `allowed_all` / `allowed_read` / `partial` / `needs_approval`、作用域 `user`/`channel`/`global`、`granted_commands`、`can_request`、`global_only`、`description` 有效说明；非自定义应用的目标级通配规则归纳为 `partial` 并附脱敏目标标签），严格剔除凭证、接口地址、请求头、密钥与连接器配置；`project.list` / `project.get` 对非 `owner` 用户及非 `owner` 触发轮次的 `main` 隐藏 `project_options`；规则变更（审批落库、`rule.grant`、`rule.revoke`）经 `/ws` 向 `owner` 推送完整 `rule.updated`，对有目标项目/频道可见性的活跃受影响成员仅推送最小脱敏信号 `{ type: 'rule.updated' }`；项目应用增删停用及应用全局启停/删除向可见连接推送最小脱敏信号 `{ type: 'channel.apps_updated' }`。
   - 开放成员按需申请与预授权的非敏感运维/自动化能力：`schedule.create/update/delete/run_now`（及按所属可见项目/频道隔离的 `schedule.list/get`）、`desktop.restart`、`desktop.recycle`、`event.emit`、`log.read`（仅限所属非内部业务项目）、`peer.delegate`、`browsers.list/activate_page/close_page/start/stop`（宿主机浏览器授权按全局 `scope='all'` 落库，不支持仅按频道授权）。其中混合命名空间（`event.*`、`browsers.*`、`peer.*`）在 `verdict()` 与 `ruleCoversRow()` 双层校验 `commandPolicy.ownerOnly`，确保 `*`/`*:read` 通配规则绝不命中任何 `ownerOnly` 命令。
   - 定时任务成员作用域与触发防提权：`schedules` 表持久化 `created_by`（owner 创建记 `null`，非 owner 创建记其账号 id）及 `queue_latest` 入队快照（`pending_prompt`、`pending_triggered_by`）；非 owner 仅能读写所属业务项目与所属频道的计划，且仅能修改、删除或手动运行自己创建的计划（禁止修改/删除/运行 owner 或其他成员的计划）。定时触发、事件触发与 `schedule.run_now` 均实时校验成员账号活跃且仍在目标频道，并统一经服务端记录的 `events.triggered_by`/`event_deliveries.triggered_by` 与 `effectiveScheduleTriggerer` 透传 `triggered_by`（两名不同非 owner 交集降级为受限哨兵），绝不信任事件 payload 自报字段，也绝不提权为 `owner`。跨节点非 owner 委派强制携带 `restricted: true` 并在对端以受限哨兵运行（对端未声明 `restricted_delegation` 能力时直接拒绝）。
   - 频道成员管理（`channel_members`）：`channel.member_add`（`owner` 可同时原子写入 `pregrants`）、`channel.member_remove` 对 `owner` 和该项目创建者开放（内部项目 `kind = 'internal'` 如 `octopus` 禁止添加 `member`）。历史频道启动迁移回填默认 `admin`，保持成员数 1、行为 100% 兼容。

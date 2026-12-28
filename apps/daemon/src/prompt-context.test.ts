@@ -160,7 +160,7 @@ test('buildAppIndex 仅列出当前项目/频道已启用且实际可用的应�
   assert.match(mainIndex, /artifact：/);
   assert.match(mainIndex, /browser：/);
   assert.match(mainIndex, /fetch：.*allow_domains=docs\.example\.com/);
-  assert.match(mainIndex, /my_git：代码仓库与 MR 自动化/);
+  assert.match(mainIndex, /my_git：说明="代码仓库与 MR 自动化"/);
   assert.match(mainIndex, /gitops\.\*（2 条：gitops\.list_mrs、gitops\.merge_mr；host="my_git"）/);
   assert.match(mainIndex, /配置：repos=team\/octopus, team\/web/);
   assert.match(mainIndex, /事件：gitops\.mr_opened（新建合并请求）、gitops\.pipeline_failed（流水线失败）/);
@@ -416,4 +416,106 @@ test('buildSkillIndex 只注入当前项目已启用技能摘要，遵守 4KiB �
   const bigIdx = buildSkillIndex(store, 'p1');
   assert.ok(Buffer.byteLength(bigIdx, 'utf8') <= MAX_SKILL_INDEX_BYTES, '索引总字节不得超过 4KiB 预算');
   assert.match(bigIdx, /另有 \d+ 个已启用技能未展开/);
+});
+
+test('buildAppIndex 优先展示自定义应用说明，留空时回退连接器默认说明', t => {
+  const store = openStore(':memory:');
+  t.after(() => store.close());
+  store.addChannel({ id: 'ch1', project: 'p1', name: '主频道', created_at: NOW });
+
+  store.addConnector({
+    name: 'git', protocol: 'http', spec: 'http://127.0.0.1:9997/git',
+    description: '在工作区操作 Git 仓库', version: '1.0.0',
+    options_schema: { auth: { mode: 'none' }, fields: [] },
+    created_at: NOW, updated_at: NOW, read_at: NOW,
+  });
+  store.addCredential({
+    id: 'crd_peer_tok', name: 'peer-tok', type: 'token', fields: {}, version: 1, has_secret: true, header_names: [],
+    status: 'ok', created_at: NOW, updated_at: NOW, last_used_at: null,
+    refresh_status: null, refresh_error: null, token_expires_at: null, refreshed_at: null,
+  });
+  store.putConnectorCmd({
+    name: 'git.status', connector: 'git', description: '查看状态',
+    input_schema: { type: 'object', properties: {} },
+    op: 'GET /status', read_only: true, supported: true,
+  });
+  store.addApp({
+    name: 'git_frontend', kind: 'connector', connector: 'git', credential: null,
+    description: '管理平台前端主仓\n补充第二行', config: {}, enabled: true, created_at: NOW, updated_at: NOW,
+  });
+  store.setAppCmds('git_frontend', [{ cmd: 'git.status', enabled: true }]);
+  store.addApp({
+    name: 'git_plain', kind: 'connector', connector: 'git', credential: null,
+    description: '   ', config: {}, enabled: true, created_at: NOW, updated_at: NOW,
+  });
+  store.setAppCmds('git_plain', [{ cmd: 'git.status', enabled: true }]);
+  store.addApp({
+    name: 'peer_edge', kind: 'connector', connector: 'peer', credential: 'crd_peer_tok',
+    description: '华东边缘执行节点\n第二行不展开', config: { endpoints: ['http://127.0.0.1:4100'] }, enabled: true, created_at: NOW, updated_at: NOW,
+  });
+  store.setAppCmds('peer_edge', [{ cmd: 'peer.delegate', enabled: true }]);
+  store.addApp({
+    name: 'peer_plain', kind: 'connector', connector: 'peer', credential: 'crd_peer_tok',
+    description: '', config: { endpoints: ['http://127.0.0.1:4101'] }, enabled: true, created_at: NOW, updated_at: NOW,
+  });
+  store.setAppCmds('peer_plain', [{ cmd: 'peer.delegate', enabled: true }]);
+  store.setProjectApps('p1', ['git_frontend', 'git_plain', 'peer_edge', 'peer_plain']);
+
+  const idx = buildAppIndex(store, agent('main', 'ch1'), { hasReadyBrowser: () => true });
+  assert.match(idx, /- git_frontend：说明="管理平台前端主仓"；命令：git\.\*（1 条：git\.status；host="git_frontend"）/);
+  assert.ok(!idx.includes('补充第二行'));
+  assert.match(idx, /- git_plain：说明="在工作区操作 Git 仓库"；命令：git\.\*（1 条：git\.status；host="git_plain"）/);
+  assert.match(idx, /- peer_edge：说明="华东边缘执行节点"；命令：peer\.delegate（host="peer_edge"）/);
+  assert.match(idx, /- peer_plain：说明="对等节点"；命令：peer\.delegate（host="peer_plain"）/);
+  assert.ok(!idx.includes('第二行不展开'));
+});
+
+test('buildAppIndex 清洗自定义与连接器默认说明中的 URL、凭据/令牌、控制字符与 Markdown 标题前缀', t => {
+  const store = openStore(':memory:');
+  t.after(() => store.close());
+  store.addChannel({ id: 'ch1', project: 'p1', name: '主频道', created_at: NOW });
+
+  store.addConnector({
+    name: 'unsafe_conn', protocol: 'http', spec: 'http://127.0.0.1:9996/spec',
+    description: '### \x1b[31m默认说明\x1b[0m ssh://deploy@git.example/repo api_key=secret-conn-key\x07\n第二行忽略',
+    version: '1.0.0',
+    options_schema: { auth: { mode: 'none' }, fields: [] },
+    created_at: NOW, updated_at: NOW, read_at: NOW,
+  });
+  store.putConnectorCmd({
+    name: 'unsafe_conn.ping', connector: 'unsafe_conn', description: '检查',
+    input_schema: { type: 'object', properties: {} },
+    op: 'GET /ping', read_only: true, supported: true,
+  });
+  store.addApp({
+    name: 'app_custom_dirty', kind: 'connector', connector: 'unsafe_conn', credential: null,
+    description: '## CRM https://internal.corp/api?tok=1 git@git.internal:team/app.git Bearer eyJsecretToken sk-live-999\x00\x07\n第二行',
+    config: {}, enabled: true, created_at: NOW, updated_at: NOW,
+  });
+  store.setAppCmds('app_custom_dirty', [{ cmd: 'unsafe_conn.ping', enabled: true }]);
+  store.addApp({
+    name: 'app_default_dirty', kind: 'connector', connector: 'unsafe_conn', credential: null,
+    description: '\x00\x07   ',
+    config: {}, enabled: true, created_at: NOW, updated_at: NOW,
+  });
+  store.setAppCmds('app_default_dirty', [{ cmd: 'unsafe_conn.ping', enabled: true }]);
+  store.setProjectApps('p1', ['app_custom_dirty', 'app_default_dirty']);
+
+  const idx = buildAppIndex(store, agent('main', 'ch1'), { hasReadyBrowser: () => true });
+  for (const leaked of [
+    'https://internal.corp',
+    'git@git.internal',
+    'ssh://deploy@git.example',
+    'eyJsecretToken',
+    'sk-live-999',
+    'secret-conn-key',
+    '\x00',
+    '\x07',
+    '\x1b[31m',
+    '第二行',
+  ]) {
+    assert.ok(!idx.includes(leaked), `buildAppIndex 不得泄露 ${JSON.stringify(leaked)}：\n${idx}`);
+  }
+  assert.match(idx, /- app_custom_dirty：说明="CRM \[REDACTED\] \[REDACTED\] Bearer \[REDACTED\] \[REDACTED\]"；命令：/);
+  assert.match(idx, /- app_default_dirty：说明="默认说明 \[REDACTED\] api_key=\[REDACTED\]"；命令：/);
 });

@@ -118,11 +118,23 @@ test('5 条 AI 只读脱敏摘要命令：严格脱敏、项目/频道隔离、�
   }
 
   // 2. 准备跨项目与含敏感载荷的测试数据
+  w.store.addConnector({
+    name: 'conn-dirty', protocol: 'http', spec: 'http://127.0.0.1:9995/spec',
+    description: '\x1b[31m默认接口\x1b[0m ssh://root@srv.example/srv Token tok-conn-99\x07\n隐藏行',
+    version: '1.0.0', options_schema: { auth: { mode: 'none' }, fields: [] },
+    created_at: NOW, updated_at: NOW, read_at: NOW,
+  });
   w.store.addApp({
-    name: 'crm', kind: 'connector', connector: 'conn-crm', credential: null, enabled: true, created_at: NOW, updated_at: NOW,
+    name: 'crm', kind: 'connector', connector: 'conn-crm', credential: null,
+    description: '客户资料与工单系统 https://crm.internal/api?k=1 Bearer sk-crm-secret\x07\n第二行',
+    enabled: true, created_at: NOW, updated_at: NOW,
     config: { base_url: 'https://internal.example.test/api?token=secret-999', header_hint: 'Bearer super-secret' },
   });
-  w.store.setProjectApps('p1', ['crm']);
+  w.store.addApp({
+    name: 'crm_fallback', kind: 'connector', connector: 'conn-dirty', credential: null,
+    description: '\x00   ', enabled: true, created_at: NOW, updated_at: NOW, config: {},
+  });
+  w.store.setProjectApps('p1', ['crm', 'crm_fallback']);
 
   w.store.transaction(() => {
     w.store.events.append('custom.deploy', { api_key: 'sk-live-do-not-leak', token: 'tok-123', body: 'sensitive' }, {
@@ -205,13 +217,14 @@ test('5 条 AI 只读脱敏摘要命令：严格脱敏、项目/频道隔离、�
   assert.ok(['FORBIDDEN', 'NOT_FOUND'].includes(failed(await mainCh1('event.summary', { channel: 'cx' })).code));
 
   const appsRes = ok(await mainCh1('project.apps_summary', {})) as {
-    project: string; channel: string; actor_role: string; items: Array<{ id: string; status: string }>;
+    project: string; channel: string; actor_role: string; items: Array<{ id: string; status: string; description: string }>;
   };
   assert.equal(appsRes.project, 'p1');
   assert.equal(appsRes.channel, 'ch1');
   assert.equal(appsRes.actor_role, 'owner');
-  assert.ok(appsRes.items.some(a => a.id === 'crm'));
-  assert.doesNotMatch(JSON.stringify(appsRes), /secret-999|super-secret|base_url|header_hint/);
+  assert.equal(appsRes.items.find(a => a.id === 'crm')?.description, '客户资料与工单系统 [REDACTED] Bearer [REDACTED]');
+  assert.equal(appsRes.items.find(a => a.id === 'crm_fallback')?.description, '默认接口 [REDACTED] Token [REDACTED]');
+  assert.doesNotMatch(JSON.stringify(appsRes), /secret-999|super-secret|base_url|header_hint|crm\.internal|sk-crm-secret|srv\.example|tok-conn-99|\\u0000|\\u0007|\\u001b/);
 
   const apprOwner = ok(await mainCh1('approval.summary', {})) as { approvals: Record<string, unknown>[]; total: number };
   assert.equal(apprOwner.approvals.length, 2);

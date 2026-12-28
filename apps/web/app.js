@@ -3022,12 +3022,16 @@ function queueStreamPatch(ch) {
   });
 }
 
+function hasVisibleStream(stream) {
+  return Boolean(stream?.text?.trim());
+}
+
 function syncStreamNode(sc, ch, { allowRemoveHeld = false } = {}) {
   const tlEl = sc?.querySelector('.tl');
   if (!tlEl || !timelineOf(ch).loaded) return false;
   const stream = P.streams.get(ch);
   let el = tlEl.querySelector('.tl-stream');
-  if (!stream || !stream.text) {
+  if (!hasVisibleStream(stream)) {
     if (el) {
       if (!allowRemoveHeld && P.heldStreams.has(ch)) return false;
       el.remove();
@@ -5754,7 +5758,8 @@ function render(replaceHash = false) {
     const t = tabOf(sc.dataset.ch), tl = timelineOf(sc.dataset.ch);
     if (tl.loaded) {
       P.heldStreams.delete(sc.dataset.ch);
-      if (timelineChanged || (P.streams.has(sc.dataset.ch) && !sc.querySelector('.tl-stream')) || (!P.streams.has(sc.dataset.ch) && sc.querySelector('.tl-stream'))) {
+      const streamVisible = hasVisibleStream(P.streams.get(sc.dataset.ch));
+      if (timelineChanged || (streamVisible && !sc.querySelector('.tl-stream')) || (!streamVisible && sc.querySelector('.tl-stream'))) {
         syncStreamNode(sc, sc.dataset.ch, { allowRemoveHeld: true });
       }
     }

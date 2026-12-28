@@ -778,7 +778,8 @@ button.stat:hover { border-color: var(--line-strong); background: var(--hover); 
 .psvc-actions { display: flex; flex: none; align-items: center; gap: 10px; white-space: nowrap; }
 .psvc-item .btn { flex: none; white-space: nowrap; }
 .psvc-item .btn:disabled { background: var(--sunken); border-color: var(--line); color: var(--muted); }
-.cs-svc .psvc-name { flex: 1; }
+.cs-svc-main { display: grid; gap: 2px; flex: 1 1 160px; min-width: 0; }
+.cs-app-desc { min-width: 0; overflow-wrap: anywhere; }
 .psvc-item.is-off .psvc-name, .psvc-item.is-off .psvc-cred { color: var(--muted); }
 .modal-actions .modal-left { order: -1; margin-right: auto; }
 .tok-pane .proj-svcs .svc-list, .card .proj-svcs .svc-list { border: 0; }
@@ -851,6 +852,7 @@ button.stat:hover { border-color: var(--line-strong); background: var(--hover); 
 .grp-item[aria-current="true"] { background: var(--accent-soft); color: var(--accent-text); }
 .pad-s { padding: 10px 12px; }
 .prog-detail { display: grid; align-content: start; gap: 12px; padding: 16px; }
+.prog-detail > p { min-width: 0; overflow-wrap: anywhere; }
 .debug summary { cursor: pointer; color: var(--accent-text); font-weight: 500; }
 .debug[open] { display: grid; gap: 6px; }
 
@@ -1818,6 +1820,7 @@ button.msg-quote:focus-visible { outline: 2px solid var(--accent); outline-offse
 }
 .app-identity { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 12px; align-items: start; }
 .app-identity > .kv { align-self: end; min-height: var(--ctrl-h); align-items: center; }
+.modal-app #f-description { min-height: 58px; }
 .app-required { border: 0; padding: 0; min-width: 0; }
 .app-options > div:not([hidden]) { display: grid; gap: 10px; margin-top: 10px; }
 .app-command { display: flex; align-items: center; gap: 10px; padding-inline-end: 6px; }

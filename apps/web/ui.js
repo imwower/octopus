@@ -56,13 +56,13 @@ export const opt = (v, l, cur, no) => `<option value="${esc(v)}" ${cur === v ? '
 export const ask = (text, act, id, label, danger = true) => `<div class="inline-ask">${text}<button class="btn sm ${danger ? 'danger-solid' : 'primary'}" data-act="${act}" data-id="${esc(id)}" data-ai-human-only="true">${label}</button><button class="btn sm" data-act="confirm-cancel" data-ai-safe-click="close_panel">取消</button></div>`;
 
 // 弹窗里的一个字段。密码和凭证内容（secret）不写进 HTML，渲染后由 app.js 从弹窗状态写回输入框。
-export function field(key, label, { req = false, type = 'text', hint = '', multi = false, secret = false, ac = 'off', disabled = false, aiId = '', sensitive = false, autosave = false } = {}, m) {
+export function field(key, label, { req = false, type = 'text', hint = '', multi = false, rows = 0, secret = false, ac = 'off', disabled = false, aiId = '', sensitive = false, autosave = false } = {}, m) {
   const err = m.errs[key];
   const aiAttrs = `${aiId ? ` data-ai-id="${esc(aiId)}"` : ''}${sensitive || secret ? ' data-ai-sensitive="true"' : ''}${autosave ? ' data-ai-autosave="true"' : ''}`;
   const a = `id="f-${key}" data-field="${key}"${secret ? ' data-secret="1"' : ''}${aiAttrs}${disabled ? ' disabled' : ''} ${err ? `aria-invalid="true" aria-describedby="e-${key}"` : ''}`;
   const v = secret ? '' : esc(m.form[key] ?? '');
   const input = multi
-    ? `<textarea class="txt area${secret ? ' secret' : ''}" ${a} autocomplete="off" spellcheck="false" placeholder="${esc(hint)}">${v}</textarea>`
+    ? `<textarea class="txt area${secret ? ' secret' : ''}" ${a}${rows ? ` rows="${rows}"` : ''} autocomplete="off" spellcheck="false" placeholder="${esc(hint)}">${v}</textarea>`
     : `<input class="txt" ${a} type="${type}" autocomplete="${ac}" spellcheck="false" value="${v}" placeholder="${esc(hint)}">`;
   return `<div class="field"><label for="f-${key}">${label}${req ? ' <span class="req" aria-hidden="true">*</span>' : ''}</label>
     ${input}${err ? `<span class="field-err" id="e-${key}">${esc(err)}</span>` : ''}</div>`;

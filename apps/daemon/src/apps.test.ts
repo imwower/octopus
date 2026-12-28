@@ -1359,3 +1359,110 @@ test('app.list 为内置应用与连接器命令暴露精确的 read_only 与 us
     ['shop.list_orders', true],
   ]);
 });
+
+test('自定义应用说明支持新建、编辑、清空、500 字上限、拒绝内置应用且仅改说明不撤销规则与审批', async t => {
+  const notified: Array<readonly string[] | 'all'> = [];
+  const dir = mkdtempSync(join(tmpdir(), 'octopus-apps-desc-'));
+  const store = openStore(join(dir, 'octopus.sqlite'));
+  t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+  store.addChannel({ id: 'ch1', project: 'p1', name: 'ch1', created_at: AT });
+  store.addCredential(DEV);
+  enlistAgent(store, W1, { grants: ['*'], targets: ['*'] });
+  const fake = fakeConnector();
+  fake.reads.set(DEV.id, READ);
+  fake.reads.set(`spec:${SHOP_SPEC}`, READ);
+  const connectors = createConnectors([{ program: fake.program, source: 'custom' }]);
+  const apps = createApps({
+    store,
+    connectors,
+    cmds: () => daemon.cmds(),
+  });
+  const mailbox = createMailbox({ store, turns: createTurns(store), readOnly: apps.readOnly, resolveTarget: apps.resolveTarget });
+  const daemon = createDaemon({
+    auth: createAuth({ passwords: openPasswords(dir) }), mailbox, dynamic: apps.dynamic, enabled: apps.enabled, disabledReason: apps.disabledReason, visible: apps.visible, version: apps.version,
+  });
+  registerManageCmds(daemon.register, store, { list: async () => [] }, { model: () => undefined, createProjectRoles: () => () => {} }, daemon.sockets, { apps, mailbox });
+  apps.register(daemon.register, mailbox, undefined, projects => { notified.push(projects); });
+  registerConnectors(daemon.register, { connectors, apps, store, mailbox, cmds: daemon.cmds });
+  const user = (name: string, args: unknown) => daemon.catalog.execute({ name, arguments: args }, USER);
+  const exec = (caller: string, name: string, args: unknown, request_id?: string) => daemon.catalog.execute({ name, arguments: args, request_id }, caller);
+
+  ok(await user('connector.install', { name: 'shop', spec: SHOP_SPEC, credential: DEV.name }));
+
+  // 1) app.add 写入并裁剪首尾空白，超 500 字与非字符串报错
+  assert.equal(failed(await user('app.add', {
+    name: 'shop_too_long', credential: DEV.id, connector: 'shop', config: { base_url: DEV_URL },
+    description: 'a'.repeat(501),
+  })).code, 'INVALID_ARGUMENTS');
+  assert.equal(failed(await user('app.add', {
+    name: 'shop_bad_type', credential: DEV.id, connector: 'shop', config: { base_url: DEV_URL },
+    description: 123,
+  })).code, 'INVALID_ARGUMENTS');
+
+  const added = z.looseObject({ name: z.string(), description: z.string() }).parse(ok(await user('app.add', {
+    name: 'shop_desc', credential: DEV.id, connector: 'shop', config: { base_url: DEV_URL },
+    cmds: ['shop.list_orders', 'shop.cancel_order'],
+    description: '  电商后台订单接口  ',
+  })));
+  assert.equal(added.description, '电商后台订单接口');
+  ok(await user('project.update', { id: 'p1', apps: ['shop_desc'] }));
+
+  // app.get 与 app.list 均返回已保存说明
+  const got = z.looseObject({ description: z.string() }).parse(ok(await user('app.get', { name: 'shop_desc' })));
+  assert.equal(got.description, '电商后台订单接口');
+  const listed = z.object({ apps: z.array(z.looseObject({ name: z.string(), description: z.string().optional() })) })
+    .parse(ok(await user('app.list', {}))).apps;
+  assert.equal(listed.find(a => a.name === 'shop_desc')?.description, '电商后台订单接口');
+
+  // 2) 建立一条已授予规则与一条等待审批，验证仅改 description（含编辑弹窗带原 config/credential 提交）不撤销规则/审批且触发状态通知
+  store.addRule({ scope: 'all', project: null, cmd: 'shop.list_orders', target_id: 'app:shop_desc', created_from: null, created_at: AT });
+  const pendingCall = exec(W1, 'shop.cancel_order', { host: 'shop_desc', id: 'ord-1' }, 'req-desc-keep');
+  await new Promise(resolve => setImmediate(resolve));
+  const waitingRow = store.waitingCalls().find(r => r.request_id === 'req-desc-keep');
+  assert.ok(waitingRow);
+
+  notified.length = 0;
+  const updated = z.looseObject({ description: z.string() }).parse(ok(await user('app.update', {
+    name: 'shop_desc',
+    description: '  主站订单管理（生产只读）  ',
+  })));
+  assert.equal(updated.description, '主站订单管理（生产只读）');
+  assert.deepEqual(notified, [['p1']]);
+  assert.equal(store.listRules().some(r => r.cmd === 'shop.list_orders' && r.target_id === 'app:shop_desc'), true, '仅改说明不得撤销规则');
+  assert.equal(store.waitingCalls().some(r => r.id === waitingRow.id), true, '仅改说明不得取消等待审批');
+
+  // 模拟编辑弹窗提交未变更的 credential/config 与新说明，同样不撤销规则与审批
+  notified.length = 0;
+  const updatedWithSameBinding = z.looseObject({ description: z.string(), rules_removed: z.number() }).parse(ok(await user('app.update', {
+    name: 'shop_desc',
+    credential: DEV.id,
+    config: { base_url: DEV_URL },
+    description: '主站订单管理（编辑弹窗保存）',
+  })));
+  assert.equal(updatedWithSameBinding.description, '主站订单管理（编辑弹窗保存）');
+  assert.equal(updatedWithSameBinding.rules_removed, 0);
+  assert.deepEqual(notified, [['p1']]);
+  assert.equal(store.listRules().some(r => r.cmd === 'shop.list_orders' && r.target_id === 'app:shop_desc'), true);
+  assert.equal(store.waitingCalls().some(r => r.id === waitingRow.id), true);
+
+  // 放行等待审批，避免悬空 promise
+  ok(await user('approval.decide', { id: waitingRow.id, decision: 'once' }));
+  ok(await pendingCall);
+
+  // 3) 空字符串清空说明，恢复回退态；500 字边界通过、501 字拒绝
+  const exact500 = '字'.repeat(500);
+  const upd500 = z.looseObject({ description: z.string() }).parse(ok(await user('app.update', { name: 'shop_desc', description: exact500 })));
+  assert.equal(upd500.description, exact500);
+  assert.equal(failed(await user('app.update', { name: 'shop_desc', description: '字'.repeat(501) })).code, 'INVALID_ARGUMENTS');
+  assert.equal(failed(await user('app.update', { name: 'shop_desc', description: 999 })).code, 'INVALID_ARGUMENTS');
+
+  const cleared = z.looseObject({ description: z.string() }).parse(ok(await user('app.update', { name: 'shop_desc', description: '   ' })));
+  assert.equal(cleared.description, '');
+  assert.equal(store.getApp('shop_desc')?.description, '');
+
+  // 4) 内置应用一律禁止修改 description
+  for (const builtinName of ['fetch', 'browser', 'fs', 'daemon']) {
+    const err = failed(await user('app.update', { name: builtinName, description: '不允许' }));
+    assert.ok(['INVALID_ARGUMENTS', 'FORBIDDEN'].includes(err.code), `${builtinName} 应拒绝修改说明，实际 ${err.code}`);
+  }
+});

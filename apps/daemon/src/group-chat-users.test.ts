@@ -2499,11 +2499,66 @@ test('20. channel.apps_status 脱敏摘要、权限/启用态优先级、project
     kind: 'connector',
     connector: 'http',
     credential: 'crd_secret123456',
+    description: '客户工单与合同系统\n第二行不展示',
     config: {
       base_url: 'https://secret.internal.example/api',
       api_key: 'sk-super-secret',
       headers: ['Authorization: Bearer tok-xyz'],
     },
+    enabled: true,
+    created_at: '2026-12-21T09:00:00.000Z',
+    updated_at: '2026-12-21T09:00:00.000Z',
+  });
+  w.store.addConnector({
+    name: 'git-fallback',
+    protocol: 'http',
+    spec: 'http://127.0.0.1:9999/git',
+    description: '连接器默认说明\n附注',
+    version: '1.0.0',
+    options_schema: { auth: { mode: 'none' }, fields: [] },
+    created_at: '2026-12-21T09:00:00.000Z',
+    updated_at: '2026-12-21T09:00:00.000Z',
+    read_at: '2026-12-21T09:00:00.000Z',
+  });
+  w.store.addApp({
+    name: 'git-default-desc',
+    kind: 'connector',
+    connector: 'git-fallback',
+    credential: null,
+    config: {},
+    enabled: true,
+    created_at: '2026-12-21T09:00:00.000Z',
+    updated_at: '2026-12-21T09:00:00.000Z',
+  });
+  w.store.addConnector({
+    name: 'dirty-conn',
+    protocol: 'http',
+    spec: 'http://127.0.0.1:9998/dirty',
+    description: '\x1b[31m默认仓\x1b[0m ssh://ops@repo.example/repo token=conn-secret-88\x07\n附注',
+    version: '1.0.0',
+    options_schema: { auth: { mode: 'none' }, fields: [] },
+    created_at: '2026-12-21T09:00:00.000Z',
+    updated_at: '2026-12-21T09:00:00.000Z',
+    read_at: '2026-12-21T09:00:00.000Z',
+  });
+  w.store.addApp({
+    name: 'dirty-custom-desc',
+    kind: 'connector',
+    connector: 'dirty-conn',
+    credential: null,
+    description: '工单 https://internal.corp/secret?k=1 git@git.internal:org/repo.git Bearer sk-live-777\x00\x07\n第二行',
+    config: {},
+    enabled: true,
+    created_at: '2026-12-21T09:00:00.000Z',
+    updated_at: '2026-12-21T09:00:00.000Z',
+  });
+  w.store.addApp({
+    name: 'dirty-default-desc',
+    kind: 'connector',
+    connector: 'dirty-conn',
+    credential: null,
+    description: '\x00\x07',
+    config: {},
     enabled: true,
     created_at: '2026-12-21T09:00:00.000Z',
     updated_at: '2026-12-21T09:00:00.000Z',
@@ -2519,7 +2574,7 @@ test('20. channel.apps_status 脱敏摘要、权限/启用态优先级、project
     updated_at: '2026-12-21T09:00:00.000Z',
   });
   const baseApps = w.store.projectApps('p1');
-  w.store.setProjectApps('p1', [...baseApps, 'crm-ops', 'legacy-node']);
+  w.store.setProjectApps('p1', [...baseApps, 'crm-ops', 'git-default-desc', 'dirty-custom-desc', 'dirty-default-desc', 'legacy-node']);
   w.store.setProjectOptions('p1', 'crm-ops', { webhook_secret: 'proj-sec-999' });
 
   // 1) project.list / project.get：owner 可见 project_options，非 owner 成员严格剥离
@@ -2554,7 +2609,7 @@ test('20. channel.apps_status 脱敏摘要、权限/启用态优先级、project
   }));
 
   type AppStatusItem = {
-    id: string; name: string; kind: 'app' | 'builtin'; enabled: boolean;
+    id: string; name: string; kind: 'app' | 'builtin'; description: string; enabled: boolean;
     disabled_reason: 'global' | 'project' | 'channel' | null;
     status: string; scope: string | null; granted_commands: string[];
     can_request: boolean; global_only: boolean;
@@ -2572,34 +2627,45 @@ test('20. channel.apps_status 脱敏摘要、权限/启用态优先级、project
   assert.equal(aliceStatus.items.some(i => i.id === 'legacy-node'), false, 'node/peer 应用必须排除');
   assert.equal(aliceStatus.items.some(i => i.id === 'daemon' || i.id === 'credential'), false, '禁止通配的内部管理前缀必须排除');
 
-  const expectedKeys = ['can_request', 'disabled_reason', 'enabled', 'global_only', 'granted_commands', 'id', 'kind', 'name', 'scope', 'status'];
+  const expectedKeys = ['can_request', 'description', 'disabled_reason', 'enabled', 'global_only', 'granted_commands', 'id', 'kind', 'name', 'scope', 'status'];
   for (const item of aliceStatus.items) {
     assert.deepEqual(Object.keys(item).sort(), expectedKeys, `item ${item.id} 只能包含严格白名单字段`);
   }
   const serialized = JSON.stringify(aliceStatus);
-  for (const secret of ['secret.internal.example', 'sk-super-secret', 'tok-xyz', 'crd_secret123456', 'proj-sec-999', 'hidden-node.internal', 'Authorization', 'base_url', 'credential_id']) {
+  for (const secret of [
+    'secret.internal.example', 'sk-super-secret', 'tok-xyz', 'crd_secret123456', 'proj-sec-999',
+    'hidden-node.internal', 'Authorization', 'base_url', 'credential_id',
+    'https://internal.corp', 'git@git.internal', 'sk-live-777', 'ssh://ops@repo.example', 'conn-secret-88',
+    '\\u0000', '\\u0007', '\\u001b',
+  ]) {
     assert.equal(serialized.includes(secret), false, `channel.apps_status 不得泄露 ${secret}`);
   }
 
   const byId = new Map(aliceStatus.items.map(i => [i.id, i]));
   assert.deepEqual(byId.get('schedules'), {
-    id: 'schedules', name: '定时任务', kind: 'builtin', enabled: true, disabled_reason: null,
+    id: 'schedules', name: '定时任务', kind: 'builtin', description: '', enabled: true, disabled_reason: null,
     status: 'allowed_all', scope: 'channel', granted_commands: [], can_request: false, global_only: false,
   });
   assert.deepEqual(byId.get('log'), {
-    id: 'log', name: '运行日志', kind: 'builtin', enabled: true, disabled_reason: null,
+    id: 'log', name: '运行日志', kind: 'builtin', description: '', enabled: true, disabled_reason: null,
     status: 'allowed_read', scope: 'user', granted_commands: [], can_request: true, global_only: false,
   });
   assert.deepEqual(byId.get('crm-ops'), {
-    id: 'crm-ops', name: 'crm-ops', kind: 'app', enabled: true, disabled_reason: null,
+    id: 'crm-ops', name: 'crm-ops', kind: 'app', description: '客户工单与合同系统', enabled: true, disabled_reason: null,
     status: 'partial', scope: 'user', granted_commands: ['crm.query'], can_request: true, global_only: false,
   });
+  assert.deepEqual(byId.get('git-default-desc'), {
+    id: 'git-default-desc', name: 'git-default-desc', kind: 'app', description: '连接器默认说明', enabled: true, disabled_reason: null,
+    status: 'needs_approval', scope: null, granted_commands: [], can_request: true, global_only: false,
+  });
+  assert.equal(byId.get('dirty-custom-desc')?.description, '工单 [REDACTED] [REDACTED] Bearer [REDACTED]');
+  assert.equal(byId.get('dirty-default-desc')?.description, '默认仓 [REDACTED] token=[REDACTED]');
   assert.deepEqual(byId.get('browsers'), {
-    id: 'browsers', name: '宿主机浏览器', kind: 'builtin', enabled: true, disabled_reason: null,
+    id: 'browsers', name: '宿主机浏览器', kind: 'builtin', description: '', enabled: true, disabled_reason: null,
     status: 'allowed_all', scope: 'global', granted_commands: [], can_request: false, global_only: true,
   });
   assert.deepEqual(byId.get('desktop'), {
-    id: 'desktop', name: '工作区环境', kind: 'builtin', enabled: true, disabled_reason: null,
+    id: 'desktop', name: '工作区环境', kind: 'builtin', description: '', enabled: true, disabled_reason: null,
     status: 'needs_approval', scope: null, granted_commands: [], can_request: true, global_only: false,
   });
 
@@ -2748,12 +2814,12 @@ test('20. channel.apps_status 脱敏摘要、权限/启用态优先级、project
   );
   const browsersItem = targetScopedStatus.items.find(i => i.id === 'browsers')!;
   assert.deepEqual(browsersItem, {
-    id: 'browsers', name: '宿主机浏览器', kind: 'builtin', enabled: true, disabled_reason: null,
+    id: 'browsers', name: '宿主机浏览器', description: '', kind: 'builtin', enabled: true, disabled_reason: null,
     status: 'partial', scope: 'global', granted_commands: ['chrome:*'], can_request: true, global_only: true,
   });
   const peerItem = targetScopedStatus.items.find(i => i.id === 'peer')!;
   assert.deepEqual(peerItem, {
-    id: 'peer', name: '跨节点委托', kind: 'builtin', enabled: true, disabled_reason: null,
+    id: 'peer', name: '跨节点委托', description: '', kind: 'builtin', enabled: true, disabled_reason: null,
     status: 'partial', scope: 'user', granted_commands: ['mini:*'], can_request: true, global_only: false,
   });
 

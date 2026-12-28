@@ -111,12 +111,12 @@ export const UI_TARGET_REGISTRY = {
     },
     '#settings/apps': {
       safe_clicks: ['settings.apps', 'settings.apps.add', 'settings.apps.add_empty', 'settings.apps.edit', 'settings.apps.item.*', 'settings.apps.tab.*', 'modal.app.more', 'modal.app.step.*', 'modal.app.next', 'modal.cancel', 'modal.close'],
-      fields: ['settings.apps.search', 'settings.apps.cmd_search', 'modal.app.name', 'modal.app.connector', 'modal.app.credential', 'modal.app.config.*'],
+      fields: ['settings.apps.search', 'settings.apps.cmd_search', 'modal.app.name', 'modal.app.description', 'modal.app.connector', 'modal.app.credential', 'modal.app.config.*'],
       human_only: ['settings.apps.toggle', 'settings.apps.delete', 'modal.app.save'],
       modals: {
         app: {
           trigger: 'settings.apps.add',
-          fields: ['modal.app.name', 'modal.app.connector', 'modal.app.credential', 'modal.app.config.*'],
+          fields: ['modal.app.name', 'modal.app.description', 'modal.app.connector', 'modal.app.credential', 'modal.app.config.*'],
           confirm_target: 'modal.app.save',
         },
       },

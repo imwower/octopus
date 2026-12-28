@@ -3643,10 +3643,17 @@ test('聊天真流式渲染：stream.delta 局部更新、正式 message 原子�
   b.act('login');
   await b.until(/给订单 1024 退款/, '默认频道的时间线已加载');
 
-  // 1. stream.delta 局部更新：不触发整条 #tl 重建，只更新 .tl-stream .md
+  // 0. 仅空白字符的前导 stream.delta 不创建空气泡，后续正文到达时保持 seq 连续并正常渲染
   const htmlBeforeDelta = b.html();
-  b.push({ type: 'stream.delta', project: 'acme-web', channel, stream_id: 'turn_1', seq: 1, delta: '你好，' });
-  b.push({ type: 'stream.delta', project: 'acme-web', channel, stream_id: 'turn_1', seq: 2, delta: '**世界**' });
+  b.push({ type: 'stream.delta', project: 'acme-web', channel, stream_id: 'turn_1', seq: 1, delta: ' ' });
+  b.push({ type: 'stream.delta', project: 'acme-web', channel, stream_id: 'turn_1', seq: 2, delta: '\n\n' });
+  b.flushFrame();
+  assert.equal(streamEl, null, '纯空白前导流增量不应创建空白 Bot 气泡');
+  assert.equal(b.html(), htmlBeforeDelta);
+
+  // 1. stream.delta 局部更新：不触发整条 #tl 重建，只更新 .tl-stream .md
+  b.push({ type: 'stream.delta', project: 'acme-web', channel, stream_id: 'turn_1', seq: 3, delta: '你好，' });
+  b.push({ type: 'stream.delta', project: 'acme-web', channel, stream_id: 'turn_1', seq: 4, delta: '**世界**' });
   b.flushFrame();
   assert.equal(b.html(), htmlBeforeDelta);
   assert.ok(streamEl, '应创建暂态流气泡');
@@ -3676,11 +3683,18 @@ test('聊天真流式渲染：stream.delta 局部更新、正式 message 原子�
   assert.match(b.html(), /<div class="msg bot" data-mark="9998"[^]*历史对话回复/);
   assert.match(b.html(), /<div class="msg bot" data-mark="9999"[^]*你好，<strong>世界<\/strong>/);
 
-  // 3. stream.end(null) 清理暂态气泡
+  // 3. stream.end(null) 清理暂态气泡；新流以纯空白覆盖旧流时亦移除旧气泡，待正文到达再渲染
   b.push({ type: 'stream.delta', project: 'acme-web', channel, stream_id: 'turn_2', seq: 1, delta: '将被取消' });
   b.flushFrame();
   assert.ok(streamEl);
-  b.push({ type: 'stream.end', project: 'acme-web', channel, stream_id: 'turn_2', message_id: null });
+  b.push({ type: 'stream.snapshot', project: 'acme-web', channel, stream_id: 'turn_2b', seq: 1, text: '\n  ', from: `main.${channel}.local` });
+  b.flushFrame();
+  assert.equal(streamEl, null, '纯空白新快照替换已有流气泡时应移除旧气泡');
+  b.push({ type: 'stream.delta', project: 'acme-web', channel, stream_id: 'turn_2b', seq: 2, delta: '将被取消' });
+  b.flushFrame();
+  assert.ok(streamEl, '空白快照后收到正文应渲染流气泡');
+  assert.equal(streamEl.dataset.streamId, 'turn_2b');
+  b.push({ type: 'stream.end', project: 'acme-web', channel, stream_id: 'turn_2b', message_id: null });
   b.flushFrame();
   assert.equal(streamEl, null, 'stream.end(null) 应清理暂态气泡');
 

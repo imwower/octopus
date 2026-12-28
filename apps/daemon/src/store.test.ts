@@ -45,7 +45,7 @@ test('connector_app_v1 使用新表，旧库打开失败且保留原结构', t =
   const columns = (table: string) => db.prepare(`PRAGMA table_info(${table})`).all().map(row => row.name);
   assert.deepEqual(columns('connectors'), ['name', 'protocol', 'spec', 'options_schema', 'version', 'description', 'created_at', 'updated_at', 'read_at']);
   assert.deepEqual(columns('connector_cmds'), ['name', 'connector', 'description', 'input_schema', 'op', 'read_only', 'supported', 'canvas_readable', 'timeout_ms']);
-  assert.deepEqual(columns('apps'), ['name', 'kind', 'connector', 'credential', 'config', 'enabled', 'created_at', 'updated_at']);
+  assert.deepEqual(columns('apps'), ['name', 'kind', 'connector', 'credential', 'config', 'description', 'enabled', 'created_at', 'updated_at']);
   assert.deepEqual(columns('credentials'), ['id', 'name', 'type', 'fields', 'version', 'has_secret', 'header_names', 'status', 'created_at', 'updated_at', 'last_used_at', 'refresh_status', 'refresh_error', 'token_expires_at', 'refreshed_at']);
   assert.deepEqual(columns('app_cmds'), ['app', 'cmd', 'enabled']);
   assert.deepEqual(columns('project_apps'), ['project', 'app', 'enabled', 'options_json']);
@@ -432,4 +432,39 @@ test('启动一次性迁移：旧 3 角色库 chat 历史无缝迁移为 main，
   assert.equal(store.providerSessions.get('main.ch1.local', 'prov')?.external_id, 'ext-main');
   assert.equal(store.nativeOpenAiHistory.get('chat.ch1.local', 'prov', 'sess-chat'), undefined);
   assert.ok(store.nativeOpenAiHistory.get('main.ch1.local', 'prov', 'sess-main') !== undefined);
+});
+
+test('旧库 apps 表缺失 description 列时启动自动补列且幂等保留自定义说明', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'octopus-store-app-desc-'));
+  const file = join(dir, 'octopus.sqlite');
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  openStore(file).close();
+  const legacy = new DatabaseSync(file);
+  legacy.exec(`
+    DROP TABLE apps;
+    CREATE TABLE apps (
+      name TEXT PRIMARY KEY,
+      kind TEXT NOT NULL,
+      connector TEXT,
+      credential TEXT,
+      config TEXT NOT NULL DEFAULT '{}',
+      enabled INTEGER NOT NULL DEFAULT 1,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+    INSERT INTO apps (name, kind, connector, credential, config, enabled, created_at, updated_at)
+    VALUES ('git_legacy', 'connector', 'git', NULL, '{}', 1, ${Date.parse('2026-12-20T00:00:00.000Z')}, ${Date.parse('2026-12-20T00:00:00.000Z')});
+  `);
+  legacy.close();
+
+  const s1 = openStore(file);
+  assert.equal(s1.getApp('git_legacy')?.description, '');
+  s1.updateApp('git_legacy', { description: '核心业务仓库', updated_at: '2026-12-21T00:00:00.000Z' });
+  assert.equal(s1.getApp('git_legacy')?.description, '核心业务仓库');
+  s1.close();
+
+  const s2 = openStore(file);
+  t.after(() => s2.close());
+  assert.equal(s2.getApp('git_legacy')?.description, '核心业务仓库');
 });

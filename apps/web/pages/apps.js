@@ -10,6 +10,9 @@ const configSelector = key => `[id="f-${key}"]`;
 const configured = v => Array.isArray(v) ? v.length > 0 : v !== undefined && v !== null && v !== '';
 const needTag = app => app.needs_config ? '<span class="tag warn">待补充配置</span>' : '';
 const disabledTag = app => app.enabled === false ? '<span class="tag">已禁用</span>' : '';
+const MAX_APP_DESC = 500;
+const normDesc = raw => String(raw ?? '').replace(/\r\n?/g, '\n');
+const descriptionError = raw => normDesc(raw).trim().length > MAX_APP_DESC ? '应用说明最多 500 字' : '';
 const ENGINE_ERRORS = new Set(['Docker 未运行，无法安装容器引擎。', '安装失败，请检查 Docker 与网络后重试。']);
 const engineError = message => ENGINE_ERRORS.has(message) ? message : '无法保存，请重试。';
 const SYSTEM_EVENTS = new Set([
@@ -39,7 +42,7 @@ export function appPages(ctx) {
     const got = ctx.need('apps', 'connectors', 'credentials');
     if (got.block) return `${head}<div class="scroll"><div class="pad">${got.block}</div></div>`;
     return resourceList({ head, items: apps(), state: st(), searchId: 'svc-q', searchLabel: '搜索应用、凭证或功能', searchAiId: 'settings.apps.search', rowAiPrefix: 'settings.apps.item', select: 'svc-sel', detail,
-      matches: (a, q) => a.name.toLowerCase().includes(q) || a.credential?.name.toLowerCase().includes(q) || a.cmds.some(c => c.name.toLowerCase().includes(q)),
+      matches: (a, q) => a.name.toLowerCase().includes(q) || String(a.description ?? '').toLowerCase().includes(q) || a.credential?.name.toLowerCase().includes(q) || a.cmds.some(c => c.name.toLowerCase().includes(q)),
       rowClass: a => a.enabled === false ? ' is-off' : '', rowTag: a => legacyTag(a) || needTag(a) || disabledTag(a),
       noMatch: '没有匹配的应用或功能', empty: '<li class="card-empty"><span>还没有应用</span><button class="btn sm primary" id="svc-add-empty" data-act="svc-add" data-ai-id="settings.apps.add_empty" data-ai-safe-click="open_form">添加应用</button></li>',
     });
@@ -73,8 +76,11 @@ export function appPages(ctx) {
     const browser = a.name === 'browser', peer = isPeer(a);
     const conn = connectorOf(a.connector);
     const official = Boolean(a.builtin) || isOfficialConnector(conn);
-    const rawDesc = String(a.description || conn?.description || '').trim();
-    const descInfo = rawDesc ? connectorDescription(conn, rawDesc) : null;
+    const customDesc = String(a.description ?? '').trim();
+    const connDesc = String(conn?.description ?? '').trim();
+    const descInfo = customDesc
+      ? { text: customDesc, translatable: false }
+      : (connDesc ? connectorDescription(conn, connDesc) : null);
     const ingest = a.event_ingest_key_set;
     const ingestFact = typeof ingest !== 'boolean' || (schema?.ws && !schema?.workspace) ? ''
       : `<dt>HTTP 入站令牌</dt><dd class="svc-chips"><span>${ingest ? '已签发' : '未签发'}</span><button class="btn sm" id="svc-ingest-issue" data-act="svc-ingest-issue" data-v="${id}" data-ai-human-only="true">${ingest ? '重置入站令牌' : '生成入站令牌'}</button>${ingest ? `<button class="btn sm danger" id="svc-ingest-revoke" data-act="svc-ingest-revoke" data-v="${id}" data-ai-human-only="true">吊销令牌</button>` : ''}</dd>`;
@@ -359,7 +365,8 @@ export function appPages(ctx) {
       const installed = connectors().filter(c => c.state !== 'stopped' && c.state !== 'starting');
       const official = isOfficialConnector(connectorOf(m.connector));
       const connector = `<label class="field"><span>连接器 <span class="req" aria-hidden="true">*</span></span><select class="sel" id="svc-connector" data-ai-id="modal.app.connector"${installed.length ? '' : ' disabled'}${m.errs.connector ? ' aria-invalid="true" aria-describedby="svc-connector-error"' : ''}><option value="">${installed.length ? '请选择连接器' : '暂无已安装连接器'}</option>${installed.map(c => opt(c.name, c.name === 'peer' ? '节点' : esc(c.name), m.connector, !c.builtin)).join('')}</select>${m.errs.connector ? `<span class="field-err" id="svc-connector-error">${esc(m.errs.connector)}</span>` : ''}</label>`;
-      const content = m.step === 1 ? `<div class="app-identity">${name}${connector}</div>`
+      const desc = field('description', '说明', { multi: true, rows: 2, aiId: 'modal.app.description' }, m);
+      const content = m.step === 1 ? `<div class="app-identity">${name}${connector}</div>${desc}`
         : m.step === 2 ? appOptions(m, schema, official) || '<p class="muted small">该连接器无需额外配置</p>' : wizardCommands(m);
       const next = m.step === 3 ? `<button class="btn primary" id="svc-save" data-act="svc-save" data-ai-id="modal.app.save" data-ai-human-only="true"${m.busy || (m.connector === 'peer' && m.off.length === connectorOf(m.connector).cmds.length) ? ' disabled' : ''}>完成</button>`
         : `<button class="btn primary" id="svc-next" data-act="svc-next" data-ai-id="modal.app.next" data-ai-safe-click="switch_tab"${installed.length ? '' : ' disabled'}>下一步</button>`;
@@ -369,7 +376,8 @@ export function appPages(ctx) {
     const official = Boolean(editing.builtin) || isOfficialConnector(connectorOf(editing.connector));
     const staticName = `<dl class="kv"><dt>名称</dt><dd><code translate="no">${esc(editing.name)}</code></dd></dl>`;
     const connector = editing.builtin ? '' : `<dl class="kv"><dt>连接器</dt><dd>${isPeer(editing) ? '节点' : `<code translate="no">${esc(editing.connector)}</code>`}</dd></dl>`;
-    return { title: `编辑 ${editing.name}`, modalClass: 'modal-md modal-app', fixed: true, close: true, body: `<div class="app-identity">${staticName}${connector}</div>${appOptions(m, schema, official)}`, actions: `<button class="btn primary" id="svc-save" data-act="svc-save" data-ai-id="modal.app.save" data-ai-human-only="true"${m.busy ? ' disabled' : ''}>保存</button>` };
+    const desc = editing.builtin ? '' : field('description', '说明', { multi: true, rows: 2, aiId: 'modal.app.description' }, m);
+    return { title: `编辑 ${editing.name}`, modalClass: 'modal-md modal-app', fixed: true, close: true, body: `<div class="app-identity">${staticName}${connector}</div>${desc}${appOptions(m, schema, official)}`, actions: `<button class="btn primary" id="svc-save" data-act="svc-save" data-ai-id="modal.app.save" data-ai-human-only="true"${m.busy ? ' disabled' : ''}>保存</button>` };
   }
 
   function goStep(m, step) {
@@ -379,9 +387,14 @@ export function appPages(ctx) {
 
   function validateIdentity(m) {
     const name = String(m.form.name ?? '').trim(), nameError = appNameError(name, apps(), m.connector === 'peer');
-    const errs = { ...(nameError ? { name: nameError } : {}), ...(!schemaOf(m) ? { connector: '请选择连接器' } : {}) };
+    const descError = descriptionError(m.form.description);
+    const errs = {
+      ...(nameError ? { name: nameError } : {}),
+      ...(!schemaOf(m) ? { connector: '请选择连接器' } : {}),
+      ...(descError ? { description: descError } : {}),
+    };
     if (Object.keys(errs).length) {
-      ctx.failModal(errs, nameError ? '#f-name' : '#svc-connector');
+      ctx.failModal(errs, nameError ? '#f-name' : !schemaOf(m) ? '#svc-connector' : '#f-description');
       return false;
     }
     return true;
@@ -416,12 +429,21 @@ export function appPages(ctx) {
     ctx.readModal();
     const editing = byName(m.id), name = editing?.name ?? String(m.form.name ?? '').trim();
     if (!editing && !validateIdentity(m)) { m.step = 1; ctx.render(); return; }
+    if (editing && !editing.builtin) {
+      const descError = descriptionError(m.form.description);
+      if (descError) { ctx.failModal({ description: descError }, '#f-description'); ctx.render(); return; }
+    }
     const schema = schemaOf(m), options = validateOptions(m, schema);
     if (!options) { if (!editing) m.step = 2; ctx.render(); return; }
     const { config, nextCred } = options;
     const credential = nextCred ? { credential: nextCred } : editing?.credential ? { credential: null } : {};
+    const desc = normDesc(m.form.description).trim();
+    const origDescription = m.origDescription ?? normDesc(editing?.description);
+    const description = editing
+      ? (editing.builtin || desc === origDescription ? {} : { description: desc })
+      : (desc ? { description: desc } : {});
     const source = editing ? {} : { ...(m.connector === 'peer' ? { kind: 'connector' } : {}), connector: m.connector, cmds: connectorOf(m.connector).cmds.filter(c => c.supported !== false && !m.off.includes(c.name)).map(c => c.name) };
-    await ctx.submit(m, `app:${name}`, editing ? 'app.update' : 'app.add', { name, ...source, ...credential, config }, {
+    await ctx.submit(m, `app:${name}`, editing ? 'app.update' : 'app.add', { name, ...source, ...description, ...credential, config }, {
       done(_, current) {
         const S = st();
         if (current) Object.assign(S, { sel: name, q: '' });
@@ -432,6 +454,7 @@ export function appPages(ctx) {
       fail(error) {
         const key = error.code === 'INVALID_ARGUMENTS' && /^配置字段值无效：(.+)$/.exec(error.detail)?.[1];
         if (key && schema.fields.some(f => f.name === key)) { if (!editing) m.step = 2; m.more = true; ctx.failModal({ [`config:${key}`]: '请检查输入值' }, configSelector(`config:${key}`)); }
+        else if (error.code === 'INVALID_ARGUMENTS' && error.detail === `应用说明最多 ${MAX_APP_DESC} 字`) { if (!editing) m.step = 1; ctx.failModal({ description: error.detail }, '#f-description'); }
         else if (!editing && error.code === 'INVALID_ARGUMENTS' && error.detail === `服务已存在：${name}`) { m.step = 1; ctx.failModal({ name: '已有同名应用' }); }
         else ctx.failModal({ _: '无法保存，请重试。' }, '#svc-save');
       },
@@ -499,7 +522,7 @@ export function appPages(ctx) {
         const form = Object.fromEntries(fields.filter(f => Object.hasOwn(a.config, f.name)).map(f => [`config:${f.name}`, a.config[f.name]]));
         const more = (schema.auth.mode === 'none' && !fields.some(f => f.required))
           || fields.some(f => !f.required && configured(a.config[f.name]));
-        ctx.openModal({ kind: 'svc', id: a.name, connector: a.connector, cred: acceptedCred(schema, a.credential?.id), form: { ...form, name: a.name }, more }, el);
+        ctx.openModal({ kind: 'svc', id: a.name, connector: a.connector, cred: acceptedCred(schema, a.credential?.id), origDescription: a.builtin ? '' : normDesc(a.description), form: { ...form, name: a.name, ...(a.builtin ? {} : { description: a.description ?? '' }) }, more }, el);
         ctx.S.focus = '.modal select, .modal input:not([readonly]), .modal textarea, .modal button';
       },
       'svc-more': () => { ctx.readModal(); ctx.P.modal.more = !ctx.P.modal.more; ctx.S.focus = '#svc-more'; },
@@ -556,7 +579,7 @@ export function appPages(ctx) {
       if (e.target.id === 'svc-connector') {
         ctx.readModal();
         const draft = connectorDraft(e.target.value);
-        Object.assign(m, { ...draft, form: { ...draft.form, name: m.form.name }, errs: {} });
+        Object.assign(m, { ...draft, form: { ...draft.form, name: m.form.name, description: m.form.description ?? '' }, errs: {} });
         return true;
       }
       if (e.target.id === 'svc-credential') { m.cred = e.target.value || null; delete m.errs.cred; return true; }

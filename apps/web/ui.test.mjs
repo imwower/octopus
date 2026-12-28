@@ -3715,3 +3715,189 @@ test('成员频道设置应用页：两 tab 展示、权限胶囊/已停用态�
   assert.deepEqual(calls, []);
   assert.ok(Array.isArray(refreshed));
 });
+
+test('应用可编辑说明：新建/编辑弹窗表单、清空回退、详情头回退、频道设置展示与三语翻译', async () => {
+  const { appPages } = await import('./pages/apps.js');
+  const { projectPages } = await import('./pages/project.js');
+
+  const submitted = [];
+  const state = {};
+  const gitConnector = {
+    name: 'git',
+    description: '在工作区操作 Git 仓库',
+    options_schema: { auth: { mode: 'optional', types: ['token'] }, fields: [{ name: 'default_branch', label: '默认分支', type: 'text' }] },
+    cmds: [],
+  };
+  const customApp = {
+    name: 'git_web', connector: 'git', builtin: false, kind: 'connector',
+    description: '管理平台前端主仓\n补充第二行',
+    credential: null, config: { default_branch: 'main' },
+    options_schema: gitConnector.options_schema,
+    cmds: [], projects: ['p1'], enabled: true,
+  };
+  const blankDescApp = {
+    name: 'git_blank', connector: 'git', builtin: false, kind: 'connector',
+    description: '   ',
+    credential: null, config: {},
+    options_schema: gitConnector.options_schema,
+    cmds: [], projects: ['p1'], enabled: true,
+  };
+  const builtinApp = {
+    name: 'fetch', connector: null, builtin: true, kind: 'builtin',
+    description: '抓取网页内容',
+    credential: null, config: {},
+    options_schema: { auth: { mode: 'none' }, fields: [] },
+    cmds: [], projects: ['p1'], enabled: true,
+  };
+
+  const P = {
+    modal: null,
+    busy: {},
+    me: { account: 'admin', user_id: 'admin', role: 'owner' },
+    projects: [{ id: 'p1', name: '项目一', apps: ['git_web', 'git_blank'] }],
+    channels: [{ id: 'ch1', project: 'p1', name: '主频道', apps: {} }],
+  };
+  const dataMap = {
+    apps: [customApp, blankDescApp, builtinApp],
+    connectors: [gitConnector],
+    credentials: [],
+    browsers: [],
+    engines: [],
+  };
+  const ctx = {
+    S: { focus: null, view: 'settings', set: 'apps', channel: 'ch1', project: 'p1' },
+    P,
+    state: (k, init) => (state[k] ??= init()),
+    data: k => ({ value: dataMap[k] ?? [] }),
+    need: (...keys) => ({ values: keys.map(k => dataMap[k] ?? []) }),
+    projectOf: id => P.projects.find(p => p.id === id),
+    channelOf: id => P.channels.find(c => c.id === id),
+    hasProviderPause: () => false,
+    time: () => '12:00',
+    toast: () => {},
+    openModal: m => { P.modal = { errs: {}, ...m }; },
+    readModal: () => {},
+    failModal: errs => { P.modal.errs = errs; },
+    closeModal: () => { P.modal = null; },
+    render: () => {},
+    submit: async (_m, _key, cmd, args) => { submitted.push({ cmd, args }); },
+    refresh: async () => {},
+    refreshRules: () => {},
+    refreshApprovals: () => {},
+    gone: () => false,
+    go: () => {},
+  };
+
+  const appMod = appPages(ctx);
+
+  // 1) 详情头：有自定义说明时按原样 translate="no" 展示，空白说明回退连接器默认说明
+  appMod.acts['svc-sel']({ dataset: { v: 'git_web' } });
+  const detailCustom = appMod.views.apps();
+  assert.match(detailCustom, /translate="no">管理平台前端主仓\n补充第二行</);
+  appMod.acts['svc-sel']({ dataset: { v: 'git_blank' } });
+  const detailFallback = appMod.views.apps();
+  assert.match(detailFallback, /在工作区操作 Git 仓库/);
+  assert.doesNotMatch(detailFallback, /translate="no">\s*<\/div>/);
+
+  // 2) 新建弹窗：说明字段渲染为 textarea rows="2"，切换连接器保留说明，留空不传 description，填写时裁剪并传入
+  appMod.acts['svc-add']({ dataset: {} });
+  const createModal = appMod.modals.svc(P.modal);
+  assert.match(createModal.body, /<textarea[^>]*id="f-description"[^>]*data-ai-id="modal\.app\.description"[^>]*rows="2"/);
+  P.modal.form.name = 'git_api';
+  P.modal.form.description = '切换连接器应保留';
+  appMod.onInput({ target: { id: 'svc-connector', value: 'git' } });
+  assert.equal(P.modal.connector, 'git');
+  assert.equal(P.modal.form.description, '切换连接器应保留');
+  P.modal.form.description = '   ';
+  appMod.acts['svc-save']();
+  await Promise.resolve();
+  assert.equal(submitted[0].cmd, 'app.add');
+  assert.equal('description' in submitted[0].args, false);
+
+  appMod.acts['svc-add']({ dataset: { connector: 'git' } });
+  P.modal.form.name = 'git_mobile';
+  P.modal.form.description = '  移动端主仓库  ';
+  appMod.acts['svc-save']();
+  await Promise.resolve();
+  assert.equal(submitted[1].cmd, 'app.add');
+  assert.equal(submitted[1].args.description, '移动端主仓库');
+
+  // 3) 自定义应用编辑：textarea 保留多行说明，仅改无关配置不传 description，主动清空时传空串 ""
+  appMod.acts['svc-edit']({ dataset: { v: 'git_web' } });
+  assert.equal(P.modal.form.description, '管理平台前端主仓\n补充第二行');
+  const multiEditModal = appMod.modals.svc(P.modal);
+  assert.match(multiEditModal.body, /<textarea[^>]*id="f-description"[^>]*data-ai-id="modal\.app\.description"[^>]*rows="2"[^>]*>管理平台前端主仓\n补充第二行<\/textarea>/);
+  P.modal.form['config:default_branch'] = 'release';
+  appMod.acts['svc-save']();
+  await Promise.resolve();
+  assert.equal(submitted[2].cmd, 'app.update');
+  assert.deepEqual(submitted[2].args.config, { default_branch: 'release' });
+  assert.equal('description' in submitted[2].args, false, '未修改说明时不得发送 description');
+
+  // 主动清空已有说明时仍发送 description: ''
+  appMod.acts['svc-edit']({ dataset: { v: 'git_web' } });
+  P.modal.form.description = '   ';
+  appMod.acts['svc-save']();
+  await Promise.resolve();
+  assert.equal(submitted[3].cmd, 'app.update');
+  assert.equal(submitted[3].args.description, '');
+
+  // 仅回填自定义说明（不回填连接器默认说明），空白旧值清空时传空串 ""
+  appMod.acts['svc-edit']({ dataset: { v: 'git_blank' } });
+  assert.equal(P.modal.form.description, '   ');
+  const editModal = appMod.modals.svc(P.modal);
+  assert.match(editModal.body, /<textarea[^>]*id="f-description"[^>]*data-ai-id="modal\.app\.description"[^>]*rows="2"/);
+  assert.doesNotMatch(editModal.body, /在工作区操作 Git 仓库/, '编辑框不得预填连接器默认说明');
+  P.modal.form.description = '  ';
+  appMod.acts['svc-save']();
+  await Promise.resolve();
+  assert.equal(submitted[4].cmd, 'app.update');
+  assert.equal(submitted[4].args.description, '');
+
+  // 超 500 字前端拦截不提交
+  appMod.acts['svc-edit']({ dataset: { v: 'git_web' } });
+  P.modal.form.description = '说'.repeat(501);
+  appMod.acts['svc-save']();
+  await Promise.resolve();
+  assert.equal(submitted.length, 5);
+  assert.equal(P.modal.errs.description, '应用说明最多 500 字');
+
+  // 4) 内置应用编辑：不展示说明框，也不发送 description
+  appMod.acts['svc-edit']({ dataset: { v: 'fetch' } });
+  const builtinModal = appMod.modals.svc(P.modal);
+  assert.doesNotMatch(builtinModal.body, /modal\.app\.description/);
+  appMod.acts['svc-save']();
+  await Promise.resolve();
+  assert.equal(submitted[5].cmd, 'app.update');
+  assert.equal('description' in submitted[5].args, false);
+
+  // 5) 频道设置「应用」：owner 视图与 member 视图均展示说明且带 translate="no"
+  const projMod = projectPages(ctx);
+  P.modal = { kind: 'channel-settings', cid: 'ch1', tab: 'app', errs: {}, form: {}, draft: {}, edits: {}, appsDraft: {}, origApps: {}, membersSubView: null };
+  const ownerTab = projMod.modals['channel-settings'](P.modal);
+  assert.match(ownerTab.body, /class="cs-app-desc muted small" translate="no">管理平台前端主仓\n补充第二行</);
+
+  P.me = { account: 'alice', user_id: 'alice', role: 'member' };
+  dataMap['channelAppsStatus:ch1'] = {
+    channel: 'ch1',
+    project: 'p1',
+    items: [
+      { id: 'git_web', name: 'git_web', kind: 'app', description: '管理平台前端主仓', enabled: true, disabled_reason: null, status: 'allowed_all', scope: 'channel', granted_commands: [], can_request: false, global_only: false },
+      { id: 'schedules', name: '定时任务', kind: 'builtin', description: '', enabled: true, disabled_reason: null, status: 'needs_approval', scope: null, granted_commands: [], can_request: true, global_only: false },
+    ],
+  };
+  const memberTab = projMod.modals['channel-settings'](P.modal);
+  assert.match(memberTab.body, /class="cs-app-desc muted small" translate="no">管理平台前端主仓</);
+
+  // 6) 三语翻译完整
+  const i18nSrc = readFileSync(new URL('./i18n.js', import.meta.url), 'utf8');
+  const i18nCtx = { window: {}, localStorage: { getItem: () => null, setItem() {} }, navigator: { language: 'zh-CN' }, document: { documentElement: {} }, Intl };
+  vm.runInNewContext(i18nSrc, i18nCtx);
+  const { tr } = i18nCtx.window.OCTO_I18N;
+  for (const zh of ['说明', '应用说明最多 500 字']) {
+    const en = tr(zh, 'en');
+    const ja = tr(zh, 'ja');
+    assert.ok(en && !/[\u3400-\u9fff]/.test(en), `en 翻译缺失: ${zh} -> ${en}`);
+    assert.ok(ja && ja.length > 0, `ja 翻译缺失: ${zh} -> ${ja}`);
+  }
+});
