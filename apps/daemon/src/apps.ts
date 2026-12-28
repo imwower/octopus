@@ -675,7 +675,12 @@ export function createApps({ store, connectors, managedConnectors, cmds = () => 
       });
     },
 
-    register(add: Register, mailbox: Pick<Mailbox, 'expireWhere' | 'expireTarget'>, nodeBindingChanged?: (name: string, previousGrant?: string) => void) {
+    register(
+      add: Register,
+      mailbox: Pick<Mailbox, 'expireWhere' | 'expireTarget'>,
+      nodeBindingChanged?: (name: string, previousGrant?: string) => void,
+      onAppStatusChanged?: (projects: readonly string[] | 'all') => void,
+    ) {
       expirer = mailbox;
       function userApp(name: string) {
         const service = store.getApp(name);
@@ -776,10 +781,13 @@ export function createApps({ store, connectors, managedConnectors, cmds = () => 
       function finish<T extends Record<string, unknown>>(
         out: T,
         expired: { expired: number[]; after(): void },
-        { node, previousGrant, omitEmptyExpired }: { node?: string; previousGrant?: string; omitEmptyExpired?: boolean } = {},
+        { node, previousGrant, omitEmptyExpired, appsChanged }: {
+          node?: string; previousGrant?: string; omitEmptyExpired?: boolean; appsChanged?: readonly string[] | 'all';
+        } = {},
       ) {
         if (node) nodeBindingChanged?.(node, previousGrant);
         expired.after();
+        if (appsChanged !== undefined) onAppStatusChanged?.(appsChanged);
         return omitEmptyExpired && !expired.expired.length ? out : { ...out, expired_requests: expired.expired };
       }
 
@@ -797,9 +805,9 @@ export function createApps({ store, connectors, managedConnectors, cmds = () => 
           const expired = !finalEnabled && wasEnabled
             ? mailbox.expireWhere(row => row.cmd !== null && programOf(row.cmd) === FETCH ? '应用 fetch 已全局禁用' : undefined)
             : { expired: [] as number[], after: () => {} };
-          return { view: fetchView(), expired };
+          return { view: fetchView(), expired, enabledChanged: finalEnabled !== wasEnabled };
         });
-        return finish(result.view, result.expired, { omitEmptyExpired: true });
+        return finish(result.view, result.expired, { omitEmptyExpired: true, appsChanged: result.enabledChanged ? 'all' : undefined });
       }
 
       function expire(before: App, projects: string[], reason: string) {
@@ -916,9 +924,9 @@ export function createApps({ store, connectors, managedConnectors, cmds = () => 
                 if (disablingApp && isBrowserCmd(row.cmd)) return '应用 browser 已全局禁用';
                 return off.some(c => c.cmd === row.cmd) ? '浏览器指令已停用' : undefined;
               });
-              return { rules_removed, expired };
+              return { rules_removed, expired, enabledChanged: nextEnabled !== undefined && nextEnabled !== wasEnabled };
             });
-            return finish({ ...browserView(), rules_removed: result.rules_removed }, result.expired);
+            return finish({ ...browserView(), rules_removed: result.rules_removed }, result.expired, { appsChanged: result.enabledChanged ? 'all' : undefined });
           }
           if (TOGGLEABLE_BUILTIN.has(name)) {
             if (id !== undefined || config !== undefined || chosen !== undefined || nextEnabled === undefined) {
@@ -930,9 +938,9 @@ export function createApps({ store, connectors, managedConnectors, cmds = () => 
               const expired = !nextEnabled && wasEnabled
                 ? mailbox.expireWhere(row => row.cmd !== null && staticAppOf(row.cmd) === name ? `应用 ${name} 已全局禁用` : undefined)
                 : { expired: [] as number[], after: () => {} };
-              return { expired };
+              return { expired, enabledChanged: nextEnabled !== wasEnabled };
             });
-            return finish(builtinView(name), result.expired);
+            return finish(builtinView(name), result.expired, { appsChanged: result.enabledChanged ? 'all' : undefined });
           }
           if (nextEnabled !== undefined && id === undefined && config === undefined && chosen === undefined) {
             const result = store.transaction(() => {
@@ -942,9 +950,16 @@ export function createApps({ store, connectors, managedConnectors, cmds = () => 
               const expired = !nextEnabled && before.enabled
                 ? mailbox.expireTarget(appTargetId(name), `应用 ${name} 已全局禁用`)
                 : { expired: [] as number[], after: () => {} };
-              return { expired, node: appConnector(before) === PEER_CONNECTOR && nextEnabled !== before.enabled };
+              return {
+                expired,
+                node: appConnector(before) === PEER_CONNECTOR && nextEnabled !== before.enabled,
+                projects: nextEnabled !== before.enabled ? store.appProjects(name) : undefined,
+              };
             });
-            return finish({ ...view(userApp(name)), rules_removed: 0 }, result.expired, { node: result.node ? name : undefined });
+            return finish({ ...view(userApp(name)), rules_removed: 0 }, result.expired, {
+              node: result.node ? name : undefined,
+              appsChanged: result.projects?.length ? result.projects : undefined,
+            });
           }
           const current = userApp(name);
           if (current.kind === 'node') throw new CmdError('INVALID_ARGUMENTS', '旧版节点应用已退役，仅支持删除');
@@ -977,9 +992,19 @@ export function createApps({ store, connectors, managedConnectors, cmds = () => 
                 ? mailbox.expireTarget(target, `应用 ${name} 已全局禁用`)
                 : expire(before, store.appProjects(name), `服务 ${name} 的指令已变更`);
             const grant = !finalEnabled && appConnector(before) === PEER_CONNECTOR ? before.config.inbound_grant : undefined;
-            return { rules_removed, expired, nodeBinding, previousGrant: typeof grant === 'string' ? grant : undefined };
+            return {
+              rules_removed,
+              expired,
+              nodeBinding,
+              previousGrant: typeof grant === 'string' ? grant : undefined,
+              projects: finalEnabled !== before.enabled ? store.appProjects(name) : undefined,
+            };
           });
-          return finish({ ...view(userApp(name)), rules_removed: result.rules_removed }, result.expired, { node: result.nodeBinding ? name : undefined, previousGrant: result.previousGrant });
+          return finish({ ...view(userApp(name)), rules_removed: result.rules_removed }, result.expired, {
+            node: result.nodeBinding ? name : undefined,
+            previousGrant: result.previousGrant,
+            appsChanged: result.projects?.length ? result.projects : undefined,
+          });
         },
       });
 
@@ -990,15 +1015,20 @@ export function createApps({ store, connectors, managedConnectors, cmds = () => 
           if (DEFAULT_PROJECT_APPS.includes(name)) throw new CmdError('INVALID_ARGUMENTS', '不能删除内置应用');
           const changed = store.transaction(() => {
             const before = userApp(name);
+            const projects = store.appProjects(name);
             const target = appTargetId(name);
             store.revokeTarget(target);
             const rules_removed = store.deleteRulesFor(target);
             store.deleteApp(name);
             const expired = mailbox.expireTarget(target, `服务 ${name} 已删除`);
             const grant = appConnector(before) === PEER_CONNECTOR ? before.config.inbound_grant : undefined;
-            return { rules_removed, expired, node: appConnector(before) === PEER_CONNECTOR, previousGrant: typeof grant === 'string' ? grant : undefined };
+            return { rules_removed, expired, node: appConnector(before) === PEER_CONNECTOR, previousGrant: typeof grant === 'string' ? grant : undefined, projects };
           });
-          return finish({ deleted: name, rules_removed: changed.rules_removed }, changed.expired, { node: changed.node ? name : undefined, previousGrant: changed.previousGrant });
+          return finish({ deleted: name, rules_removed: changed.rules_removed }, changed.expired, {
+            node: changed.node ? name : undefined,
+            previousGrant: changed.previousGrant,
+            appsChanged: changed.projects.length ? changed.projects : undefined,
+          });
         },
       });
     },

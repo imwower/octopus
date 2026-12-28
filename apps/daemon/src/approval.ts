@@ -6,7 +6,7 @@ import type { Register } from './index.ts';
 import { appTargetId, isBrowserTargetId, isAppTargetId, staticAppOf } from './apps.ts';
 import { scheduleSummary } from './schedules.ts';
 import type { SystemEventType } from './events.ts';
-import { isRuleExpired, normalizeExpiresAt, ruleGranteeTypes, type Row, type Rule, type Store } from './store.ts';
+import { isRuleExpired, matchesMemberRuleScope, normalizeExpiresAt, ruleGranteeTypes, type Row, type Rule, type Store } from './store.ts';
 
 // 决策表的行（第 7 节）：只读；daemon 内部（含产物）；可恢复；影响外部或不可逆；会中断 Agent（desktop.restart/recycle，自动执行下仍确认）。
 export const risks = ['read', 'internal', 'recoverable', 'external', 'interrupt'] as const;
@@ -22,6 +22,123 @@ export const FORBIDDEN_GRANT_WILDCARD_APPS = new Set([
   'account', 'app', 'connector', 'role', 'skill',
   'system', 'node', 'token', 'provider', 'target', 'grant_token',
 ]);
+
+export const OPERATIONAL_CAPABILITY_APPS = ['schedules', 'desktop', 'event', 'log', 'peer', 'browsers'] as const;
+
+export const BUILTIN_APP_DISPLAY_NAMES: Record<string, string> = {
+  artifact: '产出物',
+  ui: '界面',
+  canvas: '画布',
+  fs: '文件',
+  shell: '命令行',
+  browser: '浏览器',
+  fetch: '网络请求',
+  schedules: '定时任务',
+  desktop: '工作区环境',
+  event: '项目事件',
+  log: '运行日志',
+  peer: '跨节点委托',
+  browsers: '宿主机浏览器',
+};
+
+export type MemberAppStatus = 'owner' | 'allowed_all' | 'allowed_read' | 'partial' | 'needs_approval';
+export type MemberAppScope = 'user' | 'channel' | 'global' | null;
+
+export interface EvaluatedAppPermission {
+  status: MemberAppStatus;
+  scope: MemberAppScope;
+  granted_commands: string[];
+  global_only: boolean;
+}
+
+const SCOPE_RANK: Record<Exclude<MemberAppScope, null>, number> = { global: 3, user: 2, channel: 1 };
+
+function ruleScopeKind(r: Rule): Exclude<MemberAppScope, null> {
+  if (r.grantee_type === 'channel') return 'channel';
+  return r.scope === 'all' ? 'global' : 'user';
+}
+
+function pickBestScope(rules: readonly Rule[]): MemberAppScope {
+  let best: MemberAppScope = null;
+  for (const r of rules) {
+    const kind = ruleScopeKind(r);
+    if (best === null || SCOPE_RANK[kind] > SCOPE_RANK[best]) best = kind;
+  }
+  return best;
+}
+
+function formatPartialGrantLabel(r: Rule, isCustomApp: boolean): string {
+  if (isCustomApp || r.target_id === null || r.target_id === 'local') return r.cmd;
+  const targetName = isAppTargetId(r.target_id) ?? isBrowserTargetId(r.target_id) ?? r.target_id;
+  if (r.cmd === '*' || r.cmd === '*:read') return `${targetName}:${r.cmd}`;
+  return `${r.cmd} (${targetName})`;
+}
+
+export function evaluateMemberAppPermission(
+  rules: readonly Rule[],
+  opts: {
+    actorId: string;
+    isOwner: boolean;
+    projectId: string;
+    channelId: string;
+    appId: string;
+    isCustomApp: boolean;
+    nowIso: string;
+  },
+): EvaluatedAppPermission {
+  const { actorId, isOwner, projectId, channelId, appId, isCustomApp, nowIso } = opts;
+  const globalOnly = isGlobalOnlyGrant('*', appId);
+  if (isOwner) {
+    return { status: 'owner', scope: null, granted_commands: [], global_only: globalOnly };
+  }
+  const targetId = isCustomApp ? appTargetId(appId) : null;
+  const allWildcard: Rule[] = [];
+  const readWildcard: Rule[] = [];
+  const specific: Rule[] = [];
+  for (const r of rules) {
+    if (!matchesMemberRuleScope(r, { project: projectId, userId: actorId, channelId, nowIso })) continue;
+    if (r.cmd === '*' || r.cmd === '*:read') {
+      const ruleApp = r.app?.toLowerCase() === 'schedule' ? 'schedules' : r.app;
+      if (ruleApp !== appId) continue;
+      if (r.target_id !== null) {
+        if (isCustomApp) {
+          if (r.target_id !== targetId) continue;
+        } else {
+          specific.push(r);
+          continue;
+        }
+      }
+      if (r.cmd === '*') allWildcard.push(r);
+      else readWildcard.push(r);
+      continue;
+    }
+    const normRuleApp = r.app ? (r.app.toLowerCase() === 'schedule' ? 'schedules' : r.app) : null;
+    const rawInferred = normRuleApp ?? appOfCmd(r.cmd, r.target_id);
+    const inferredApp = rawInferred === 'schedule' ? 'schedules' : rawInferred === 'conn' ? 'shell' : rawInferred;
+    if (inferredApp !== appId) continue;
+    if (isCustomApp) {
+      if (r.target_id !== null) {
+        if (r.target_id !== targetId) continue;
+      } else if (r.source !== 'pregrant') {
+        continue;
+      }
+    } else if (r.target_id !== null && r.target_id !== 'local' && appId !== 'peer' && appId !== 'browser' && appId !== 'browsers') {
+      continue;
+    }
+    specific.push(r);
+  }
+  if (allWildcard.length > 0) {
+    return { status: 'allowed_all', scope: pickBestScope(allWildcard), granted_commands: [], global_only: globalOnly };
+  }
+  if (readWildcard.length > 0) {
+    return { status: 'allowed_read', scope: pickBestScope(readWildcard), granted_commands: [], global_only: globalOnly };
+  }
+  if (specific.length > 0) {
+    const cmds = [...new Set(specific.map(r => formatPartialGrantLabel(r, isCustomApp)))].sort();
+    return { status: 'partial', scope: pickBestScope(specific), granted_commands: cmds, global_only: globalOnly };
+  }
+  return { status: 'needs_approval', scope: null, granted_commands: [], global_only: globalOnly };
+}
 
 export function validateGrantableCommand(
   cmd: string,
@@ -100,6 +217,18 @@ function findUserByIdOrAccount(store: Store, idOrAccount: string) {
   return store.getUser(idOrAccount) ?? store.getUserByAccount(idOrAccount);
 }
 
+export function resolveTurnActor(store: Store, triggeredBy: string | null | undefined): {
+  isOwner: boolean;
+  actor?: ReturnType<Store['getUser']>;
+} {
+  if (triggeredBy === null || triggeredBy === undefined || triggeredBy === '') {
+    return { isOwner: true };
+  }
+  const actor = triggeredBy === RESTRICTED_TRIGGERER ? undefined : findUserByIdOrAccount(store, triggeredBy);
+  const isOwner = actor !== undefined && actor.status === 'active' && actor.role === 'owner';
+  return { isOwner, actor };
+}
+
 // 频道内常规对话与协调命令：普通成员触发轮次时无需管理员审批即可执行；其余所有工具/应用/连接器调用一律走统一授权门禁。
 export const MEMBER_DIRECT_CMDS = new Set([
   'inbox.read', 'inbox.claim', 'inbox.ack',
@@ -117,6 +246,7 @@ export const MEMBER_DIRECT_CMDS = new Set([
 
 export function appOfCmd(cmd: string, targetId?: string | null): string | null {
   if (cmd.startsWith('peer.')) return 'peer';
+  if (cmd.startsWith('browsers.')) return 'browsers';
   const appTarget = isAppTargetId(targetId);
   if (appTarget) return appTarget;
   if (isBrowserTargetId(targetId) || cmd.startsWith('browser.')) return 'browser';
@@ -152,30 +282,27 @@ export type Verdict = { authorization: 'direct' | 'auto' | 'rule'; rule?: Rule }
 // interrupt 的规则只按 cmd 匹配；target 是目标 ID（app:<服务名>、browser:<浏览器名> 或 local）。
 export function verdict(store: Store, risk: Risk, project: string, cmd: string, target: string | null, options?: VerdictOptions): Verdict {
   const triggeredBy = options?.triggeredBy ?? null;
-  if (triggeredBy !== null && triggeredBy !== '') {
-    const actor = triggeredBy === RESTRICTED_TRIGGERER ? undefined : findUserByIdOrAccount(store, triggeredBy);
-    const isOwnerActor = actor !== undefined && actor.status === 'active' && actor.role === 'owner';
-    if (!isOwnerActor) {
-      if (options?.commandPolicy?.(cmd).ownerOnly) return 'ask';
-      if (MEMBER_DIRECT_CMDS.has(cmd)) return { authorization: 'direct' };
-      if (!actor || actor.status !== 'active') return 'ask';
-      const actorCaller = userCaller(actor.account);
-      if (options?.channel != null) {
-        if (!store.canUserReadChannel(actorCaller, options.channel)) return 'ask';
-      } else if (project) {
-        if (!store.canUserSeeProject(actorCaller, project)) return 'ask';
-      }
-      const rule = store.matchRule(project, cmd, risk === 'interrupt' ? null : target, {
-        granteeType: 'member',
-        userId: actor.id,
-        channelId: options?.channel ?? null,
-        app: options?.app ?? appOfCmd(cmd, target),
-        isReadOnly: options?.isReadOnly ?? (risk === 'read'),
-        nowIso: options?.nowIso,
-      });
-      if (rule) return { authorization: 'rule', rule };
-      return 'ask';
+  const { isOwner: isOwnerActor, actor } = resolveTurnActor(store, triggeredBy);
+  if (!isOwnerActor) {
+    if (options?.commandPolicy?.(cmd).ownerOnly) return 'ask';
+    if (MEMBER_DIRECT_CMDS.has(cmd)) return { authorization: 'direct' };
+    if (!actor || actor.status !== 'active') return 'ask';
+    const actorCaller = userCaller(actor.account);
+    if (options?.channel != null) {
+      if (!store.canUserReadChannel(actorCaller, options.channel)) return 'ask';
+    } else if (project) {
+      if (!store.canUserSeeProject(actorCaller, project)) return 'ask';
     }
+    const rule = store.matchRule(project, cmd, risk === 'interrupt' ? null : target, {
+      granteeType: 'member',
+      userId: actor.id,
+      channelId: options?.channel ?? null,
+      app: options?.app ?? appOfCmd(cmd, target),
+      isReadOnly: options?.isReadOnly ?? (risk === 'read'),
+      nowIso: options?.nowIso,
+    });
+    if (rule) return { authorization: 'rule', rule };
+    return 'ask';
   }
   if (risk !== 'external' && risk !== 'interrupt') return { authorization: 'direct' };
   const rule = store.matchRule(project, cmd, risk === 'interrupt' ? null : target, {
@@ -194,6 +321,15 @@ export type RuleRef = z.output<typeof ruleRef>;
 export type Released = { authorization: 'once' | 'rule' | 'auto'; rule?: RuleRef };
 // 推给界面的只有这几项，界面据此重读 approval.list。approved 是 daemon 重启前发起的请求已同意、等发起者重试。
 export type ApprovalChange = { id: number; state: 'waiting' | 'executing' | 'approved' | 'rejected' | 'expired'; project: string | null; channel: string | null; requested_by?: string | null };
+export type RuleChange = {
+  action: 'grant' | 'revoke';
+  rule_id: number;
+  grantee_type: Rule['grantee_type'];
+  grantee_id: string | null;
+  scope: Rule['scope'];
+  project: string | null;
+  app: string | null;
+};
 type WaiterResult = Failure | Released | { detached: true };
 type Waiter = { resolve(result: WaiterResult): void; cleanup(): void };
 
@@ -299,6 +435,19 @@ export function createApprovals({ store, now, report, publish, chains }: {
   // 发起它的那一轮还在等的请求：放行或失效时由这里交回结果。库里 waiting 而不在这里的，是 daemon 重启前发起的（原调用已不再等待）。
   const waiters = new Map<number, Waiter>();
   const listeners = new Set<(change: ApprovalChange) => void>();
+  const ruleListeners = new Set<(change: RuleChange) => void>();
+  const notifyRule = (action: RuleChange['action'], r: Rule) => {
+    const change: RuleChange = {
+      action,
+      rule_id: r.id,
+      grantee_type: r.grantee_type,
+      grantee_id: r.grantee_id,
+      scope: r.scope,
+      project: r.project,
+      app: r.app,
+    };
+    for (const listener of ruleListeners) listener(change);
+  };
   const requestedByOf = (row: Row): string | null => {
     if (row.triggered_by) return row.triggered_by;
     try {
@@ -634,6 +783,7 @@ export function createApprovals({ store, now, report, publish, chains }: {
       return { results, reports, rule: createdRule };
     });
     settle(results, reports);
+    if (rule) notifyRule('grant', rule);
     return {
       id,
       decision,
@@ -685,6 +835,9 @@ export function createApprovals({ store, now, report, publish, chains }: {
   return {
     subscribe(listener: (change: ApprovalChange) => void) {
       listeners.add(listener);
+    },
+    onRuleChange(listener: (change: RuleChange) => void) {
+      ruleListeners.add(listener);
     },
     // 等确认的请求写进记录时一并写下的确认信息。
     meta(
@@ -949,6 +1102,7 @@ export function createApprovals({ store, now, report, publish, chains }: {
             return { rule, results, reports };
           });
           if (results.length) settle(results, reports);
+          notifyRule('grant', rule);
           return { rule, released: results.map(r => r.row.id) };
         },
       });
@@ -1003,7 +1157,9 @@ export function createApprovals({ store, now, report, publish, chains }: {
         ownerOnly: true,
         risk: 'internal',
         execute({ id }) {
-          if (!store.deleteRule(id)) throw new CmdError('INVALID_ARGUMENTS', `规则不存在：${id}`);
+          const existing = store.listRules().find(r => r.id === id);
+          if (!existing || !store.deleteRule(id)) throw new CmdError('INVALID_ARGUMENTS', `规则不存在：${id}`);
+          notifyRule('revoke', existing);
           return { revoked: id };
         },
       });

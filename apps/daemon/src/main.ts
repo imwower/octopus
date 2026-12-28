@@ -217,7 +217,12 @@ registerLogCmds(daemon.register, logs, store, undefined, {
 registerSystemCmds(daemon.register, { version: process.env.OCTOPUS_VERSION || null, started_at }, { store, getMaxUploadBytes: resolveMaxUploadBytes });
 runner.register(daemon.register);
 registerWorkerCmds(daemon.register, { store, mailbox, models, providers: providers.repository, config, desktops, shell, browser, daemon, apps, turns: runner });
-apps.register(daemon.register, mailbox, bindingChanged);
+apps.register(daemon.register, mailbox, bindingChanged, projects => daemon.sockets.push(
+  JSON.stringify({ type: 'channel.apps_updated' }),
+  caller => store.isOwner(caller) || (store.isActiveUser(caller) && (
+    projects === 'all' || projects.some(pid => store.canUserSeeProject(caller, pid))
+  )),
+));
 registerFetchApp(daemon.register, store);
 registerConnectors(daemon.register, { connectors, apps, store, mailbox, cmds: daemon.cmds, managed });
 const { server } = daemon;

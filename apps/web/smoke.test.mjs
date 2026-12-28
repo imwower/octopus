@@ -7786,3 +7786,63 @@ test('成员申请权限、被拒审批卡重新申请、审批生效与动态�
 
   assert.deepEqual(aliceUi.problems, []);
 });
+
+test('成员频道设置「应用」页：只读拉取 channel.apps_status、行内申请与 rule.updated 实时刷新', { timeout: 45000 }, async t => {
+  const { base, other } = await startDaemon(t, { seedApprovals: false });
+  const { channels } = await other('channel.list');
+  const ch = channels.find(c => c.project === 'acme-web');
+  await other('user.create', { account: 'alice', display_name: '爱丽丝', password: 'alice-pass-123', role: 'member' });
+  await other('channel.member_add', { channel: ch.id, user_id: 'alice' });
+  await other('rule.grant', { grantee_type: 'channel', grantee_id: ch.id, scope: 'project', project: 'acme-web', cmd: '*', app: 'schedules' });
+  await other('rule.grant', { grantee_type: 'user', grantee_id: 'alice', scope: 'project', project: 'acme-web', cmd: '*:read', app: 'log' });
+
+  const aliceCmds = [];
+  const aliceUi = boot(base, {
+    intercept(name, response, args) {
+      if (name) aliceCmds.push([name, args, response.status]);
+      return response;
+    },
+  });
+  await aliceUi.until(/id="login-user"/, 'alice 登录页');
+  aliceUi.fields['#login-user'] = 'alice';
+  aliceUi.fields['#login-pass'] = 'alice-pass-123';
+  aliceUi.act('login');
+  await aliceUi.until(new RegExp(`id="composer" data-cid="${ch.id}"`), 'alice 进入频道');
+  await aliceUi.until(() => aliceUi.socket(), 'alice WS 就绪');
+  aliceUi.socket().onopen();
+
+  // 1) 打开频道设置并切到「应用」tab：走 channel.apps_status 且零 app.list 调用
+  aliceUi.act('run-model');
+  await aliceUi.until(/data-act="cs-tab" data-v="app"[^>]*>应用<\/button>/, '普通成员看到应用 tab');
+  assert.doesNotMatch(aliceUi.html(), /data-act="cs-tab" data-v="role"/, '普通成员不可见角色 tab');
+  aliceUi.act('cs-tab', { v: 'app' });
+  await aliceUi.until(/class="cs-apps-pane"/, '成员应用页渲染完成');
+  assert.ok(aliceCmds.some(([n, a]) => n === 'channel.apps_status' && a?.channel === ch.id), '应调用 channel.apps_status');
+  assert.equal(aliceCmds.some(([n]) => n === 'app.list'), false, '普通成员不得调用 ownerOnly 的 app.list');
+  assert.match(aliceUi.html(), /class="pill s-ok">已授权 · 本频道<\/span>/, 'schedules 显示本频道已授权');
+  assert.match(aliceUi.html(), /class="pill s-running">仅查看 · 个人<\/span>/, 'log 显示个人仅查看');
+  assert.doesNotMatch(aliceUi.html(), /data-act="cs-app-request-grant" data-app="schedules"/, '已全部授权项不显示申请按钮');
+  assert.match(aliceUi.html(), /data-act="cs-app-request-grant" data-app="desktop"/, '未授权项显示行内申请按钮');
+
+  // 2) 点行内「申请权限」预选 desktop，再返回应用列表
+  aliceUi.act('cs-app-request-grant', { app: 'desktop' });
+  await aliceUi.until(/id="cs-rg-target"[\s\S]*value="app:desktop" selected/, '行内申请预选 desktop');
+  assert.match(aliceUi.html(), /← 返回应用列表/);
+  assert.match(aliceUi.html(), /value="app:schedules" disabled>/, '已授权能力在下拉中置灰');
+  aliceUi.act('cs-members-back');
+  await aliceUi.until(/class="cs-apps-pane"/, '返回成员应用列表');
+
+  // 3) owner 授予 desktop 权限并推送脱敏 rule.updated -> 成员应用页自动刷新为「已授权 · 个人」
+  await other('rule.grant', { grantee_type: 'user', grantee_id: 'alice', scope: 'project', project: 'acme-web', cmd: '*', app: 'desktop' });
+  aliceUi.push({ type: 'rule.updated' });
+  await aliceUi.until(/class="pill s-ok">已授权 · 个人<\/span>/, '收到脱敏 rule.updated 后立即刷新权限状态');
+  assert.doesNotMatch(aliceUi.html(), /data-act="cs-app-request-grant" data-app="desktop"/, '授权后隐藏 desktop 的申请按钮');
+
+  // 4) owner 在项目停用 fetch 并推送 channel.apps_updated -> 成员应用页自动刷新为停用态
+  await other('project.update', { id: 'acme-web', disabled_apps: ['fetch'] });
+  aliceUi.push({ type: 'channel.apps_updated' });
+  await aliceUi.until(/class="cs-app-row is-off"[\s\S]*class="tag cs-app-off-tag">已停用<\/span>/, '收到 channel.apps_updated 后立即刷新停用状态');
+  assert.doesNotMatch(aliceUi.html(), /data-act="cs-app-request-grant" data-app="fetch"/, '停用后隐藏 fetch 的申请按钮');
+
+  assert.deepEqual(aliceUi.problems, []);
+});

@@ -1264,6 +1264,17 @@ export function isRuleExpired(expiresAt: string | null, nowIso: string): boolean
   return expMs <= (Number.isFinite(nowMs) ? nowMs : Date.now());
 }
 
+export function matchesMemberRuleScope(
+  r: Rule,
+  opts: { project: string | null; userId?: string | null; channelId?: string | null; nowIso: string },
+): boolean {
+  if (isRuleExpired(r.expires_at, opts.nowIso)) return false;
+  if (r.grantee_type === 'owner') return false;
+  if (r.scope !== 'all' && (opts.project === null || r.project !== opts.project)) return false;
+  return (r.grantee_type === 'user' && opts.userId != null && r.grantee_id === opts.userId)
+    || (r.grantee_type === 'channel' && opts.channelId != null && r.grantee_id === opts.channelId);
+}
+
 const SCHEMA_VERSION = 'connector_app_v1';
 
 export function openStore(path: string) {
@@ -2184,10 +2195,7 @@ export function openStore(path: string) {
           return r;
         }
         // Member path: NEVER matches owner rules!
-        if (r.grantee_type === 'owner') continue;
-        const granteeMatch = (r.grantee_type === 'user' && opts?.userId != null && r.grantee_id === opts.userId)
-          || (r.grantee_type === 'channel' && opts?.channelId != null && r.grantee_id === opts.channelId);
-        if (!granteeMatch) continue;
+        if (!matchesMemberRuleScope(r, { project: proj, userId: opts?.userId, channelId: opts?.channelId, nowIso })) continue;
         const cmdMatch = r.cmd === cmd
           || (r.cmd === '*' && r.app !== null && opts?.app === r.app)
           || (r.cmd === '*:read' && r.app !== null && opts?.app === r.app && opts?.isReadOnly === true);

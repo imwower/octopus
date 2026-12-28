@@ -24,7 +24,7 @@ import { enlistAgent } from './worker.ts';
 // 第 7 节决策表的只读行里 daemon 自己的 cmd；程序的固定 cmd 和扩展程序的命令由 apps 的 readOnly 判断。
 export const READ_ONLY = [
   'connector.read', 'fetch.get', 'fetch.page',
-  'role.get', 'connector.command_info', 'project.list', 'project.get', 'project.members', 'channel.list', 'channel.members', 'channel.read', 'channel.dialogue', 'agent.list', 'agent.get', 'desktop.list', 'desktop.get', 'desktop.health', 'target.list', 'conn.list',
+  'role.get', 'connector.command_info', 'project.list', 'project.get', 'project.members', 'channel.list', 'channel.members', 'channel.apps_status', 'channel.read', 'channel.dialogue', 'agent.list', 'agent.get', 'desktop.list', 'desktop.get', 'desktop.health', 'target.list', 'conn.list',
   'user.me', 'user.list', 'user.directory',
   'asset.list', 'inbox.read', 'history.search', 'history.get', 'history.chain_stats', 'artifact.get', 'artifact.list', 'approval.list', 'rule.list', 'ui.show', 'ui.manifest', 'ui.version_list', 'ui.capability_list', 'ui.snapshot', 'canvas.list', 'canvas.get', 'canvas.grant_list', 'browser.screenshot', 'browser.snapshot', 'browser.wait_for', 'fs.list', 'fs.read', 'fs.grep', 'log.read', 'system.alerts', 'system.health', 'credential.list',
   'app.list', 'app.get', 'app.project_options', 'connector.list', 'account.fetch_models', 'account.token_list', 'account.node_access_get', 'peer.status',

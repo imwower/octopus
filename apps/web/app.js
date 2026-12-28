@@ -2029,8 +2029,12 @@ const KEYED = {
   channelMembers: channel => () => cmd('channel.members', { channel }),
   skill: id => async () => (await cmd('skill.get', { id })).skill,
   projectSkills: project => () => cmd('project.skills_list', { project }),
+  channelAppsStatus: channel => () => cmd('channel.apps_status', { channel }),
 };
 const invalidateSchedules = project => invalidateData(...Object.keys(P.data).filter(key => project ? key === `schedules:${project}` || key.startsWith(`schedule:${project}:`) : /^schedules?:/.test(key)));
+const invalidateChannelAppsStatus = (channelId = null) => invalidateData(
+  ...Object.keys(P.data).filter(key => (channelId ? key === `channelAppsStatus:${channelId}` : key.startsWith('channelAppsStatus:'))),
+);
 const sourceOf = key => SOURCES[key] ?? KEYED[key.split(':')[0]]?.(key.slice(key.indexOf(':') + 1));
 // 这一次渲染用到的 key：读过、后来重读失败的，页面上方提示数据可能不是最新的。
 let used = null, renderingData = null;
@@ -2415,7 +2419,7 @@ function applyDeletion(scope, id, result) {
     }
     for (const cache of [P.timelines, P.canvasesByChannel, P.runMsg, P.sendErr, P.uiErr, P.uiDraft, P.agentsFailed]) delete cache[ch];
     for (const cache of [P.streams, P.heldStreams, P.agentActivity, P.agentReads, P.st.channelActivity]) cache?.delete(ch);
-    for (const key of [`roles:${project}:${ch}`, `activity:${ch}`, `conns:${ch}`, `assets:${ch}`, `channelMembers:${ch}`]) delete P.data[key];
+    for (const key of [`roles:${project}:${ch}`, `activity:${ch}`, `conns:${ch}`, `assets:${ch}`, `channelMembers:${ch}`, `channelAppsStatus:${ch}`]) delete P.data[key];
   }
   if (isProject) {
     P.projects = P.projects.filter(p => p.id !== id);
@@ -2673,7 +2677,18 @@ function connect(startupReads) {
       liveControl?.onActivity?.(data, { channelName: data.channel ? (channelOf(data.channel)?.name ?? '') : '' });
     }
     else if (data.type?.startsWith('stream.')) streamFrame(data);
-    else if (data.type === 'approval') { approvalFrame(data.approval); invalidateData(`records:${data.approval.project}`, `activity:${data.approval.channel}`); }
+    else if (data.type === 'approval') {
+      approvalFrame(data.approval);
+      invalidateData(`records:${data.approval.project}`, `activity:${data.approval.channel}`);
+      invalidateChannelAppsStatus(data.approval.channel ?? null);
+    }
+    else if (data.type === 'rule.updated') {
+      invalidateChannelAppsStatus(data.grantee_type === 'channel' ? data.grantee_id : null);
+      if (isOwner(P)) invalidateData('rules');
+    }
+    else if (data.type === 'channel.apps_updated') {
+      invalidateChannelAppsStatus();
+    }
     else if (data.type === 'record') {
       ACTIVITY.invalidateChain(data.channel, data.chain_id);
       invalidateData(`records:${data.project}`, `activity:${data.channel}`, ...(data.channel ? [`conns:${data.channel}`] : []));
@@ -2687,7 +2702,10 @@ function connect(startupReads) {
     else if (data.type === 'system.alert') { if (isOwner(P)) refreshAlerts(); }
     else if (data.type === 'project') changed = addProject(data.project);
     else if (data.type === 'channel') changed = addChannel(data.channel);
-    else if (data.type === 'channel.updated') changed = applyChannelUpdate(data.channel, { onUnknown: () => void refreshDirectory(() => page === P) });
+    else if (data.type === 'channel.updated') {
+      changed = applyChannelUpdate(data.channel, { onUnknown: () => void refreshDirectory(() => page === P) });
+      invalidateChannelAppsStatus(data.channel?.id ?? null);
+    }
     else if (data.type === 'channel.members_updated') {
       const existing = channelOf(data.channel);
       if (existing && typeof data.member_count === 'number') existing.member_count = data.member_count;

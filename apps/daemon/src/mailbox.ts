@@ -8,7 +8,7 @@ import { z } from 'zod';
 import { CmdError, disabledReasons, errorCodes, type Call, type ExecuteResult, type Failure, type Journal } from '@octopus/catalog';
 import { agentAddress, agentOf, callerOf, LOCAL, locateAgent, originOf, parseAgent, parseCanvas, roleOf, rowTriggerer, sanitizeChannelBody, userAccountOf, userCaller, type Agent } from './address.ts';
 export { rowTriggerer, sanitizeChannelBody };
-import { appOfCmd, approvalPreview, createApprovals, ruleRef, sanitizeApprovalValue, verdict, type ApprovalChange, type GrantCommandPolicy, type Policy, type RuleRef } from './approval.ts';
+import { appOfCmd, approvalPreview, createApprovals, ruleRef, sanitizeApprovalValue, verdict, type ApprovalChange, type GrantCommandPolicy, type Policy, type RuleChange, type RuleRef } from './approval.ts';
 import { isBrowserTargetId, staticAppOf, type ResolvedTarget } from './apps.ts';
 import { browserDomainPolicy, checkBrowserUrl, isBrowserUrlWhitelisted } from './browser.ts';
 import { MCP_MAX_TEXT, type Register } from './index.ts';
@@ -247,6 +247,10 @@ const digests: Partial<Record<string, (result: unknown) => unknown>> = {
   'channel.members': r => {
     const x = z.object({ channel: z.string(), members: z.array(z.unknown()) }).parse(r);
     return { channel: x.channel, count: x.members.length };
+  },
+  'channel.apps_status': r => {
+    const x = z.object({ channel: z.string(), items: z.array(z.unknown()) }).parse(r);
+    return { channel: x.channel, count: x.items.length };
   },
   'channel.recall': r => {
     const x = z.object({ ok: z.boolean(), message: withId }).parse(r);
@@ -1185,6 +1189,15 @@ export function createMailbox({ store, turns, maxWorkers = 5, claimTimeoutMs = 1
     },
     onApproval(listener: (change: ApprovalChange) => void) {
       approvals.subscribe(listener);
+    },
+    onRuleUpdated(listener: (change: RuleChange) => void) {
+      approvals.onRuleChange(listener);
+    },
+    matchesUser(caller: string, userId: string) {
+      const account = userAccountOf(caller);
+      if (!account) return false;
+      if (account === userId) return true;
+      return store.getUserByCaller(caller)?.id === userId;
     },
     onFinished(listener: (project: string, channel: string | null) => void) {
       finished.add(listener);

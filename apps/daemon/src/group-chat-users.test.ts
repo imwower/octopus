@@ -11,7 +11,7 @@ import { openAgentConfig } from './agent-config.ts';
 import { openAgentModels } from './agent-models.ts';
 import { openProviders } from './ai-provider.ts';
 import { RESTRICTED_TRIGGERER } from './address.ts';
-import { verdict } from './approval.ts';
+import { appOfCmd, verdict } from './approval.ts';
 import { createApps } from './apps.ts';
 import { registerArtifactCmds, registerAssetList, saveUpload } from './artifact.ts';
 import { createAuth, openPasswords } from './auth.ts';
@@ -158,7 +158,12 @@ async function setupWorld(t: TestContext, opts?: {
     now,
     commandPolicy: daemon.commandPolicy,
   });
-  apps.register(daemon.register, mailbox);
+  apps.register(daemon.register, mailbox, undefined, projects => daemon.sockets.push(
+    JSON.stringify({ type: 'channel.apps_updated' }),
+    caller => store.isOwner(caller) || (store.isActiveUser(caller) && (
+      projects === 'all' || projects.some(pid => store.canUserSeeProject(caller, pid))
+    )),
+  ));
   registerCredentialCmds(daemon.register, { store, secrets, mailbox });
   registerSystemCmds(daemon.register, { version: 'test', started_at: now().toISOString() }, { store });
   registerArtifactCmds(daemon.register, store, artifactsDir, { readFile: () => { throw new Error('unused'); } });
@@ -2476,4 +2481,311 @@ test('19. P1 安全防线回归：事件服务端触发者、计划快照与实�
     '被禁用的成员不得再凭既有规则自动放行',
   );
   assert.equal((await w.fail(w.exec('user:admin', 'schedule.run_now', { project_id: 'p1', id: qSch.schedule.id }))).code, 'FORBIDDEN');
+});
+
+test('20. channel.apps_status 脱敏摘要、权限/启用态优先级、project_options 非 owner 隐藏与 rule.updated 定向推送', async t => {
+  const w = await setupWorld(t);
+  await w.ok(w.exec('user:admin', 'user.create', {
+    account: 'alice', display_name: 'Alice', password: MEMBER_PASS, role: 'member',
+  }));
+  await w.ok(w.exec('user:admin', 'user.create', {
+    account: 'bob', display_name: 'Bob', password: MEMBER_PASS, role: 'member',
+  }));
+  await w.ok(w.exec('user:admin', 'channel.member_add', { channel: 'ch1', user_id: 'alice' }));
+
+  // 写入含敏感配置的自定义应用与旧节点应用，并配置 project_options
+  w.store.addApp({
+    name: 'crm-ops',
+    kind: 'connector',
+    connector: 'http',
+    credential: 'crd_secret123456',
+    config: {
+      base_url: 'https://secret.internal.example/api',
+      api_key: 'sk-super-secret',
+      headers: ['Authorization: Bearer tok-xyz'],
+    },
+    enabled: true,
+    created_at: '2026-12-21T09:00:00.000Z',
+    updated_at: '2026-12-21T09:00:00.000Z',
+  });
+  w.store.addApp({
+    name: 'legacy-node',
+    kind: 'node',
+    connector: 'peer',
+    credential: null,
+    config: { host: 'hidden-node.internal' },
+    enabled: true,
+    created_at: '2026-12-21T09:00:00.000Z',
+    updated_at: '2026-12-21T09:00:00.000Z',
+  });
+  const baseApps = w.store.projectApps('p1');
+  w.store.setProjectApps('p1', [...baseApps, 'crm-ops', 'legacy-node']);
+  w.store.setProjectOptions('p1', 'crm-ops', { webhook_secret: 'proj-sec-999' });
+
+  // 1) project.list / project.get：owner 可见 project_options，非 owner 成员严格剥离
+  const ownerProj = await w.ok<Record<string, unknown>>(w.exec('user:admin', 'project.get', { id: 'p1' }));
+  assert.deepEqual(ownerProj.project_options, { 'crm-ops': { webhook_secret: 'proj-sec-999' } });
+  const ownerList = await w.ok<{ projects: Record<string, unknown>[] }>(w.exec('user:admin', 'project.list', {}));
+  assert.deepEqual(ownerList.projects.find(p => p.id === 'p1')?.project_options, { 'crm-ops': { webhook_secret: 'proj-sec-999' } });
+
+  const aliceProj = await w.ok<Record<string, unknown>>(w.exec('user:alice', 'project.get', { id: 'p1' }));
+  assert.equal('project_options' in aliceProj, false, '非 owner 的 project.get 不得返回 project_options');
+  assert.equal(JSON.stringify(aliceProj).includes('proj-sec-999'), false);
+  const aliceList = await w.ok<{ projects: Record<string, unknown>[] }>(w.exec('user:alice', 'project.list', {}));
+  const aliceP1 = aliceList.projects.find(p => p.id === 'p1')!;
+  assert.equal('project_options' in aliceP1, false, '非 owner 的 project.list 不得返回 project_options');
+  assert.equal(JSON.stringify(aliceList).includes('proj-sec-999'), false);
+
+  // 2) 未加入频道的成员调用 channel.apps_status 返回 INVALID_ARGUMENTS
+  assert.equal((await w.fail(w.exec('user:bob', 'channel.apps_status', { channel: 'ch1' }))).code, 'INVALID_ARGUMENTS');
+
+  // 3) 配置多类规则并校验 owner vs member 评估结果与脱敏白名单
+  await w.ok(w.exec('user:admin', 'rule.grant', {
+    grantee_type: 'channel', grantee_id: 'ch1', scope: 'project', project: 'p1', cmd: '*', app: 'schedules',
+  }));
+  await w.ok(w.exec('user:admin', 'rule.grant', {
+    grantee_type: 'user', grantee_id: 'alice', scope: 'project', project: 'p1', cmd: '*:read', app: 'log',
+  }));
+  await w.ok(w.exec('user:admin', 'rule.grant', {
+    grantee_type: 'user', grantee_id: 'alice', scope: 'project', project: 'p1', cmd: 'crm.query', app: 'crm-ops',
+  }));
+  await w.ok(w.exec('user:admin', 'rule.grant', {
+    grantee_type: 'user', grantee_id: 'alice', scope: 'all', cmd: '*', app: 'browsers',
+  }));
+
+  type AppStatusItem = {
+    id: string; name: string; kind: 'app' | 'builtin'; enabled: boolean;
+    disabled_reason: 'global' | 'project' | 'channel' | null;
+    status: string; scope: string | null; granted_commands: string[];
+    can_request: boolean; global_only: boolean;
+  };
+  const ownerStatus = await w.ok<{ channel: string; project: string; items: AppStatusItem[] }>(
+    w.exec('user:admin', 'channel.apps_status', { channel: 'ch1' }),
+  );
+  assert.ok(ownerStatus.items.every(i => i.status === 'owner' && i.can_request === false));
+
+  const aliceStatus = await w.ok<{ channel: string; project: string; items: AppStatusItem[] }>(
+    w.exec('user:alice', 'channel.apps_status', { channel: 'ch1' }),
+  );
+  assert.equal(aliceStatus.channel, 'ch1');
+  assert.equal(aliceStatus.project, 'p1');
+  assert.equal(aliceStatus.items.some(i => i.id === 'legacy-node'), false, 'node/peer 应用必须排除');
+  assert.equal(aliceStatus.items.some(i => i.id === 'daemon' || i.id === 'credential'), false, '禁止通配的内部管理前缀必须排除');
+
+  const expectedKeys = ['can_request', 'disabled_reason', 'enabled', 'global_only', 'granted_commands', 'id', 'kind', 'name', 'scope', 'status'];
+  for (const item of aliceStatus.items) {
+    assert.deepEqual(Object.keys(item).sort(), expectedKeys, `item ${item.id} 只能包含严格白名单字段`);
+  }
+  const serialized = JSON.stringify(aliceStatus);
+  for (const secret of ['secret.internal.example', 'sk-super-secret', 'tok-xyz', 'crd_secret123456', 'proj-sec-999', 'hidden-node.internal', 'Authorization', 'base_url', 'credential_id']) {
+    assert.equal(serialized.includes(secret), false, `channel.apps_status 不得泄露 ${secret}`);
+  }
+
+  const byId = new Map(aliceStatus.items.map(i => [i.id, i]));
+  assert.deepEqual(byId.get('schedules'), {
+    id: 'schedules', name: '定时任务', kind: 'builtin', enabled: true, disabled_reason: null,
+    status: 'allowed_all', scope: 'channel', granted_commands: [], can_request: false, global_only: false,
+  });
+  assert.deepEqual(byId.get('log'), {
+    id: 'log', name: '运行日志', kind: 'builtin', enabled: true, disabled_reason: null,
+    status: 'allowed_read', scope: 'user', granted_commands: [], can_request: true, global_only: false,
+  });
+  assert.deepEqual(byId.get('crm-ops'), {
+    id: 'crm-ops', name: 'crm-ops', kind: 'app', enabled: true, disabled_reason: null,
+    status: 'partial', scope: 'user', granted_commands: ['crm.query'], can_request: true, global_only: false,
+  });
+  assert.deepEqual(byId.get('browsers'), {
+    id: 'browsers', name: '宿主机浏览器', kind: 'builtin', enabled: true, disabled_reason: null,
+    status: 'allowed_all', scope: 'global', granted_commands: [], can_request: false, global_only: true,
+  });
+  assert.deepEqual(byId.get('desktop'), {
+    id: 'desktop', name: '工作区环境', kind: 'builtin', enabled: true, disabled_reason: null,
+    status: 'needs_approval', scope: null, granted_commands: [], can_request: true, global_only: false,
+  });
+
+  // 4) 启用优先级：global > channel > project
+  w.store.setDisabledApps('p1', ['crm-ops']);
+  let cur = (await w.ok<{ items: AppStatusItem[] }>(w.exec('user:alice', 'channel.apps_status', { channel: 'ch1' }))).items.find(i => i.id === 'crm-ops')!;
+  assert.equal(cur.enabled, false);
+  assert.equal(cur.disabled_reason, 'project');
+  assert.equal(cur.can_request, false);
+
+  w.store.setChannelApps('ch1', { 'crm-ops': true });
+  cur = (await w.ok<{ items: AppStatusItem[] }>(w.exec('user:alice', 'channel.apps_status', { channel: 'ch1' }))).items.find(i => i.id === 'crm-ops')!;
+  assert.equal(cur.enabled, true);
+  assert.equal(cur.disabled_reason, null);
+  assert.equal(cur.can_request, true);
+
+  w.store.setChannelApps('ch1', { 'crm-ops': false });
+  cur = (await w.ok<{ items: AppStatusItem[] }>(w.exec('user:alice', 'channel.apps_status', { channel: 'ch1' }))).items.find(i => i.id === 'crm-ops')!;
+  assert.equal(cur.enabled, false);
+  assert.equal(cur.disabled_reason, 'channel');
+  assert.equal(cur.can_request, false);
+
+  w.store.setChannelApps('ch1', { 'crm-ops': true });
+  w.store.updateApp('crm-ops', { enabled: false });
+  cur = (await w.ok<{ items: AppStatusItem[] }>(w.exec('user:alice', 'channel.apps_status', { channel: 'ch1' }))).items.find(i => i.id === 'crm-ops')!;
+  assert.equal(cur.enabled, false);
+  assert.equal(cur.disabled_reason, 'global');
+  assert.equal(cur.can_request, false);
+
+  // 5) rule.updated WS 定向推送：仅推送给 owner 与受影响用户/频道成员，不泄露给无关成员 bob
+  const login = async (account: string, password: string) => {
+    const r = await fetch(`${w.base}/login`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ account, password }),
+    });
+    assert.equal(r.status, 200);
+    return (r.headers.get('set-cookie') ?? '').split(';')[0];
+  };
+  const adminWs = await connectWs(w.port, await login('admin', ADMIN_PASS));
+  const aliceWs = await connectWs(w.port, await login('alice', MEMBER_PASS));
+  const bobWs = await connectWs(w.port, await login('bob', MEMBER_PASS));
+  t.after(() => { adminWs.close(); aliceWs.close(); bobWs.close(); });
+
+  const waitOwnerRuleFrame = async (ws: { frames: Record<string, unknown>[] }, action: string, id: number) => {
+    const deadline = Date.now() + 2000;
+    while (Date.now() < deadline) {
+      if (ws.frames.some(f => f.type === 'rule.updated' && f.action === action && f.rule_id === id)) return true;
+      await new Promise(r => setTimeout(r, 20));
+    }
+    return false;
+  };
+  const waitFrameCount = async (ws: { frames: Record<string, unknown>[] }, type: string, minCount: number) => {
+    const deadline = Date.now() + 2000;
+    while (Date.now() < deadline) {
+      if (ws.frames.filter(f => f.type === type).length >= minCount) return true;
+      await new Promise(r => setTimeout(r, 20));
+    }
+    return false;
+  };
+
+  const aliceRuleBefore = aliceWs.frames.filter(f => f.type === 'rule.updated').length;
+  const granted = await w.ok<{ rule: { id: number } }>(w.exec('user:admin', 'rule.grant', {
+    grantee_type: 'user', grantee_id: 'alice', scope: 'project', project: 'p1', cmd: '*', app: 'desktop',
+  }));
+  assert.equal(await waitOwnerRuleFrame(adminWs, 'grant', granted.rule.id), true);
+  assert.equal(await waitFrameCount(aliceWs, 'rule.updated', aliceRuleBefore + 1), true);
+  const aliceGrantFrame = aliceWs.frames.filter(f => f.type === 'rule.updated').at(-1)!;
+  assert.deepEqual(Object.keys(aliceGrantFrame), ['type'], '非 owner 收到的 rule.updated 必须是最小脱敏信号');
+  await new Promise(r => setTimeout(r, 60));
+  assert.equal(bobWs.frames.some(f => f.type === 'rule.updated'), false);
+
+  await w.ok(w.exec('user:admin', 'rule.revoke', { id: granted.rule.id }));
+  assert.equal(await waitOwnerRuleFrame(adminWs, 'revoke', granted.rule.id), true);
+  assert.equal(await waitFrameCount(aliceWs, 'rule.updated', aliceRuleBefore + 2), true);
+  await new Promise(r => setTimeout(r, 60));
+  assert.equal(bobWs.frames.some(f => f.type === 'rule.updated'), false);
+
+  const chGranted = await w.ok<{ rule: { id: number } }>(w.exec('user:admin', 'rule.grant', {
+    grantee_type: 'channel', grantee_id: 'ch1', scope: 'project', project: 'p1', cmd: '*', app: 'event',
+  }));
+  assert.equal(await waitOwnerRuleFrame(adminWs, 'grant', chGranted.rule.id), true);
+  assert.equal(await waitFrameCount(aliceWs, 'rule.updated', aliceRuleBefore + 3), true);
+  await new Promise(r => setTimeout(r, 60));
+  assert.equal(bobWs.frames.some(f => f.type === 'rule.updated'), false);
+
+  // 6) P1 #1：非 owner 触发轮次的 main 调用 project.get 同样不得返回 project_options
+  const aliceUser = w.store.getUserByAccount('alice')!;
+  const adminUser = w.store.getUserByAccount('admin')!;
+  const mainAddr = 'main.ch1.local';
+  w.beginTurn(mainAddr, 1001, adminUser.id);
+  const mainOwnerProj = await w.ok<Record<string, unknown>>(w.exec(mainAddr, 'project.get', { id: 'p1' }));
+  assert.deepEqual(mainOwnerProj.project_options, { 'crm-ops': { webhook_secret: 'proj-sec-999' } });
+  w.turns.end(mainAddr);
+
+  w.beginTurn(mainAddr, 1002, aliceUser.id);
+  const mainMemberProj = await w.ok<Record<string, unknown>>(w.exec(mainAddr, 'project.get', { id: 'p1' }));
+  assert.equal('project_options' in mainMemberProj, false, '成员触发的 main 调用 project.get 不得返回 project_options');
+  assert.equal(JSON.stringify(mainMemberProj).includes('proj-sec-999'), false);
+  w.turns.end(mainAddr);
+
+  w.beginTurn(mainAddr, 1003, RESTRICTED_TRIGGERER);
+  const mainRestrictedProj = await w.ok<Record<string, unknown>>(w.exec(mainAddr, 'project.get', { id: 'p1' }));
+  assert.equal('project_options' in mainRestrictedProj, false, '受限哨兵触发的 main 调用 project.get 不得返回 project_options');
+  assert.equal(JSON.stringify(mainRestrictedProj).includes('proj-sec-999'), false);
+  w.turns.end(mainAddr);
+
+  // 7) P1 #2：对未加入项目 p1 的成员 bob 授予/撤销项目级规则，不得向 bob 推送 rule.updated（避免泄露项目与 app ID）；全局规则可收最小脱敏信号
+  const bobRuleBefore = bobWs.frames.filter(f => f.type === 'rule.updated').length;
+  const bobUnseenGrant = await w.ok<{ rule: { id: number } }>(w.exec('user:admin', 'rule.grant', {
+    grantee_type: 'user', grantee_id: 'bob', scope: 'project', project: 'p1', cmd: '*', app: 'desktop',
+  }));
+  assert.equal(await waitOwnerRuleFrame(adminWs, 'grant', bobUnseenGrant.rule.id), true);
+  await new Promise(r => setTimeout(r, 60));
+  assert.equal(bobWs.frames.filter(f => f.type === 'rule.updated').length, bobRuleBefore, '不可见项目的规则变更不得推送给非项目成员');
+  await w.ok(w.exec('user:admin', 'rule.revoke', { id: bobUnseenGrant.rule.id }));
+  assert.equal(await waitOwnerRuleFrame(adminWs, 'revoke', bobUnseenGrant.rule.id), true);
+  await new Promise(r => setTimeout(r, 60));
+  assert.equal(bobWs.frames.filter(f => f.type === 'rule.updated').length, bobRuleBefore, '不可见项目的规则撤销同样不得推送给非项目成员');
+
+  const bobGlobalGrant = await w.ok<{ rule: { id: number } }>(w.exec('user:admin', 'rule.grant', {
+    grantee_type: 'user', grantee_id: 'bob', scope: 'all', cmd: 'project.create',
+  }));
+  assert.equal(await waitOwnerRuleFrame(adminWs, 'grant', bobGlobalGrant.rule.id), true);
+  assert.equal(await waitFrameCount(bobWs, 'rule.updated', bobRuleBefore + 1), true);
+  assert.deepEqual(Object.keys(bobWs.frames.filter(f => f.type === 'rule.updated').at(-1)!), ['type']);
+
+  // 8) P1 #3：非自定义应用的目标级通配规则（browsers/peer）应归类为 partial 并附脱敏目标标签，而非 needs_approval
+  assert.equal(appOfCmd('browsers.open', 'browser:chrome'), 'browsers');
+  // 撤销前面给 alice 的无目标 browsers 全局通配，改写目标级规则验证 partial 汇总
+  for (const r of w.store.listRules()) {
+    if (r.grantee_type === 'user' && r.grantee_id === aliceUser.id && r.app === 'browsers') w.store.deleteRule(r.id);
+  }
+  w.store.addRule({
+    scope: 'all', project: null, cmd: '*', target_id: 'browser:chrome',
+    grantee_type: 'user', grantee_id: aliceUser.id, app: 'browsers',
+    created_by: adminUser.id, expires_at: null, source: 'approval', created_from: null, created_at: '2026-12-21T09:05:00.000Z',
+  });
+  w.store.addRule({
+    scope: 'project', project: 'p1', cmd: '*', target_id: 'app:mini',
+    grantee_type: 'user', grantee_id: aliceUser.id, app: 'peer',
+    created_by: adminUser.id, expires_at: null, source: 'approval', created_from: null, created_at: '2026-12-21T09:05:00.000Z',
+  });
+  const targetScopedStatus = await w.ok<{ items: AppStatusItem[] }>(
+    w.exec('user:alice', 'channel.apps_status', { channel: 'ch1' }),
+  );
+  const browsersItem = targetScopedStatus.items.find(i => i.id === 'browsers')!;
+  assert.deepEqual(browsersItem, {
+    id: 'browsers', name: '宿主机浏览器', kind: 'builtin', enabled: true, disabled_reason: null,
+    status: 'partial', scope: 'global', granted_commands: ['chrome:*'], can_request: true, global_only: true,
+  });
+  const peerItem = targetScopedStatus.items.find(i => i.id === 'peer')!;
+  assert.deepEqual(peerItem, {
+    id: 'peer', name: '跨节点委托', kind: 'builtin', enabled: true, disabled_reason: null,
+    status: 'partial', scope: 'user', granted_commands: ['mini:*'], can_request: true, global_only: false,
+  });
+
+  // 9) P1 #5：项目级禁用/全局禁用/删除应用应向可见连接推送最小脱敏 channel.apps_updated，不泄露给无关成员 bob
+  w.store.updateApp('crm-ops', { enabled: true });
+  w.store.setChannelApps('ch1', {});
+  w.store.setDisabledApps('p1', []);
+  const adminApps0 = adminWs.frames.filter(f => f.type === 'channel.apps_updated').length;
+  const aliceApps0 = aliceWs.frames.filter(f => f.type === 'channel.apps_updated').length;
+  const bobApps0 = bobWs.frames.filter(f => f.type === 'channel.apps_updated').length;
+
+  await w.ok(w.exec('user:admin', 'project.update', { id: 'p1', disabled_apps: ['crm-ops'] }));
+  assert.equal(await waitFrameCount(adminWs, 'channel.apps_updated', adminApps0 + 1), true);
+  assert.equal(await waitFrameCount(aliceWs, 'channel.apps_updated', aliceApps0 + 1), true);
+  assert.deepEqual(Object.keys(aliceWs.frames.filter(f => f.type === 'channel.apps_updated').at(-1)!), ['type']);
+  await new Promise(r => setTimeout(r, 60));
+  assert.equal(bobWs.frames.filter(f => f.type === 'channel.apps_updated').length, bobApps0, '非项目成员 bob 不得收到 p1 的 channel.apps_updated');
+
+  await w.ok(w.exec('user:admin', 'app.update', { name: 'crm-ops', enabled: false }));
+  assert.equal(await waitFrameCount(adminWs, 'channel.apps_updated', adminApps0 + 2), true);
+  assert.equal(await waitFrameCount(aliceWs, 'channel.apps_updated', aliceApps0 + 2), true);
+  await new Promise(r => setTimeout(r, 60));
+  assert.equal(bobWs.frames.filter(f => f.type === 'channel.apps_updated').length, bobApps0, '非关联项目成员 bob 不得收到 crm-ops 全局停用通知');
+
+  await w.ok(w.exec('user:admin', 'app.remove', { name: 'crm-ops' }));
+  assert.equal(await waitFrameCount(adminWs, 'channel.apps_updated', adminApps0 + 3), true);
+  assert.equal(await waitFrameCount(aliceWs, 'channel.apps_updated', aliceApps0 + 3), true);
+  await new Promise(r => setTimeout(r, 60));
+  assert.equal(bobWs.frames.filter(f => f.type === 'channel.apps_updated').length, bobApps0, '非关联项目成员 bob 不得收到 crm-ops 删除通知');
+
+  await w.ok(w.exec('user:admin', 'app.update', { name: 'fetch', enabled: false }));
+  assert.equal(await waitFrameCount(adminWs, 'channel.apps_updated', adminApps0 + 4), true);
+  assert.equal(await waitFrameCount(aliceWs, 'channel.apps_updated', aliceApps0 + 4), true);
+  assert.equal(await waitFrameCount(bobWs, 'channel.apps_updated', bobApps0 + 1), true, '全局内置应用开关变更应通知所有活跃成员');
 });

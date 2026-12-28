@@ -599,6 +599,20 @@ export function createDaemon({ auth, mailbox, web, pingMs, turns, onMcpCall, onA
     JSON.stringify({ type: 'approval', approval }),
     caller => isOwner(caller) || (approval.requested_by != null && userAccountOf(caller) === approval.requested_by && isActiveUser(caller)),
   ));
+  // 授权规则变更：管理员收完整事件，受影响活跃成员/频道成员仅收脱敏刷新信号且校验项目/频道可见性。
+  mailbox?.onRuleUpdated(change => {
+    sockets.push(JSON.stringify({ type: 'rule.updated', ...change }), caller => isOwner(caller));
+    sockets.push(
+      JSON.stringify({ type: 'rule.updated' }),
+      caller => !isOwner(caller) && isActiveUser(caller) && (
+        (change.grantee_type === 'user' && change.grantee_id !== null
+          && (mailbox?.matchesUser(caller, change.grantee_id) ?? false)
+          && (change.scope === 'all' || (change.project !== null && (mailbox?.canSeeProject(caller, change.project) ?? false))))
+        || (change.grantee_type === 'channel' && change.grantee_id !== null
+          && (mailbox?.canRead(caller, change.grantee_id) ?? false))
+      ),
+    );
+  });
   // 非只读执行有结果时通知管理员及该频道可见成员。
   mailbox?.onFinished((project, channel) => sockets.push(
     JSON.stringify({ type: 'record', project, channel }),

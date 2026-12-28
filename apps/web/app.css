@@ -1766,6 +1766,17 @@ button.msg-quote:focus-visible { outline: 2px solid var(--accent); outline-offse
 .grant-cmd { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px; }
 .cs-members-pane { display: grid; gap: 14px; padding-top: 8px; }
 .cs-member-sec, .cs-member-add, .cs-grant-sec { display: grid; gap: 8px; }
+.cs-apps-pane { display: grid; gap: 14px; padding-top: 8px; }
+.cs-apps-sec { display: grid; gap: 8px; }
+.cs-apps-list > li.cs-app-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; padding: 10px 14px; min-width: 0; }
+.cs-apps-list > li.cs-app-row.is-off { opacity: 0.72; }
+.cs-app-main { display: grid; gap: 4px; flex: 1 1 180px; min-width: 0; }
+.cs-app-title { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
+.cs-app-title .item-name, .cs-app-title code { overflow-wrap: anywhere; }
+.cs-app-cmds { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; min-width: 0; }
+.cs-app-cmds code { padding: 1px 6px; border-radius: var(--r-sm); background: var(--sunken); border: 1px solid var(--line); color: var(--muted); font-size: 11px; overflow-wrap: anywhere; }
+.cs-app-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; flex: 0 1 auto; min-width: 0; }
+.cs-app-off-tag { color: var(--muted); background: var(--sunken); border-color: color-mix(in oklch, var(--line-strong) 80%, transparent); }
 .cs-member-acts { display: flex; align-items: center; gap: 6px; flex: none; }
 .cs-member-add-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .cs-member-add-row .sel { flex: 1 1 200px; min-width: 0; }
@@ -1790,7 +1801,7 @@ button.msg-quote:focus-visible { outline: 2px solid var(--accent); outline-offse
   .msg-bot-av img { width: 20px; height: 20px; }
   .mention-item { min-height: 44px; }
   .cs-field-pair, .pg-presets, .pg-custom-grid { grid-template-columns: minmax(0, 1fr); }
-  .pg-preset, .pg-custom-toggle, .user-row .item-actions .btn, .user-perm-row, .cs-member-acts .btn, .cs-members-pane .sel { min-height: 44px; }
+  .pg-preset, .pg-custom-toggle, .user-row .item-actions .btn, .user-perm-row, .cs-member-acts .btn, .cs-members-pane .sel, .cs-app-req-btn { min-height: 44px; }
   .pg-cell-sel { height: 44px; min-height: 44px; }
 }
 .app-step-label { color: var(--muted); }

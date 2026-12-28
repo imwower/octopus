@@ -3421,3 +3421,201 @@ test('动态面板 roleRow：清理失败 worker 展示具体原因且重试同�
     globalThis.window = prevWin;
   }
 });
+
+test('成员频道设置应用页：两 tab 展示、权限胶囊/已停用态、行内预选申请与三语翻译', async () => {
+  const { projectPages } = await import('./pages/project.js');
+  const calls = [];
+  const refreshed = [];
+  const memP = {
+    loaded: true,
+    me: { id: 'alice', role: 'member' },
+    projects: [{ id: 'p1', name: '演示项目', kind: 'user', disabled_apps: [], apps: ['crm-ops'] }],
+    channels: [{ id: 'ch1', project: 'p1', name: '主频道', apps: {} }],
+    apps: [],
+    rules: [],
+    users: [],
+    busy: {},
+    errs: {},
+    data: {
+      'channelMembers:ch1': {
+        value: [
+          { user_id: 'admin', account: 'admin', display_name: '管理员', role: 'owner' },
+          { user_id: 'alice', account: 'alice', display_name: 'Alice', role: 'member' },
+        ],
+      },
+      'channelAppsStatus:ch1': {
+        value: {
+          channel: 'ch1',
+          project: 'p1',
+          items: [
+            { id: 'crm-ops', name: 'crm-ops', kind: 'app', enabled: true, disabled_reason: null, status: 'partial', scope: 'user', granted_commands: ['crm.query'], can_request: true, global_only: false },
+            { id: 'erp-old', name: 'erp-old', kind: 'app', enabled: false, disabled_reason: 'channel', status: 'needs_approval', scope: null, granted_commands: [], can_request: false, global_only: false },
+            { id: 'schedules', name: '定时任务', kind: 'builtin', enabled: true, disabled_reason: null, status: 'allowed_all', scope: 'channel', granted_commands: [], can_request: false, global_only: false },
+            { id: 'log', name: '运行日志', kind: 'builtin', enabled: true, disabled_reason: null, status: 'allowed_read', scope: 'user', granted_commands: [], can_request: true, global_only: false },
+            { id: 'desktop', name: '工作区环境', kind: 'builtin', enabled: true, disabled_reason: null, status: 'needs_approval', scope: null, granted_commands: [], can_request: true, global_only: false },
+            { id: 'browsers', name: '宿主机浏览器', kind: 'builtin', enabled: true, disabled_reason: null, status: 'allowed_all', scope: 'global', granted_commands: [], can_request: false, global_only: true },
+          ],
+        },
+      },
+    },
+    modal: { kind: 'channel-settings', cid: 'ch1', tab: 'app', errs: {}, form: {}, membersSubView: null },
+  };
+  const S = { focus: null };
+  const pages = projectPages({
+    P: memP,
+    S,
+    state: (_k, init) => init(),
+    write: async (_k, c, a) => { calls.push({ c, a }); return { id: 91 }; },
+    render() {},
+    readModal() {},
+    closeModal() {},
+    refresh: async k => { refreshed.push(k); },
+    refreshRules: async () => {},
+    refreshApprovals: async () => {},
+    toast() {},
+    close() {},
+    openModal(m) { memP.modal = { errs: {}, form: {}, ...m }; },
+    need: (...ks) => ({ values: ks.map(k => (memP.data[k] ?? { value: [] }).value) }),
+    data: k => memP.data[k] ?? { value: [] },
+    projectOf: id => memP.projects.find(p => p.id === id),
+    channelOf: id => memP.channels.find(c => c.id === id),
+    time: () => '12:00',
+    hasProviderPause: () => false,
+    gone: () => false,
+    failBlock: () => '',
+    skeleton: () => '',
+    openTab() {},
+  });
+
+  // 1) 普通成员仅见「成员」「应用」两 tab，不见「角色」
+  const appTab = pages.modals['channel-settings'](memP.modal);
+  assert.match(appTab.body, /data-act="cs-tab" data-v="members"[^>]*>成员<\/button>/);
+  assert.match(appTab.body, /aria-selected="true" data-act="cs-tab" data-v="app"[^>]*>应用<\/button>/);
+  assert.doesNotMatch(appTab.body, /data-v="role"/);
+  assert.doesNotMatch(appTab.body, /class="toggle"/, '成员应用页只读，不得出现启停开关');
+
+  // 2) 分组与四态胶囊/停用态/部分授权命令/行内申请按钮
+  assert.match(appTab.body, /<h3 class="sub-h">频道应用<\/h3>/);
+  assert.match(appTab.body, /<h3 class="sub-h">运维能力<\/h3>/);
+  assert.match(appTab.body, /<code class="item-name" translate="no">crm-ops<\/code>/);
+  assert.match(appTab.body, /<code translate="no">crm\.query<\/code>/);
+  assert.match(appTab.body, /class="pill s-sleeping">部分权限 · 个人<\/span>/);
+  assert.match(appTab.body, /class="cs-app-row is-off"[\s\S]*erp-old[\s\S]*class="tag cs-app-off-tag">已停用<\/span>/);
+  assert.doesNotMatch(appTab.body, /data-act="cs-app-request-grant" data-app="erp-old"/, '已停用应用不显示申请按钮');
+  assert.match(appTab.body, /class="pill s-ok">已授权 · 本频道<\/span>/);
+  assert.doesNotMatch(appTab.body, /data-act="cs-app-request-grant" data-app="schedules"/, '已全部授权项不显示申请按钮');
+  assert.match(appTab.body, /class="pill s-running">仅查看 · 个人<\/span>/);
+  assert.match(appTab.body, /data-act="cs-app-request-grant" data-app="log"/, '仅查看项允许继续申请全部权限');
+  assert.match(appTab.body, /class="pill s-idle">需审批<\/span>/);
+  assert.match(appTab.body, /data-act="cs-app-request-grant" data-app="desktop"/);
+  assert.match(appTab.body, /class="pill s-ok">已授权 · 全局<\/span>/);
+
+  // 3) 行内「申请权限」预选当前应用，返回时恢复到该按钮焦点
+  pages.acts['cs-app-request-grant']({ dataset: { app: 'crm-ops' } });
+  const inlineSub = pages.modals['channel-settings'](memP.modal);
+  assert.match(inlineSub.body, /← 返回应用列表/);
+  assert.match(inlineSub.body, /value="app:crm-ops" selected/);
+  assert.match(inlineSub.body, /value="app:schedules" disabled>定时任务 \(schedules\) · 已授权<\/option>/);
+  assert.doesNotMatch(inlineSub.body, /value="app:erp-old"/, '已停用应用不出现在可申请下拉里');
+  pages.acts['cs-members-back']();
+  assert.equal(S.focus, '[data-act="cs-app-request-grant"][data-app="crm-ops"]');
+
+  // 3b) P1 #4：即使 project.apps 目录过期，也优先从 channelAppsStatus 构造候选，精准预选新接入应用；目标不可用时不静默切换为其他应用
+  memP.data['channelAppsStatus:ch1'] = {
+    value: {
+      channel: 'ch1',
+      project: 'p1',
+      items: [
+        ...memP.data['channelAppsStatus:ch1'].value.items,
+        { id: 'erp-new', name: 'erp-new', kind: 'app', enabled: true, disabled_reason: null, status: 'needs_approval', scope: null, granted_commands: [], can_request: true, global_only: false },
+      ],
+    },
+  };
+  pages.acts['cs-app-request-grant']({ dataset: { app: 'erp-new' } });
+  const staleCatalogSub = pages.modals['channel-settings'](memP.modal);
+  assert.equal(memP.modal.rgTarget, 'app:erp-new', '新接入应用即使不在过期的 project.apps 中也应精准选中');
+  assert.match(staleCatalogSub.body, /value="app:erp-new" selected/);
+  assert.doesNotMatch(staleCatalogSub.actions, /id="cs-rg-submit"[^>]*disabled/);
+
+  // 打开期间目标应用被停用 -> 不得静默改选其他应用，应清空选择、显示提示并禁用提交
+  memP.data['channelAppsStatus:ch1'] = {
+    value: {
+      channel: 'ch1',
+      project: 'p1',
+      items: memP.data['channelAppsStatus:ch1'].value.items.map(item =>
+        item.id === 'erp-new' ? { ...item, enabled: false, disabled_reason: 'project', can_request: false } : item,
+      ),
+    },
+  };
+  const revokedMidOpen = pages.modals['channel-settings'](memP.modal);
+  assert.equal(memP.modal.rgTarget, '', '目标失效后不得静默切换到别的应用');
+  assert.match(revokedMidOpen.body, /value="" selected disabled>请选择能力<\/option>/);
+  assert.match(revokedMidOpen.body, /该应用当前不可申请，请重新选择。/);
+  assert.match(revokedMidOpen.actions, /id="cs-rg-submit"[^>]*disabled/);
+
+  // 直接点击已停用或不存在应用 -> 同样清空选择、提示并禁用提交
+  pages.acts['cs-app-request-grant']({ dataset: { app: 'erp-old' } });
+  const disabledClickSub = pages.modals['channel-settings'](memP.modal);
+  assert.equal(memP.modal.rgTarget, '');
+  assert.match(disabledClickSub.body, /value="" selected disabled>请选择能力<\/option>/);
+  assert.match(disabledClickSub.body, /该应用当前不可申请，请重新选择。/);
+  assert.match(disabledClickSub.actions, /id="cs-rg-submit"[^>]*disabled/);
+  pages.acts['cs-members-back']();
+
+  // 4) 空频道应用状态提示
+  memP.data['channelAppsStatus:ch1'] = {
+    value: {
+      channel: 'ch1',
+      project: 'p1',
+      items: [
+        { id: 'schedules', name: '定时任务', kind: 'builtin', enabled: true, disabled_reason: null, status: 'needs_approval', scope: null, granted_commands: [], can_request: true, global_only: false },
+      ],
+    },
+  };
+  const emptyAppsTab = pages.modals['channel-settings'](memP.modal);
+  assert.match(emptyAppsTab.body, /当前频道未接入应用/);
+
+  // 5) 成员通用申请入口默认跳过 disabled 的已授权项
+  memP.data['channelAppsStatus:ch1'] = {
+    value: {
+      channel: 'ch1',
+      project: 'p1',
+      items: [
+        ...['artifact', 'browser', 'canvas', 'crm-ops', 'fetch', 'fs', 'schedules', 'shell', 'ui'].map(id => ({
+          id, name: id, kind: id === 'schedules' ? 'builtin' : 'app', enabled: true, disabled_reason: null,
+          status: 'allowed_all', scope: 'channel', granted_commands: [], can_request: false, global_only: false,
+        })),
+        { id: 'desktop', name: '工作区环境', kind: 'builtin', enabled: true, disabled_reason: null, status: 'needs_approval', scope: null, granted_commands: [], can_request: true, global_only: false },
+      ],
+    },
+  };
+  memP.modal.tab = 'members';
+  pages.acts['cs-member-request-grant']();
+  assert.equal(memP.modal.rgTarget, 'app:desktop');
+
+  // 6) 三语翻译覆盖（含动态「· 已授权」规则）
+  const i18nSrc = readFileSync(new URL('./i18n.js', import.meta.url), 'utf8');
+  const ctx = { window: {}, localStorage: { getItem: () => null, setItem() {} }, navigator: { language: 'zh-CN' }, document: { documentElement: {} }, Intl };
+  vm.runInNewContext(i18nSrc, ctx);
+  const { tr } = ctx.window.OCTO_I18N;
+  const phrases = [
+    '频道应用', '运维能力', '当前频道未接入应用', '← 返回应用列表',
+    '已授权', '已授权 · 个人', '已授权 · 本频道', '已授权 · 全局',
+    '仅查看 · 个人', '仅查看 · 本频道', '仅查看 · 全局',
+    '部分权限', '部分权限 · 个人', '部分权限 · 本频道', '部分权限 · 全局',
+    '需审批', '已停用', '本频道', '个人', '全局', '暂无',
+    '请选择能力', '该应用当前不可申请，请重新选择。',
+  ];
+  for (const zh of phrases) {
+    const en = tr(zh, 'en');
+    const ja = tr(zh, 'ja');
+    assert.ok(en && !/[\u3400-\u9fff]/.test(en), `en 翻译缺失或含中文: ${zh} -> ${en}`);
+    assert.ok(ja && ja.length > 0, `ja 翻译缺失: ${zh} -> ${ja}`);
+  }
+  assert.equal(tr('定时任务 (schedules) · 已授权', 'en'), 'Schedules (schedules) · Granted');
+  assert.equal(tr('定时任务 (schedules) · 已授权', 'ja'), '定期タスク（schedules） · 許可済み');
+  assert.equal(tr('crm-ops · 已授权', 'en'), 'crm-ops · Granted');
+  assert.equal(tr('crm-ops · 已授权', 'ja'), 'crm-ops · 許可済み');
+  assert.deepEqual(calls, []);
+  assert.ok(Array.isArray(refreshed));
+});
