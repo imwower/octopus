@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import vm from 'node:vm';
 import { configPages } from './pages/config.js';
 
@@ -953,4 +953,172 @@ test('稳定性回归：fill_form 跨步重检路由/弹窗/rev 漂移、自动�
   assert.equal(selInterrupted.result.interrupted, true);
   assert.equal(langSelect.value, 'en');
   assert.equal(langSelect._events.length, 0);
+});
+
+test('Batch 4 安全回归：project.js 与 users.js 锚点、敏感密码拦截及 isTrusted 门禁', async () => {
+  const { userPages } = await import('./pages/users.js');
+  const { projectPages } = await import('./pages/project.js');
+
+  // 1. users.js 渲染新建用户弹窗含安全锚点、敏感密码标记与 human-only 提交按钮
+  const uWrites = [];
+  const uState = {};
+  const uP = {
+    projects: [{ id: 'p1', name: 'p1', kind: 'user', auto_run: false }],
+    channels: [{ id: 'ch1', project: 'p1', name: 'general', archived_at: null }],
+    user: { id: 'admin', role: 'owner' },
+    data: { users: { value: [{ id: 'admin', account: 'admin', display_name: 'Admin', role: 'owner', status: 'active' }, { id: 'alice', account: 'alice', display_name: 'Alice', role: 'member', status: 'active' }] }, apps: { value: [] } },
+    rules: [],
+    modal: null,
+  };
+  const up = userPages({
+    P: uP,
+    S: { route: '#settings/users' },
+    state: (k, init) => (uState[k] ??= init()),
+    need: () => ({ values: [uP.data.users.value, []] }),
+    data: k => uP.data[k],
+    write: async (_k, cmd, args) => { uWrites.push({ cmd, args }); },
+    render() {},
+    openModal(m) { uP.modal = { errs: {}, form: {}, ...m }; },
+    closeModal() { uP.modal = null; },
+    confirm() {},
+  });
+
+  const usersHtml = up.views.users();
+  const extractSafeClick = (html, aiId) => {
+    const escaped = aiId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const m = html.match(new RegExp(`data-ai-id="${escaped}"[^>]*data-ai-safe-click="([^"]+)"|data-ai-safe-click="([^"]+)"[^>]*data-ai-id="${escaped}"`));
+    return m ? (m[1] || m[2]) : null;
+  };
+  const usersAddSafeClick = extractSafeClick(usersHtml, 'settings.users.add');
+  assert.equal(usersAddSafeClick, 'open_form');
+  up.acts['user-add']();
+  const createModal = up.modals['user-create'](uP.modal);
+  assert.match(createModal.body, /data-ai-id="modal\.user\.account"/);
+  assert.match(createModal.body, /data-ai-id="modal\.user\.password"[^>]*data-ai-sensitive="true"|data-ai-sensitive="true"[^>]*data-ai-id="modal\.user\.password"/);
+  assert.match(createModal.actions, /data-ai-id="modal\.user\.create_submit"[^>]*data-ai-human-only="true"/);
+
+  // 非信任事件无法触发 user.create 提交
+  uP.modal.form = { uAccount: 'bob', uDisplayName: 'Bob', uPassword: 'demo-pass-123' };
+  assert.equal(up.acts['user-create-ok']({}, { isTrusted: false }), false);
+  assert.equal(uWrites.length, 0);
+
+  // 2. 渲染 project.js project-settings 视图并提取真实 data-ai-safe-click 属性，端到端喂给 executeUiAct
+  const pWrites = [];
+  const pState = {};
+  const projObj = { id: 'p1', name: 'p1', kind: 'user', auto_run: false };
+  const chObj = { id: 'ch1', project: 'p1', name: 'general', archived_at: null };
+  const pp = projectPages({
+    P: {
+      projects: [projObj],
+      channels: [chObj],
+      psProject: 'p1',
+      me: { id: 'admin', role: 'owner' },
+      user: { id: 'admin', role: 'owner' },
+      busy: {},
+      confirm: null,
+      data: {
+        apps: { value: [] },
+        providers: { value: [{ id: 'prov1', name: 'Prov1', auth: 'api_key', enabled: true, models: ['m1'], disabled_models: [] }] },
+        'roles:p1': { value: { roles: { main: { model: { effective: 'prov1/m1' }, effort: { effective: 'medium' }, prompt: { effective: 'x', source: 'builtin' } }, worker: { models: { effective: ['prov1/m1'], invalid: [] }, effort: { effective: 'low' }, prompt: { effective: 'y', source: 'builtin' } } } } },
+      },
+      rules: [],
+      modal: null,
+    },
+    S: { route: '#project-settings', project: 'p1' },
+    state: (k, init) => (pState[k] ??= init()),
+    need: () => ({ values: [] }),
+    data: () => ({ value: [] }),
+    projectOf: id => (id === 'p1' ? projObj : null),
+    curProject: () => projObj,
+    channelsOf: () => [chObj],
+    activeChannelsOf: () => [chObj],
+    isArchivedChannel: () => false,
+    isDefaultChannel: () => true,
+    isPinnedChannel: () => false,
+    skeleton: () => '',
+    write: async (_k, cmd, args) => { pWrites.push({ cmd, args }); },
+    render() {},
+    open() {},
+    close() {},
+    confirm() {},
+    refreshRoles: async () => {},
+  });
+  const projectHtml = pp.views['project-settings']();
+  const autoInfoSafeClick = extractSafeClick(projectHtml, 'project.auto_run.info');
+  const newChSafeClick = extractSafeClick(projectHtml, 'project.channels.new');
+  assert.equal(autoInfoSafeClick, 'view_detail');
+  assert.equal(newChSafeClick, 'open_form');
+
+  // Copilot 前端 executeUiAct 拦截 modal.user.password 填值、modal.user.create_submit 点击与 project.auto_run 切换，并放行真实渲染出的安全点击控件
+  const { C, doc, win, add } = createFakeEnv();
+  const pwInput = add(createFakeEl('input', {
+    type: 'password',
+    attrs: { 'data-ai-id': 'modal.user.password', 'data-ai-sensitive': 'true' },
+  }));
+  const submitBtn = add(createFakeEl('button', {
+    textContent: '创建',
+    attrs: { 'data-ai-id': 'modal.user.create_submit', 'data-ai-human-only': 'true' },
+  }));
+  const usersAddBtn = add(createFakeEl('button', {
+    textContent: '开通账号',
+    attrs: { 'data-ai-id': 'settings.users.add', 'data-ai-safe-click': usersAddSafeClick },
+  }));
+  const autoInfoBtn = add(createFakeEl('button', {
+    textContent: '了解自动执行',
+    attrs: { 'data-ai-id': 'project.auto_run.info', 'data-ai-safe-click': autoInfoSafeClick },
+  }));
+  const newChBtn = add(createFakeEl('button', {
+    textContent: '新建频道',
+    attrs: { 'data-ai-id': 'project.channels.new', 'data-ai-safe-click': newChSafeClick },
+  }));
+  const autoRunChk = add(createFakeEl('input', {
+    type: 'checkbox',
+    attrs: { 'data-ai-id': 'project.auto_run', 'data-ai-human-only': 'true' },
+  }));
+
+  const pwAct = await C.executeUiAct({ target: 'modal.user.password', action: 'fill', value: 'secret-123', base_rev: 0 }, { doc, win, currentRev: 0 });
+  assert.equal(pwAct.ok, false);
+  assert.equal(pwAct.error.code, 'FORBIDDEN');
+  assert.equal(pwInput.value, '');
+
+  const subAct = await C.executeUiAct({ target: 'modal.user.create_submit', action: 'click', base_rev: 0 }, { doc, win, currentRev: 0 });
+  assert.equal(subAct.ok, false);
+  assert.equal(subAct.error.code, 'FORBIDDEN');
+  assert.equal(submitBtn._clicked, 0);
+
+  const autoAct = await C.executeUiAct({ target: 'project.auto_run', action: 'toggle', value: true, base_rev: 0 }, { doc, win, currentRev: 0 });
+  assert.equal(autoAct.ok, false);
+  assert.equal(autoAct.error.code, 'FORBIDDEN');
+  assert.equal(autoRunChk.checked, false);
+
+  for (const [target, el] of [
+    ['settings.users.add', usersAddBtn],
+    ['project.auto_run.info', autoInfoBtn],
+    ['project.channels.new', newChBtn],
+  ]) {
+    const res = await C.executeUiAct({ target, action: 'click', base_rev: 0 }, { doc, win, currentRev: 0 });
+    assert.equal(res.ok, true, `${target} 的真实 data-ai-safe-click 必须通过 executeUiAct 校验`);
+    assert.equal(el._clicked, 1);
+  }
+
+  // 3. project.js 非信任事件拦截立即落库的自动执行与角色模型修改
+  assert.equal(pp.acts['auto-toggle']({ dataset: { p: 'p1' }, checked: true }, { isTrusted: false }), false);
+  pp.onInput({ isTrusted: false, target: { dataset: { psModel: 'main', p: 'p1' }, value: 'prov1/m1' } });
+  pp.onInput({ isTrusted: false, target: { dataset: { psEffort: 'main', p: 'p1' }, value: 'high' } });
+  assert.equal(pWrites.length, 0);
+
+  // 4. 静态门禁：apps/web/*.js 与 apps/web/pages/*.js 中所有 data-ai-safe-click 值必须全部落在 SAFE_CLICK_KINDS 白名单内
+  const allowedSafeClicks = new Set(C.SAFE_CLICK_KINDS);
+  const webDirs = [here, new URL('./pages/', here)];
+  const invalidSafeClicks = [];
+  for (const dirUrl of webDirs) {
+    for (const file of readdirSync(dirUrl)) {
+      if (!file.endsWith('.js')) continue;
+      const src = readFileSync(new URL(file, dirUrl), 'utf8');
+      for (const m of src.matchAll(/data-ai-safe-click="([^"]+)"/g)) {
+        if (!allowedSafeClicks.has(m[1])) invalidSafeClicks.push(`${file}:${m[1]}`);
+      }
+    }
+  }
+  assert.deepEqual(invalidSafeClicks, [], `存在不在 SAFE_CLICK_KINDS 白名单内的 data-ai-safe-click: ${invalidSafeClicks.join(', ')}`);
 });

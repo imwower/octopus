@@ -184,6 +184,9 @@ registerSkillCmds(daemon.register, store, {
 });
 registerManageCmds(daemon.register, store, desktops, config, daemon.sockets, { apps, mailbox, shell, browser, daemon, turns: runner, artifacts, commandPolicy: daemon.commandPolicy });
 registerAccountCmds(daemon.register, providers, claudeCheckRunner(), {
+  store,
+  config,
+  triggeredByForCaller: caller => turns.triggeredBy(caller) ?? store.openTurn(caller)?.triggered_by ?? null,
   references(id) {
     const prefix = `${id}/`;
     const activeAgents = store.listChannels().flatMap(ch => store.listAgents(ch.id)

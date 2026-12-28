@@ -6,10 +6,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { z } from 'zod';
 import { CmdError } from '@octopus/catalog';
+import { locateAgent, userCaller } from './address.ts';
+import { resolveTurnActor } from './approval.ts';
 import type { Register } from './index.ts';
 import { checkNativeOpenAi } from './native-openai.ts';
 import type { HostRuntime } from './runtime.ts';
 import { ensurePrivateDir, writePrivate } from './state.ts';
+import type { Store } from './store.ts';
 
 import { probeHostCli, resolveHostBinary, type HostCliOptions, type HostCliProbe } from './host-cli.ts';
 
@@ -987,12 +990,23 @@ export const claudeSources: Record<string, { id: string; name: string }> = {
   'claude-o': { id: 'ollama-glm', name: 'Ollama GLM' },
 };
 
-// 设置类 cmd，只给 user（界面），Agent 看不到（第 7 节）。
+// 设置类 cmd，只给 user（界面），Agent 看不到（第 7 节）；另提供脱敏只读摘要 provider.status_summary 给 main Agent。
 export function registerAccountCmds(
   add: Register,
   providers: Providers,
   run: CheckRunner,
-  opts?: { references?: (id: string) => string[]; onDelete?: (id: string) => void; onModelsChanged?: (providerId: string) => void; fetch?: typeof globalThis.fetch },
+  opts?: {
+    store?: Store;
+    config?: {
+      model(role: 'main', project?: string, channel?: string): string | undefined;
+      workerModels(project?: string, channel?: string): string[];
+    };
+    triggeredByForCaller?: (caller: string) => string | null;
+    references?: (id: string) => string[];
+    onDelete?: (id: string) => void;
+    onModelsChanged?: (providerId: string) => void;
+    fetch?: typeof globalThis.fetch;
+  },
 ) {
   add({
     name: 'account.list',
@@ -1069,5 +1083,92 @@ export function registerAccountCmds(
     schema: z.object({ id: z.string() }).strict(),
     roles: ['user'], ownerOnly: true, risk: 'internal',
     execute: args => checkProvider(providers, args.id, run, undefined, { fetch: opts?.fetch, onModelsChanged: opts?.onModelsChanged }),
+  });
+  const providerIdFromRef = (ref: string | null | undefined): string | null => {
+    if (!ref) return null;
+    const at = ref.indexOf('/');
+    return at > 0 ? ref.slice(0, at) : null;
+  };
+  add({
+    name: 'provider.status_summary',
+    description: '只读查看 AI 提供商健康状态与可用模型数量摘要（严格脱敏，不含密钥、地址、CLI 路径、账号或错误原文；成员轮次仅限当前项目/频道已配置或使用的提供商）。',
+    schema: z.strictObject({ limit: z.int().min(1).max(50).default(20) }),
+    roles: ['main'], risk: 'read', noReplay: true,
+    execute({ limit }, { caller }) {
+      if (!opts?.store) throw new CmdError('FORBIDDEN', '不能读取提供商状态摘要');
+      const agent = locateAgent(opts.store, caller);
+      if (!agent) throw new CmdError('FORBIDDEN', '不能读取提供商状态摘要');
+      const project = opts.store.getProject(agent.project);
+      if (!project) throw new CmdError('FORBIDDEN', '不能读取提供商状态摘要');
+      const triggeredBy = opts.triggeredByForCaller?.(caller) ?? opts.store.openTurn(caller)?.triggered_by ?? null;
+      const { isOwner, actor } = resolveTurnActor(opts.store, triggeredBy);
+      let allowedProviderIds: Set<string> | null = null;
+      if (!isOwner) {
+        if (!actor || actor.status !== 'active' || project.kind === 'internal') {
+          throw new CmdError('FORBIDDEN', '无权查看提供商状态摘要');
+        }
+        if (!opts.store.canUserReadChannel(userCaller(actor.account), agent.channel)) {
+          throw new CmdError('FORBIDDEN', '无权查看提供商状态摘要');
+        }
+        allowedProviderIds = new Set<string>();
+        const addRef = (ref: string | null | undefined) => {
+          const pid = providerIdFromRef(ref);
+          if (pid) allowedProviderIds!.add(pid);
+        };
+        if (opts.config) {
+          addRef(opts.config.model('main', project.id, agent.channel));
+          for (const ref of opts.config.workerModels(project.id, agent.channel)) addRef(ref);
+        }
+        for (const a of opts.store.listAgents(agent.channel)) {
+          if (!a.stopped_at) addRef(a.model);
+        }
+        const open = opts.store.openTurn(caller);
+        if (open?.provider_id) allowedProviderIds.add(open.provider_id);
+      }
+      const nowMs = Date.now();
+      const all = providers.repository.list();
+      const scoped = allowedProviderIds ? all.filter(p => allowedProviderIds.has(p.id)) : all;
+      let enabledCount = 0;
+      let availableCount = 0;
+      let coolingCount = 0;
+      for (const p of scoped) {
+        const enabled = p.enabled ?? true;
+        if (enabled) enabledCount += 1;
+        if (enabled && p.status === 'available') availableCount += 1;
+        if (isQuotaCooling(p, nowMs)) coolingCount += 1;
+      }
+      const items = scoped.slice(0, limit).map(p => {
+        const cooling = isQuotaCooling(p, nowMs);
+        const enabled = p.enabled ?? true;
+        const disabled = new Set(p.disabled_models ?? []);
+        const enabledModelCount = p.models.filter(m => !disabled.has(m)).length;
+        const base = {
+          id: p.id,
+          name: p.name,
+          runtime: p.runtime,
+          enabled,
+          status: p.status,
+          model_count: p.models.length,
+          enabled_model_count: enabledModelCount,
+          checked_at: p.checked_at ?? null,
+          has_error: Boolean(p.error),
+        };
+        if (!isOwner) return base;
+        return {
+          ...base,
+          auth_kind: p.auth,
+          quota_cooling: cooling,
+          quota_reset_at: cooling ? (p.quota_reset_at ?? null) : null,
+          default_model: p.default_model ?? null,
+        };
+      });
+      return {
+        total: scoped.length,
+        enabled_count: enabledCount,
+        available_count: availableCount,
+        ...(isOwner ? { cooling_count: coolingCount } : {}),
+        providers: items,
+      };
+    },
   });
 }

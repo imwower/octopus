@@ -1,12 +1,27 @@
 // 授权确认与规则：按风险级别判定直接执行、按规则、自动执行还是等用户确认；approval.list/decide、rule.list/revoke。见 docs/design.md 第 7 节。
 import { z } from 'zod';
 import { CmdError, type Failure } from '@octopus/catalog';
-import { parseAgent, RESTRICTED_TRIGGERER, userAccountOf, userCaller } from './address.ts';
+import { parseAgent, locateAgent, resolveTurnActor, RESTRICTED_TRIGGERER, userAccountOf, userCaller } from './address.ts';
+export { resolveTurnActor };
 import type { Register } from './index.ts';
 import { appTargetId, isBrowserTargetId, isAppTargetId, staticAppOf } from './apps.ts';
 import { scheduleSummary } from './schedules.ts';
 import type { SystemEventType } from './events.ts';
-import { isRuleExpired, matchesMemberRuleScope, normalizeExpiresAt, ruleGranteeTypes, type Row, type Rule, type Store } from './store.ts';
+import {
+  FORBIDDEN_GRANT_WILDCARD_APPS,
+  isForbiddenWildcardApp,
+  isRuleExpired,
+  matchesDynamicWildcardRule,
+  matchesMemberRuleScope,
+  NON_WILDCARD_DYNAMIC_APPS,
+  normalizeExpiresAt,
+  normalizeRuleApp,
+  ruleAppMatches,
+  ruleGranteeTypes,
+  type Row,
+  type Rule,
+  type Store,
+} from './store.ts';
 
 // 决策表的行（第 7 节）：只读；daemon 内部（含产物）；可恢复；影响外部或不可逆；会中断 Agent（desktop.restart/recycle，自动执行下仍确认）。
 export const risks = ['read', 'internal', 'recoverable', 'external', 'interrupt'] as const;
@@ -16,12 +31,7 @@ export type Policy = (name: string) => { risk: Risk; reason?: string; ownerOnly?
 
 export type GrantCommandPolicy = (name: string) => { exists: boolean; ownerOnly: boolean };
 
-// 不允许使用通配符（* / *:read）对普通成员授权的内置系统/敏感/管理前缀。
-export const FORBIDDEN_GRANT_WILDCARD_APPS = new Set([
-  'daemon', 'credential', 'user', 'rule', 'approval',
-  'account', 'app', 'connector', 'role', 'skill',
-  'system', 'node', 'token', 'provider', 'target', 'grant_token',
-]);
+export { FORBIDDEN_GRANT_WILDCARD_APPS, NON_WILDCARD_DYNAMIC_APPS, normalizeRuleApp, isForbiddenWildcardApp, matchesDynamicWildcardRule };
 
 export const OPERATIONAL_CAPABILITY_APPS = ['schedules', 'desktop', 'event', 'log', 'peer', 'browsers'] as const;
 
@@ -97,9 +107,16 @@ export function evaluateMemberAppPermission(
   const specific: Rule[] = [];
   for (const r of rules) {
     if (!matchesMemberRuleScope(r, { project: projectId, userId: actorId, channelId, nowIso })) continue;
+    if (r.app === '*') {
+      if (matchesDynamicWildcardRule(r, appId, { isReadOnly: r.cmd === '*:read' })) {
+        if (r.cmd === '*') allWildcard.push(r);
+        else readWildcard.push(r);
+      }
+      continue;
+    }
     if (r.cmd === '*' || r.cmd === '*:read') {
-      const ruleApp = r.app?.toLowerCase() === 'schedule' ? 'schedules' : r.app;
-      if (ruleApp !== appId) continue;
+      const ruleApp = normalizeRuleApp(r.app);
+      if (!ruleAppMatches(ruleApp, appId, { ruleTargetId: r.target_id, isCustomApp })) continue;
       if (r.target_id !== null) {
         if (isCustomApp) {
           if (r.target_id !== targetId) continue;
@@ -112,10 +129,10 @@ export function evaluateMemberAppPermission(
       else readWildcard.push(r);
       continue;
     }
-    const normRuleApp = r.app ? (r.app.toLowerCase() === 'schedule' ? 'schedules' : r.app) : null;
+    const normRuleApp = normalizeRuleApp(r.app);
     const rawInferred = normRuleApp ?? appOfCmd(r.cmd, r.target_id);
-    const inferredApp = rawInferred === 'schedule' ? 'schedules' : rawInferred === 'conn' ? 'shell' : rawInferred;
-    if (inferredApp !== appId) continue;
+    const inferredApp = rawInferred === 'conn' ? 'shell' : rawInferred;
+    if (!ruleAppMatches(inferredApp, appId, { ruleTargetId: r.target_id, isCustomApp })) continue;
     if (isCustomApp) {
       if (r.target_id !== null) {
         if (r.target_id !== targetId) continue;
@@ -144,16 +161,27 @@ export function validateGrantableCommand(
   cmd: string,
   app: string | undefined,
   commandPolicy?: GrantCommandPolicy,
+  opts?: { allowDynamicWildcard?: boolean; targetId?: string | null },
 ): void {
   const trimmedCmd = cmd.trim();
   const trimmedApp = app?.trim();
+  if (trimmedApp === '*') {
+    if (!opts?.allowDynamicWildcard) {
+      throw new CmdError('FORBIDDEN', '不允许申请全局动态通配授权（app: *）');
+    }
+    if (trimmedCmd !== '*' && trimmedCmd !== '*:read') {
+      throw new CmdError('INVALID_ARGUMENTS', '动态通配应用（app: *）仅支持 * 或 *:read 命令');
+    }
+    if (opts?.targetId !== undefined && opts.targetId !== null) {
+      throw new CmdError('INVALID_ARGUMENTS', '动态通配授权（app: *）不能指定 target_id');
+    }
+    return;
+  }
   if (trimmedCmd === '*' || trimmedCmd === '*:read') {
     if (!trimmedApp) {
       throw new CmdError('INVALID_ARGUMENTS', '通配符授权（* 或 *:read）须指定 app');
     }
-    const lower = trimmedApp.toLowerCase();
-    const prefix = lower.split('.')[0];
-    if (FORBIDDEN_GRANT_WILDCARD_APPS.has(lower) || FORBIDDEN_GRANT_WILDCARD_APPS.has(prefix)) {
+    if (isForbiddenWildcardApp(trimmedApp)) {
       throw new CmdError('FORBIDDEN', `不能对系统/管理应用使用通配符授权：${trimmedApp}`);
     }
     return;
@@ -183,9 +211,11 @@ export function normalizeGrantAppAndTarget(
   targetId?: string | null,
   opts?: { inferAppTarget?: boolean },
 ): { app: string | undefined; targetId: string | null } {
-  let normApp = app?.trim() || undefined;
-  if (normApp?.toLowerCase() === 'schedule') normApp = 'schedules';
+  let normApp = normalizeRuleApp(app) ?? undefined;
   let normTarget = targetId?.trim() || null;
+  if (normApp === '*') {
+    return { app: '*', targetId: normTarget };
+  }
   if (normTarget) {
     const targetAppName = isAppTargetId(normTarget);
     if (targetAppName) {
@@ -198,13 +228,17 @@ export function normalizeGrantAppAndTarget(
     }
   }
   if (normApp) {
-    const appRec = store.getApp(normApp);
+    let appRec = store.getApp(normApp);
+    if (!appRec && normApp.toLowerCase() === 'schedule' && normTarget === null) {
+      normApp = 'schedules';
+      appRec = store.getApp(normApp);
+    }
     if (appRec?.connector === 'peer') {
       normTarget = normTarget ?? appTargetId(appRec.name);
       normApp = 'peer';
     } else if (appRec?.kind === 'builtin') {
       if (normTarget === appTargetId(appRec.name)) normTarget = null;
-    } else if (appRec && opts?.inferAppTarget && normTarget === null) {
+    } else if (appRec && (opts?.inferAppTarget || normApp.toLowerCase() === 'schedule') && normTarget === null) {
       normTarget = appTargetId(appRec.name);
     }
   } else if (cmd.startsWith('schedule.')) {
@@ -215,18 +249,6 @@ export function normalizeGrantAppAndTarget(
 
 function findUserByIdOrAccount(store: Store, idOrAccount: string) {
   return store.getUser(idOrAccount) ?? store.getUserByAccount(idOrAccount);
-}
-
-export function resolveTurnActor(store: Store, triggeredBy: string | null | undefined): {
-  isOwner: boolean;
-  actor?: ReturnType<Store['getUser']>;
-} {
-  if (triggeredBy === null || triggeredBy === undefined || triggeredBy === '') {
-    return { isOwner: true };
-  }
-  const actor = triggeredBy === RESTRICTED_TRIGGERER ? undefined : findUserByIdOrAccount(store, triggeredBy);
-  const isOwner = actor !== undefined && actor.status === 'active' && actor.role === 'owner';
-  return { isOwner, actor };
 }
 
 // 频道内常规对话与协调命令：普通成员触发轮次时无需管理员审批即可执行；其余所有工具/应用/连接器调用一律走统一授权门禁。
@@ -242,6 +264,7 @@ export const MEMBER_DIRECT_CMDS = new Set([
   'project.get', 'project.members', 'target.list',
   'skill.read',
   'peer.complete',
+  'event.summary', 'project.apps_summary', 'approval.summary', 'system.alerts_summary', 'provider.status_summary',
 ]);
 
 export function appOfCmd(cmd: string, targetId?: string | null): string | null {
@@ -423,7 +446,7 @@ export function approvalPreview(args: unknown, target: string | null = null): st
 const decisions = ['once', 'project', 'all', 'channel', 'reject'] as const;
 const grantScopeModes = ['cmd', 'app', 'app_read'] as const;
 const text = z.string().trim().min(1);
-export function createApprovals({ store, now, report, publish, chains }: {
+export function createApprovals({ store, now, report, publish, chains, triggeredBy }: {
   store: Store;
   now: () => Date;
   // 回调与确认结果在同一事务内写入，提交后推送时间线。
@@ -431,6 +454,7 @@ export function createApprovals({ store, now, report, publish, chains }: {
   publish: (row: Row) => void;
   // 调用者这一轮消息的链路（运行器记着），用来推出引出这次调用的用户消息。
   chains: (caller: string) => string[] | undefined;
+  triggeredBy?: (caller: string) => string | null;
 }) {
   // 发起它的那一轮还在等的请求：放行或失效时由这里交回结果。库里 waiting 而不在这里的，是 daemon 重启前发起的（原调用已不再等待）。
   const waiters = new Map<number, Waiter>();
@@ -596,15 +620,17 @@ export function createApprovals({ store, now, report, publish, chains }: {
     const rRequester = requestedByOf(r);
     const rIsOwner = isOwnerUserId(rRequester);
     const rTarget = keyOf(r);
-    const rApp = rMeta.app ?? appOfCmd(r.cmd ?? '', rTarget);
+    const rApp = normalizeRuleApp(rMeta.app ?? appOfCmd(r.cmd ?? '', rTarget));
+    const ruleApp = normalizeRuleApp(rule.app);
+    const appMatches = ruleAppMatches(ruleApp, rApp, { ruleTargetId: rule.target_id });
     const rReadOnly = rMeta.is_read_only ?? (rMeta.risk === 'read');
     if (rule.grantee_type === 'owner') {
       if (!rIsOwner) return false;
       const cmdMatch = rule.cmd === r.cmd
-        || (rule.cmd === '*' && rule.app !== null && rApp === rule.app)
-        || (rule.cmd === '*:read' && rule.app !== null && rApp === rule.app && rReadOnly);
+        || (rule.cmd === '*' && ruleApp !== null && ruleApp !== '*' && appMatches)
+        || (rule.cmd === '*:read' && ruleApp !== null && ruleApp !== '*' && appMatches && rReadOnly);
       if (!cmdMatch) return false;
-      if (rule.cmd === r.cmd && rule.app !== null && rApp !== null && rule.app !== rApp) return false;
+      if (rule.cmd === r.cmd && ruleApp !== null && rApp !== null && !appMatches) return false;
       if (rule.target_id !== null) return rTarget === rule.target_id;
       if (rule.cmd === r.cmd && rTarget !== null) return false;
       return true;
@@ -625,13 +651,15 @@ export function createApprovals({ store, now, report, publish, chains }: {
     } else if (rule.grantee_type === 'channel') {
       if (effectiveChannel === null || effectiveChannel !== rule.grantee_id) return false;
     }
-    const cmdMatch = rule.cmd === r.cmd
-      || (rule.cmd === '*' && rule.app !== null && rApp === rule.app)
-      || (rule.cmd === '*:read' && rule.app !== null && rApp === rule.app && rReadOnly);
+    const dynamicMatch = matchesDynamicWildcardRule(rule, rApp, { isReadOnly: rReadOnly });
+    const cmdMatch = dynamicMatch
+      || rule.cmd === r.cmd
+      || (rule.cmd === '*' && ruleApp !== null && ruleApp !== '*' && appMatches)
+      || (rule.cmd === '*:read' && ruleApp !== null && ruleApp !== '*' && appMatches && rReadOnly);
     if (!cmdMatch) return false;
-    if (rule.cmd === r.cmd && rule.app !== null && rApp !== null && rule.app !== rApp) return false;
+    if (!dynamicMatch && rule.cmd === r.cmd && ruleApp !== null && rApp !== null && !appMatches) return false;
     if (rule.target_id !== null) return rTarget === rule.target_id;
-    if (rule.cmd === r.cmd && rule.source !== 'pregrant' && rTarget !== null && rTarget.startsWith('app:') && rule.app !== 'peer') return false;
+    if (!dynamicMatch && rule.cmd === r.cmd && rule.source !== 'pregrant' && rTarget !== null && rTarget.startsWith('app:') && ruleApp !== 'peer') return false;
     return true;
   }
 
@@ -933,6 +961,72 @@ export function createApprovals({ store, now, report, publish, chains }: {
       });
 
       add({
+        name: 'approval.summary',
+        description: '只读查看当前项目或频道的待确认审批摘要（严格脱敏，不含参数、预览或凭证，普通成员轮次仅返回本人申请或触发的条目）。',
+        schema: z.strictObject({
+          channel: text.optional(),
+          limit: z.int().min(1).max(50).default(20),
+        }),
+        roles: ['main'],
+        risk: 'read',
+        noReplay: true,
+        execute({ channel, limit }, { caller }) {
+          const agent = locateAgent(store, caller);
+          if (!agent) throw new CmdError('FORBIDDEN', '不能读取审批摘要');
+          const project = store.getProject(agent.project);
+          if (!project) throw new CmdError('FORBIDDEN', '不能读取审批摘要');
+          if (channel !== undefined && store.getChannel(channel)?.project !== project.id) {
+            throw new CmdError('NOT_FOUND', '项目下没有此频道');
+          }
+          const turnTrigger = triggeredBy?.(caller) ?? store.openTurn(caller)?.triggered_by ?? null;
+          const { isOwner, actor } = resolveTurnActor(store, turnTrigger);
+          if (!isOwner) {
+            if (!actor || actor.status !== 'active' || project.kind === 'internal') {
+              throw new CmdError('FORBIDDEN', '无权查看该项目审批摘要');
+            }
+            const actorCaller = userCaller(actor.account);
+            if (channel !== undefined) {
+              if (!store.canUserReadChannel(actorCaller, channel)) throw new CmdError('FORBIDDEN', '无权查看该频道审批摘要');
+            } else if (!store.canUserSeeProject(actorCaller, project.id)) {
+              throw new CmdError('FORBIDDEN', '无权查看该项目审批摘要');
+            }
+          }
+          const matched = pendingRows().filter(row => {
+            if (row.project !== project.id) return false;
+            if (channel !== undefined && row.channel !== channel) return false;
+            if (!isOwner) {
+              if (!actor || requestedByOf(row) !== actor.id) return false;
+              if (row.channel !== null && !store.canUserReadChannel(userCaller(actor.account), row.channel)) return false;
+            }
+            return true;
+          });
+          const sliced = matched.slice(0, limit).map(row => {
+            const m = metaOf(row);
+            const requestedBy = requestedByOf(row);
+            const requester = requestedBy ? store.getUser(requestedBy) : undefined;
+            return {
+              id: row.id,
+              channel: row.channel,
+              cmd: row.cmd,
+              app: normalizeRuleApp(m.app ?? appOfCmd(row.cmd ?? '', keyOf(row))),
+              risk: m.risk,
+              request_kind: m.request_kind ?? 'tool',
+              reason: m.reason,
+              requested_by_role: requester?.role ?? null,
+              created_at: row.created_at,
+            };
+          });
+          return {
+            project: project.id,
+            channel: channel ?? null,
+            total: matched.length,
+            count: sliced.length,
+            approvals: sliced,
+          };
+        },
+      });
+
+      add({
         name: 'approval.request_grant',
         description: '普通成员按需申请能力授权（如 project.create、channel.create 或指定应用/命令），生成等待管理员审批的请求。',
         schema: z.strictObject({
@@ -1043,7 +1137,7 @@ export function createApprovals({ store, now, report, publish, chains }: {
         risk: 'internal',
         execute({ grantee_type, grantee_id, scope, project, app, cmd, target_id, expires_at }, { caller }) {
           const normalized = normalizeGrantAppAndTarget(store, cmd, app, target_id);
-          validateGrantableCommand(cmd, normalized.app, registeredCommandPolicy);
+          validateGrantableCommand(cmd, normalized.app, registeredCommandPolicy, { allowDynamicWildcard: true, targetId: normalized.targetId });
           if (isGlobalOnlyGrant(cmd, normalized.app) && (grantee_type !== 'user' || scope !== 'all')) {
             throw new CmdError('INVALID_ARGUMENTS', '宿主机浏览器权限仅支持对成员授予全局（all）权限');
           }

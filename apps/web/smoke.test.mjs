@@ -2343,10 +2343,10 @@ describe('设置各页和项目设置都走真实的 cmd 入口', () => {
     b.act('go', { view: 'project-settings' });
     await b.until(/acme-web<\/span> · 管理/, '项目管理');
     b.act('ps-tab', { v: 'app' });
-    await b.until(/data-act="psvc-toggle" data-v="browser" checked/, '项目默认启用浏览器');
+    await b.until(/data-act="psvc-toggle" data-v="browser"[^>]* checked/, '项目默认启用浏览器');
     assert.doesNotMatch(b.html(), /data-act="psvc-remove" data-v="(?:browser|fetch)"/);
     for (const name of ['browser', 'fetch', 'artifact', 'ui', 'daemon']) {
-      assert.ok(b.html().includes(`data-act="psvc-toggle" data-v="${name}" checked`), name);
+      assert.match(b.html(), new RegExp(`data-act="psvc-toggle" data-v="${name}"[^>]* checked`), name);
       assert.match(b.html(), new RegExp(`<button type="button" class="btn sm" aria-label="移除 ${name}" disabled>移除</button>`));
     }
     assert.match(b.html(), /<li class="psvc-item"><div class="psvc-main"><code class="psvc-name">browser<\/code><span class="psvc-progs"><span class="tag">内置<\/span><\/span><\/div>/);
@@ -2354,18 +2354,18 @@ describe('设置各页和项目设置都走真实的 cmd 入口', () => {
     await b.until(/is-off"><div class="psvc-main"><code class="psvc-name">fetch/, '禁用项目 fetch');
     assert.deepEqual((await other('project.get', { id: 'acme-web' })).disabled_apps, ['fetch']);
     b.act('psvc-toggle', { v: 'fetch' });
-    await b.until(/data-act="psvc-toggle" data-v="fetch" checked/, '重新启用项目 fetch');
+    await b.until(/data-act="psvc-toggle" data-v="fetch"[^>]* checked/, '重新启用项目 fetch');
     b.act('psvc-toggle', { v: 'browser' });
     await b.until(/is-off"><div class="psvc-main"><code class="psvc-name">browser/, '禁用项目浏览器');
     assert.deepEqual((await other('project.get', { id: 'acme-web' })).disabled_apps, ['browser']);
     b.act('psvc-toggle', { v: 'browser' });
-    await b.until(/data-act="psvc-toggle" data-v="browser" checked/, '重新启用项目浏览器');
+    await b.until(/data-act="psvc-toggle" data-v="browser"[^>]* checked/, '重新启用项目浏览器');
     b.act('psvc-add');
-    assert.match(b.html(), /data-act="psvc-new">新建应用<\/button>[^]*data-act="psvc-ok" disabled/);
+    assert.match(b.html(), /data-act="psvc-new"[^>]*>新建应用<\/button>[^]*data-act="psvc-ok"[^>]* disabled/);
     b.act('psvc-pick', { v: 'shop_dev' });
     b.act('psvc-ok');
     await b.until(/<li class="psvc-item"><div class="psvc-main"><code class="psvc-name">shop_dev<\/code>/, '加应用');
-    assert.match(b.html(), /<button type="button" class="btn sm" data-act="psvc-remove" data-v="shop_dev" aria-label="移除 shop_dev">移除<\/button>/);
+    assert.match(b.html(), /<button type="button" class="btn sm" data-act="psvc-remove" data-v="shop_dev"[^>]* aria-label="移除 shop_dev">移除<\/button>/);
     assert.deepEqual((await other('project.get', { id: 'acme-web' })).apps, ['browser', 'fetch', 'artifact', 'ui', 'daemon', 'shell', 'fs', 'schedules', 'canvas', 'shop_dev']);
     b.act('psvc-toggle', { v: 'shop_dev' });
     await b.until(/<li class="psvc-item is-off"><div class="psvc-main"><code class="psvc-name">shop_dev/, '禁用应用');
@@ -2412,7 +2412,7 @@ describe('设置各页和项目设置都走真实的 cmd 入口', () => {
     assert.equal((await other('role.get', { project: 'acme-web' })).roles.main.effort.configured, null);
     // worker 的可用模型：展开选择模型后勾选即时保存，再继承系统默认
     b.act('ps-models-toggle');
-    assert.match(b.html(), /data-ps-models="zhipu\/glm-4\.6" checked disabled/);
+    assert.match(b.html(), /data-ps-models="zhipu\/glm-4\.6"[^>]* checked disabled/);
     b.check({ psModels: 'zhipu/glm-4.5-air' }, true);
     await b.until(/<span class="tag">项目覆盖<\/span>[^]*<ul class="role-models" role="list"><li><code translate="no">glm-4\.6 · Zhipu<\/code><\/li><li><code translate="no">glm-4\.5-air · Zhipu<\/code><\/li><\/ul>/, '可用模型覆盖');
     assert.deepEqual((await other('role.get', { project: 'acme-web' })).roles.worker.models.configured, ['zhipu/glm-4.6', 'zhipu/glm-4.5-air']);
@@ -2423,7 +2423,7 @@ describe('设置各页和项目设置都走真实的 cmd 入口', () => {
     b.act('ps-tab', { v: 'rec' });
     await b.until(/<ul class="prec-list">/, '项目动态');
     assert.match(b.html(), /<span class="pill s-sleeping">待确认<\/span>/);
-    assert.match(b.html(), /<div class="seg" role="group" aria-label="类型"><button type="button" data-act="rec-kind" data-v="all" aria-pressed="true">全部<\/button>/);
+    assert.match(b.html(), /<div class="seg" role="group" aria-label="类型"><button type="button" data-act="rec-kind" data-v="all"[^>]* aria-pressed="true">全部<\/button>/);
     assert.doesNotMatch(b.html(), /prec-th|class="kinds"|<span class="prec-scope">—|<span class="prec-meta">—/);
     // 别处执行的指令有了结果：/ws 推 {type: 'record'}，记录随之重读；无频道记录显示「项目」标签而非 —
     const recCount = () => b.html().match(/data-act="rec-open"/g).length;
@@ -5976,7 +5976,7 @@ test('项目管理「管理」重命名、5 标签顺序、频道改名固定归
   b.act('go', { view: 'project-settings', pid: 'acme-web' });
   await b.until(/acme-web<\/span> · 管理/, '进入管理页');
   assert.equal(b.win.document.title, 'Octopus · 管理');
-  const tabLabelsFound = [...b.html().matchAll(/data-act="ps-tab" data-v="([^"]+)">([^<]+)<\/button>/g)].map(m => `${m[1]}:${m[2]}`);
+  const tabLabelsFound = [...b.html().matchAll(/data-act="ps-tab" data-v="([^"]+)"[^>]*>([^<]+)<\/button>/g)].map(m => `${m[1]}:${m[2]}`);
   assert.deepEqual(tabLabelsFound, ['ch:频道', 'app:应用', 'skill:技能', 'res:资源', 'role:角色', 'rec:动态']);
   assert.doesNotMatch(b.html(), /删除频道/);
 
@@ -6118,7 +6118,7 @@ test('P1 #4 & #5：已归档频道画布仅只读展示；项目管理 A->B->A �
   b.act('pm-res-kind', { kind: 'link' });
   await b.until(() => assetCalls.slice(beforeLink).some(a => a.project === 'acme-web' && a.kind === 'link'), '回 A 选链接应发出 kind=link 请求');
   assert.equal(assetCalls.slice(beforeLink).some(a => a.kind === 'canvas'), false, '不得再发出旧的 kind=canvas 参数');
-  assert.match(b.html(), /data-act="pm-res-kind" data-kind="link" aria-pressed="true"/);
+  assert.match(b.html(), /data-act="pm-res-kind" data-kind="link"[^>]* aria-pressed="true"/);
   assert.match(b.html(), /https:\/\/example\.com\/p1-link/);
   assert.deepEqual(b.problems, []);
 });
@@ -7147,7 +7147,7 @@ test('全局用户、多人群聊与统一预授权/审批端到端烟测', { ti
   assert.match(ownerUi.html(), /<h3 class="sub-h">当前成员<\/h3>/);
   assert.match(ownerUi.html(), /<h3 class="sub-h">添加成员<\/h3>/);
   assert.match(ownerUi.html(), /id="cs-member-new"[^>]*>\+ 新建账号<\/button>/);
-  assert.match(ownerUi.html(), /data-act="modal-close">关闭<\/button>/);
+  assert.match(ownerUi.html(), /data-act="modal-close"[^>]*>关闭<\/button>/);
   assert.doesNotMatch(ownerUi.html(), /data-act="cs-save"/);
   ownerUi.act('cs-member-add');
   await ownerUi.until(/data-act="cs-member-remove" data-uid="alice"/, 'alice 已加入频道');

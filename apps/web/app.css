@@ -499,7 +499,7 @@ pre { margin: 4px 0 0; padding: 8px 10px; border-radius: 8px; background: var(--
 .also-item { display: flex; flex-wrap: wrap; gap: 2px 10px; padding-left: 10px; border-left: 2px solid var(--line-strong); }
 .outcome { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; font-size: 12px; color: var(--muted); }
 .outcome .appr-rerequest { margin-inline-start: auto; }
-.tl-appr { max-width: 500px; }
+.tl-appr { margin-inline-start: 42px; max-width: min(500px, calc(100% - 42px)); min-width: 0; }
 .appr-compact { display: none; }
 .sheet { width: min(1080px, 100%); }
 .sheet .appr { border: 0; padding: 0; box-shadow: none; }
@@ -911,7 +911,7 @@ button.stat:hover { border-color: var(--line-strong); background: var(--hover); 
   .filters .sel, .filters .search .txt, .filters .seg button, .filters > .btn, .newproj-roles .sel, .role-ctrl .sel { min-height: 44px; }
   .appr-actions .btn, .appr-rerequest, .scope-opt, .cfg-v .btn, .role-duty .btn, .role-toggle, .role-worker-acts .btn, .role-pool .btn, .prog-detail .btn { min-height: 44px; }
   .card-head .btn { min-height: 44px; }
-  .tl-appr { max-width: 100%; min-width: 0; }
+  .tl-appr { max-width: calc(100% - 42px); }
   .appr, .appr-body, .appr-head { min-width: 0; }
   .appr .kv { grid-template-columns: minmax(0, 1fr); gap: 4px; }
   .appr .kv dd { margin-bottom: 6px; }
@@ -1796,6 +1796,7 @@ button.msg-quote:focus-visible { outline: 2px solid var(--accent); outline-offse
 @media (max-width: 640px) {
   .msg.bot, .msg.other { gap: 8px; }
   .msg.bot .msg-col, .msg.other .msg-col { max-width: calc(100% - 36px); }
+  .tl-appr { margin-inline-start: 36px; max-width: calc(100% - 36px); }
   .msg-bot-av, .msg-other-av { width: 28px; height: 28px; }
   .msg-other-av { font-size: 12px; }
   .msg-bot-av img { width: 20px; height: 20px; }

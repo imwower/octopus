@@ -8,13 +8,13 @@ import { z } from 'zod';
 import { ensurePrivateDir } from './state.ts';
 
 export type LogLevel = 'info' | 'warn' | 'error';
-export type LogEntry = { time: string; level: LogLevel; source: string; message: string; project?: string };
+export type LogEntry = { time: string; level: LogLevel; source: string; message: string; project?: string; channel?: string };
 
 const LEVELS: Record<LogLevel, number> = { info: 0, warn: 1, error: 2 };
 const MAX_BYTES = 1024 * 1024;
 const ALERT_WINDOW_MS = 5 * 60_000;
 const MAX_ALERT_KEYS = 200;
-const entrySchema = z.object({ time: z.string(), level: z.enum(['info', 'warn', 'error']), source: z.string(), message: z.string(), project: z.string().optional() });
+const entrySchema = z.object({ time: z.string(), level: z.enum(['info', 'warn', 'error']), source: z.string(), message: z.string(), project: z.string().optional(), channel: z.string().optional() });
 
 export function redactLogMessage(message: string) {
   return message
@@ -26,7 +26,7 @@ export function redactLogMessage(message: string) {
 }
 
 export type LogReadInput = {
-  level?: LogLevel; source?: string; since?: string; until?: string; keyword?: string; limit?: number; offset?: number; project?: string;
+  level?: LogLevel; source?: string; since?: string; until?: string; keyword?: string; limit?: number; offset?: number; project?: string; channels?: ReadonlySet<string>;
 };
 export type LogReadResult = {
   logs: LogEntry[]; total: number; next_offset: number | null; bootloader_unavailable: string | null;
@@ -70,10 +70,14 @@ export function openLog(dir: string, { maxBytes = MAX_BYTES, bootloader, now = (
   }
 
   // 日志写不进去不影响业务请求（第 5.4 节）：本次调用照常返回，下次写入重新打开文件再试。
-  function write(level: LogLevel, source: string, message: string, project?: string) {
+  function write(level: LogLevel, source: string, message: string, project?: string, channel?: string) {
     const at = now();
     const time = at.toISOString();
-    const entry = { time, level, source, message: redactLogMessage(message), project };
+    const entry: LogEntry = {
+      time, level, source, message: redactLogMessage(message),
+      ...(project !== undefined ? { project } : {}),
+      ...(channel !== undefined ? { channel } : {}),
+    };
     try {
       append(`${JSON.stringify(entry)}\n`);
       failing = false;
@@ -139,7 +143,7 @@ export function openLog(dir: string, { maxBytes = MAX_BYTES, bootloader, now = (
 
   // 合并 bootloader 的日志（第 5.4 节），再按来源精确过滤；来源是 daemon 自己的模块时不读 bootloader 的文件。bootloader 查不到时不动结果，bootloader_unavailable 说明原因。
   function read(input: LogReadInput = {}): LogReadResult {
-    const { level, source, since, until, keyword, limit = 20, offset = 0, project } = input;
+    const { level, source, since, until, keyword, limit = 20, offset = 0, project, channels } = input;
     let order = 0;
     const all: { entry: LogEntry; epoch: number; order: number }[] = [];
     // daemon 自己的日志读不了就报错，不当成没有日志；bootloader 的读不了只在结果里标明（下面）。
@@ -149,7 +153,7 @@ export function openLog(dir: string, { maxBytes = MAX_BYTES, bootloader, now = (
       for (const { entry, epoch } of loaded.entries) all.push({ entry, epoch, order: order++ });
     };
     // .1 是滚动前的上一份，先读。
-    const wantBootloader = project === undefined && (source === undefined || source === 'bootloader');
+    const wantBootloader = project === undefined && channels === undefined && (source === undefined || source === 'bootloader');
     let unavailable: string | null = null;
     if (wantBootloader) {
       if (bootloader === undefined) {
@@ -177,6 +181,7 @@ export function openLog(dir: string, { maxBytes = MAX_BYTES, bootloader, now = (
       // 来源按名称精确匹配，和界面上每条日志显示的来源一致。
       (source === undefined || entry.source === source) &&
       (project === undefined || entry.project === project) &&
+      (channels === undefined || (entry.channel !== undefined && channels.has(entry.channel))) &&
       (sinceMs === undefined || epoch >= sinceMs) &&
       (untilMs === undefined || epoch <= untilMs) &&
       (keyword === undefined || entry.message.includes(keyword)));

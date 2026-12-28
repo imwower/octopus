@@ -53,7 +53,7 @@ const engineParts = id => { const [kind, name] = String(id).split(':'); return [
 export const engineLabel = (id, separator = ' · ') => engineParts(id).join(separator);
 export const opt = (v, l, cur, no) => `<option value="${esc(v)}" ${cur === v ? 'selected' : ''}${no ? ' translate="no"' : ''}>${l}</option>`;
 // 就地确认：说明文字、确认按钮和取消。
-export const ask = (text, act, id, label, danger = true) => `<div class="inline-ask">${text}<button class="btn sm ${danger ? 'danger-solid' : 'primary'}" data-act="${act}" data-id="${esc(id)}">${label}</button><button class="btn sm" data-act="confirm-cancel">取消</button></div>`;
+export const ask = (text, act, id, label, danger = true) => `<div class="inline-ask">${text}<button class="btn sm ${danger ? 'danger-solid' : 'primary'}" data-act="${act}" data-id="${esc(id)}" data-ai-human-only="true">${label}</button><button class="btn sm" data-act="confirm-cancel" data-ai-safe-click="close_panel">取消</button></div>`;
 
 // 弹窗里的一个字段。密码和凭证内容（secret）不写进 HTML，渲染后由 app.js 从弹窗状态写回输入框。
 export function field(key, label, { req = false, type = 'text', hint = '', multi = false, secret = false, ac = 'off', disabled = false, aiId = '', sensitive = false, autosave = false } = {}, m) {

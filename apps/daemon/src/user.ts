@@ -43,7 +43,7 @@ export function validatePregrantInput(
   } else if (input.project !== undefined) {
     throw new CmdError('INVALID_ARGUMENTS', '全局预授权不能指定 project');
   }
-  validateGrantableCommand(input.cmd, normalized.app, commandPolicy);
+  validateGrantableCommand(input.cmd, normalized.app, commandPolicy, { allowDynamicWildcard: true, targetId: normalized.targetId });
   normalizeExpiresAt(input.expires_at);
   return normalized;
 }

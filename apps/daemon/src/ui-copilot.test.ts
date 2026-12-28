@@ -3418,3 +3418,78 @@ test('Declarative Effects 端到端：ui.draft_save merge/null 重置、ui.prese
   }, chat);
   assert.ok('error' in badFxAct && badFxAct.error.code === 'INVALID_ARGUMENTS');
 });
+
+test('Batch 4：UI_TARGET_REGISTRY 覆盖项目设置/频道设置与成员管理页，严格拦截 human-only 目标并放行 project.auto_run.info', async t => {
+  const { daemon, bridge } = await setupEnv(t);
+  const user = 'user:admin';
+  const chat = 'main.ch1.local';
+
+  // 1. ui.manifest 暴露 #project-settings 与 #settings/users 目标注册表
+  const manifestRes = await daemon.catalog.execute({ name: 'ui.manifest', arguments: {} }, chat);
+  assert.ok('result' in manifestRes);
+  const registry = (manifestRes.result as { target_registry: typeof UI_TARGET_REGISTRY }).target_registry;
+  assert.ok(registry.routes['#project-settings']);
+  assert.ok(registry.routes['#settings/users']);
+  assert.ok(registry.routes['#project-settings'].safe_clicks.includes('project.auto_run.info'));
+  assert.ok(registry.routes['#project-settings'].human_only.includes('project.auto_run'));
+  assert.ok(registry.routes['#project-settings'].human_only.includes('channel.settings.save'));
+  assert.ok(registry.routes['#settings/users'].safe_clicks.includes('settings.users.add'));
+  assert.ok(registry.routes['#settings/users'].human_only.includes('modal.user.create_submit'));
+  assert.ok(registry.routes['#settings/users'].human_only.includes('modal.user_reset.submit'));
+
+  // 2. 服务端 human-only 正则拦截项目/成员高危目标，但放行安全点击 project.auto_run.info
+  await daemon.catalog.execute({ name: 'channel.post', arguments: { channel: 'ch1', body: '开始共驾' } }, user);
+  const frames: Record<string, unknown>[] = [];
+  bridge.onConnect('conn-b4', user, text => { frames.push(JSON.parse(text)); return true; });
+  bridge.onMessage('conn-b4', JSON.stringify({ type: 'ui.hello', session_id: 's-b4', route: '#project-settings', rev: 1, focused: true }));
+
+  for (const blockedTarget of [
+    'project.auto_run',
+    'project.delete.confirm',
+    'project.role.model.main',
+    'channel.settings.save',
+    'channel.settings.grants.save',
+    'modal.user.create_submit',
+    'modal.user_reset.submit',
+    'settings.users.disable.u1',
+    'modal.user_detail.save',
+    'modal.user.is_owner',
+  ]) {
+    const res = await daemon.catalog.execute({
+      name: 'ui.act',
+      arguments: { target: blockedTarget, action: 'click', base_rev: 1 },
+    }, chat);
+    assert.ok('error' in res && res.error.code === 'FORBIDDEN', `应拦截 human-only 目标：${blockedTarget}`);
+  }
+
+  // 先缓存包含 project.auto_run.info 安全点击的快照，验证服务端放行
+  frames.length = 0;
+  const snapPromise = daemon.catalog.execute({ name: 'ui.snapshot', arguments: {} }, chat);
+  await new Promise(r => setImmediate(r));
+  const snapRpc = frames.find(f => f.type === 'ui.rpc' && f.method === 'ui.snapshot') as { rpc_id: string };
+  assert.ok(snapRpc);
+  bridge.onMessage('conn-b4', JSON.stringify({
+    type: 'ui.rpc.result',
+    rpc_id: snapRpc.rpc_id,
+    ok: true,
+    result: {
+      route: '#project-settings',
+      rev: 1,
+      elements: [
+        { target: 'project.auto_run.info', tag: 'button', text: '了解自动执行', safe_click: 'view_detail', human_only: false },
+      ],
+    },
+  }));
+  assert.ok('result' in await snapPromise);
+
+  frames.length = 0;
+  const okInfo = daemon.catalog.execute({
+    name: 'ui.act',
+    arguments: { target: 'project.auto_run.info', action: 'click', base_rev: 1 },
+  }, chat);
+  await new Promise(r => setImmediate(r));
+  const actRpc = frames.find(f => f.type === 'ui.rpc' && f.method === 'ui.act') as { rpc_id: string } | undefined;
+  assert.ok(actRpc, 'project.auto_run.info 属于安全点击，不应被 project.auto_run 规则误伤');
+  bridge.onMessage('conn-b4', JSON.stringify({ type: 'ui.rpc.result', rpc_id: actRpc.rpc_id, ok: true, result: { ok: true, rev: 2 } }));
+  assert.ok('result' in await okInfo);
+});

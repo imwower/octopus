@@ -537,7 +537,7 @@ export function createDaemon({ auth, mailbox, web, pingMs, turns, onMcpCall, onA
     }
     return false;
   }
-  mailbox?.register(register, { executeUi: base.executeInTransaction, uiError: (message, project) => log?.write('error', 'ui', message, project), commandPolicy });
+  mailbox?.register(register, { executeUi: base.executeInTransaction, uiError: (message, project, channel) => log?.write('error', 'ui', message, project, channel), commandPolicy });
   const canvasDirectStore = uiStore ?? assets?.store;
   const canvasDirect = canvasDirectStore && mailbox ? createCanvasDirect({
     store: canvasDirectStore,

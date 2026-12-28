@@ -238,6 +238,7 @@ export function approvalTargetLabel(target) {
 const ruleKey = a => (a.risk === 'interrupt' ? null : a.target);
 
 export const BUILTIN_APP_LABELS = {
+  '*': '全部非敏感能力',
   artifact: '产出物',
   ui: '界面',
   canvas: '画布',

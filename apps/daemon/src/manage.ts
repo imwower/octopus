@@ -3,7 +3,7 @@ import { projectOptionValues, validateProjectOptions } from './connector.ts';
 import { rmSync } from 'node:fs';
 import { z } from 'zod';
 import { CmdError } from '@octopus/catalog';
-import { agentAddress, callerOf, LOCAL, parseAgent, roleOf, userAccountOf, userCaller, type Agent } from './address.ts';
+import { agentAddress, callerOf, LOCAL, locateAgent, parseAgent, roleOf, userAccountOf, userCaller, type Agent } from './address.ts';
 import { BUILTIN_APP_DISPLAY_NAMES, evaluateMemberAppPermission, FORBIDDEN_GRANT_WILDCARD_APPS, isGlobalOnlyGrant, normalizeGrantAppAndTarget, OPERATIONAL_CAPABILITY_APPS, resolveTurnActor, validateGrantableCommand, type GrantCommandPolicy } from './approval.ts';
 import { artifactPath } from './artifact.ts';
 import { projectRolesSchema, type AgentConfig } from './agent-config.ts';
@@ -631,7 +631,7 @@ export function registerManageCmds(
         }
         const normalizedPregrants = (pregrants ?? []).map(item => {
           const normalized = normalizeGrantAppAndTarget(store, item.cmd, item.app, item.target_id);
-          validateGrantableCommand(item.cmd, normalized.app, scope?.commandPolicy);
+          validateGrantableCommand(item.cmd, normalized.app, scope?.commandPolicy, { allowDynamicWildcard: true, targetId: normalized.targetId });
           if (isGlobalOnlyGrant(item.cmd, normalized.app) && item.scope !== 'all') {
             throw new CmdError('INVALID_ARGUMENTS', '宿主机浏览器权限仅支持对成员授予全局（all）权限');
           }
@@ -772,6 +772,89 @@ export function registerManageCmds(
   const OPERATIONAL_SET = new Set<string>(OPERATIONAL_CAPABILITY_APPS);
   const BUILTIN_TOOL_SET = new Set<string>(BUILTIN_PROJECT_TOOL_ORDER);
 
+  function buildChannelAppsStatus(
+    project: Project,
+    found: Channel,
+    actorId: string,
+    isOwner: boolean,
+  ) {
+    const nowIso = now().toISOString();
+    const rules = isOwner ? [] : store.listRules();
+    const projectAppIds = store.projectApps(project.id);
+    const disabledApps = new Set(store.disabledApps(project.id));
+    const channelOverrides = store.channelApps(found.id);
+    const appByName = new Map(store.listApps().map(a => [a.name, a]));
+
+    const computeEnabled = (id: string, inProject: boolean): { enabled: boolean; disabled_reason: 'global' | 'project' | 'channel' | null } => {
+      const rec = appByName.get(id);
+      if (rec?.enabled === false) return { enabled: false, disabled_reason: 'global' };
+      if (inProject) {
+        if (Object.hasOwn(channelOverrides, id)) {
+          return channelOverrides[id] === false
+            ? { enabled: false, disabled_reason: 'channel' }
+            : { enabled: true, disabled_reason: null };
+        }
+        if (disabledApps.has(id)) return { enabled: false, disabled_reason: 'project' };
+      }
+      return { enabled: true, disabled_reason: null };
+    };
+
+    const customAppIds: string[] = [];
+    const builtinToolIds: string[] = [];
+    for (const appId of projectAppIds) {
+      const lower = appId.toLowerCase();
+      if (FORBIDDEN_GRANT_WILDCARD_APPS.has(lower) || FORBIDDEN_GRANT_WILDCARD_APPS.has(lower.split('.')[0])) continue;
+      if (OPERATIONAL_SET.has(lower)) continue;
+      if (BUILTIN_TOOL_SET.has(lower)) {
+        builtinToolIds.push(lower);
+        continue;
+      }
+      const rec = appByName.get(appId);
+      if (!rec) continue;
+      if (rec.kind === 'node' || rec.connector === 'peer') continue;
+      if (rec.connector && FORBIDDEN_GRANT_WILDCARD_APPS.has(rec.connector.toLowerCase())) continue;
+      customAppIds.push(rec.name);
+    }
+    customAppIds.sort((a, b) => a.localeCompare(b));
+    const orderedBuiltinTools = BUILTIN_PROJECT_TOOL_ORDER.filter(id => builtinToolIds.includes(id));
+
+    const buildItem = (
+      id: string,
+      kind: 'app' | 'builtin',
+      isCustomApp: boolean,
+      inProject: boolean,
+    ) => {
+      const { enabled, disabled_reason } = computeEnabled(id, inProject);
+      const perm = evaluateMemberAppPermission(rules, {
+        actorId,
+        isOwner,
+        projectId: project.id,
+        channelId: found.id,
+        appId: id,
+        isCustomApp,
+        nowIso,
+      });
+      return {
+        id,
+        name: isCustomApp ? id : (BUILTIN_APP_DISPLAY_NAMES[id] ?? id),
+        kind,
+        enabled,
+        disabled_reason,
+        status: perm.status,
+        scope: perm.scope,
+        granted_commands: perm.granted_commands,
+        can_request: !isOwner && enabled && perm.status !== 'allowed_all',
+        global_only: perm.global_only,
+      };
+    };
+
+    return [
+      ...customAppIds.map(id => buildItem(id, 'app', true, true)),
+      ...orderedBuiltinTools.map(id => buildItem(id, 'app', false, true)),
+      ...OPERATIONAL_CAPABILITY_APPS.map(id => buildItem(id, 'builtin', false, id === 'schedules')),
+    ];
+  }
+
   add({
     name: 'channel.apps_status',
     description: '查看指定频道的应用与运维能力启用状态及当前用户的有效权限摘要（只读、严格脱敏，不含凭证与配置）。',
@@ -788,84 +871,45 @@ export function registerManageCmds(
       }
       const project = store.getProject(found.project);
       if (!project) throw new CmdError('INVALID_ARGUMENTS', `频道不存在：${channel}`);
-      const isOwner = actor.role === 'owner';
-      const nowIso = now().toISOString();
-      const rules = isOwner ? [] : store.listRules();
-      const projectAppIds = store.projectApps(project.id);
-      const disabledApps = new Set(store.disabledApps(project.id));
-      const channelOverrides = store.channelApps(found.id);
-      const appByName = new Map(store.listApps().map(a => [a.name, a]));
-
-      const computeEnabled = (id: string, inProject: boolean): { enabled: boolean; disabled_reason: 'global' | 'project' | 'channel' | null } => {
-        const rec = appByName.get(id);
-        if (rec?.enabled === false) return { enabled: false, disabled_reason: 'global' };
-        if (inProject) {
-          if (Object.hasOwn(channelOverrides, id)) {
-            return channelOverrides[id] === false
-              ? { enabled: false, disabled_reason: 'channel' }
-              : { enabled: true, disabled_reason: null };
-          }
-          if (disabledApps.has(id)) return { enabled: false, disabled_reason: 'project' };
-        }
-        return { enabled: true, disabled_reason: null };
-      };
-
-      const customAppIds: string[] = [];
-      const builtinToolIds: string[] = [];
-      for (const appId of projectAppIds) {
-        const lower = appId.toLowerCase();
-        if (FORBIDDEN_GRANT_WILDCARD_APPS.has(lower) || FORBIDDEN_GRANT_WILDCARD_APPS.has(lower.split('.')[0])) continue;
-        if (OPERATIONAL_SET.has(lower)) continue;
-        if (BUILTIN_TOOL_SET.has(lower)) {
-          builtinToolIds.push(lower);
-          continue;
-        }
-        const rec = appByName.get(appId);
-        if (!rec) continue;
-        if (rec.kind === 'node' || rec.connector === 'peer') continue;
-        if (rec.connector && FORBIDDEN_GRANT_WILDCARD_APPS.has(rec.connector.toLowerCase())) continue;
-        customAppIds.push(rec.name);
-      }
-      customAppIds.sort((a, b) => a.localeCompare(b));
-      const orderedBuiltinTools = BUILTIN_PROJECT_TOOL_ORDER.filter(id => builtinToolIds.includes(id));
-
-      const buildItem = (
-        id: string,
-        kind: 'app' | 'builtin',
-        isCustomApp: boolean,
-        inProject: boolean,
-      ) => {
-        const { enabled, disabled_reason } = computeEnabled(id, inProject);
-        const perm = evaluateMemberAppPermission(rules, {
-          actorId: actor.id,
-          isOwner,
-          projectId: project.id,
-          channelId: found.id,
-          appId: id,
-          isCustomApp,
-          nowIso,
-        });
-        return {
-          id,
-          name: isCustomApp ? id : (BUILTIN_APP_DISPLAY_NAMES[id] ?? id),
-          kind,
-          enabled,
-          disabled_reason,
-          status: perm.status,
-          scope: perm.scope,
-          granted_commands: perm.granted_commands,
-          can_request: !isOwner && enabled && perm.status !== 'allowed_all',
-          global_only: perm.global_only,
-        };
-      };
-
-      const items = [
-        ...customAppIds.map(id => buildItem(id, 'app', true, true)),
-        ...orderedBuiltinTools.map(id => buildItem(id, 'app', false, true)),
-        ...OPERATIONAL_CAPABILITY_APPS.map(id => buildItem(id, 'builtin', false, id === 'schedules')),
-      ];
-
+      const items = buildChannelAppsStatus(project, found, actor.id, actor.role === 'owner');
       return { channel: found.id, project: project.id, items };
+    },
+  });
+
+  add({
+    name: 'project.apps_summary',
+    description: '只读查看当前项目/频道已启用的应用与运维能力及当前轮次操作者有效权限摘要（严格脱敏，不含凭证、地址或配置）。',
+    schema: z.strictObject({ channel: text.optional() }),
+    roles: ['main'],
+    risk: 'read',
+    noReplay: true,
+    execute({ channel }, { caller }) {
+      const agent = locateAgent(store, caller);
+      if (!agent) throw new CmdError('FORBIDDEN', '不能读取项目应用摘要');
+      const project = store.getProject(agent.project);
+      if (!project) throw new CmdError('FORBIDDEN', '不能读取项目应用摘要');
+      const targetChannelId = channel ?? agent.channel;
+      const found = store.getChannel(targetChannelId);
+      if (!found || found.project !== project.id) {
+        throw new CmdError('NOT_FOUND', '项目下没有此频道');
+      }
+      const triggeredBy = scope?.mailbox?.triggeredBy?.(caller) ?? store.openTurn(caller)?.triggered_by ?? null;
+      const { isOwner, actor } = resolveTurnActor(store, triggeredBy);
+      if (!isOwner) {
+        if (!actor || actor.status !== 'active' || project.kind === 'internal') {
+          throw new CmdError('FORBIDDEN', '无权查看该项目应用摘要');
+        }
+        if (!store.canUserReadChannel(userCaller(actor.account), found.id)) {
+          throw new CmdError('FORBIDDEN', '无权查看该频道应用摘要');
+        }
+      }
+      const items = buildChannelAppsStatus(project, found, actor?.id ?? 'owner', isOwner);
+      return {
+        project: project.id,
+        channel: found.id,
+        actor_role: isOwner ? 'owner' : 'member',
+        items,
+      };
     },
   });
 

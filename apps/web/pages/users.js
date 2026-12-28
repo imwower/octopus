@@ -214,7 +214,7 @@ function normalizeAppMode(app, mode) {
 }
 
 export function createPregrantState(open = false) {
-  return { open: Boolean(open), apps: {}, special: { 'channel.create': false } };
+  return { open: Boolean(open), apps: {}, special: { 'channel.create': false }, dynamicFull: false, dynamicRead: false };
 }
 
 export function presetStateFor(preset, apps = []) {
@@ -233,6 +233,8 @@ export function presetStateFor(preset, apps = []) {
   return {
     apps: nextApps,
     special: { 'channel.create': preset === 'full' },
+    dynamicFull: preset === 'full',
+    dynamicRead: false,
   };
 }
 
@@ -243,6 +245,18 @@ export function detectPregrantPreset(state, apps = [], _scope = 'all') {
     if ((mode === 'read' || mode === 'all') && !allowed.has(name)) return 'custom';
   }
   const chCreate = Boolean(state?.special?.['channel.create']);
+  if (state?.dynamicFull) {
+    if (!chCreate) return 'custom';
+    const fullTarget = presetStateFor('full', enabledApps);
+    const same = enabledApps.every(app => normalizeAppMode(app, state?.apps?.[app.name]) === fullTarget.apps[app.name]);
+    return same ? 'full' : 'custom';
+  }
+  if (state?.dynamicRead) {
+    if (chCreate) return 'custom';
+    const readTarget = presetStateFor('readonly', enabledApps);
+    const same = enabledApps.every(app => normalizeAppMode(app, state?.apps?.[app.name]) === readTarget.apps[app.name]);
+    return same ? 'readonly' : 'custom';
+  }
   for (const preset of PREGRANT_PRESETS) {
     const target = presetStateFor(preset, enabledApps);
     if (chCreate !== target.special['channel.create']) continue;
@@ -262,10 +276,14 @@ export function pregrantCount(pg, apps) {
   if (!pg) return 0;
   let n = pg.special?.['channel.create'] ? 1 : 0;
   if (Array.isArray(apps)) {
-    for (const app of apps.filter(isGrantableApp)) {
+    const grantable = apps.filter(isGrantableApp);
+    for (const app of grantable) {
       const m = normalizeAppMode(app, pg.apps?.[app.name]);
       if (m === 'read' || m === 'all') n += 1;
     }
+    if (!grantable.length && (pg.dynamicFull || pg.dynamicRead)) n += 1;
+  } else if ((pg.dynamicFull || pg.dynamicRead) && !Object.keys(pg.apps ?? {}).length) {
+    n += 1;
   } else {
     for (const v of Object.values(pg.apps ?? {})) {
       if (v === 'read' || v === 'all') n += 1;
@@ -290,6 +308,13 @@ export function collectPregrants(pg, scopeOrOpts = 'all', project = null, apps =
   if (pg.special?.['channel.create']) {
     out.push({ scope: effScope, ...projectPart, cmd: 'channel.create' });
   }
+  if (pg.dynamicFull) {
+    out.push({ scope: effScope, ...projectPart, app: '*', cmd: '*' });
+    return out;
+  }
+  if (pg.dynamicRead) {
+    out.push({ scope: effScope, ...projectPart, app: '*', cmd: '*:read' });
+  }
   const appMap = Array.isArray(appList)
     ? new Map(appList.filter(isGrantableApp).map(a => [a.name, a]))
     : null;
@@ -297,10 +322,26 @@ export function collectPregrants(pg, scopeOrOpts = 'all', project = null, apps =
     ? [...appMap.entries()].map(([name, app]) => [name, normalizeAppMode(app, pg.apps?.[name])])
     : Object.entries(pg.apps ?? {});
   for (const [appName, mode] of entries) {
-    if (mode === 'read') out.push({ scope: effScope, ...projectPart, app: appName, cmd: '*:read' });
-    else if (mode === 'all') out.push({ scope: effScope, ...projectPart, app: appName, cmd: '*' });
+    if (mode === 'all') out.push({ scope: effScope, ...projectPart, app: appName, cmd: '*' });
+    else if (mode === 'read' && !pg.dynamicRead) out.push({ scope: effScope, ...projectPart, app: appName, cmd: '*:read' });
   }
   return out;
+}
+
+function normalizeRuleAppKey(app, appMap = null, targetId = null) {
+  if (!app || typeof app !== 'string') return '';
+  const trimmed = app.trim();
+  if (trimmed.toLowerCase() === 'schedule') {
+    // 无 target_id 的历史 app='schedule' 归属内置定时任务 schedules；带 app:schedule 的归属同名自定义应用。
+    if (!targetId) return 'schedules';
+    return appMap?.has(trimmed) ? trimmed : 'schedules';
+  }
+  return trimmed;
+}
+
+function isWholeAppRuleTarget(r, normApp) {
+  if (!r.target_id) return true;
+  return Boolean(normApp && r.target_id === `app:${normApp}`);
 }
 
 function activeScopedRules(rules, scope, project, nowMs = Date.now()) {
@@ -325,13 +366,33 @@ export function stateFromRules(rules, apps = [], scope = 'all', project = null, 
       state.special['channel.create'] = true;
       continue;
     }
-    if (!r.target_id && r.app && appMap.has(r.app) && (r.cmd === '*' || r.cmd === '*:read')) {
-      const app = appMap.get(r.app);
+    if (!r.target_id && r.app === '*' && r.cmd === '*') {
+      state.dynamicFull = true;
+      state.dynamicRead = false;
+      for (const app of enabledApps) {
+        const { hasRead, hasWrite } = classifyApp(app);
+        state.apps[app.name] = hasWrite ? 'all' : hasRead ? 'read' : 'off';
+      }
+      continue;
+    }
+    if (!r.target_id && r.app === '*' && r.cmd === '*:read') {
+      if (!state.dynamicFull) {
+        state.dynamicRead = true;
+        for (const app of enabledApps) {
+          const { hasRead } = classifyApp(app);
+          if (state.apps[app.name] !== 'all' && hasRead) state.apps[app.name] = 'read';
+        }
+      }
+      continue;
+    }
+    const normApp = normalizeRuleAppKey(r.app, appMap, r.target_id);
+    if (isWholeAppRuleTarget(r, normApp) && normApp && appMap.has(normApp) && (r.cmd === '*' || r.cmd === '*:read')) {
+      const app = appMap.get(normApp);
       const { hasRead, hasWrite } = classifyApp(app);
       if (r.cmd === '*') {
-        state.apps[r.app] = hasWrite ? 'all' : hasRead ? 'read' : 'off';
-      } else if (r.cmd === '*:read' && state.apps[r.app] !== 'all' && hasRead) {
-        state.apps[r.app] = 'read';
+        state.apps[normApp] = hasWrite ? 'all' : hasRead ? 'read' : 'off';
+      } else if (r.cmd === '*:read' && state.apps[normApp] !== 'all' && hasRead) {
+        state.apps[normApp] = 'read';
       }
       continue;
     }
@@ -346,15 +407,23 @@ export function diffPregrantRules(initialRules, nextState, apps = [], scope = 'a
   const effScope = scope === 'project' ? 'project' : 'all';
   const projectPart = effScope === 'project' && project ? { project } : {};
   const channelRules = [];
+  const dynamicFullRules = [];
+  const dynamicReadRules = [];
   const appRules = new Map();
   for (const r of activeScopedRules(initialRules, effScope, project, nowMs)) {
-    if (r.target_id) continue;
-    if ((!r.app || r.app === 'channel') && r.cmd === 'channel.create') {
+    if (!r.target_id && (!r.app || r.app === 'channel') && r.cmd === 'channel.create') {
       channelRules.push(r);
-    } else if (r.app && appMap.has(r.app) && (r.cmd === '*' || r.cmd === '*:read')) {
-      const list = appRules.get(r.app) ?? [];
-      list.push(r);
-      appRules.set(r.app, list);
+    } else if (!r.target_id && r.app === '*' && r.cmd === '*') {
+      dynamicFullRules.push(r);
+    } else if (!r.target_id && r.app === '*' && r.cmd === '*:read') {
+      dynamicReadRules.push(r);
+    } else {
+      const normApp = normalizeRuleAppKey(r.app, appMap, r.target_id);
+      if (isWholeAppRuleTarget(r, normApp) && normApp && appMap.has(normApp) && (r.cmd === '*' || r.cmd === '*:read')) {
+        const list = appRules.get(normApp) ?? [];
+        list.push(r);
+        appRules.set(normApp, list);
+      }
     }
   }
   const toGrant = [];
@@ -364,6 +433,45 @@ export function diffPregrantRules(initialRules, nextState, apps = [], scope = 'a
     toGrant.push({ scope: effScope, ...projectPart, cmd: 'channel.create' });
   } else if (!wantChannel && channelRules.length) {
     toRevoke.push(...channelRules.map(r => r.id));
+  }
+  const wantDynamicFull = Boolean(nextState?.dynamicFull);
+  if (wantDynamicFull) {
+    if (!dynamicFullRules.length) {
+      toGrant.push({ scope: effScope, ...projectPart, app: '*', cmd: '*' });
+    }
+    if (dynamicReadRules.length) {
+      toRevoke.push(...dynamicReadRules.map(r => r.id));
+    }
+    for (const existing of appRules.values()) {
+      toRevoke.push(...existing.map(r => r.id));
+    }
+    return { toGrant, toRevoke };
+  }
+  if (dynamicFullRules.length) {
+    toRevoke.push(...dynamicFullRules.map(r => r.id));
+  }
+  const wantDynamicRead = Boolean(nextState?.dynamicRead);
+  if (wantDynamicRead) {
+    if (!dynamicReadRules.length) {
+      toGrant.push({ scope: effScope, ...projectPart, app: '*', cmd: '*:read' });
+    }
+    for (const app of enabledApps) {
+      const desiredMode = normalizeAppMode(app, nextState?.apps?.[app.name]);
+      const existing = appRules.get(app.name) ?? [];
+      if (desiredMode === 'all') {
+        const hasAll = existing.some(r => r.cmd === '*');
+        for (const r of existing) {
+          if (r.cmd === '*:read') toRevoke.push(r.id);
+        }
+        if (!hasAll) toGrant.push({ scope: effScope, ...projectPart, app: app.name, cmd: '*' });
+      } else {
+        toRevoke.push(...existing.map(r => r.id));
+      }
+    }
+    return { toGrant, toRevoke };
+  }
+  if (dynamicReadRules.length) {
+    toRevoke.push(...dynamicReadRules.map(r => r.id));
   }
   for (const app of enabledApps) {
     const desiredMode = normalizeAppMode(app, nextState?.apps?.[app.name]);
@@ -401,13 +509,17 @@ export function applyPregrantAction(pg, kind, { preset, app, key, v, apps } = {}
     const next = presetStateFor(preset ?? v, apps);
     pg.apps = next.apps;
     pg.special = next.special;
+    pg.dynamicFull = Boolean(next.dynamicFull);
+    pg.dynamicRead = Boolean(next.dynamicRead);
     return true;
   }
   if (kind === 'app' && app) {
     const nextMode = v === 'read' || v === 'all' ? v : 'off';
     const prevMode = pg.apps?.[app] ?? 'off';
-    if (prevMode === nextMode) return false;
+    if (prevMode === nextMode && !pg.dynamicFull && !pg.dynamicRead) return false;
     pg.apps = { ...(pg.apps ?? {}), [app]: nextMode };
+    pg.dynamicFull = false;
+    pg.dynamicRead = false;
     return true;
   }
   if (kind === 'special') {
@@ -435,7 +547,7 @@ export function renderPregrantPicker(pg, { prefix, label = '', apps = [], scope 
     ['full', '全部放行', effScope === 'project' ? '本项目所有工具与创建频道均直接放行' : '所有工具与创建频道均直接放行', false],
   ].map(([id, name, desc, isDefault]) => {
     const active = activePreset === id;
-    return `<button type="button" class="pg-preset${active ? ' is-active' : ''}" id="${esc(prefix)}-preset-${id}" role="radio" aria-checked="${active}" data-act="${esc(prefix)}-preset" data-v="${id}"${dis}>
+    return `<button type="button" class="pg-preset${active ? ' is-active' : ''}" id="${esc(prefix)}-preset-${id}" role="radio" aria-checked="${active}" data-act="${esc(prefix)}-preset" data-v="${id}" data-ai-id="${esc(prefix)}.preset.${id}" data-ai-safe-click="select_option"${dis}>
       <span class="pg-preset-top"><span class="pg-radio" aria-hidden="true"></span><span class="pg-preset-title">${name}</span>${isDefault ? '<span class="tag pg-default-tag">默认</span>' : ''}</span>
       <span class="pg-preset-desc">${desc}</span>
     </button>`;
@@ -458,9 +570,9 @@ export function renderPregrantPicker(pg, { prefix, label = '', apps = [], scope 
       ...(hasRead ? [opt('read', '仅查看', mode)] : []),
       ...(hasWrite ? [opt('all', '全部', mode)] : []),
     ].join('');
-    return `<label class="pg-cell" title="${esc(app.name)}">${nameHtml}<select class="sel pg-cell-sel is-${mode}" id="${esc(prefix)}-app-${esc(app.name)}" data-pg-select="${esc(prefix)}" data-pg-app="${esc(app.name)}"${dis}>${opts}</select></label>`;
+    return `<label class="pg-cell" title="${esc(app.name)}">${nameHtml}<select class="sel pg-cell-sel is-${mode}" id="${esc(prefix)}-app-${esc(app.name)}" data-pg-select="${esc(prefix)}" data-pg-app="${esc(app.name)}" data-ai-id="${esc(prefix)}.app.${esc(app.name)}"${dis}>${opts}</select></label>`;
   });
-  const channelCell = `<label class="pg-cell pg-cell-special"><span class="pg-cell-name">${effScope === 'project' ? '允许在本项目创建频道' : '允许创建频道'}</span><select class="sel pg-cell-sel ${chOn === 'on' ? 'is-all' : 'is-off'}" id="${esc(prefix)}-special-channel-create" data-pg-select="${esc(prefix)}" data-pg-special="channel.create"${dis}>${opt('off', '需审批', chOn)}${opt('on', '开启', chOn)}</select></label>`;
+  const channelCell = `<label class="pg-cell pg-cell-special"><span class="pg-cell-name">${effScope === 'project' ? '允许在本项目创建频道' : '允许创建频道'}</span><select class="sel pg-cell-sel ${chOn === 'on' ? 'is-all' : 'is-off'}" id="${esc(prefix)}-special-channel-create" data-pg-select="${esc(prefix)}" data-pg-special="channel.create" data-ai-id="${esc(prefix)}.special.channel_create"${dis}>${opt('off', '需审批', chOn)}${opt('on', '开启', chOn)}</select></label>`;
   const gridHtml = isOpen
     ? `<div class="pg-custom-grid" id="${esc(prefix)}-grid">${appCells.join('')}${channelCell}</div>`
     : '';
@@ -469,19 +581,26 @@ export function renderPregrantPicker(pg, { prefix, label = '', apps = [], scope 
     ${headHtml}
     <div class="pg-presets" role="radiogroup"${label ? ` aria-label="${label}"` : ''}>${presetCards}</div>
     <div class="pg-custom-box${isOpen ? ' is-open' : ''}">
-      <button type="button" class="pg-custom-toggle" id="${esc(prefix)}-toggle" data-act="${esc(prefix)}-toggle" aria-expanded="${isOpen}"${dis}><span class="pg-chevron" aria-hidden="true">${isOpen ? '▾' : '▸'}</span><span class="pg-custom-label">自定义单项权限</span>${badgeHtml}</button>
+      <button type="button" class="pg-custom-toggle" id="${esc(prefix)}-toggle" data-act="${esc(prefix)}-toggle" data-ai-id="${esc(prefix)}.toggle" data-ai-safe-click="expand" aria-expanded="${isOpen}"${dis}><span class="pg-chevron" aria-hidden="true">${isOpen ? '▾' : '▸'}</span><span class="pg-custom-label">自定义单项权限</span>${badgeHtml}</button>
       ${gridHtml}
     </div>
   </div>`;
 }
 
-export function renderGrantSummaryRow(r, { projectName, time, canRevoke = false, busy = false, revokeAct = 'user-grant-revoke', showScope = true } = {}) {
+export function renderGrantSummaryRow(r, { projectName, time, canRevoke = false, busy = false, revokeAct = 'user-grant-revoke', revokeAiPrefix = 'modal.user_detail.revoke', showScope = true } = {}) {
   const scope = r.scope === 'all' ? '所有项目' : `<span translate="no">${esc(projectName(r.project))}</span>`;
   let target;
   if ((!r.app || r.app === 'channel') && r.cmd === 'channel.create') {
     target = r.scope === 'project' ? '允许在本项目创建频道' : '允许创建频道';
   } else if ((!r.app || r.app === 'project') && r.cmd === 'project.create') {
     target = '允许创建项目';
+  } else if (r.app === '*') {
+    const cmdHtml = r.cmd === '*:read'
+      ? '<span class="tag">仅查看</span>'
+      : r.cmd === '*'
+        ? '<span class="tag">全部</span>'
+        : `<code translate="no">${esc(r.cmd)}</code>`;
+    target = `<span>${BUILTIN_APP_LABELS['*']}</span> · ${cmdHtml}`;
   } else if (r.app) {
     const parts = appDisplayParts(r.app);
     const appHtml = parts.translated
@@ -501,7 +620,7 @@ export function renderGrantSummaryRow(r, { projectName, time, canRevoke = false,
   const meta = [showScope ? scope : '', source, exp].filter(Boolean).join(' · ');
   return `<li class="grant-row"><div class="item-row">
     <span class="item-main"><span class="grant-cmd">${target}</span><span class="muted small">${meta}</span></span>
-    ${canRevoke ? `<button type="button" class="btn sm danger" data-act="${esc(revokeAct)}" data-id="${r.id}"${busy ? ' disabled' : ''}>撤销</button>` : ''}
+    ${canRevoke ? `<button type="button" class="btn sm danger" data-act="${esc(revokeAct)}" data-id="${r.id}" data-ai-id="${esc(revokeAiPrefix)}.${r.id}" data-ai-human-only="true"${busy ? ' disabled' : ''}>撤销</button>` : ''}
   </div></li>`;
 }
 
@@ -531,11 +650,11 @@ export function userPages(ctx) {
           </span>
         </span>
         <div class="item-actions">
-          <button type="button" class="btn sm" id="user-detail-${esc(u.id)}" data-act="user-detail" data-id="${esc(u.id)}"${busy ? ' disabled' : ''}>详情 / 授权</button>
-          <button type="button" class="btn sm" id="user-reset-${esc(u.id)}" data-act="user-reset-pw" data-id="${esc(u.id)}"${busy ? ' disabled' : ''}>重置密码</button>
+          <button type="button" class="btn sm" id="user-detail-${esc(u.id)}" data-act="user-detail" data-id="${esc(u.id)}" data-ai-id="settings.users.detail.${esc(u.id)}" data-ai-safe-click="view_detail"${busy ? ' disabled' : ''}>详情 / 授权</button>
+          <button type="button" class="btn sm" id="user-reset-${esc(u.id)}" data-act="user-reset-pw" data-id="${esc(u.id)}" data-ai-id="settings.users.reset_pw.${esc(u.id)}" data-ai-human-only="true"${busy ? ' disabled' : ''}>重置密码</button>
           ${disabled
-            ? `<button type="button" class="btn sm" id="user-toggle-${esc(u.id)}" data-act="user-enable" data-id="${esc(u.id)}"${busy ? ' disabled' : ''}>启用</button>`
-            : `<button type="button" class="btn sm danger" id="user-toggle-${esc(u.id)}" data-act="user-disable" data-id="${esc(u.id)}"${busy || isSelf || lastOwner ? ' disabled' : ''}>禁用</button>`}
+            ? `<button type="button" class="btn sm" id="user-toggle-${esc(u.id)}" data-act="user-enable" data-id="${esc(u.id)}" data-ai-id="settings.users.enable.${esc(u.id)}" data-ai-human-only="true"${busy ? ' disabled' : ''}>启用</button>`
+            : `<button type="button" class="btn sm danger" id="user-toggle-${esc(u.id)}" data-act="user-disable" data-id="${esc(u.id)}" data-ai-id="settings.users.disable.${esc(u.id)}" data-ai-human-only="true"${busy || isSelf || lastOwner ? ' disabled' : ''}>禁用</button>`}
         </div>
       </div>
       ${asking ? ask('禁用后将立即吊销该用户的登录会话与连接。', 'user-disable-ok', u.id, '禁用') : ''}
@@ -546,7 +665,7 @@ export function userPages(ctx) {
     if (!isOwner(ctx.P)) return '<div class="head"><h1 data-pl>用户</h1></div><div class="scroll"><div class="pad"><div class="card-empty"><span>仅所有者可管理用户</span></div></div></div>';
     const S = st();
     const got = ctx.need('users');
-    const head = '<div class="head"><h1 data-pl>用户</h1><button class="btn primary sm" id="user-add-btn" data-act="user-add">开通账号</button></div>';
+    const head = '<div class="head"><h1 data-pl>用户</h1><button class="btn primary sm" id="user-add-btn" data-act="user-add" data-ai-id="settings.users.add" data-ai-safe-click="open_form">开通账号</button></div>';
     if (got.block) return `${head}<div class="scroll"><div class="pad">${got.block}</div></div>`;
     const list = got.values[0];
     const body = list.length
@@ -559,11 +678,11 @@ export function userPages(ctx) {
     </div></div>`;
   }
 
-  function renderSystemPerms({ prefix, isOwnerChecked, allowCreateProject, busy = false, ownerDisabled = false, ownerLockReason = '' }) {
+  function renderSystemPerms({ prefix, aiPrefix = 'modal.user', isOwnerChecked, allowCreateProject, busy = false, ownerDisabled = false, ownerLockReason = '' }) {
     const createProjRow = isOwnerChecked
       ? ''
       : `<label class="user-perm-row${busy ? ' is-disabled' : ''}">
-          <input type="checkbox" id="f-${prefix}AllowCreateProject" data-act="${prefix}-toggle-create-project"${allowCreateProject ? ' checked' : ''}${busy ? ' disabled' : ''}>
+          <input type="checkbox" id="f-${prefix}AllowCreateProject" data-act="${prefix}-toggle-create-project" data-ai-id="${esc(aiPrefix)}.allow_create_project"${allowCreateProject ? ' checked' : ''}${busy ? ' disabled' : ''}>
           <span class="user-perm-copy">
             <span class="user-perm-title">允许自己创建项目</span>
             <span class="muted small user-perm-desc">可自行新建项目并管理其中的频道与成员，无法访问系统设置或他人项目</span>
@@ -571,7 +690,7 @@ export function userPages(ctx) {
         </label>`;
     const ownerDis = busy || ownerDisabled;
     const ownerRow = `<label class="user-perm-row${ownerDis ? ' is-disabled' : ''}">
-      <input type="checkbox" id="f-${prefix}IsOwner" data-act="${prefix}-toggle-owner"${isOwnerChecked ? ' checked' : ''}${ownerDis ? ' disabled' : ''}>
+      <input type="checkbox" id="f-${prefix}IsOwner" data-act="${prefix}-toggle-owner" data-ai-id="${esc(aiPrefix)}.is_owner" data-ai-human-only="true"${isOwnerChecked ? ' checked' : ''}${ownerDis ? ' disabled' : ''}>
       <span class="user-perm-copy">
         <span class="user-perm-title">设为系统所有者</span>
         <span class="muted small user-perm-desc">拥有整台 Octopus 全部管理权（用户、凭证、模型、应用与所有项目）</span>
@@ -593,17 +712,17 @@ export function userPages(ctx) {
     const pregrantHtml = isOwnerChecked
       ? '<p class="muted small user-owner-note">所有者默认拥有全部系统权限，无需单独预授权</p>'
       : renderPregrantPicker(m.pg, { prefix: 'ucpg', label: '默认工具权限', apps, scope: 'all', disabled: m.busy });
-    const body = field('uAccount', '账号', { req: true, hint: '例如 alice', disabled: m.busy }, m)
-      + field('uDisplayName', '显示名', { req: true, disabled: m.busy }, m)
-      + field('uPassword', '初始密码', { type: 'password', secret: true, ac: 'new-password', hint: '留空则暂不设密码，稍后可重置', disabled: m.busy }, m)
-      + renderSystemPerms({ prefix: 'uc', isOwnerChecked, allowCreateProject, busy: m.busy })
+    const body = field('uAccount', '账号', { req: true, hint: '例如 alice', disabled: m.busy, aiId: 'modal.user.account' }, m)
+      + field('uDisplayName', '显示名', { req: true, disabled: m.busy, aiId: 'modal.user.display_name' }, m)
+      + field('uPassword', '初始密码', { type: 'password', secret: true, ac: 'new-password', hint: '留空则暂不设密码，稍后可重置', disabled: m.busy, aiId: 'modal.user.password' }, m)
+      + renderSystemPerms({ prefix: 'uc', aiPrefix: 'modal.user', isOwnerChecked, allowCreateProject, busy: m.busy })
       + pregrantHtml;
     return {
       title: '开通账号',
       modalClass: 'modal-md',
       fixed: true,
       body,
-      actions: `<button class="btn primary" data-act="user-create-ok"${m.busy ? ' disabled' : ''}>开通</button>`,
+      actions: `<button class="btn primary" data-act="user-create-ok" data-ai-id="modal.user.create_submit" data-ai-human-only="true"${m.busy ? ' disabled' : ''}>开通</button>`,
     };
   }
 
@@ -660,9 +779,9 @@ export function userPages(ctx) {
       title: '重置密码',
       modalClass: 'modal-sm',
       body: `<p class="muted small" translate="no">${esc(label)}</p>`
-        + field('uResetPw', '新密码', { req: true, type: 'password', secret: true, ac: 'new-password' }, m)
-        + field('uResetPwConfirm', '确认新密码', { req: true, type: 'password', secret: true, ac: 'new-password' }, m),
-      actions: `<button class="btn primary" data-act="user-reset-pw-ok"${m.busy ? ' disabled' : ''}>重置</button>`,
+        + field('uResetPw', '新密码', { req: true, type: 'password', secret: true, ac: 'new-password', aiId: 'modal.user_reset.password' }, m)
+        + field('uResetPwConfirm', '确认新密码', { req: true, type: 'password', secret: true, ac: 'new-password', aiId: 'modal.user_reset.password_confirm' }, m),
+      actions: `<button class="btn primary" data-act="user-reset-pw-ok" data-ai-id="modal.user_reset.submit" data-ai-human-only="true"${m.busy ? ' disabled' : ''}>重置</button>`,
     };
   }
 
@@ -736,8 +855,8 @@ export function userPages(ctx) {
         : '';
     const body = `<section class="user-detail-sec">
         <div class="user-detail-meta"><strong translate="no">${esc(u.display_name)}</strong> <code translate="no">@${esc(u.account)}</code> <span class="tag">${u.status === 'disabled' ? '已禁用' : '已启用'}</span>${m.infoSaved ? '<span class="muted small user-saved-note" role="status">已保存</span>' : ''}</div>
-        ${field('udDisplayName', '显示名', { req: true, disabled: busy }, m)}
-        ${renderSystemPerms({ prefix: 'ud', isOwnerChecked, allowCreateProject, busy, ownerDisabled: ownerLocked, ownerLockReason })}
+        ${field('udDisplayName', '显示名', { req: true, disabled: busy, aiId: 'modal.user_detail.display_name' }, m)}
+        ${renderSystemPerms({ prefix: 'ud', aiPrefix: 'modal.user_detail', isOwnerChecked, allowCreateProject, busy, ownerDisabled: ownerLocked, ownerLockReason })}
       </section>
       ${globalPermsHtml}
       ${otherGrantsHtml}`;
@@ -748,7 +867,7 @@ export function userPages(ctx) {
       close: true,
       cancel: false,
       body,
-      actions: `<button type="button" class="btn" data-act="modal-close"${busy ? ' disabled' : ''}>关闭</button><button type="button" class="btn primary" data-act="user-update-ok"${busy ? ' disabled' : ''}>保存</button>`,
+      actions: `<button type="button" class="btn" data-act="modal-close" data-ai-id="modal.close" data-ai-safe-click="close_panel"${busy ? ' disabled' : ''}>关闭</button><button type="button" class="btn primary" data-act="user-update-ok" data-ai-id="modal.user_detail.save" data-ai-human-only="true"${busy ? ' disabled' : ''}>保存</button>`,
     };
   }
 
@@ -934,7 +1053,8 @@ export function userPages(ctx) {
         ctx.openModal({ kind: 'user-create', isOwner: false, allowCreateProject: false, form: {}, pg: createPregrantState(false) }, el);
         ctx.S.focus = '#f-uAccount';
       },
-      'uc-toggle-owner': () => {
+      'uc-toggle-owner': (_el, e) => {
+        if (e && e.isTrusted === false) return false;
         const m = ctx.P.modal;
         if (m?.kind !== 'user-create' || m.busy) return false;
         ctx.readModal();
@@ -948,13 +1068,14 @@ export function userPages(ctx) {
         m.allowCreateProject = !m.allowCreateProject;
         ctx.S.focus = '#f-ucAllowCreateProject';
       },
-      'user-create-ok': () => { submitCreate(); return false; },
-      'user-reset-pw': el => {
+      'user-create-ok': (_el, e) => { if (e && e.isTrusted === false) return false; submitCreate(); return false; },
+      'user-reset-pw': (el, e) => {
+        if (e && e.isTrusted === false) return false;
         st().notice = '';
         ctx.openModal({ kind: 'user-reset-pw', uid: el.dataset.id }, el);
         ctx.S.focus = '#f-uResetPw';
       },
-      'user-reset-pw-ok': () => { submitResetPw(); return false; },
+      'user-reset-pw-ok': (_el, e) => { if (e && e.isTrusted === false) return false; submitResetPw(); return false; },
       'user-detail': el => {
         const u = users().find(x => x.id === el.dataset.id);
         if (!u) return false;
@@ -979,7 +1100,8 @@ export function userPages(ctx) {
           infoSaved: false,
         }, el);
       },
-      'ud-toggle-owner': () => {
+      'ud-toggle-owner': (_el, e) => {
+        if (e && e.isTrusted === false) return false;
         const m = ctx.P.modal;
         if (m?.kind !== 'user-detail' || m.busy) return false;
         const u = users().find(x => x.id === m.uid);
@@ -1001,15 +1123,16 @@ export function userPages(ctx) {
         m.infoSaved = false;
         ctx.S.focus = '#f-udAllowCreateProject';
       },
-      'user-update-ok': () => { saveUserInfo(); return false; },
-      'user-grant-revoke': el => { revokeUserGrant(el.dataset.id); return false; },
-      'user-disable': el => {
+      'user-update-ok': (_el, e) => { if (e && e.isTrusted === false) return false; saveUserInfo(); return false; },
+      'user-grant-revoke': (el, e) => { if (e && e.isTrusted === false) return false; revokeUserGrant(el.dataset.id); return false; },
+      'user-disable': (el, e) => {
+        if (e && e.isTrusted === false) return false;
         ctx.P.confirm = { kind: 'user-disable', id: el.dataset.id, ret: `#user-toggle-${el.dataset.id}` };
         st().err = '';
         ctx.S.focus = '.inline-ask .danger-solid';
       },
-      'user-disable-ok': el => { toggleUserStatus(el.dataset.id, false); return false; },
-      'user-enable': el => { toggleUserStatus(el.dataset.id, true); return false; },
+      'user-disable-ok': (el, e) => { if (e && e.isTrusted === false) return false; toggleUserStatus(el.dataset.id, false); return false; },
+      'user-enable': (el, e) => { if (e && e.isTrusted === false) return false; toggleUserStatus(el.dataset.id, true); return false; },
       ...pregrantActs('ucpg', 'user-create'),
       ...pregrantActs('udpg', 'user-detail'),
     },

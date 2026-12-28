@@ -443,6 +443,7 @@ test('经 HTTP 调用信箱 cmd', async t => {
   };
   const discovered = z.object({ cmds: z.array(z.object({ name: z.string() })) }).parse((await post('discover', { limit: 100 })).body);
   assert.deepEqual(discovered.cmds.map(c => c.name).sort(), [
+    'approval.summary',
     'channel.dialogue', 'channel.list', 'channel.post', 'channel.read',
     'history.chain_stats', 'history.get', 'history.search',
     'inbox.ack', 'inbox.claim', 'inbox.read', 'outbox.send',

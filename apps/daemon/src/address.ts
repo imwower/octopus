@@ -26,6 +26,20 @@ export function agentAddress(name: string, channel: string, host = LOCAL) {
   return `${name}.${channel}.${host}`;
 }
 
+export function resolveTurnActor(store: Pick<Store, 'getUser' | 'getUserByAccount'>, triggeredBy: string | null | undefined): {
+  isOwner: boolean;
+  actor?: ReturnType<Store['getUser']>;
+} {
+  if (triggeredBy === null || triggeredBy === undefined || triggeredBy === '') {
+    return { isOwner: true };
+  }
+  const actor = triggeredBy === RESTRICTED_TRIGGERER
+    ? undefined
+    : (store.getUser(triggeredBy) ?? store.getUserByAccount(triggeredBy));
+  const isOwner = actor !== undefined && actor.status === 'active' && actor.role === 'owner';
+  return { isOwner, actor };
+}
+
 export function userCaller(account: string) {
   return `user:${account}`;
 }

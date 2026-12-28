@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { CmdError } from '@octopus/catalog';
 import { z } from 'zod';
 import { locateAgent, roleOf, userCaller } from './address.ts';
+import { resolveTurnActor } from './approval.ts';
 import type { Register } from './index.ts';
 import { redactLogMessage, type Log } from './log.ts';
 import { OCTOPUS } from './manage.ts';
@@ -109,19 +110,23 @@ function internalAlertChannel(store: Store) {
   return (channels.find(channel => channel.is_default) ?? channels.find(channel => channel.name === 'default'))?.id ?? null;
 }
 
-type RecentErrorAlert = { time: string; source: string; message: string; count: number; project?: string };
+type RecentErrorAlert = { time: string; source: string; message: string; count: number; project?: string; channel?: string };
 
-function foldRecentErrors(entries: { time: string; source: string; message: string; project?: string }[], limit = 20): RecentErrorAlert[] {
+function foldRecentErrors(entries: { time: string; source: string; message: string; project?: string; channel?: string }[], limit = 20): RecentErrorAlert[] {
   const byKey = new Map<string, RecentErrorAlert>();
-  for (const { time, source, message, project } of entries) {
-    const key = JSON.stringify([source, message]);
+  for (const { time, source, message, project, channel } of entries) {
+    const key = JSON.stringify([source, message, channel ?? '']);
     const existing = byKey.get(key);
     if (existing) {
       existing.count += 1;
       continue;
     }
     if (byKey.size >= limit) continue;
-    byKey.set(key, { time, source, message, count: 1, ...(project === undefined ? {} : { project }) });
+    byKey.set(key, {
+      time, source, message, count: 1,
+      ...(project === undefined ? {} : { project }),
+      ...(channel === undefined ? {} : { channel }),
+    });
   }
   return [...byKey.values()];
 }
@@ -203,6 +208,101 @@ export function registerLogCmds(
       }
       return { count: paused_agents.length + recent_errors.length, paused_agents, recent_errors, latest_at,
         dismissed_at, internal_channel: internalAlertChannel(store) };
+    },
+  });
+
+  add({
+    name: 'system.alerts_summary',
+    description: '只读查看当前项目内暂停中的 Agent 与脱敏后的近期错误摘要（严格限定项目/频道边界）。',
+    schema: z.strictObject({
+      window_ms: z.int().min(60_000).max(24 * 60 * 60_000).default(60 * 60_000),
+      limit: z.int().min(1).max(50).default(20),
+    }),
+    roles: ['main'], risk: 'read', noReplay: true,
+    execute({ window_ms, limit }, { caller }) {
+      const agent = locateAgent(store, caller);
+      const project = agent && store.getProject(agent.project);
+      if (!project) throw new CmdError('FORBIDDEN', '不能读取系统告警摘要');
+      const triggeredBy = opts?.triggeredByForCaller?.(caller) ?? store.openTurn(caller)?.triggered_by ?? null;
+      const { isOwner, actor } = resolveTurnActor(store, triggeredBy);
+      let actorCaller: string | null = null;
+      let readableChannels: Set<string> | undefined;
+      if (!isOwner) {
+        if (!actor || actor.status !== 'active' || project.kind === 'internal') {
+          throw new CmdError('FORBIDDEN', '无权查看该项目告警摘要');
+        }
+        actorCaller = userCaller(actor.account);
+        if (!store.canUserSeeProject(actorCaller, project.id)) {
+          throw new CmdError('FORBIDDEN', '无权查看该项目告警摘要');
+        }
+        readableChannels = new Set(
+          store.listChannels(project.id)
+            .filter(c => store.canUserReadChannel(actorCaller!, c.id))
+            .map(c => c.id),
+        );
+      }
+      const at = now();
+      const dismissed_at = persistedDismissedAt(store);
+      const dismissedKeys = persistedDismissedPausedKeys(store);
+      const start = Math.max(
+        0,
+        at.getTime() - window_ms,
+        dismissed_at === null ? 0 : Date.parse(dismissed_at) + 1,
+      );
+      const scopedProject = project.kind === 'internal' && isOwner ? undefined : project.id;
+      const recent_errors = start > at.getTime() ? [] : foldRecentErrors(logs.read({
+        level: 'error',
+        ...(scopedProject ? { project: scopedProject } : {}),
+        ...(readableChannels !== undefined ? { channels: readableChannels } : {}),
+        since: new Date(start).toISOString(),
+        until: at.toISOString(),
+        limit: 500,
+      }).logs, limit).map(e => ({
+        time: e.time,
+        source: e.source,
+        message: redactLogMessage(e.message).slice(0, 160),
+        count: e.count,
+        ...(e.project !== undefined ? { project: e.project } : {}),
+        ...(e.channel !== undefined ? { channel: e.channel } : {}),
+      }));
+      let latest_at = recent_errors[0]?.time ?? null;
+      const paused_agents: Array<{
+        project: string;
+        channel: string;
+        address: string;
+        role: 'main' | 'worker';
+        reason: string | null;
+        stopped_at?: string;
+        sweep_failed_at?: string;
+      }> = [];
+      for (const entry of rawPausedAgents(store)) {
+        if (dismissedKeys.has(entry.item.key)) continue;
+        if (scopedProject !== undefined && entry.item.project !== scopedProject) continue;
+        if (actorCaller !== null && !store.canUserReadChannel(actorCaller, entry.item.channel)) continue;
+        if (entry.at !== undefined && (latest_at === null || Date.parse(entry.at) > Date.parse(latest_at))) {
+          latest_at = entry.at;
+        }
+        if (paused_agents.length < limit) {
+          paused_agents.push({
+            project: entry.item.project,
+            channel: entry.item.channel,
+            address: entry.item.address,
+            role: entry.item.role,
+            reason: entry.item.reason === null ? null : entry.item.reason.slice(0, 160),
+            ...(entry.item.stopped_at ? { stopped_at: entry.item.stopped_at } : {}),
+            ...(entry.item.sweep_failed_at ? { sweep_failed_at: entry.item.sweep_failed_at } : {}),
+          });
+        }
+      }
+      return {
+        project: project.id,
+        paused_count: paused_agents.length,
+        error_count: recent_errors.length,
+        count: paused_agents.length + recent_errors.length,
+        latest_at,
+        paused_agents,
+        recent_errors,
+      };
     },
   });
 

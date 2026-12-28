@@ -334,7 +334,70 @@ export interface RuleMatchOptions {
   channelId?: string | null;
   app?: string | null;
   isReadOnly?: boolean;
+  ownerOnly?: boolean;
   nowIso?: string;
+}
+
+// 不允许使用通配符（* / *:read）对普通成员授权的内置系统/敏感/管理前缀。
+export const FORBIDDEN_GRANT_WILDCARD_APPS = new Set([
+  'daemon', 'credential', 'user', 'rule', 'approval',
+  'account', 'app', 'connector', 'role', 'skill',
+  'system', 'node', 'token', 'provider', 'target', 'grant_token',
+]);
+
+// 动态全通配（app: '*'）额外排除的核心/控制面前缀（如 project.create / channel.create 须显式单独授权）。
+export const NON_WILDCARD_DYNAMIC_APPS = new Set([
+  'project', 'channel', 'agent', 'worker', 'inbox', 'outbox', 'history', 'auth', 'session',
+]);
+
+export function normalizeRuleApp(app: string | null | undefined): string | null {
+  if (app == null) return null;
+  const trimmed = app.trim();
+  if (!trimmed) return null;
+  return trimmed === '*' ? '*' : trimmed;
+}
+
+export function ruleAppMatches(
+  ruleApp: string | null,
+  reqApp: string | null,
+  opts?: { ruleTargetId?: string | null; isCustomApp?: boolean },
+): boolean {
+  if (ruleApp === null || reqApp === null) return false;
+  if (ruleApp === reqApp) {
+    // 无 target_id 的历史 app='schedule' 规则专指内置定时任务，不得误放行同名自定义应用。
+    if (opts?.isCustomApp && ruleApp.toLowerCase() === 'schedule' && (opts?.ruleTargetId ?? null) === null) return false;
+    return true;
+  }
+  // 历史规则曾将内置定时任务记作 app='schedule'（无 target_id）；仅在评估内置 schedules 时兼容，绝不与同名自定义应用串权。
+  return reqApp === 'schedules' && !opts?.isCustomApp && (opts?.ruleTargetId ?? null) === null && ruleApp.toLowerCase() === 'schedule';
+}
+
+export function isForbiddenWildcardApp(app: string | null | undefined): boolean {
+  const norm = normalizeRuleApp(app);
+  if (!norm || norm === '*') return true;
+  const lower = norm.toLowerCase();
+  const prefix = lower.split('.')[0];
+  return FORBIDDEN_GRANT_WILDCARD_APPS.has(lower) || FORBIDDEN_GRANT_WILDCARD_APPS.has(prefix);
+}
+
+export function matchesDynamicWildcardRule(
+  r: Pick<Rule, 'app' | 'cmd' | 'scope' | 'target_id'>,
+  app: string | null | undefined,
+  opts?: { isReadOnly?: boolean; ownerOnly?: boolean },
+): boolean {
+  if (r.app !== '*') return false;
+  if (r.cmd !== '*' && r.cmd !== '*:read') return false;
+  if (r.target_id !== null) return false;
+  if (r.cmd === '*:read' && opts?.isReadOnly !== true) return false;
+  if (opts?.ownerOnly) return false;
+  const targetApp = normalizeRuleApp(app);
+  if (!targetApp || targetApp === '*') return false;
+  if (isForbiddenWildcardApp(targetApp)) return false;
+  const lower = targetApp.toLowerCase();
+  const prefix = lower.split('.')[0];
+  if (NON_WILDCARD_DYNAMIC_APPS.has(lower) || NON_WILDCARD_DYNAMIC_APPS.has(prefix)) return false;
+  if (lower === 'browsers' && r.scope !== 'all') return false;
+  return true;
 }
 // 凭证记录（第 6 节）：只保存纯认证材料元数据（密码、令牌、密钥、自定义请求头），不含目标地址或范围。
 // 凭证内容不在库里：只记版本，密文在状态目录的版本文件里（credential.ts）。has_secret 为密码、令牌或密钥有没有填，header_names 是自定义请求头的名称。
@@ -2175,18 +2238,23 @@ export function openStore(path: string) {
     matchRule(proj: string | null, cmd: string, target: string | null, opts?: RuleMatchOptions): Rule | undefined {
       const mode = opts?.granteeType ?? 'owner';
       const nowIso = opts?.nowIso ?? new Date().toISOString();
-      if (mode === 'member' && opts?.userId === RESTRICTED_TRIGGERER) return undefined;
+      if (mode === 'member' && (opts?.userId === RESTRICTED_TRIGGERER || opts?.ownerOnly)) return undefined;
+      const reqApp = normalizeRuleApp(opts?.app);
+      const reqAppRec = reqApp ? statements.getApp.get(reqApp) as { kind?: string } | undefined : undefined;
+      const reqIsCustomApp = Boolean(reqAppRec && reqAppRec.kind !== 'builtin');
       const all = statements.listRules.all().map(rule);
       for (const r of all) {
         if (isRuleExpired(r.expires_at, nowIso)) continue;
         if (r.scope !== 'all' && (proj === null || r.project !== proj)) continue;
+        const ruleApp = normalizeRuleApp(r.app);
+        const appMatches = ruleAppMatches(ruleApp, reqApp, { ruleTargetId: r.target_id, isCustomApp: reqIsCustomApp });
         if (mode === 'owner') {
           if (r.grantee_type !== 'owner') continue;
           const cmdMatch = r.cmd === cmd
-            || (r.cmd === '*' && r.app !== null && opts?.app === r.app)
-            || (r.cmd === '*:read' && r.app !== null && opts?.app === r.app && opts?.isReadOnly === true);
+            || (r.cmd === '*' && ruleApp !== null && ruleApp !== '*' && appMatches)
+            || (r.cmd === '*:read' && ruleApp !== null && ruleApp !== '*' && appMatches && opts?.isReadOnly === true);
           if (!cmdMatch) continue;
-          if (r.cmd === cmd && r.app !== null && opts?.app != null && r.app !== opts.app) continue;
+          if (r.cmd === cmd && ruleApp !== null && reqApp !== null && !appMatches) continue;
           if (r.target_id !== null) {
             if (target === null || r.target_id !== target) continue;
           } else if (r.cmd === cmd && target !== null) {
@@ -2196,14 +2264,16 @@ export function openStore(path: string) {
         }
         // Member path: NEVER matches owner rules!
         if (!matchesMemberRuleScope(r, { project: proj, userId: opts?.userId, channelId: opts?.channelId, nowIso })) continue;
-        const cmdMatch = r.cmd === cmd
-          || (r.cmd === '*' && r.app !== null && opts?.app === r.app)
-          || (r.cmd === '*:read' && r.app !== null && opts?.app === r.app && opts?.isReadOnly === true);
+        const dynamicMatch = matchesDynamicWildcardRule(r, reqApp, { isReadOnly: opts?.isReadOnly === true });
+        const cmdMatch = dynamicMatch
+          || r.cmd === cmd
+          || (r.cmd === '*' && ruleApp !== null && ruleApp !== '*' && appMatches)
+          || (r.cmd === '*:read' && ruleApp !== null && ruleApp !== '*' && appMatches && opts?.isReadOnly === true);
         if (!cmdMatch) continue;
-        if (r.cmd === cmd && r.app !== null && opts?.app != null && r.app !== opts.app) continue;
+        if (!dynamicMatch && r.cmd === cmd && ruleApp !== null && reqApp !== null && !appMatches) continue;
         if (r.target_id !== null) {
           if (target === null || r.target_id !== target) continue;
-        } else if (r.cmd === cmd && r.source !== 'pregrant' && target !== null && target.startsWith('app:') && r.app !== 'peer') {
+        } else if (!dynamicMatch && r.cmd === cmd && r.source !== 'pregrant' && target !== null && target.startsWith('app:') && ruleApp !== 'peer') {
           continue;
         }
         return r;

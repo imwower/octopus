@@ -293,7 +293,7 @@ window.OCTO_COPILOT = (() => {
     if (!rawUrls || !decodedUrls || rawUrls.length !== decodedUrls.length) return false;
     return rawUrls.every((u, i) => isAllowedSameOriginArtifactUrl(u) && isAllowedSameOriginArtifactUrl(decodedUrls[i]));
   }
-  const HUMAN_ONLY_RE = /(submit|delete|remove|publish|rollback|reset|approve|reject|confirm|password|credential|token|revoke|uninstall|logout|emergency|stop-all|human-only|schedules\.toggle|schedule[-_.]?(?:toggle|run|delete)|settings\.role\.(?:model|effort))/i;
+  const HUMAN_ONLY_RE = /(submit|delete|remove|publish|rollback|reset|approve|reject|confirm|password|credential|token|revoke|uninstall|logout|emergency|stop-all|human-only|schedules\.toggle|schedule[-_.]?(?:toggle|run|delete)|settings\.role\.(?:model|effort)|project\.auto_run$|project\.apps\.toggle|project\.skills\.toggle|project\.role\.(?:model|effort)|project\.channel\.(?:pin|archive|unarchive|rename_save)|channel\.settings\.member_add|settings\.users\.(?:disable|enable)|\.save$|\.is_owner$)/i;
   const SAFE_CLICK_KINDS = new Set(['open_form', 'switch_tab', 'filter', 'select_option', 'view_detail', 'expand', 'close_panel']);
   const SAFE_CLICK_ROLES = new Set(['tab', 'radio', 'option', 'switch']);
   const DESTRUCTIVE_CLICK_LABEL_RE = /(保存|提交|删除|移除|清空|确认|批准|同意|拒绝|发布|部署|重置|吊销|退出|撤销|停止|送信|削除|クリア|確認|承認|却下|公開|デプロイ|リセット|失効|ログアウト|\b(?:save|submit|delete|remove|clear|confirm|approve|reject|publish|deploy|reset|revoke|logout|sign\s*out|uninstall|stop)\b)/i;

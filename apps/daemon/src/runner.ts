@@ -30,6 +30,7 @@ export const READ_ONLY = [
   'app.list', 'app.get', 'app.project_options', 'connector.list', 'account.fetch_models', 'account.token_list', 'account.node_access_get', 'peer.status',
   'schedule.list', 'schedule.get', 'event.types', 'event.list', 'event.read', 'event.subscriptions', 'browsers.engines', 'browsers.list',
   'skill.list', 'skill.get', 'skill.scan_host', 'project.skills_list', 'skill.read',
+  'event.summary', 'project.apps_summary', 'approval.summary', 'system.alerts_summary', 'provider.status_summary',
 ];
 
 const text = z.string().trim().min(1);

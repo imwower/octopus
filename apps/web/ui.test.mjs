@@ -2453,11 +2453,11 @@ test('用户管理界面不硬编码连接器专属字段，权限双开关与�
   assert.match(csHtml, /<h3 class="sub-h">当前成员<\/h3>/);
   assert.match(csHtml, /<h3 class="sub-h">添加成员<\/h3>/);
   assert.match(csHtml, /暂无其他已有账号/);
-  assert.match(csHtml, /class="btn ghost sm" id="cs-member-grants-alice" data-act="cs-member-grants" data-uid="alice">权限<\/button>/);
+  assert.match(csHtml, /class="btn ghost sm" id="cs-member-grants-alice" data-act="cs-member-grants" data-uid="alice"[^>]*>权限<\/button>/);
   assert.doesNotMatch(csHtml, /data-act="cs-member-grants" data-uid="admin"/, '所有者不显示项目权限按钮');
-  assert.match(csHtml, /class="btn ghost" id="cs-member-new" data-act="cs-member-new">\+ 新建账号并添加<\/button>/);
+  assert.match(csHtml, /class="btn ghost" id="cs-member-new" data-act="cs-member-new"[^>]*>\+ 新建账号并添加<\/button>/);
   assert.equal(csModalOut.cancel, false, '成员主视图不显示取消按钮');
-  assert.match(csModalOut.actions, /data-act="modal-close">关闭<\/button>/, '成员主视图底栏显示关闭按钮');
+  assert.match(csModalOut.actions, /data-act="modal-close"[^>]*>关闭<\/button>/, '成员主视图底栏显示关闭按钮');
   assert.doesNotMatch(csModalOut.actions, /data-act="cs-save"/, '成员主视图不显示禁用保存按钮');
 
   // 4a. 进入「新建账号并添加」子视图：2列账号/显示名 + 方案 A 本项目权限预设 + 智能底栏 [返回][新建并添加]
@@ -2465,7 +2465,7 @@ test('用户管理界面不硬编码连接器专属字段，权限双开关与�
   assert.deepEqual(cP.modal.membersSubView, { mode: 'create' });
   csModalOut = cp.modals['channel-settings'](cP.modal);
   csHtml = csModalOut.body;
-  assert.match(csHtml, /data-act="cs-members-back">← 返回成员列表<\/button>/);
+  assert.match(csHtml, /data-act="cs-members-back"[^>]*>← 返回成员列表<\/button>/);
   assert.match(csHtml, /新建账号并添加到本频道/);
   assert.match(csHtml, /class="cs-field-pair"[^]*id="f-qcAccount"[^]*id="f-qcDisplayName"/);
   assert.match(csHtml, /id="f-qcPassword"/);
@@ -2473,15 +2473,15 @@ test('用户管理界面不硬编码连接器专属字段，权限双开关与�
   assert.match(csHtml, /id="csqcpg-preset-approval"[^>]*aria-checked="true"/);
   assert.match(csHtml, /class="pg-custom-toggle" id="csqcpg-toggle"[^>]*aria-expanded="false"/);
   assert.doesNotMatch(csHtml, /└|设为系统所有者|允许自己创建项目|特殊能力/);
-  assert.match(csModalOut.actions, /data-act="cs-members-back">返回<\/button>/);
-  assert.match(csModalOut.actions, /id="cs-qc-submit" data-act="cs-qc-submit" disabled>新建并添加<\/button>/);
+  assert.match(csModalOut.actions, /data-act="cs-members-back"[^>]*>返回<\/button>/);
+  assert.match(csModalOut.actions, /id="cs-qc-submit" data-act="cs-qc-submit"[^>]*disabled>新建并添加<\/button>/);
 
   cP.modal.form = { qcAccount: 'charlie', qcDisplayName: '查理', qcPassword: 'pw-charlie-1' };
   cp.acts['csqcpg-toggle']();
   csModalOut = cp.modals['channel-settings'](cP.modal);
   assert.match(csModalOut.body, /允许在本项目创建频道/);
   assert.doesNotMatch(csModalOut.body, /<code[^>]*>channel\.create<\/code>/);
-  assert.match(csModalOut.actions, /id="cs-qc-submit" data-act="cs-qc-submit">新建并添加<\/button>/);
+  assert.match(csModalOut.actions, /id="cs-qc-submit" data-act="cs-qc-submit"[^>]*>新建并添加<\/button>/);
   cp.onInput({ target: { id: 'csqcpg-app-fetch', dataset: { pgSelect: 'csqcpg', pgApp: 'fetch' }, value: 'read' } });
   cp.acts['cs-qc-submit']();
   await new Promise(r => setTimeout(r, 0));
@@ -2522,13 +2522,13 @@ test('用户管理界面不硬编码连接器专属字段，权限双开关与�
   cp.acts['cs-member-grants']({ dataset: { uid: 'alice' } });
   assert.deepEqual(cP.modal.membersSubView, { mode: 'grants', userId: 'alice' });
   csModalOut = cp.modals['channel-settings'](cP.modal);
-  assert.match(csModalOut.body, /data-act="cs-members-back">← 返回成员列表<\/button>/);
+  assert.match(csModalOut.body, /data-act="cs-members-back"[^>]*>← 返回成员列表<\/button>/);
   assert.match(csModalOut.body, /translate="no">Alice<\/span><span>（本项目权限）<\/span>/);
   assert.doesNotMatch(csModalOut.body, /当前已生效的本项目授权|暂未配置本项目预授权|新增 \/ 调整本项目预授权|其他单独放行的命令/, '无单条命令规则时不渲染冗余列表');
   assert.match(csModalOut.body, /id="csmgpg-preset-approval"[^>]*aria-checked="true"/);
   assert.match(csModalOut.body, /id="csmgpg-toggle"[^>]*aria-expanded="false"/);
-  assert.match(csModalOut.actions, /data-act="cs-members-back">返回<\/button>/);
-  assert.match(csModalOut.actions, /id="cs-grant-save" data-act="cs-grant-save" disabled>保存权限<\/button>/);
+  assert.match(csModalOut.actions, /data-act="cs-members-back"[^>]*>返回<\/button>/);
+  assert.match(csModalOut.actions, /id="cs-grant-save" data-act="cs-grant-save"[^>]*disabled>保存权限<\/button>/);
 
   // 部分失败：选择自定义两项（channel.create + fetch:read），第 1 条写入成功、第 2 条失败 -> 保留剩余项可重试
   failSecondGrant = true;
@@ -2537,7 +2537,7 @@ test('用户管理界面不硬编码连接器专属字段，权限双开关与�
   cp.onInput({ target: { id: 'csmgpg-app-fetch', dataset: { pgSelect: 'csmgpg', pgApp: 'fetch' }, value: 'read' } });
   csModalOut = cp.modals['channel-settings'](cP.modal);
   assert.match(csModalOut.body, /自定义 · 已开 2 项/);
-  assert.match(csModalOut.actions, /id="cs-grant-save" data-act="cs-grant-save">保存权限<\/button>/);
+  assert.match(csModalOut.actions, /id="cs-grant-save" data-act="cs-grant-save"[^>]*>保存权限<\/button>/);
   cp.acts['cs-grant-save']();
   await new Promise(r => setTimeout(r, 0));
   assert.equal(cP.modal.grantErr, '禁止授予该应用');
@@ -2556,7 +2556,7 @@ test('用户管理界面不硬编码连接器专属字段，权限双开关与�
   assert.equal(cP.modal.membersSubView, null, '保存成功后返回成员列表');
   assert.equal(cP.rules.length, 2);
 
-  // 重新进入 Alice 项目权限：当前为自定义组合自动展开，点「全部放行」再切「仅查看」验证完整 revoke + grant diff
+  // 重新进入 Alice 项目权限：当前为自定义组合自动展开，点「全部放行」生成单条动态通配规则 app='*', cmd='*'，再切「仅查看」验证完整 revoke + grant diff
   cp.acts['cs-member-grants']({ dataset: { uid: 'alice' } });
   csModalOut = cp.modals['channel-settings'](cP.modal);
   assert.match(csModalOut.body, /id="csmgpg-toggle"[^>]*aria-expanded="true"/, '自定义组合打开时自动展开微调区');
@@ -2565,19 +2565,16 @@ test('用户管理界面不硬编码连接器专属字段，权限双开关与�
   chWrites.length = 0;
   cp.acts['cs-grant-save']();
   await new Promise(r => setTimeout(r, 0));
-  assert.deepEqual(chWrites.splice(0), [
-    { cmd: 'rule.grant', args: { grantee_type: 'user', grantee_id: 'alice', scope: 'project', project: 'demo', app: 'fs', cmd: '*' } },
-    { cmd: 'rule.grant', args: { grantee_type: 'user', grantee_id: 'alice', scope: 'project', project: 'demo', app: 'shell', cmd: '*' } },
-    { cmd: 'rule.grant', args: { grantee_type: 'user', grantee_id: 'alice', scope: 'project', project: 'demo', app: 'schedules', cmd: '*' } },
-    { cmd: 'rule.grant', args: { grantee_type: 'user', grantee_id: 'alice', scope: 'project', project: 'demo', app: 'desktop', cmd: '*' } },
-    { cmd: 'rule.grant', args: { grantee_type: 'user', grantee_id: 'alice', scope: 'project', project: 'demo', app: 'event', cmd: '*' } },
-    { cmd: 'rule.grant', args: { grantee_type: 'user', grantee_id: 'alice', scope: 'project', project: 'demo', app: 'log', cmd: '*:read' } },
-    { cmd: 'rule.grant', args: { grantee_type: 'user', grantee_id: 'alice', scope: 'project', project: 'demo', app: 'peer', cmd: '*' } },
+  const fullRevokes = chWrites.filter(w => w.cmd === 'rule.revoke');
+  const fullGrants = chWrites.filter(w => w.cmd === 'rule.grant');
+  assert.equal(fullRevokes.length, 1, '切到动态全部放行时撤销旧的单条 fetch *:read 冗余规则');
+  assert.deepEqual(fullGrants, [
+    { cmd: 'rule.grant', args: { grantee_type: 'user', grantee_id: 'alice', scope: 'project', project: 'demo', app: '*', cmd: '*' } },
   ]);
   csModalOut = cp.modals['channel-settings'](cP.modal);
   assert.match(csModalOut.body, /<span class="tag pg-member-tag">全部放行<\/span>/);
 
-  // 从「全部放行」切到「仅查看」：撤销 channel.create、fs *、shell *、schedules *、desktop *、event *、peer *，授予 fs *:read、schedules *:read，保留 fetch *:read 与 log *:read
+  // 从动态「全部放行」切到「仅查看」：撤销 channel.create 与动态通配 app='*'，授予 fs *:read、fetch *:read、schedules *:read 与 log *:read
   cp.acts['cs-member-grants']({ dataset: { uid: 'alice' } });
   csModalOut = cp.modals['channel-settings'](cP.modal);
   assert.match(csModalOut.body, /id="csmgpg-preset-full"[^>]*aria-checked="true"/);
@@ -2588,10 +2585,12 @@ test('用户管理界面不硬编码连接器专属字段，权限双开关与�
   await new Promise(r => setTimeout(r, 0));
   const revokes = chWrites.filter(w => w.cmd === 'rule.revoke');
   const grants = chWrites.filter(w => w.cmd === 'rule.grant');
-  assert.equal(revokes.length, 7, '应撤销 channel.create、fs *、shell *、schedules *、desktop *、event * 与 peer *');
+  assert.equal(revokes.length, 2, '应撤销 channel.create 与动态通配 app="*" 两条规则');
   assert.deepEqual(grants, [
     { cmd: 'rule.grant', args: { grantee_type: 'user', grantee_id: 'alice', scope: 'project', project: 'demo', app: 'fs', cmd: '*:read' } },
+    { cmd: 'rule.grant', args: { grantee_type: 'user', grantee_id: 'alice', scope: 'project', project: 'demo', app: 'fetch', cmd: '*:read' } },
     { cmd: 'rule.grant', args: { grantee_type: 'user', grantee_id: 'alice', scope: 'project', project: 'demo', app: 'schedules', cmd: '*:read' } },
+    { cmd: 'rule.grant', args: { grantee_type: 'user', grantee_id: 'alice', scope: 'project', project: 'demo', app: 'log', cmd: '*:read' } },
   ]);
 
   // 当存在单条命令规则（如聊天审批放行的 fs.read）时，底部展示「其他单独放行的命令」并支持撤销
@@ -2599,7 +2598,7 @@ test('用户管理界面不硬编码连接器专属字段，权限双开关与�
   cp.acts['cs-member-grants']({ dataset: { uid: 'alice' } });
   csModalOut = cp.modals['channel-settings'](cP.modal);
   assert.match(csModalOut.body, /其他单独放行的命令/);
-  assert.match(csModalOut.body, /data-act="cs-grant-revoke" data-id="901">撤销<\/button>/);
+  assert.match(csModalOut.body, /data-act="cs-grant-revoke" data-id="901"[^>]*>撤销<\/button>/);
   chWrites.length = 0;
   cp.acts['cs-grant-revoke']({ dataset: { id: '901' } });
   await new Promise(r => setTimeout(r, 0));
@@ -2844,7 +2843,7 @@ test('EN/JA 下用户列表与频道设置成员页签的角色徽章和页签�
 
     const csOut = applyI18nToHtml(csHtml, lang);
     assert.deepEqual(csOut.warnings, [], `project.js ${lang} 不应有缺少文案告警`);
-    assert.match(csOut.html, new RegExp(`data-v="members" data-pl>${tabLabel}<\\/button>`), `project.js ${lang} 成员页签`);
+    assert.match(csOut.html, new RegExp(`data-v="members"[^>]*data-pl>${tabLabel}<\\/button>`), `project.js ${lang} 成员页签`);
     assert.match(csOut.html, new RegExp(`<span class="tag">${ownerBadge}<\\/span>`), `project.js ${lang} 所有者标签`);
     assert.match(csOut.html, new RegExp(`<span class="tag">${roleBadge}<\\/span>`), `project.js ${lang} 成员标签`);
     assert.match(csOut.html, new RegExp(`<h3 class="sub-h">${curHeading}<\\/h3>`), `project.js ${lang} 当前成员标题`);
@@ -3307,6 +3306,103 @@ test('定时任务与非敏感能力授权契约、重新申请与右上角动�
     assert.ok(en && !/[\u3400-\u9fff]/.test(en), `en 翻译缺失或含中文: ${zh} -> ${en}`);
     assert.ok(ja && ja.length > 0, `ja 翻译缺失: ${zh} -> ${ja}`);
   }
+});
+
+test('动态通配 app="*" 规则表三语渲染、旧 schedule 规则前端规范化与聊天授权卡对齐样式', async () => {
+  const { approvalPages } = await import('./pages/approvals.js');
+  const { stateFromRules } = await import('./pages/users.js');
+  const { BUILTIN_APP_LABELS } = await import('./model.js');
+  const vm = await import('node:vm');
+
+  // 1. BUILTIN_APP_LABELS 与 approvals 规则表正确渲染 app: '*' 为「全部非敏感能力」且支持 EN/JA
+  assert.equal(BUILTIN_APP_LABELS['*'], '全部非敏感能力');
+  const ap = approvalPages({
+    P: {
+      loaded: true,
+      view: 'approvals',
+      apprTab: 'rules',
+      approvals: [],
+      rules: [{
+        id: 77, grantee_type: 'user', grantee_id: 'alice', grantee_name: 'Alice', scope: 'project', project: 'demo',
+        app: '*', cmd: '*', target_id: null, source: 'pregrant', created_at: '2026-12-28T00:00:00.000Z', last_used_at: null, expires_at: null,
+      }],
+      projects: [{ id: 'demo', name: '演示项目', kind: 'user' }],
+      channels: [],
+      me: { id: 'admin', account: 'admin', role: 'owner' },
+      decided: new Map(), recent: [], scope: {}, memberGrant: {}, deny: {}, busy: {}, apprErr: {}, confirm: null,
+      data: { users: { value: [{ id: 'alice', account: 'alice', display_name: 'Alice', role: 'member', status: 'active' }] }, apps: { value: [] } },
+      errs: {},
+    },
+    S: { route: '#approvals', focus: null },
+    failBlock: () => '',
+    skeleton: () => '',
+    projectOf: id => (id === 'demo' ? { id: 'demo', name: '演示项目' } : null),
+    curProject: () => null,
+    channelOf: () => null,
+    pendingList: () => [],
+    pendingOf: () => null,
+    needCall: () => null,
+    time: () => '12:00',
+    write: async () => {},
+    render() {},
+    refreshRules: async () => {},
+    refreshApprovals: async () => {},
+  });
+  const rulesHtml = ap.views.approvals();
+  assert.match(rulesHtml, /全部非敏感能力/);
+  assert.match(rulesHtml, /全部/);
+
+  const i18nSrc = readFileSync(new URL('./i18n.js', import.meta.url), 'utf8');
+  const ctx = { window: {}, localStorage: { getItem: () => null, setItem() {} }, navigator: { language: 'zh-CN' }, document: { documentElement: {} }, Intl };
+  vm.runInNewContext(i18nSrc, ctx);
+  const i18n = ctx.window.OCTO_I18N;
+  assert.equal(i18n.tr('全部非敏感能力', 'en'), 'All non-sensitive apps');
+  assert.equal(i18n.tr('全部非敏感能力', 'ja'), '全非機密機能');
+
+  // 2. users.js stateFromRules 兼容旧规则 app='schedule'、保留同名自定义应用 'schedule'，并正确识别 dynamicFull / dynamicRead 与 diff
+  const { detectPregrantPreset, diffPregrantRules, presetStateFor } = await import('./pages/users.js');
+  const { state: legacyState } = stateFromRules([{ scope: 'all', app: 'schedule', cmd: '*', target_id: null }], [{ name: 'schedules' }], 'all');
+  assert.equal(legacyState.apps.schedules, 'all');
+  const { state: customSchedState } = stateFromRules(
+    [{ id: 10, scope: 'all', app: 'schedule', cmd: '*', target_id: 'app:schedule' }],
+    [{ name: 'schedule' }, { name: 'schedules' }],
+    'all',
+  );
+  assert.equal(customSchedState.apps.schedule, 'all', '存在同名自定义应用 schedule 时不重映射到 schedules');
+  assert.equal(customSchedState.apps.schedules, 'off');
+
+  const { state: dynState } = stateFromRules([{ scope: 'all', app: '*', cmd: '*', target_id: null }], [{ name: 'fs' }, { name: 'schedules' }], 'all');
+  assert.equal(dynState.dynamicFull, true);
+
+  // P1 #6: 全局只读通配 (app='*', cmd='*:read') 在 stateFromRules / detectPregrantPreset / diffPregrantRules 完整闭环
+  const dynReadRules = [{ id: 88, scope: 'all', app: '*', cmd: '*:read', target_id: null }];
+  const dynReadApps = [{ name: 'fs' }, { name: 'schedules' }];
+  const { state: dynReadState } = stateFromRules(dynReadRules, dynReadApps, 'all');
+  assert.equal(dynReadState.dynamicRead, true);
+  assert.equal(dynReadState.apps.fs, 'read');
+  assert.equal(dynReadState.apps.schedules, 'read');
+  assert.equal(detectPregrantPreset(dynReadState, dynReadApps, 'all'), 'readonly');
+  assert.equal(detectPregrantPreset(stateFromRules(dynReadRules, [], 'all').state, [], 'all'), 'readonly', '空应用列表时全局只读通配不得退化为 approval');
+  assert.deepEqual(diffPregrantRules(dynReadRules, dynReadState, dynReadApps, 'all'), { toGrant: [], toRevoke: [] }, '未改动全局只读通配时 diff 为空');
+
+  const toApproval = diffPregrantRules(dynReadRules, presetStateFor('approval', dynReadApps, 'all'), dynReadApps, 'all');
+  assert.deepEqual(toApproval.toRevoke, [88], '从全局只读通配切回按需审批时必须撤销原通配规则');
+  assert.deepEqual(toApproval.toGrant, []);
+
+  const toFull = diffPregrantRules(dynReadRules, presetStateFor('full', dynReadApps, 'all'), dynReadApps, 'all');
+  assert.deepEqual(toFull.toRevoke, [88], '从全局只读通配切到全部放行时必须撤销旧只读通配规则');
+  assert.ok(toFull.toGrant.some(g => g.app === '*' && g.cmd === '*'));
+
+  const editedRead = { ...dynReadState, dynamicRead: false, apps: { ...dynReadState.apps, fs: 'all' } };
+  const toEdited = diffPregrantRules(dynReadRules, editedRead, dynReadApps, 'all');
+  assert.deepEqual(toEdited.toRevoke, [88], '微调单个应用时必须撤销原全局只读通配规则');
+  assert.ok(toEdited.toGrant.some(g => g.app === 'fs' && g.cmd === '*'));
+  assert.ok(toEdited.toGrant.some(g => g.app === 'schedules' && g.cmd === '*:read'));
+
+  // 3. app.css 中 .tl-appr 桌面 42px / 移动端 <=640px 36px 对齐样式存在
+  const css = readFileSync(new URL('./app.css', import.meta.url), 'utf8');
+  assert.match(css, /\.tl-appr\s*\{[^}]*margin-inline-start:\s*42px/);
+  assert.match(css, /@media\s*\(max-width:\s*640px\)[\s\S]*\.tl-appr\s*\{[^}]*margin-inline-start:\s*36px/);
 });
 
 test('规则表展示优化：内置能力与已知指令人性化显示、自定义回落原样且最近使用列不重复前缀', () => {

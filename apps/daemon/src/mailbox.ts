@@ -178,7 +178,14 @@ const ids = (rows: { id: number }[]) => rows.map(r => r.id);
 // 查询类调用的执行记录只存摘要：结果里是别的频道、别的信箱的内容，原样存下会让能读这条记录的人看到更多，反复读取还会层层嵌套。
 // 摘要不超出记录读者本来能看到的范围：worker、chat 能读本频道 main 的记录，所以别的频道的 Agent 地址、项目的频道数都不进摘要。
 // 禁止回放的实时只读命令：不从 journal.find 回放，也不写入 replay 列。
-const noReplayCmds = new Set<string>(['skill.read']);
+const noReplayCmds = new Set<string>([
+  'skill.read',
+  'event.summary',
+  'project.apps_summary',
+  'approval.summary',
+  'system.alerts_summary',
+  'provider.status_summary',
+]);
 // 原值只给签发的首次响应，执行记录和并发重试只用授权摘要。
 const oneTimeResults = new Map<string, (result: unknown) => unknown>([
   [EVENT_INGEST_KEY_ISSUE, r => z.object({ app: z.string() }).parse(r)],
@@ -454,6 +461,36 @@ const digests: Partial<Record<string, (result: unknown) => unknown>> = {
       control_count: x.controls?.length ?? 0,
     };
   },
+  'event.summary': r => {
+    const x = z.object({ project: z.string(), count: z.number(), next_cursor: z.number() }).parse(r);
+    return { project: x.project, count: x.count, next_cursor: x.next_cursor };
+  },
+  'project.apps_summary': r => {
+    const x = z.object({ project: z.string(), channel: z.string(), items: z.array(z.unknown()) }).parse(r);
+    return { project: x.project, channel: x.channel, count: x.items.length };
+  },
+  'approval.summary': r => {
+    const x = z.object({ project: z.string(), total: z.number(), count: z.number() }).parse(r);
+    return { project: x.project, total: x.total, count: x.count };
+  },
+  'system.alerts_summary': r => {
+    const x = z.object({ project: z.string(), count: z.number(), paused_count: z.number(), error_count: z.number() }).parse(r);
+    return { project: x.project, count: x.count, paused_count: x.paused_count, error_count: x.error_count };
+  },
+  'provider.status_summary': r => {
+    const x = z.object({
+      total: z.number(),
+      enabled_count: z.number(),
+      available_count: z.number(),
+      cooling_count: z.number().optional(),
+    }).parse(r);
+    return {
+      total: x.total,
+      enabled_count: x.enabled_count,
+      available_count: x.available_count,
+      ...(x.cooling_count !== undefined ? { cooling_count: x.cooling_count } : {}),
+    };
+  },
 };
 
 const SENSITIVE_UI_TARGET_RE = /(password|passwd|pw[A-Z_.-]|secret|token|passphrase|private[-_.]?key|api[-_.]?key|sensitive|credential|(?:^|[._-])key$)/i;
@@ -698,7 +735,14 @@ export function createMailbox({ store, turns, maxWorkers = 5, claimTimeoutMs = 1
     return { id: result.id, duplicate: result.duplicate };
   }
 
-  const approvals = createApprovals({ store, now, report: (channel, body, event) => systemEvent(channel, body, event), publish, chains: caller => turns?.chains(caller) });
+  const approvals = createApprovals({
+    store,
+    now,
+    report: (channel, body, event) => systemEvent(channel, body, event),
+    publish,
+    chains: caller => turns?.chains(caller),
+    triggeredBy: caller => turns?.triggeredBy?.(caller) ?? store.openTurn(caller)?.triggered_by ?? null,
+  });
 
   // history.search/get 的范围（第 5.1 节）；哪些角色能调用由 roles 决定。
   function recordScope(agent: Agent): Scope {
@@ -1539,7 +1583,7 @@ export function createMailbox({ store, turns, maxWorkers = 5, claimTimeoutMs = 1
       };
     },
 
-    register(add: Register, { executeUi, uiError, commandPolicy }: { executeUi: (name: string, args: unknown, call: Call) => unknown; uiError?: (message: string, project: string) => void; commandPolicy?: GrantCommandPolicy }) {
+    register(add: Register, { executeUi, uiError, commandPolicy }: { executeUi: (name: string, args: unknown, call: Call) => unknown; uiError?: (message: string, project: string, channel?: string) => void; commandPolicy?: GrantCommandPolicy }) {
       approvals.register(add, { commandPolicy });
       schedules.register(add);
       add({
@@ -2041,7 +2085,7 @@ export function createMailbox({ store, turns, maxWorkers = 5, claimTimeoutMs = 1
                 }
                 execution = runUiBinding(exec, response, found, { caller, request_id, afterCommit: notify => afterCommit.push(notify), fromUiRespond: true, uiRespondChannel: found.id, uiRespondMessageId: target.id }, executeUi);
               } catch (error) {
-                uiError?.(`交互动作执行失败，消息 ${target.id}，错误 ${error instanceof CmdError ? error.code : 'EXECUTION_FAILED'}`, found.project);
+                uiError?.(`交互动作执行失败，消息 ${target.id}，错误 ${error instanceof CmdError ? error.code : 'EXECUTION_FAILED'}`, found.project, found.id);
                 if (error instanceof CmdError) throw error;
                 throw new CmdError('EXECUTION_FAILED', '操作未完成，请重试。');
               }

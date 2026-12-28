@@ -45,25 +45,25 @@ export function projectPages(ctx) {
     const d = ctx.data('apps');
     if (d.value === undefined) return d.failed ? ctx.failBlock('data-retry') : ctx.skeleton();
     const list = userApps(d.value);
-    return `<fieldset class="field checks proj-svcs" aria-label="应用">${list.length ? `<ul class="list svc-list">${list.map(s => `<li><label class="psvc-row"><input type="checkbox" data-act="${act}" data-v="${esc(s.name)}"${picked.includes(s.name) ? ' checked' : ''}><code class="psvc-name">${esc(s.name)}</code>${appCred(s)}<span class="psvc-progs">${appTag(s)}</span></label></li>`).join('')}</ul>` : '<span class="muted small">还没有应用</span>'}</fieldset>`;
+    return `<fieldset class="field checks proj-svcs" aria-label="应用">${list.length ? `<ul class="list svc-list">${list.map(s => `<li><label class="psvc-row"><input type="checkbox" data-act="${act}" data-v="${esc(s.name)}" data-ai-id="modal.newproj.app.${esc(s.name)}"${picked.includes(s.name) ? ' checked' : ''}><code class="psvc-name">${esc(s.name)}</code>${appCred(s)}<span class="psvc-progs">${appTag(s)}</span></label></li>`).join('')}</ul>` : '<span class="muted small">还没有应用</span>'}</fieldset>`;
   }
 
   // ---------- 新建项目 ----------
   function newprojModal(m) {
     const owner = isOwner(ctx.P);
-    let body = field('projname', '项目名称', { req: true }, m);
+    let body = field('projname', '项目名称', { req: true, aiId: 'modal.newproj.name' }, m);
     if (owner) {
       const providers = ctx.data('providers').value ?? [];
       const total = userApps(ctx.data('apps').value ?? []).length;
       const tab = m.tab === 'role' ? 'role' : 'app';
       const cats = [['app', '应用', `${m.svcs.length}/${total}`], ['role', '角色', roleCount(m)]];
-      const catsHtml = `<div class="tok-cats" role="group" aria-label="分类">${cats.map(([k, l, nb]) => `<button class="tok-cat" id="newproj-tab-${k}" data-act="newproj-tab" data-v="${k}"${k === tab ? ' aria-current="true"' : ''}><span>${l}</span><span class="tok-cat-n" id="newproj-n-${k}" translate="no">${nb}</span></button>`).join('')}</div>`;
+      const catsHtml = `<div class="tok-cats" role="group" aria-label="分类">${cats.map(([k, l, nb]) => `<button class="tok-cat" id="newproj-tab-${k}" data-act="newproj-tab" data-v="${k}" data-ai-id="modal.newproj.tab.${k}" data-ai-safe-click="switch_tab"${k === tab ? ' aria-current="true"' : ''}><span>${l}</span><span class="tok-cat-n" id="newproj-n-${k}" translate="no">${nb}</span></button>`).join('')}</div>`;
       // worker 的模型后端在项目设置里覆盖（ui.md 第 2.2 节），这里只有职责。
       const roles = `<ul class="role-list newproj-roles">${ROLES.map(r => `<li class="role-cfg"><div class="role-line"><h3>${r}</h3><span class="tag" id="newproj-tag-${r}">${roleTag(m, r)}</span></div>
-      <div class="role-duty">${r === 'worker' ? '' : `<label class="field" for="f-${r}Model"><span>模型</span>${roleModelSelect(r, `f-${r}Model`, `data-field="${r}Model"`, '<option value="">沿用系统设置</option>', providers, m.form[`${r}Model`])}${m.errs[`${r}Model`] ? `<span class="field-err">${esc(m.errs[`${r}Model`])}</span>` : ''}</label>`}${field(`${r}Prompt`, '职责提示词', { multi: true, hint: '沿用系统设置' }, m)}</div></li>`).join('')}</ul>`;
+      <div class="role-duty">${r === 'worker' ? '' : `<label class="field" for="f-${r}Model"><span>模型</span>${roleModelSelect(r, `f-${r}Model`, `data-field="${r}Model" data-ai-id="modal.newproj.role.${r}.model"`, '<option value="">沿用系统设置</option>', providers, m.form[`${r}Model`])}${m.errs[`${r}Model`] ? `<span class="field-err">${esc(m.errs[`${r}Model`])}</span>` : ''}</label>`}${field(`${r}Prompt`, '职责提示词', { multi: true, hint: '沿用系统设置', aiId: `modal.newproj.role.${r}.prompt` }, m)}</div></li>`).join('')}</ul>`;
       body += `<div class="field svc-scope svc-scope-2"><div class="tok-split">${catsHtml}<div class="tok-pane"><div class="svc-pane-list">${tab === 'app' ? svcList(m.svcs, 'newproj-svc') : roles}</div></div></div></div>`;
     }
-    return { title: '新建项目', wide: owner, modalClass: owner ? undefined : 'modal-sm', body, actions: `<button class="btn primary" data-act="newproj-ok" ${m.busy ? 'disabled' : ''}>创建</button>` };
+    return { title: '新建项目', wide: owner, modalClass: owner ? undefined : 'modal-sm', body, actions: `<button class="btn primary" data-act="newproj-ok" data-ai-id="modal.newproj.submit" data-ai-human-only="true" ${m.busy ? 'disabled' : ''}>创建</button>` };
   }
   async function createProject() {
     if (ctx.P.modal.busy) return;
@@ -103,16 +103,16 @@ export function projectPages(ctx) {
     const p = ctx.projectOf(pid());
     if (!p) return `<div class="scroll"><div class="pad">${ctx.skeleton()}</div></div>`;
     if (!owner) {
-      return `<div class="head"><h1><span translate="no">${esc(p.name)}</span>${internal(p)} · 技能</h1><button class="btn sm" data-act="ps-back">返回</button></div>
+      return `<div class="head"><h1><span translate="no">${esc(p.name)}</span>${internal(p)} · 技能</h1><button class="btn sm" data-act="ps-back" data-ai-id="project.back" data-ai-safe-click="close_panel">返回</button></div>
         <div class="scroll"><div class="pad">${skillsCard(p, false)}</div></div>`;
     }
     const S = st();
-    const autoCard = `<section class="card"><div class="card-head"><div class="auto-title"><h2>自动执行</h2><button class="icon auto-info" id="auto-info" data-act="auto-info" aria-label="什么是自动执行" aria-expanded="${S.help}" aria-controls="auto-help">${I.info}</button></div><input type="checkbox" class="toggle" role="switch" data-ai-id="project.auto_run" id="auto-toggle" aria-label="自动执行" data-act="auto-toggle" ${p.auto_run ? 'checked' : ''}${S.busy ? ' disabled' : ''}></div>
+    const autoCard = `<section class="card"><div class="card-head"><div class="auto-title"><h2>自动执行</h2><button class="icon auto-info" id="auto-info" data-act="auto-info" data-ai-id="project.auto_run.info" data-ai-safe-click="view_detail" aria-label="什么是自动执行" aria-expanded="${S.help}" aria-controls="auto-help">${I.info}</button></div><input type="checkbox" class="toggle" role="switch" data-ai-id="project.auto_run" data-ai-human-only="true" id="auto-toggle" aria-label="自动执行" data-act="auto-toggle" ${p.auto_run ? 'checked' : ''}${S.busy ? ' disabled' : ''}></div>
       ${S.help ? `<div class="pad-s" id="auto-help"><p class="muted small">启用后，本项目 Agent 的普通操作直接执行，无需人工确认，每次执行仍会记在动态里。会中断 Agent 的操作（重启、回收工作台）没有规则时仍会询问。</p></div>` : ''}${S.err === 'auto' ? '<div class="pad-s"><span class="field-err" role="alert">无法保存，请重试。</span></div>' : ''}</section>`;
-    const tabs = `<div class="seg-tabs pg-tabs ps-tabs" role="tablist">${[['ch', '频道'], ['app', '应用'], ['skill', '技能'], ['res', '资源'], ['role', '角色'], ['rec', '动态']].map(([v, l]) => `<button role="tab" aria-selected="${S.tab === v}" data-act="ps-tab" data-v="${v}">${l}</button>`).join('')}</div>`;
+    const tabs = `<div class="seg-tabs pg-tabs ps-tabs" role="tablist">${[['ch', '频道'], ['app', '应用'], ['skill', '技能'], ['res', '资源'], ['role', '角色'], ['rec', '动态']].map(([v, l]) => `<button role="tab" aria-selected="${S.tab === v}" data-act="ps-tab" data-v="${v}" data-ai-id="project.tab.${v}" data-ai-safe-click="switch_tab">${l}</button>`).join('')}</div>`;
     const body = S.tab === 'ch' ? channelsCard(p) : S.tab === 'app' ? `${svcCard(p)}${uiCapsCard(p)}` : S.tab === 'skill' ? skillsCard(p, true) : S.tab === 'res' ? resourcesCard(p) : S.tab === 'role' ? rolesCard(p) : recordsCard(p);
-    return `<div class="head"><h1><span translate="no">${esc(p.name)}</span>${internal(p)} · 管理</h1><button class="btn sm" data-act="ps-back">返回</button></div>
-      <div class="scroll"><div class="pad">${ctx.slotWidgets?.('project.top', { projectId: p.id }) ?? ''}${autoCard}${tabs}${body}${canDeleteProject(p) ? `<div class="scope-delete"><button class="btn danger" id="project-delete" data-act="scope-delete" data-scope="project" data-id="${esc(p.id)}" data-ai-human-only="true">删除项目</button></div>` : ''}</div></div>`;
+    return `<div class="head"><h1><span translate="no">${esc(p.name)}</span>${internal(p)} · 管理</h1><button class="btn sm" data-act="ps-back" data-ai-id="project.back" data-ai-safe-click="close_panel">返回</button></div>
+      <div class="scroll"><div class="pad">${ctx.slotWidgets?.('project.top', { projectId: p.id }) ?? ''}${autoCard}${tabs}${body}${canDeleteProject(p) ? `<div class="scope-delete"><button class="btn danger" id="project-delete" data-act="scope-delete" data-scope="project" data-id="${esc(p.id)}" data-ai-id="project.delete" data-ai-human-only="true">删除项目</button></div>` : ''}</div></div>`;
   }
   function skillsCard(p, owner) {
     const S = st();
@@ -130,7 +130,7 @@ export function projectPages(ctx) {
     const rows = list.map(sk => {
       const busy = Boolean(ctx.P.busy[`ps-skill:${p.id}:${sk.id}`]);
       const control = owner
-        ? `<input type="checkbox" class="toggle" role="switch" data-act="ps-skill-toggle" data-id="${esc(sk.id)}" aria-label="启用 ${esc(sk.name)}"${sk.enabled ? ' checked' : ''}${busy ? ' disabled' : ''}>`
+        ? `<input type="checkbox" class="toggle" role="switch" data-act="ps-skill-toggle" data-id="${esc(sk.id)}" data-ai-id="project.skills.toggle.${esc(sk.id)}" data-ai-human-only="true" aria-label="启用 ${esc(sk.name)}"${sk.enabled ? ' checked' : ''}${busy ? ' disabled' : ''}>`
         : '<span class="pill s-ok">已启用</span>';
       return `<li class="ps-skill-row">
         <div class="ps-skill-main">
@@ -168,7 +168,7 @@ export function projectPages(ctx) {
         : esc(new Date(cap.created_at).toISOString());
       const disabled = S.busy || S.revokingCapId === cap.id ? ' disabled' : '';
       return `<li class="psvc-item"><div class="psvc-main">${label ? `<span>${label}</span>` : ''}<code class="psvc-name" translate="no">${esc(cap.capability)}</code><span class="tag">${scopeLabel}</span><span class="muted small" translate="no">${timeStr}</span></div>
-        <div class="psvc-actions"><button type="button" class="btn sm" data-act="ps-uicap-revoke" data-id="${esc(cap.id)}" data-ai-human-only="true"${disabled}>撤销</button></div></li>`;
+        <div class="psvc-actions"><button type="button" class="btn sm" data-act="ps-uicap-revoke" data-id="${esc(cap.id)}" data-ai-id="project.uicap.revoke.${esc(cap.id)}" data-ai-human-only="true"${disabled}>撤销</button></div></li>`;
     }).join('');
     return `<section class="card" data-uicap-card="true">${head}${err}${rows ? `<ul class="list psvc-list">${rows}</ul>` : '<div class="card-empty"><span>暂无已批准的界面能力</span></div>'}</section>`;
   }
@@ -198,7 +198,7 @@ export function projectPages(ctx) {
     const S = st();
     const active = ctx.activeChannelsOf(p.id);
     const archived = ctx.channelsOf(p.id).filter(c => ctx.isArchivedChannel(c)).sort((a, b) => (b.archived_at ?? 0) - (a.archived_at ?? 0));
-    const head = `<div class="card-head"><h2>频道</h2><button class="btn sm" id="pm-newch" data-act="newch" data-pid="${esc(p.id)}">新建频道</button></div>`;
+    const head = `<div class="card-head"><h2>频道</h2><button class="btn sm" id="pm-newch" data-act="newch" data-pid="${esc(p.id)}" data-ai-id="project.channels.new" data-ai-safe-click="open_form">新建频道</button></div>`;
     const activeRows = active.map(c => {
       const isDef = ctx.isDefaultChannel(c);
       const pinned = ctx.isPinnedChannel(c);
@@ -206,17 +206,17 @@ export function projectPages(ctx) {
       const renaming = S.rename?.id === c.id;
       const asking = ctx.P.confirm === `ch-archive:${c.id}`;
       const main = renaming
-        ? `<div class="pm-ch-rename"><input class="txt pm-rename-input" id="pm-rename-input" data-pm-rename="${esc(c.id)}" value="${esc(S.rename.draft)}" aria-label="频道名称" autocomplete="off" spellcheck="false"${busy ? ' disabled' : ''}><button type="button" class="btn primary sm" data-act="ch-rename-save" data-id="${esc(c.id)}"${busy ? ' disabled' : ''}>保存</button><button type="button" class="btn sm" data-act="ch-rename-cancel"${busy ? ' disabled' : ''}>取消</button>${S.rename.err ? `<span class="field-err" id="pm-rename-err" role="alert">${esc(S.rename.err)}</span>` : '<span class="field-err" id="pm-rename-err" role="alert" hidden></span>'}</div>`
+        ? `<div class="pm-ch-rename"><input class="txt pm-rename-input" id="pm-rename-input" data-pm-rename="${esc(c.id)}" data-ai-id="project.channel.rename_input" value="${esc(S.rename.draft)}" aria-label="频道名称" autocomplete="off" spellcheck="false"${busy ? ' disabled' : ''}><button type="button" class="btn primary sm" data-act="ch-rename-save" data-id="${esc(c.id)}" data-ai-id="project.channel.rename_save" data-ai-human-only="true"${busy ? ' disabled' : ''}>保存</button><button type="button" class="btn sm" data-act="ch-rename-cancel" data-ai-id="project.channel.rename_cancel" data-ai-safe-click="close_panel"${busy ? ' disabled' : ''}>取消</button>${S.rename.err ? `<span class="field-err" id="pm-rename-err" role="alert">${esc(S.rename.err)}</span>` : '<span class="field-err" id="pm-rename-err" role="alert" hidden></span>'}</div>`
         : `<div class="pm-ch-main"><button type="button" class="link pm-ch-name" data-act="open" data-id="${esc(c.id)}" translate="no">#${esc(c.name)}</button>${isDef ? '<span class="tag">默认</span>' : ''}${pinned ? '<span class="tag">已固定</span>' : ''}</div>
-          <div class="pm-ch-actions"><button type="button" class="btn sm" data-act="ch-rename" data-id="${esc(c.id)}"${busy ? ' disabled' : ''}>改名</button><button type="button" class="btn sm" data-act="ch-pin" data-id="${esc(c.id)}" aria-pressed="${pinned}"${busy ? ' disabled' : ''}>${pinned ? '取消固定' : '固定'}</button>${isDef ? '' : `<button type="button" class="btn sm" data-act="ch-archive-ask" data-id="${esc(c.id)}"${busy ? ' disabled' : ''}>归档</button>`}</div>`;
+          <div class="pm-ch-actions"><button type="button" class="btn sm" data-act="ch-rename" data-id="${esc(c.id)}" data-ai-id="project.channel.rename.${esc(c.id)}" data-ai-safe-click="open_form"${busy ? ' disabled' : ''}>改名</button><button type="button" class="btn sm" data-act="ch-pin" data-id="${esc(c.id)}" data-ai-id="project.channel.pin.${esc(c.id)}" data-ai-human-only="true" aria-pressed="${pinned}"${busy ? ' disabled' : ''}>${pinned ? '取消固定' : '固定'}</button>${isDef ? '' : `<button type="button" class="btn sm" data-act="ch-archive-ask" data-id="${esc(c.id)}" data-ai-id="project.channel.archive.${esc(c.id)}" data-ai-human-only="true"${busy ? ' disabled' : ''}>归档</button>`}</div>`;
       return `<li class="pm-ch-item" data-ch-id="${esc(c.id)}"><div class="pm-ch-row">${main}</div>${asking ? ask('归档后将停止该频道运行中的 Agent 并暂停计划，历史记录保持只读。', 'ch-archive', c.id, '确认归档', true) : ''}</li>`;
     }).join('');
     const err = S.chErr ? `<div class="pad-s"><span class="field-err" role="alert">${esc(S.chErr)}</span></div>` : '';
-    const activeSection = `<section class="card">${head}${err}${activeRows ? `<ul class="list pm-ch-list">${activeRows}</ul>` : '<div class="card-empty"><span>还没有频道</span><button class="btn primary sm" data-act="newch" data-pid="' + esc(p.id) + '">新建频道</button></div>'}</section>`;
+    const activeSection = `<section class="card">${head}${err}${activeRows ? `<ul class="list pm-ch-list">${activeRows}</ul>` : '<div class="card-empty"><span>还没有频道</span><button class="btn primary sm" data-act="newch" data-pid="' + esc(p.id) + '" data-ai-id="project.channels.new" data-ai-safe-click="open_form">新建频道</button></div>'}</section>`;
     if (!archived.length) return activeSection;
     const archivedRows = archived.map(c => {
       const busy = Boolean(ctx.P.busy[`ch-arch:${c.id}`]);
-      return `<li class="pm-ch-item is-archived" data-ch-id="${esc(c.id)}"><div class="pm-ch-row"><div class="pm-ch-main"><button type="button" class="link pm-ch-name" data-act="open" data-id="${esc(c.id)}" translate="no">#${esc(c.name)}</button><span class="tag">已归档</span></div><div class="pm-ch-actions"><button type="button" class="btn sm" data-act="ch-unarchive" data-id="${esc(c.id)}"${busy ? ' disabled' : ''}>恢复</button></div></div></li>`;
+      return `<li class="pm-ch-item is-archived" data-ch-id="${esc(c.id)}"><div class="pm-ch-row"><div class="pm-ch-main"><button type="button" class="link pm-ch-name" data-act="open" data-id="${esc(c.id)}" translate="no">#${esc(c.name)}</button><span class="tag">已归档</span></div><div class="pm-ch-actions"><button type="button" class="btn sm" data-act="ch-unarchive" data-id="${esc(c.id)}" data-ai-id="project.channel.unarchive.${esc(c.id)}" data-ai-human-only="true"${busy ? ' disabled' : ''}>恢复</button></div></div></li>`;
     }).join('');
     return `${activeSection}<section class="card"><div class="card-head"><h2>已归档频道</h2></div><ul class="list pm-ch-list">${archivedRows}</ul></section>`;
   }
@@ -249,8 +249,8 @@ export function projectPages(ctx) {
     const R = st().res;
     const d = projectAssetsData(p.id);
     const controls = `<div class="filters pm-res-filters">
-      <input id="pm-res-search" class="txt pm-res-search" type="text" inputmode="search" aria-label="搜索资源" placeholder="搜索资源" value="${esc(R.q)}">
-      <div class="seg" role="group" aria-label="资源类型">${Object.entries(RESOURCE_KINDS).map(([kind, label]) => `<button type="button" data-act="pm-res-kind" data-kind="${kind}" aria-pressed="${R.kind === kind}">${label}</button>`).join('')}</div>
+      <input id="pm-res-search" class="txt pm-res-search" type="text" inputmode="search" data-ai-id="project.resources.search" aria-label="搜索资源" placeholder="搜索资源" value="${esc(R.q)}">
+      <div class="seg" role="group" aria-label="资源类型">${Object.entries(RESOURCE_KINDS).map(([kind, label]) => `<button type="button" data-act="pm-res-kind" data-kind="${kind}" data-ai-id="project.resources.kind.${kind}" data-ai-safe-click="filter" aria-pressed="${R.kind === kind}">${label}</button>`).join('')}</div>
     </div>`;
     let content;
     if (d.value === undefined) {
@@ -267,7 +267,7 @@ export function projectPages(ctx) {
           : '';
         return renderResourceRow(a, { timeHtml: ctx.time(a.created_at), copied: R.copied, copyAct: 'pm-res-copy', channelBadge });
       }).join('');
-      const more = d.value.next_offset != null ? '<div class="pm-res-more"><button type="button" class="btn sm" data-act="pm-res-more">加载更多</button></div>' : '';
+      const more = d.value.next_offset != null ? '<div class="pm-res-more"><button type="button" class="btn sm" data-act="pm-res-more" data-ai-id="project.resources.more" data-ai-safe-click="expand">加载更多</button></div>' : '';
       content = `<div class="pm-res-list">${rows}</div>${more}`;
     }
     const copyErr = R.copyFailed ? '<div class="pad-s"><span class="field-err" role="alert">无法复制，请手动选中复制</span></div>' : '';
@@ -276,21 +276,21 @@ export function projectPages(ctx) {
   // 本项目的应用：启用开关和移除立即生效；加应用只从已有的应用里选（ui.md 第 2.3 节）。
   function svcCard(p) {
     const d = ctx.data('apps'), S = st();
-    const head = '<div class="card-head"><h2>应用</h2><button class="btn sm" id="psvc-add" data-act="psvc-add">添加应用</button></div>';
+    const head = '<div class="card-head"><h2>应用</h2><button class="btn sm" id="psvc-add" data-act="psvc-add" data-ai-id="project.apps.add" data-ai-safe-click="open_form">添加应用</button></div>';
     if (d.value === undefined) return `<section class="card">${head}<div class="pad-s">${d.failed ? ctx.failBlock('data-retry') : ctx.skeleton()}</div></section>`;
     const known = new Map(d.value.map(s => [s.name, s])), off = p.disabled_apps ?? [];
     const rows = (p.apps ?? []).map(name => {
       const s = known.get(name), on = !off.includes(name);
       if (s?.kind === 'node') return `<li class="psvc-item"><code class="psvc-name" translate="no">${esc(name)}</code>${appTag(s)}</li>`;
-      const options = (s?.project_options ?? s?.options_schema?.project_options)?.length ? `<button class="btn sm" data-act="psvc-options" data-v="${esc(name)}" aria-label="项目选项 ${esc(name)}">项目选项</button>` : '';
+      const options = (s?.project_options ?? s?.options_schema?.project_options)?.length ? `<button class="btn sm" data-act="psvc-options" data-v="${esc(name)}" data-ai-id="project.apps.options.${esc(name)}" data-ai-safe-click="open_form" aria-label="项目选项 ${esc(name)}">项目选项</button>` : '';
       const removeBtn = s?.builtin
         ? `<button type="button" class="btn sm" aria-label="移除 ${esc(name)}" disabled>移除</button>`
-        : `<button type="button" class="btn sm" data-act="psvc-remove" data-v="${esc(name)}" aria-label="移除 ${esc(name)}"${S.busy ? ' disabled' : ''}>移除</button>`;
+        : `<button type="button" class="btn sm" data-act="psvc-remove" data-v="${esc(name)}" data-ai-id="project.apps.remove.${esc(name)}" data-ai-human-only="true" aria-label="移除 ${esc(name)}"${S.busy ? ' disabled' : ''}>移除</button>`;
       return `<li class="psvc-item${on ? '' : ' is-off'}"><div class="psvc-main"><code class="psvc-name">${esc(name)}</code>${appCred(s)}<span class="psvc-progs">${appTag(s)}</span></div>
-        <div class="psvc-actions"><input type="checkbox" class="toggle" role="switch" aria-label="启用 ${esc(name)}" data-act="psvc-toggle" data-v="${esc(name)}"${on ? ' checked' : ''}${S.busy ? ' disabled' : ''}>${options}${removeBtn}</div></li>`;
+        <div class="psvc-actions"><input type="checkbox" class="toggle" role="switch" aria-label="启用 ${esc(name)}" data-act="psvc-toggle" data-v="${esc(name)}" data-ai-id="project.apps.toggle.${esc(name)}" data-ai-human-only="true"${on ? ' checked' : ''}${S.busy ? ' disabled' : ''}>${options}${removeBtn}</div></li>`;
     }).join('');
     const err = S.err === 'app' ? '<div class="pad-s"><span class="field-err" role="alert">无法保存，请重试。</span></div>' : '';
-    return `<section class="card">${head}${err}${rows ? `<ul class="list psvc-list">${rows}</ul>` : '<div class="card-empty"><span>还没有应用</span><button class="btn primary sm" data-act="psvc-add">添加应用</button></div>'}</section>`;
+    return `<section class="card">${head}${err}${rows ? `<ul class="list psvc-list">${rows}</ul>` : '<div class="card-empty"><span>还没有应用</span><button class="btn primary sm" data-act="psvc-add" data-ai-id="project.apps.add" data-ai-safe-click="open_form">添加应用</button></div>'}</section>`;
   }
   const optionsKey = m => `projectOptions:${m.pid}:${m.id}`;
   function optionChoices(f) {
@@ -305,14 +305,14 @@ export function projectPages(ctx) {
     const body = fields.map((f, i) => {
       const options = optionChoices(f), recommended = options.find(o => o.recommended);
       const value = m.form[f.name] ?? values[f.name] ?? f.default ?? recommended?.value ?? '';
-      const attr = `id="project-opt-${i}" data-field="${esc(f.name)}"`;
+      const attr = `id="project-opt-${i}" data-field="${esc(f.name)}" data-ai-id="modal.project_options.${esc(f.name)}"`;
       const text = Array.isArray(value) ? value.join('\n') : String(value);
       const control = f.type === 'select' || f.type === 'boolean' ? `<select class="sel" ${attr}><option value="">—</option>${f.type === 'boolean' ? opt('true', '是', text) + opt('false', '否', text) : options.map(o => opt(o.value, esc(o.label), text, true)).join('')}${f.type === 'select' && text && !options.some(o => o.value === text) ? opt(text, esc(text), text, true) : ''}</select>`
         : f.type === 'list' ? `<textarea class="txt area" ${attr}>${esc(text)}</textarea>`
           : `<input class="txt" ${attr} type="${f.type === 'url' || f.type === 'number' ? f.type : 'text'}" value="${esc(text)}">`;
       return `<label class="field"><span>${appFieldLabel(f, official)}${f.required ? ' <span class="req" aria-hidden="true">*</span>' : ''}</span>${control}${options.some(o => o.recommended) ? `<span class="muted small"><span>推荐</span> · <span translate="no">${esc(recommended.label)}</span></span>` : ''}${m.errs[f.name] ? `<span class="field-err">${m.errs[f.name]}</span>` : ''}</label>`;
     }).join('');
-    return { title, body, actions: `<button class="btn primary" data-act="psvc-options-save"${m.busy ? ' disabled' : ''}>保存</button>` };
+    return { title, body, actions: `<button class="btn primary" data-act="psvc-options-save" data-ai-id="modal.project_options.save" data-ai-human-only="true"${m.busy ? ' disabled' : ''}>保存</button>` };
   }
   function saveProjectOptions(m) {
     ctx.readModal();
@@ -333,9 +333,9 @@ export function projectPages(ctx) {
   }
   function psvcModal(m) {
     const p = ctx.projectOf(m.pid), left = (ctx.data('apps').value ?? []).filter(s => s.kind !== 'node' && !(p.apps ?? []).includes(s.name));
-    const body = left.length ? `<fieldset class="field checks proj-svcs" aria-label="应用"><ul class="list svc-list">${left.map(s => `<li><label class="psvc-row"><input type="checkbox" data-act="psvc-pick" data-v="${esc(s.name)}"${m.picks.includes(s.name) ? ' checked' : ''}><code class="psvc-name">${esc(s.name)}</code>${appCred(s)}<span class="psvc-progs">${appTag(s)}</span></label></li>`).join('')}</ul></fieldset>`
+    const body = left.length ? `<fieldset class="field checks proj-svcs" aria-label="应用"><ul class="list svc-list">${left.map(s => `<li><label class="psvc-row"><input type="checkbox" data-act="psvc-pick" data-v="${esc(s.name)}" data-ai-id="modal.psvc.pick.${esc(s.name)}"${m.picks.includes(s.name) ? ' checked' : ''}><code class="psvc-name">${esc(s.name)}</code>${appCred(s)}<span class="psvc-progs">${appTag(s)}</span></label></li>`).join('')}</ul></fieldset>`
       : '<div class="card-empty"><span>没有可添加的应用</span></div>';
-    return { title: '添加应用', body, actions: `<button class="link modal-left" data-act="psvc-new">新建应用</button>${left.length ? `<button class="btn primary" data-act="psvc-ok"${m.picks.length ? '' : ' disabled'}>添加</button>` : ''}` };
+    return { title: '添加应用', body, actions: `<button class="link modal-left" data-act="psvc-new">新建应用</button>${left.length ? `<button class="btn primary" data-act="psvc-ok" data-ai-id="modal.psvc.submit" data-ai-human-only="true"${m.picks.length ? '' : ' disabled'}>添加</button>` : ''}` };
   }
 
   // ---------- 频道设置 ----------
@@ -362,7 +362,7 @@ export function projectPages(ctx) {
       ? `<span class="cs-app-cmds">${item.granted_commands.map(cmd => `<code translate="no">${esc(cmd)}</code>`).join('')}</span>`
       : '';
     const reqBtn = canRequest
-      ? `<button type="button" class="btn ghost sm cs-app-req-btn" data-act="cs-app-request-grant" data-app="${esc(item.id)}"${busy ? ' disabled' : ''}>申请权限</button>`
+      ? `<button type="button" class="btn ghost sm cs-app-req-btn" data-act="cs-app-request-grant" data-app="${esc(item.id)}" data-ai-id="channel.settings.request_grant.${esc(item.id)}" data-ai-safe-click="open_form"${busy ? ' disabled' : ''}>申请权限</button>`
       : '';
     return `<li class="cs-app-row${item.enabled ? '' : ' is-off'}">
       <div class="cs-app-main">
@@ -412,7 +412,7 @@ export function projectPages(ctx) {
     return {
       title: '启用自动执行？',
       body: `<p>${esc(ctx.projectOf(m.pid).name)} 的普通操作不再询问，仍会记录。</p>`,
-      actions: '<button class="btn primary" id="auto-ok" data-act="auto-ok">启用</button>',
+      actions: '<button class="btn primary" id="auto-ok" data-act="auto-ok" data-ai-id="modal.auto.confirm" data-ai-human-only="true">启用</button>',
     };
   }
   async function update(change, errKey, id = pid()) {
@@ -463,9 +463,10 @@ export function projectPages(ctx) {
 
       const effortOwn = effort.source === mine;
       const effortVal = effortOwn ? effort.configured : null;
+      const effortAiAttr = modal ? `data-ai-id="channel.settings.role.effort.${r}"` : `data-ai-id="project.role.effort.${r}" data-ai-human-only="true"`;
       const effortHtml = `<div class="role-ctrl role-ctrl-effort">
         <label class="role-ctrl-head" for="ps-effort-${r}"><span class="cfg-k">思考强度</span>${effortOwn ? ownBadge : ''}</label>
-        ${roleEffortOverrideSelect(`ps-effort-${r}`, r, effortVal, `data-ps-effort="${r}"${roleBusy ? ' disabled' : ''}`, channel, parentRole.effort)}
+        ${roleEffortOverrideSelect(`ps-effort-${r}`, r, effortVal, `data-ps-effort="${r}" ${effortAiAttr}${roleBusy ? ' disabled' : ''}`, channel, parentRole.effort)}
       </div>`;
 
       let modelCtrlHtml = '';
@@ -492,7 +493,7 @@ export function projectPages(ctx) {
           : '';
         modelCtrlHtml = `<div class="role-ctrl role-ctrl-models">
           <div class="role-ctrl-head"><span class="cfg-k" id="ps-models-label-worker">可用模型</span>${modelsOwn ? ownBadge : ''}</div>
-          <div class="role-worker-bar">${list}<div class="role-worker-acts"><button type="button" class="btn sm" id="ps-models-toggle" data-act="ps-models-toggle" aria-expanded="${modelsOpen}" aria-controls="ps-models-pool-worker"${roleBusy ? ' disabled' : ''}>${modelsOpen ? '收起' : '选择模型'}</button>${modelsOwn ? `<button type="button" class="btn sm" data-act="ps-inherit" data-role="worker" data-f="models"${roleBusy ? ' disabled' : ''}>${inherit}</button>` : ''}</div></div>
+          <div class="role-worker-bar">${list}<div class="role-worker-acts"><button type="button" class="btn sm" id="ps-models-toggle" data-act="ps-models-toggle" data-ai-id="project.role.models_toggle" data-ai-safe-click="expand" aria-expanded="${modelsOpen}" aria-controls="ps-models-pool-worker"${roleBusy ? ' disabled' : ''}>${modelsOpen ? '收起' : '选择模型'}</button>${modelsOwn ? `<button type="button" class="btn sm" data-act="ps-inherit" data-role="worker" data-f="models"${modal ? '' : ' data-ai-human-only="true"'}${roleBusy ? ' disabled' : ''}>${inherit}</button>` : ''}</div></div>
           ${modelsErr}
         </div>`;
         workerPoolHtml = modelsOpen
@@ -504,7 +505,8 @@ export function projectPages(ctx) {
         const modelIsDisabled = Boolean(model.effective && (model.error === 'MODEL_DISABLED' || modelDisabled(providers, model.effective)));
         const modelBad = Boolean(model.effective && (modelIsDisabled || BAD_MODEL.includes(model.error)));
         const warn = modelWarnTag(model.error, modelIsDisabled);
-        const selectHtml = roleModelSelect(r, `ps-model-${r}`, `data-ps-model="${r}"${roleBusy ? ' disabled' : ''}`, inheritModelOption(channel, parentRole.model, providers, modelVal), providers, modelVal, modelOwn ? model.error : null);
+        const modelAiAttr = modal ? `data-ai-id="channel.settings.role.model.${r}"` : `data-ai-id="project.role.model.${r}" data-ai-human-only="true"`;
+        const selectHtml = roleModelSelect(r, `ps-model-${r}`, `data-ps-model="${r}" ${modelAiAttr}${roleBusy ? ' disabled' : ''}`, inheritModelOption(channel, parentRole.model, providers, modelVal), providers, modelVal, modelOwn ? model.error : null);
         const modelErr = modelBad ? '<span class="field-err">这个模型已不可用，请重新选择</span>' : !model.effective ? '<span class="field-err">请选择模型</span>' : '';
         modelCtrlHtml = `<div class="role-ctrl role-ctrl-model">
           <label class="role-ctrl-head" for="ps-model-${r}"><span class="cfg-k">模型</span>${modelOwn ? ownBadge : ''}${warn}</label>
@@ -520,7 +522,7 @@ export function projectPages(ctx) {
         ? (modal
             ? `${roleDutyDraft(r, `ps-prompt-${r}`, `data-ps-prompt="${r}"${roleBusy ? ' disabled' : ''}`, edits.prompt.value, ' cs-prompt-area')}<span class="field-err" id="ps-prompt-err-${r}" role="alert"${promptEmpty ? '' : ' hidden'}>${promptEmpty ? '请填写职责提示词' : ''}</span><div class="row"><button type="button" class="btn sm" data-act="ps-unprompt" data-role="${r}"${roleBusy ? ' disabled' : ''}>${inherit}</button></div>`
             : `${roleDutyDraft(r, 'role-edit', 'data-draft="ps-role"', S.promptEdit.draft)}${S.promptErr === r ? '<span class="field-err" role="alert">请填写职责提示词</span>' : ''}${roleDraftActions('ps-prompt-save', 'ps-cancel', roleBusy)}`)
-        : `${dutyHtml(prompt)}<div class="row"><button type="button" class="btn sm" id="ps-prompt-edit-${r}" data-act="ps-edit" data-role="${r}" data-f="prompt"${roleBusy ? ' disabled' : ''}>${promptOwn ? '修改' : '覆盖'}</button>${promptOwn ? `<button type="button" class="btn sm" data-act="ps-unprompt" data-role="${r}"${roleBusy ? ' disabled' : ''}>${inherit}</button>` : ''}</div>`;
+        : `${dutyHtml(prompt)}<div class="row"><button type="button" class="btn sm" id="ps-prompt-edit-${r}" data-act="ps-edit" data-role="${r}" data-f="prompt" data-ai-id="project.role.prompt_edit.${r}" data-ai-safe-click="open_form"${roleBusy ? ' disabled' : ''}>${promptOwn ? '修改' : '覆盖'}</button>${promptOwn ? `<button type="button" class="btn sm" data-act="ps-unprompt" data-role="${r}"${modal ? '' : ' data-ai-human-only="true"'}${roleBusy ? ' disabled' : ''}>${inherit}</button>` : ''}</div>`;
       const saveErr = !modal && S.roleErr[saveKey] ? `<span class="field-err" role="alert">${S.roleErr[saveKey]}</span>` : '';
 
       return `<li class="role-cfg role-override" data-role="${r}">
@@ -528,7 +530,7 @@ export function projectPages(ctx) {
           <h3>${r}</h3>
           <div class="role-override-prompt-bar">
             ${promptOwn ? ownBadge : ''}
-            <button type="button" class="link role-toggle" id="ps-prompt-toggle-${r}" data-act="ps-prompt-toggle" data-role="${r}" aria-expanded="${promptOpen}" aria-controls="ps-duty-${r}"${promptEd ? ' disabled' : ''}><span class="role-caret" aria-hidden="true"></span>职责提示词</button>
+            <button type="button" class="link role-toggle" id="ps-prompt-toggle-${r}" data-act="ps-prompt-toggle" data-role="${r}" data-ai-id="project.role.prompt_toggle.${r}" data-ai-safe-click="expand" aria-expanded="${promptOpen}" aria-controls="ps-duty-${r}"${promptEd ? ' disabled' : ''}><span class="role-caret" aria-hidden="true"></span>职责提示词</button>
           </div>
         </div>
         <div class="role-override-controls">${modelCtrlHtml}${effortHtml}</div>
@@ -665,14 +667,14 @@ export function projectPages(ctx) {
     });
     return `<div class="cs-members-pane cs-subview">
       <div class="cs-subview-head">
-        <button type="button" class="btn ghost sm cs-subview-back" id="cs-subview-back" data-act="cs-members-back"${qcBusy ? ' disabled' : ''}>← 返回成员列表</button>
+        <button type="button" class="btn ghost sm cs-subview-back" id="cs-subview-back" data-act="cs-members-back" data-ai-id="channel.settings.back" data-ai-safe-click="close_panel"${qcBusy ? ' disabled' : ''}>← 返回成员列表</button>
         <h3 class="cs-subview-title">新建账号并添加到本频道</h3>
       </div>
       <div class="cs-field-pair">
-        ${field('qcAccount', '账号', { req: true, hint: '例如 alice', disabled: qcBusy }, m)}
-        ${field('qcDisplayName', '显示名', { req: true, disabled: qcBusy }, m)}
+        ${field('qcAccount', '账号', { req: true, hint: '例如 alice', disabled: qcBusy, aiId: 'channel.settings.qc.account' }, m)}
+        ${field('qcDisplayName', '显示名', { req: true, disabled: qcBusy, aiId: 'channel.settings.qc.display_name' }, m)}
       </div>
-      ${field('qcPassword', '初始密码', { type: 'password', secret: true, ac: 'new-password', hint: '留空则暂不设密码，稍后可重置', disabled: qcBusy }, m)}
+      ${field('qcPassword', '初始密码', { type: 'password', secret: true, ac: 'new-password', hint: '留空则暂不设密码，稍后可重置', disabled: qcBusy, aiId: 'channel.settings.qc.password' }, m)}
       ${pregrantHtml}
       ${m.quickCreateErr ? `<p class="field-err" role="alert">${esc(m.quickCreateErr)}</p>` : ''}
     </div>`;
@@ -691,12 +693,12 @@ export function projectPages(ctx) {
     const extraHtml = extraRules.length
       ? `<section class="cs-grant-sec">
           <h3 class="sub-h">其他单独放行的命令</h3>
-          <div class="card"><ul class="list grant-list">${extraRules.map(r => renderGrantSummaryRow(r, { projectName, time: ctx.time, canRevoke: true, busy: grantBusy, revokeAct: 'cs-grant-revoke', showScope: false })).join('')}</ul></div>
+          <div class="card"><ul class="list grant-list">${extraRules.map(r => renderGrantSummaryRow(r, { projectName, time: ctx.time, canRevoke: true, busy: grantBusy, revokeAct: 'cs-grant-revoke', revokeAiPrefix: 'channel.settings.grants.revoke', showScope: false })).join('')}</ul></div>
         </section>`
       : '';
     return `<div class="cs-members-pane cs-subview">
       <div class="cs-subview-head">
-        <button type="button" class="btn ghost sm cs-subview-back" id="cs-subview-back" data-act="cs-members-back"${grantBusy ? ' disabled' : ''}>← 返回成员列表</button>
+        <button type="button" class="btn ghost sm cs-subview-back" id="cs-subview-back" data-act="cs-members-back" data-ai-id="channel.settings.back" data-ai-safe-click="close_panel"${grantBusy ? ' disabled' : ''}>← 返回成员列表</button>
         <h3 class="cs-subview-title"><span translate="no">${esc(memberDisplayName(c, userId))}</span><span>（本项目权限）</span></h3>
       </div>
       ${m.grantErr ? `<p class="field-err" role="alert">${esc(m.grantErr)}</p>` : ''}
@@ -780,20 +782,20 @@ export function projectPages(ctx) {
     }
     const rgBusy = Boolean(m.rgBusy || m.busy);
     const placeholderOpt = !chosen ? '<option value="" selected disabled>请选择能力</option>' : '';
-    const capSelect = `<div class="field"><label for="cs-rg-target">申请能力</label><select class="sel" id="cs-rg-target" data-cs-rg-target="1"${rgBusy ? ' disabled' : ''}>${placeholderOpt}${options.map(o => memberGrantOptionHtml(o, m.rgTarget)).join('')}</select>${chosen?.globalOnly ? '<span class="muted small">所有项目生效</span>' : ''}</div>`;
+    const capSelect = `<div class="field"><label for="cs-rg-target">申请能力</label><select class="sel" id="cs-rg-target" data-cs-rg-target="1" data-ai-id="channel.settings.rg.target"${rgBusy ? ' disabled' : ''}>${placeholderOpt}${options.map(o => memberGrantOptionHtml(o, m.rgTarget)).join('')}</select>${chosen?.globalOnly ? '<span class="muted small">所有项目生效</span>' : ''}</div>`;
     let levelHtml = '';
     if (chosen && !chosen.cmd) {
       const levelOpts = [
         ...(chosen.hasRead ? [opt('*:read', '仅查看', m.rgLevel)] : []),
         ...(chosen.hasWrite ? [opt('*', '全部', m.rgLevel)] : []),
       ].join('');
-      levelHtml = `<div class="field"><label for="cs-rg-level">访问级别</label><select class="sel" id="cs-rg-level" data-cs-rg-level="1"${rgBusy ? ' disabled' : ''}>${levelOpts}</select></div>`;
+      levelHtml = `<div class="field"><label for="cs-rg-level">访问级别</label><select class="sel" id="cs-rg-level" data-cs-rg-level="1" data-ai-id="channel.settings.rg.level"${rgBusy ? ' disabled' : ''}>${levelOpts}</select></div>`;
     }
-    const reasonHtml = field('rgReason', '申请理由（可选）', { multi: true, ph: '例如：需要在本频道创建定时汇总任务', disabled: rgBusy }, m);
+    const reasonHtml = field('rgReason', '申请理由（可选）', { multi: true, ph: '例如：需要在本频道创建定时汇总任务', disabled: rgBusy, aiId: 'channel.settings.rg.reason' }, m);
     const backLabel = m.membersSubView?.fromTab === 'app' ? '← 返回应用列表' : '← 返回成员列表';
     return `<div class="cs-members-pane cs-subview">
       <div class="cs-subview-head">
-        <button type="button" class="btn ghost sm cs-subview-back" id="cs-subview-back" data-act="cs-members-back"${rgBusy ? ' disabled' : ''}>${backLabel}</button>
+        <button type="button" class="btn ghost sm cs-subview-back" id="cs-subview-back" data-act="cs-members-back" data-ai-id="channel.settings.back" data-ai-safe-click="close_panel"${rgBusy ? ' disabled' : ''}>${backLabel}</button>
         <h3 class="cs-subview-title">向所有者申请权限</h3>
       </div>
       ${m.rgErr ? `<p class="field-err" role="alert">${esc(m.rgErr)}</p>` : ''}
@@ -862,7 +864,7 @@ export function projectPages(ctx) {
           const canGrants = owner && !isInternal && u.role !== 'owner';
           const canRemove = canManage && !(isSelf && members.length <= 1);
           const actsHtml = (canGrants || canRemove)
-            ? `<div class="item-actions cs-member-acts">${canGrants ? `<button type="button" class="btn ghost sm" id="cs-member-grants-${esc(uid)}" data-act="cs-member-grants" data-uid="${esc(uid)}"${m.memberBusy || m.busy ? ' disabled' : ''}>权限</button>` : ''}${canRemove ? `<button type="button" class="btn sm danger" data-act="cs-member-remove" data-uid="${esc(uid)}"${m.memberBusy || m.busy ? ' disabled' : ''}>移除</button>` : ''}</div>`
+            ? `<div class="item-actions cs-member-acts">${canGrants ? `<button type="button" class="btn ghost sm" id="cs-member-grants-${esc(uid)}" data-act="cs-member-grants" data-uid="${esc(uid)}" data-ai-id="channel.settings.member_grants.${esc(uid)}" data-ai-safe-click="view_detail"${m.memberBusy || m.busy ? ' disabled' : ''}>权限</button>` : ''}${canRemove ? `<button type="button" class="btn sm danger" data-act="cs-member-remove" data-uid="${esc(uid)}" data-ai-id="channel.settings.member_remove.${esc(uid)}" data-ai-human-only="true"${m.memberBusy || m.busy ? ' disabled' : ''}>移除</button>` : ''}</div>`
             : '';
           const permTagHtml = canGrants ? memberProjectPermTag(uid, p) : '';
           return `<li class="cs-member-row"><div class="item-row">
@@ -880,8 +882,8 @@ export function projectPages(ctx) {
       const busy = Boolean(m.memberBusy || m.busy);
       const canCreateUser = owner && !isInternal;
       const addBody = candidates.length
-        ? `<div class="cs-member-add-row"><select class="sel" id="cs-member-pick" data-cs-member-pick="1"${busy ? ' disabled' : ''}>${candidates.map(u => opt(u.id, `${esc(u.display_name)} (@${esc(u.account)})`, selectedId, true)).join('')}</select><button type="button" class="btn primary" data-act="cs-member-add"${busy || !selectedId ? ' disabled' : ''}>添加</button>${canCreateUser ? `<button type="button" class="btn ghost" id="cs-member-new" data-act="cs-member-new"${busy ? ' disabled' : ''}>+ 新建账号</button>` : ''}</div>`
-        : `<div class="cs-member-add-empty"><span class="muted small">暂无其他已有账号</span>${canCreateUser ? `<button type="button" class="btn ghost" id="cs-member-new" data-act="cs-member-new"${busy ? ' disabled' : ''}>+ 新建账号并添加</button>` : ''}</div>`;
+        ? `<div class="cs-member-add-row"><select class="sel" id="cs-member-pick" data-cs-member-pick="1" data-ai-id="channel.settings.member_pick"${busy ? ' disabled' : ''}>${candidates.map(u => opt(u.id, `${esc(u.display_name)} (@${esc(u.account)})`, selectedId, true)).join('')}</select><button type="button" class="btn primary" data-act="cs-member-add" data-ai-id="channel.settings.member_add" data-ai-human-only="true"${busy || !selectedId ? ' disabled' : ''}>添加</button>${canCreateUser ? `<button type="button" class="btn ghost" id="cs-member-new" data-act="cs-member-new" data-ai-id="channel.settings.member_new" data-ai-safe-click="open_form"${busy ? ' disabled' : ''}>+ 新建账号</button>` : ''}</div>`
+        : `<div class="cs-member-add-empty"><span class="muted small">暂无其他已有账号</span>${canCreateUser ? `<button type="button" class="btn ghost" id="cs-member-new" data-act="cs-member-new" data-ai-id="channel.settings.member_new" data-ai-safe-click="open_form"${busy ? ' disabled' : ''}>+ 新建账号并添加</button>` : ''}</div>`;
       addHtml = `<section class="cs-member-add">
         <h3 class="sub-h">添加成员</h3>
         ${addBody}
@@ -890,7 +892,7 @@ export function projectPages(ctx) {
     const memberReqHtml = !owner && !isInternal
       ? `<section class="cs-member-add">
           <h3 class="sub-h">能力授权</h3>
-          <div class="cs-member-add-empty"><span class="muted small">按需向所有者申请工具或定时任务权限</span><button type="button" class="btn primary" id="cs-member-request-grant" data-act="cs-member-request-grant"${m.busy ? ' disabled' : ''}>申请权限</button></div>
+          <div class="cs-member-add-empty"><span class="muted small">按需向所有者申请工具或定时任务权限</span><button type="button" class="btn primary" id="cs-member-request-grant" data-act="cs-member-request-grant" data-ai-id="channel.settings.request_grant" data-ai-safe-click="open_form"${m.busy ? ' disabled' : ''}>申请权限</button></div>
         </section>`
       : '';
     return `<div class="cs-members-pane">
@@ -1111,7 +1113,7 @@ export function projectPages(ctx) {
     const tabList = owner ? [['role', '角色'], ['members', '成员'], ['app', '应用']] : [['members', '成员'], ['app', '应用']];
     const activeTab = tabList.some(([v]) => v === m.tab) ? m.tab : tabList[0][0];
     m.tab = activeTab;
-    const tabs = `<div class="seg-tabs pg-tabs ps-tabs cs-modal-tabs" role="tablist">${tabList.map(([v, l]) => `<button type="button" role="tab" aria-selected="${activeTab === v}" data-act="cs-tab" data-v="${v}"${v === 'members' ? ' data-pl' : ''}>${l}</button>`).join('')}</div>`;
+    const tabs = `<div class="seg-tabs pg-tabs ps-tabs cs-modal-tabs" role="tablist">${tabList.map(([v, l]) => `<button type="button" role="tab" aria-selected="${activeTab === v}" data-act="cs-tab" data-v="${v}" data-ai-id="channel.settings.tab.${v}" data-ai-safe-click="switch_tab"${v === 'members' ? ' data-pl' : ''}>${l}</button>`).join('')}</div>`;
     const content = activeTab === 'app' ? (owner ? channelAppsPane(p, m) : channelMemberAppsPane(c, p, m)) : activeTab === 'members' ? channelMembersPane(c, p, m) : roleRows(p, m.cid, m);
     const isMembersTab = activeTab === 'members';
     const subView = p?.kind !== 'internal' && (
@@ -1123,18 +1125,18 @@ export function projectPages(ctx) {
     let close = true;
     if (subView?.mode === 'request-grant') {
       const rgBusy = Boolean(m.rgBusy || m.busy);
-      actions = `<button type="button" class="btn" data-act="cs-members-back"${rgBusy ? ' disabled' : ''}>返回</button><button type="button" class="btn primary" id="cs-rg-submit" data-act="cs-rg-submit"${rgBusy || !m.rgTarget ? ' disabled' : ''}>提交申请</button>`;
+      actions = `<button type="button" class="btn" data-act="cs-members-back" data-ai-id="channel.settings.back" data-ai-safe-click="close_panel"${rgBusy ? ' disabled' : ''}>返回</button><button type="button" class="btn primary" id="cs-rg-submit" data-act="cs-rg-submit" data-ai-id="channel.settings.rg.submit" data-ai-human-only="true"${rgBusy || !m.rgTarget ? ' disabled' : ''}>提交申请</button>`;
     } else if (!owner || (isMembersTab && !subView)) {
-      actions = '<button class="btn" data-act="modal-close">关闭</button>';
+      actions = '<button class="btn" data-act="modal-close" data-ai-id="modal.close" data-ai-safe-click="close_panel">关闭</button>';
     } else if (subView?.mode === 'create') {
       const qcBusy = Boolean(m.quickCreateBusy || m.memberBusy || m.busy);
-      actions = `<button type="button" class="btn" data-act="cs-members-back"${qcBusy ? ' disabled' : ''}>返回</button><button type="button" class="btn primary" id="cs-qc-submit" data-act="cs-qc-submit"${!canSubmitQuickCreate(m) ? ' disabled' : ''}>新建并添加</button>`;
+      actions = `<button type="button" class="btn" data-act="cs-members-back" data-ai-id="channel.settings.back" data-ai-safe-click="close_panel"${qcBusy ? ' disabled' : ''}>返回</button><button type="button" class="btn primary" id="cs-qc-submit" data-act="cs-qc-submit" data-ai-id="channel.settings.qc.submit" data-ai-human-only="true"${!canSubmitQuickCreate(m) ? ' disabled' : ''}>新建并添加</button>`;
     } else if (subView?.mode === 'grants') {
       const gBusy = Boolean(m.grantBusy || m.busy);
       const { apps, rules } = ensureMemberGrants(m, subView.userId, p);
       const diff = diffPregrantRules(rules, m.memberGrants?.state, apps, 'project', p.id);
       const hasChanges = diff.toGrant.length > 0 || diff.toRevoke.length > 0;
-      actions = `<button type="button" class="btn" data-act="cs-members-back"${gBusy ? ' disabled' : ''}>返回</button><button type="button" class="btn primary" id="cs-grant-save" data-act="cs-grant-save"${gBusy || !hasChanges ? ' disabled' : ''}>保存权限</button>`;
+      actions = `<button type="button" class="btn" data-act="cs-members-back" data-ai-id="channel.settings.back" data-ai-safe-click="close_panel"${gBusy ? ' disabled' : ''}>返回</button><button type="button" class="btn primary" id="cs-grant-save" data-act="cs-grant-save" data-ai-id="channel.settings.grants.save" data-ai-human-only="true"${gBusy || !hasChanges ? ' disabled' : ''}>保存权限</button>`;
     } else {
       cancel = true;
       close = false;
@@ -1248,9 +1250,9 @@ export function projectPages(ctx) {
     const d = ctx.data(`records:${p.id}`, recordQuery(p.id));
     const pending = new Set(ctx.pendingList().map(a => a.id));
     const filters = `<div class="filters">
-      <div class="seg" role="group" aria-label="类型">${Object.entries(KIND).map(([v, l]) => `<button type="button" data-act="rec-kind" data-v="${v}" aria-pressed="${F.kind === v}">${l}</button>`).join('')}</div>
-      <label class="pref">频道<select class="sel" id="rec-ch" data-rec="ch">${opt('all', '全部频道', F.ch)}${ctx.channelsOf(p.id).map(c => opt(c.id, `#${esc(c.name)}`, F.ch, true)).join('')}</select></label>
-      ${showResult ? `<label class="pref">结果<select class="sel" id="rec-result" data-rec="result">${opt('all', '全部结果', F.result)}${Object.entries(RECORD_RESULT).map(([v, l]) => opt(v, l, F.result)).join('')}</select></label>` : ''}
+      <div class="seg" role="group" aria-label="类型">${Object.entries(KIND).map(([v, l]) => `<button type="button" data-act="rec-kind" data-v="${v}" data-ai-id="project.records.kind.${v}" data-ai-safe-click="filter" aria-pressed="${F.kind === v}">${l}</button>`).join('')}</div>
+      <label class="pref">频道<select class="sel" id="rec-ch" data-rec="ch" data-ai-id="project.records.channel">${opt('all', '全部频道', F.ch)}${ctx.channelsOf(p.id).map(c => opt(c.id, `#${esc(c.name)}`, F.ch, true)).join('')}</select></label>
+      ${showResult ? `<label class="pref">结果<select class="sel" id="rec-result" data-rec="result" data-ai-id="project.records.result">${opt('all', '全部结果', F.result)}${Object.entries(RECORD_RESULT).map(([v, l]) => opt(v, l, F.result)).join('')}</select></label>` : ''}
     </div>`;
     const ready = d.value !== undefined && d.value.queryKey === recordQueryKey(p.id, F);
     if (!ready) return `<section class="card"><div class="card-head"><h2>动态</h2></div>${filters}${d.failed && !d.loading ? ctx.failBlock('data-retry') : ctx.skeleton()}</section>`;
@@ -1260,7 +1262,7 @@ export function projectPages(ctx) {
       const res = result(r), c = r.channel && ctx.channelOf(r.channel), open = S.open.has(r.id), src = recordSource(r, ctx.channelOf(r.channel)?.source);
       const scope = c ? `<button class="link small" data-act="open" data-id="${esc(c.id)}"><span translate="no">#${esc(c.name)}</span></button>` : '<span class="tag" data-sg>项目</span>';
       const what = r.kind === 'call'
-        ? `<span class="prec-cmd">${recordCallLabel(r)}</span>${recordRuleTag(r)}<button class="link small" id="rec-open-${r.id}" data-act="rec-open" data-id="${r.id}" aria-expanded="${open}">详情</button>`
+        ? `<span class="prec-cmd">${recordCallLabel(r)}</span>${recordRuleTag(r)}<button class="link small" id="rec-open-${r.id}" data-act="rec-open" data-id="${r.id}" data-ai-id="project.records.detail.${r.id}" data-ai-safe-click="view_detail" aria-expanded="${open}">详情</button>`
         : `<span class="prec-text" translate="no">${esc(r.preview)}</span>`;
       return runRecordRow({ tag: 'li', rowClass: ' prec-row', lineClass: ' prec-line', metaClass: 'prec-meta',
         line: `<span class="prec-src">${peerSource(r, ctx.channelOf(r.channel)?.source) ? `<span translate="no">${esc(src)}</span>` : src === '用户' || src === '系统' || src === '来访节点' ? src : `<strong translate="no">${esc(src)}</strong>`}</span><span class="prec-scope">${scope}</span><span class="prec-what">${what}</span>`,
@@ -1286,7 +1288,7 @@ export function projectPages(ctx) {
       title: `删除 ${m.name}？`,
       modalClass: 'modal-sm',
       body: `<p>${m.scope === 'project' ? '项目中的所有频道、画布、产物和绑定将永久删除。' : '频道中的消息、画布、产物和计划将永久删除。'}</p>`,
-      actions: `<button class="btn danger-solid" data-act="scope-delete-ok" data-ai-human-only="true"${m.busy ? ' disabled' : ''}>删除</button>`,
+      actions: `<button class="btn danger-solid" data-act="scope-delete-ok" data-ai-id="modal.scope_delete.confirm" data-ai-human-only="true"${m.busy ? ' disabled' : ''}>删除</button>`,
     };
   }
   function openDelete(el) {
@@ -1363,10 +1365,10 @@ export function projectPages(ctx) {
         ctx.data(`channelMembers:${channelId}`);
         if (canManage) ctx.data('userDirectory');
       },
-      'scope-delete': openDelete,
-      'scope-delete-ok': () => { void confirmDelete(); return false; },
-      'ps-uicap-revoke': el => { void revokeUiCapability(el?.dataset?.id); return false; },
-      'cs-save': () => { saveChannelSettings(); return false; },
+      'scope-delete': (el, e) => { if (e && e.isTrusted === false) return false; openDelete(el); },
+      'scope-delete-ok': (_el, e) => { if (e && e.isTrusted === false) return false; void confirmDelete(); return false; },
+      'ps-uicap-revoke': (el, e) => { if (e && e.isTrusted === false) return false; void revokeUiCapability(el?.dataset?.id); return false; },
+      'cs-save': (_el, e) => { if (e && e.isTrusted === false) return false; saveChannelSettings(); return false; },
       // 从项目切换面板打开时面板先收起，关闭弹窗后焦点回到项目切换按钮。
       newproj: el => {
         const fromPanel = ctx.P.projPanel;
@@ -1383,7 +1385,7 @@ export function projectPages(ctx) {
         ctx.openModal({ kind: 'newproj', tab: 'app', svcs: [] }, trigger);
         ctx.S.focus = '#f-projname';
       },
-      'newproj-ok': () => { createProject(); return false; },
+      'newproj-ok': (_el, e) => { if (e && e.isTrusted === false) return false; createProject(); return false; },
       'newproj-tab': el => { ctx.readModal(); ctx.P.modal.tab = el.dataset.v; ctx.S.focus = `#newproj-tab-${el.dataset.v}`; },
       'newproj-svc': el => {
         ctx.readModal();
@@ -1401,7 +1403,8 @@ export function projectPages(ctx) {
         if (el.dataset.v === 'rec') ctx.refresh(`records:${pid()}`);
         ctx.S.focus = `[data-act="ps-tab"][data-v="${el.dataset.v}"]`;
       },
-      'ps-skill-toggle': el => {
+      'ps-skill-toggle': (el, e) => {
+        if (e && e.isTrusted === false) return false;
         const S = st(), project = pid(), skillId = el.dataset.id, page = ctx.P;
         if (!isOwner(ctx.P) || !project || !skillId) return false;
         const cur = (ctx.data(`projectSkills:${project}`).value?.skills ?? []).find(s => s.id === skillId);
@@ -1436,7 +1439,8 @@ export function projectPages(ctx) {
         S.rename = null;
         if (id) ctx.S.focus = `[data-act="ch-rename"][data-id="${CSS.escape(id)}"]`;
       },
-      'ch-rename-save': el => {
+      'ch-rename-save': (el, e) => {
+        if (e && e.isTrusted === false) return false;
         const S = st(), id = el?.dataset?.id || S.rename?.id, c = id && ctx.channelOf(id), page = ctx.P;
         if (!c || !S.rename || S.rename.id !== id || ctx.P.busy[`ch-rename:${id}`]) return false;
         const name = normName(S.rename.draft ?? '');
@@ -1471,14 +1475,16 @@ export function projectPages(ctx) {
         ctx.render();
         return false;
       },
-      'ch-archive-ask': el => {
+      'ch-archive-ask': (el, e) => {
+        if (e && e.isTrusted === false) return false;
         const id = el.dataset.id, c = ctx.channelOf(id);
         if (!c || ctx.isDefaultChannel(c) || ctx.isArchivedChannel(c)) return false;
         st().rename = null;
         st().chErr = null;
         ctx.P.confirm = `ch-archive:${id}`;
       },
-      'ch-archive': el => {
+      'ch-archive': (el, e) => {
+        if (e && e.isTrusted === false) return false;
         const id = el.dataset.id, c = ctx.channelOf(id), page = ctx.P;
         if (!c || ctx.isDefaultChannel(c) || ctx.isArchivedChannel(c) || ctx.P.busy[`ch-arch:${id}`]) return false;
         ctx.P.confirm = null;
@@ -1547,35 +1553,39 @@ export function projectPages(ctx) {
       },
       'auto-info': () => { st().help = !st().help; ctx.S.focus = '#auto-info'; },
       // 启用前弹窗确认一次，禁用不用确认。
-      'auto-toggle': el => {
+      'auto-toggle': (el, e) => {
+        if (e && e.isTrusted === false) return false;
         const p = ctx.projectOf(pid());
         if (p.auto_run) { update({ auto_run: false }, 'auto'); return false; }
         ctx.openModal({ kind: 'auto', pid: p.id }, el);
         ctx.S.focus = '#auto-ok';
       },
-      'auto-ok': () => { const { pid } = ctx.P.modal; ctx.closeModal(); update({ auto_run: true }, 'auto', pid); return false; },
+      'auto-ok': (_el, e) => { if (e && e.isTrusted === false) return false; const { pid } = ctx.P.modal; ctx.closeModal(); update({ auto_run: true }, 'auto', pid); return false; },
       // 禁用、移除立即生效：本项目里因此用不了的等待中请求失效。
-      'psvc-toggle': el => {
+      'psvc-toggle': (el, e) => {
+        if (e && e.isTrusted === false) return false;
         const p = ctx.projectOf(pid()), v = el.dataset.v, off = p.disabled_apps ?? [];
         update({ disabled_apps: off.includes(v) ? off.filter(x => x !== v) : [...off, v] }, 'app');
         ctx.S.focus = `[data-act="psvc-toggle"][data-v="${v}"]`;
         return false;
       },
-      'psvc-remove': el => {
+      'psvc-remove': (el, e) => {
+        if (e && e.isTrusted === false) return false;
         const p = ctx.projectOf(pid());
         update({ apps: (p.apps ?? []).filter(x => x !== el.dataset.v) }, 'app');
         ctx.S.focus = '#psvc-add';
         return false;
       },
       'psvc-options': el => ctx.openModal({ kind: 'project-options', pid: pid(), id: el.dataset.v }, el),
-      'psvc-options-save': () => { if (!ctx.P.modal.busy) { saveProjectOptions(ctx.P.modal); ctx.render(); } return false; },
+      'psvc-options-save': (_el, e) => { if (e && e.isTrusted === false) return false; if (!ctx.P.modal.busy) { saveProjectOptions(ctx.P.modal); ctx.render(); } return false; },
       'psvc-add': el => { ctx.openModal({ kind: 'psvc', pid: pid(), picks: [] }, el); },
       'psvc-pick': el => {
         const m = ctx.P.modal, v = el.dataset.v;
         m.picks = m.picks.includes(v) ? m.picks.filter(x => x !== v) : [...m.picks, v];
         ctx.S.focus = `.modal [data-act="psvc-pick"][data-v="${v}"]`;
       },
-      'psvc-ok': () => {
+      'psvc-ok': (_el, e) => {
+        if (e && e.isTrusted === false) return false;
         const m = ctx.P.modal, p = ctx.projectOf(m.pid);
         ctx.closeModal();
         update({ apps: [...(p.apps ?? []), ...m.picks] }, 'app', m.pid);
@@ -1607,8 +1617,8 @@ export function projectPages(ctx) {
         }
         ctx.S.focus = `.modal [data-act="cs-tab"][data-v="${m.tab}"]`;
       },
-      'cs-member-add': () => { void addChannelMember(); return false; },
-      'cs-member-remove': el => { void removeChannelMember(el.dataset.uid); return false; },
+      'cs-member-add': (_el, e) => { if (e && e.isTrusted === false) return false; void addChannelMember(); return false; },
+      'cs-member-remove': (el, e) => { if (e && e.isTrusted === false) return false; void removeChannelMember(el.dataset.uid); return false; },
       'cs-member-new': () => {
         const m = csModal();
         if (!m || m.busy || m.memberBusy || m.quickCreateBusy) return false;
@@ -1694,10 +1704,10 @@ export function projectPages(ctx) {
           ? (!picked.cmd && (picked.hasRead || picked.hasWrite) ? '#cs-rg-level' : '#f-rgReason')
           : '#cs-rg-target';
       },
-      'cs-rg-submit': () => { void submitMemberGrantRequest(); return false; },
-      'cs-qc-submit': () => { void quickCreateAndAddMember(); return false; },
-      'cs-grant-save': () => { void saveMemberProjectGrants(); return false; },
-      'cs-grant-revoke': el => { void revokeMemberProjectGrant(el?.dataset?.id); return false; },
+      'cs-rg-submit': (_el, e) => { if (e && e.isTrusted === false) return false; void submitMemberGrantRequest(); return false; },
+      'cs-qc-submit': (_el, e) => { if (e && e.isTrusted === false) return false; void quickCreateAndAddMember(); return false; },
+      'cs-grant-save': (_el, e) => { if (e && e.isTrusted === false) return false; void saveMemberProjectGrants(); return false; },
+      'cs-grant-revoke': (el, e) => { if (e && e.isTrusted === false) return false; void revokeMemberProjectGrant(el?.dataset?.id); return false; },
       'csqcpg-toggle': () => {
         const m = csModal();
         if (!m || m.quickCreateBusy || m.memberBusy || m.busy) return false;
@@ -1804,7 +1814,7 @@ export function projectPages(ctx) {
         ctx.S.focus = '#role-edit';
       },
       // 职责继承：项目设置直接清除覆盖，频道设置写入草稿由底部“保存”统一提交。
-      'ps-unprompt': el => {
+      'ps-unprompt': (el, e) => {
         const r = el.dataset.role, modal = csModal();
         if (modal) {
           if (modal.busy) return false;
@@ -1817,6 +1827,7 @@ export function projectPages(ctx) {
           ctx.S.focus = `#ps-prompt-edit-${r}`;
           return;
         }
+        if (e && e.isTrusted === false) return false;
         const S = st(), key = roleKey();
         if (S.saving[`${key}:${r}`]) return false;
         ctx.S.focus = `#ps-prompt-edit-${r}`;
@@ -1832,7 +1843,7 @@ export function projectPages(ctx) {
         S.promptErr = null;
         if (r) ctx.S.focus = `#ps-prompt-edit-${r}`;
       },
-      'ps-inherit': el => {
+      'ps-inherit': (el, e) => {
         const { role, f } = el.dataset, modal = csModal();
         if (modal) {
           if (modal.busy) return false;
@@ -1844,6 +1855,7 @@ export function projectPages(ctx) {
           ctx.S.focus = '#ps-models-toggle';
           return;
         }
+        if (e && e.isTrusted === false) return false;
         const S = st(), key = roleKey();
         if (S.saving[`${key}:${role}`]) return false;
         delete S.workerDraft[key];
@@ -1851,7 +1863,8 @@ export function projectPages(ctx) {
         saveRole(role, { [f]: null });
         return false;
       },
-      'ps-prompt-save': () => {
+      'ps-prompt-save': (_el, e) => {
+        if (e && e.isTrusted === false) return false;
         const S = st();
         if (!S.promptEdit || S.saving[`${S.promptEdit.key}:${S.promptEdit.role}`]) return false;
         const r = S.promptEdit.role, change = rolePromptChange(S.promptEdit.draft, false);
@@ -2016,6 +2029,7 @@ export function projectPages(ctx) {
         return true;
       }
       if (ds.psEffort) {
+        if (e && e.isTrusted === false) return false;
         const r = ds.psEffort, key = roleKey();
         if (st().saving[`${key}:${r}`]) return false;
         ctx.S.focus = `#ps-effort-${r}`;
@@ -2023,6 +2037,7 @@ export function projectPages(ctx) {
         return false;
       }
       if (ds.psModel) {
+        if (e && e.isTrusted === false) return false;
         const r = ds.psModel, key = roleKey(), value = e.target.value || null;
         if (st().saving[`${key}:${r}`]) return false;
         const providers = ctx.data('providers').value ?? [];
@@ -2032,6 +2047,7 @@ export function projectPages(ctx) {
         return false;
       }
       if (ds.psModels) {
+        if (e && e.isTrusted === false) return false;
         const pick = ds.psModels, S = st(), key = roleKey();
         if (S.saving[`${key}:worker`]) return false;
         const { effective, invalid } = ctx.data(key).value.roles.worker.models;

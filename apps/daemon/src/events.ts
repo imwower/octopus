@@ -4,7 +4,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { CmdError } from '@octopus/catalog';
 import { z } from 'zod';
 import type { Register } from './index.ts';
-import { agentAddress, locateAgent, userAccountOf } from './address.ts';
+import { agentAddress, locateAgent, resolveTurnActor, userAccountOf, userCaller } from './address.ts';
 import type { Connector, Store } from './store.ts';
 
 const connectorUpdate = z.strictObject({ name: z.string().min(1), version: z.string() });
@@ -184,11 +184,14 @@ export function openEvents(db: DatabaseSync) {
   ))`;
   const globalEvents = db.prepare(`SELECT * FROM events WHERE cursor > ?1 AND project IS NULL AND ${visibleToViewer('', '?2')} ORDER BY cursor LIMIT ?3`);
   const projectEvents = db.prepare(`SELECT e.* FROM events e WHERE e.cursor > ?1 AND ${visibleToViewer('e.', '?5')} AND (
-    (e.project = ?2 AND (?3 IS NULL OR e.channel = ?3)) OR
+    (e.project = ?2
+      AND (?3 IS NULL OR e.channel = ?3)
+      AND (?6 IS NULL OR e.channel IS NULL OR e.channel IN (SELECT value FROM json_each(?6)))) OR
     (e.project IS NULL AND ${enabledInProject('?2', '?3')} AND EXISTS (
       SELECT 1 FROM event_deliveries d JOIN project_event_subscriptions s ON s.id = d.subscription_id
       WHERE d.event_id = e.id AND json_extract(s.config, '$.project_id') = ?2
       AND (?3 IS NULL OR json_extract(s.config, '$.channel_id') = ?3)
+      AND (?6 IS NULL OR json_extract(s.config, '$.channel_id') IN (SELECT value FROM json_each(?6)))
     ))
   ) ORDER BY e.cursor LIMIT ?4`);
   const actions = db.prepare('SELECT posted, dispatched FROM event_deliveries WHERE event_id = ? AND subscription_id = ?');
@@ -266,9 +269,12 @@ export function openEvents(db: DatabaseSync) {
     connectorUpdated(value: z.infer<typeof connectorUpdate>, origin: z.infer<typeof source>, at: string) {
       return append('connector.updated', value, { origin, at }).id;
     },
-    query: (project: string | null, channel: string | undefined, after: number, limit: number, viewer?: string) => (project === null
+    query: (project: string | null, channel: string | undefined, after: number, limit: number, viewer?: string, readableChannels?: readonly string[]) => (project === null
       ? globalEvents.all({ '1': after, '2': viewer ?? null, '3': limit })
-      : projectEvents.all({ '1': after, '2': project, '3': channel ?? null, '4': limit, '5': viewer ?? null })).map(parsed),
+      : projectEvents.all({
+        '1': after, '2': project, '3': channel ?? null, '4': limit, '5': viewer ?? null,
+        '6': readableChannels ? JSON.stringify(readableChannels) : null,
+      })).map(parsed),
     projectSubscriptions: () => {
       if (cachedProjectSubs === null) {
         cachedProjectSubs = listProject.all(SCHEDULE_SUBSCRIPTION_OWNER).map(parseOwnedProjectSub);
@@ -541,6 +547,63 @@ export function registerEventCmds(
         subscription: store.events.subscribe(caller, type),
         snapshot: store.listConnectors().map(({ name, version }) => ({ name, version })),
       }));
+    },
+  });
+  add({
+    name: 'event.summary',
+    description: '只读查看当前项目或频道的脱敏事件摘要（不含 payload、原始调用者与令牌，按当前轮次身份做项目/频道隔离）。',
+    roles: ['main'], risk: 'read', noReplay: true,
+    schema: z.strictObject({
+      channel: z.string().min(1).optional(),
+      after: cursor.default(0),
+      limit: z.int().min(1).max(50).default(20),
+    }),
+    execute({ channel, after, limit }, { caller }) {
+      const agent = locateAgent(store, caller);
+      if (!agent) throw new CmdError('FORBIDDEN', '不能读取项目事件摘要');
+      const project = store.getProject(agent.project);
+      if (!project) throw new CmdError('FORBIDDEN', '不能读取项目事件摘要');
+      if (channel !== undefined && store.getChannel(channel)?.project !== project.id) {
+        throw new CmdError('NOT_FOUND', '项目下没有此频道');
+      }
+      const triggeredBy = hooks?.triggeredByForCaller?.(caller) ?? store.openTurn(caller)?.triggered_by ?? null;
+      const { isOwner, actor } = resolveTurnActor(store, triggeredBy);
+      let viewer: string | undefined;
+      let readableChannels: string[] | undefined;
+      if (!isOwner) {
+        if (!actor || actor.status !== 'active' || project.kind === 'internal') {
+          throw new CmdError('FORBIDDEN', '无权查看该项目事件摘要');
+        }
+        viewer = userCaller(actor.account);
+        if (channel !== undefined) {
+          if (!store.canUserReadChannel(viewer, channel)) throw new CmdError('FORBIDDEN', '无权查看该频道事件摘要');
+          readableChannels = [channel];
+        } else {
+          if (!store.canUserSeeProject(viewer, project.id)) {
+            throw new CmdError('FORBIDDEN', '无权查看该项目事件摘要');
+          }
+          readableChannels = store.listChannels(project.id)
+            .filter(c => store.canUserReadChannel(viewer!, c.id))
+            .map(c => c.id);
+        }
+      }
+      const visible = store.events.query(project.id, channel, after, limit, viewer, readableChannels);
+      const events = visible.map(e => ({
+        cursor: e.cursor,
+        id: e.id,
+        type: e.type,
+        channel: e.channel,
+        source_app: e.source_app,
+        node: e.node,
+        created_at: e.created_at,
+      }));
+      return {
+        project: project.id,
+        channel: channel ?? null,
+        count: events.length,
+        next_cursor: events.length ? events[events.length - 1].cursor : after,
+        events,
+      };
     },
   });
   add({
