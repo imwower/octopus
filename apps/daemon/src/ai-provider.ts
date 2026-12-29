@@ -14,10 +14,30 @@ import type { HostRuntime } from './runtime.ts';
 import { ensurePrivateDir, writePrivate } from './state.ts';
 import type { Store } from './store.ts';
 
-import { probeHostCli, resolveHostBinary, type HostCliOptions, type HostCliProbe } from './host-cli.ts';
+import { probeHostCli, resolveHostBinary, type DetectedHostCapabilities, type HostCliOptions, type HostCliProbe } from './host-cli.ts';
 
 export type ProviderStatus = 'unchecked' | HostCliProbe['status'];
 export const QUOTA_COOLDOWN_MS = 30 * 60 * 1000;
+
+export type DeclaredCapability = 'web_search' | 'image_generation';
+
+export interface ModelCapabilities {
+  agent?: boolean;
+  web_search?: boolean;
+  image_generation?: boolean;
+}
+
+export interface ModelCapabilitiesView {
+  agent: boolean | null;
+  web_search?: boolean;
+  image_generation?: boolean;
+}
+
+export interface ModelCapabilitiesPatch {
+  agent?: boolean | null;
+  web_search?: boolean | null;
+  image_generation?: boolean | null;
+}
 
 
 export interface ProviderCommon {
@@ -26,7 +46,7 @@ export interface ProviderCommon {
   enabled?: boolean;
   models: string[];
   disabled_models?: string[];
-  model_capabilities?: Record<string, { agent: boolean }>;
+  model_capabilities?: Record<string, ModelCapabilities>;
   default_model: string;
   status: ProviderStatus;
   cli_path?: string | null;
@@ -76,6 +96,22 @@ export type CheckRunner = (input: { base_url: string; model: string; key: string
 const idPattern = /^[a-z][a-z0-9-]*$/;
 const disabledModelsSchema = z.array(z.string());
 const normalizeDisabledModels = (models: string[] = []) => [...new Set(models.filter(model => model.trim()))];
+const storedModelCapabilitiesEntrySchema = z.strictObject({
+  agent: z.boolean().optional(),
+  web_search: z.boolean().optional(),
+  image_generation: z.boolean().optional(),
+}).refine(
+  entry => entry.agent !== undefined || entry.web_search !== undefined || entry.image_generation !== undefined,
+  '模型能力声明至少包含一项布尔能力',
+);
+const modelCapabilitiesPatchSchema = z.record(
+  z.string(),
+  z.strictObject({
+    agent: z.boolean().nullable().optional(),
+    web_search: z.boolean().nullable().optional(),
+    image_generation: z.boolean().nullable().optional(),
+  }),
+);
 const capabilitySchema = z.object({
   auth: z.string().optional(),
   enabled: z.boolean().optional(),
@@ -85,7 +121,7 @@ const capabilitySchema = z.object({
   models: z.array(z.string()),
   disabled_models: disabledModelsSchema.optional(),
   models_source: z.enum(['default', 'discovered', 'manual', 'cli', 'builtin']).optional(),
-  model_capabilities: z.record(z.string(), z.strictObject({ agent: z.boolean() })).optional(),
+  model_capabilities: z.record(z.string(), storedModelCapabilitiesEntrySchema).optional(),
 }).refine(
   provider => (provider.auth !== undefined && provider.auth !== 'api_key')
     || Object.keys(provider.model_capabilities ?? {}).every(model => provider.models.includes(model)),
@@ -96,8 +132,92 @@ export function isProviderModelEnabled(provider: Provider, model: string): boole
   return provider.enabled !== false && !provider.disabled_models?.includes(model);
 }
 
+export function modelCapabilitiesOf(provider: Provider, model: string): ModelCapabilities | undefined {
+  return Object.hasOwn(provider.model_capabilities ?? {}, model) ? provider.model_capabilities?.[model] : undefined;
+}
+
 export function modelAgentCapability(provider: Provider, model: string): boolean | null {
-  return Object.hasOwn(provider.model_capabilities ?? {}, model) ? provider.model_capabilities?.[model]?.agent ?? null : null;
+  return modelCapabilitiesOf(provider, model)?.agent ?? null;
+}
+
+export function modelActiveCapabilities(provider: Provider, model: string): DeclaredCapability[] {
+  const cap = modelCapabilitiesOf(provider, model);
+  const active: DeclaredCapability[] = [];
+  if (cap?.web_search === true) active.push('web_search');
+  if (cap?.image_generation === true) active.push('image_generation');
+  return active;
+}
+
+export function modelTurnCapabilities(provider: Provider, model: string): { web_search?: boolean; image_generation?: boolean } | undefined {
+  const cap = modelCapabilitiesOf(provider, model);
+  if (!cap) return undefined;
+  const out: { web_search?: boolean; image_generation?: boolean } = {};
+  if (cap.web_search !== undefined) out.web_search = cap.web_search;
+  if (cap.image_generation !== undefined) out.image_generation = cap.image_generation;
+  return Object.keys(out).length ? out : undefined;
+}
+
+function modelCapabilitiesView(provider: Provider, model: string): ModelCapabilitiesView {
+  const cap = modelCapabilitiesOf(provider, model);
+  return {
+    agent: cap?.agent ?? null,
+    ...(cap?.web_search !== undefined ? { web_search: cap.web_search } : {}),
+    ...(cap?.image_generation !== undefined ? { image_generation: cap.image_generation } : {}),
+  };
+}
+
+function applyModelCapabilitiesPatch(
+  existing: Record<string, ModelCapabilities> | undefined,
+  patch: Record<string, ModelCapabilitiesPatch>,
+  models: readonly string[],
+): Record<string, ModelCapabilities> | undefined {
+  const allowed = new Set(models);
+  const next: Record<string, ModelCapabilities> = {};
+  if (existing) {
+    for (const [model, caps] of Object.entries(existing)) {
+      next[model] = { ...caps };
+    }
+  }
+  for (const [model, delta] of Object.entries(patch)) {
+    if (!allowed.has(model)) {
+      throw new CmdError('INVALID_ARGUMENTS', `能力声明的模型不在模型列表中：${model}`);
+    }
+    const entry: ModelCapabilities = { ...(Object.hasOwn(next, model) ? next[model] : {}) };
+    for (const key of ['agent', 'web_search', 'image_generation'] as const) {
+      if (delta[key] === null) delete entry[key];
+      else if (typeof delta[key] === 'boolean') entry[key] = delta[key];
+    }
+    if (entry.agent !== undefined || entry.web_search !== undefined || entry.image_generation !== undefined) {
+      next[model] = entry;
+    } else {
+      delete next[model];
+    }
+  }
+  return Object.keys(next).length ? next : undefined;
+}
+
+function mergeDetectedModelCapabilities(
+  existing: Record<string, ModelCapabilities> | undefined,
+  models: readonly string[],
+  detected: DetectedHostCapabilities | undefined,
+): Record<string, ModelCapabilities> | undefined {
+  if (!detected) return existing;
+  const detectedTrue = (['web_search', 'image_generation'] as const).filter(key => detected[key] === true);
+  if (!detectedTrue.length) return existing;
+  const next: Record<string, ModelCapabilities> = {};
+  if (existing) {
+    for (const [model, caps] of Object.entries(existing)) {
+      next[model] = { ...caps };
+    }
+  }
+  for (const model of models) {
+    const entry: ModelCapabilities = { ...(Object.hasOwn(next, model) ? next[model] : {}) };
+    for (const key of detectedTrue) {
+      if (entry[key] === undefined) entry[key] = true;
+    }
+    next[model] = entry;
+  }
+  return Object.keys(next).length ? next : undefined;
 }
 
 export function isQuotaCooling(provider: Pick<Provider, 'quota_reset_at'>, now = Date.now()) {
@@ -253,7 +373,7 @@ export function importProvider({ repository, keys }: Providers, { id, name, file
 
 function view({ keys }: Providers, stored: Provider, now = Date.now()) {
   const provider = isQuotaCooling(stored, now) ? stored : withoutQuota(stored);
-  const model_capabilities = Object.fromEntries(provider.models.map(model => [model, { agent: modelAgentCapability(provider, model) }]));
+  const model_capabilities = Object.fromEntries(provider.models.map(model => [model, modelCapabilitiesView(provider, model)]));
   const disabled_models = provider.disabled_models ?? [];
   const enabled = provider.enabled ?? true;
   const error = provider.error ? sanitizeProviderError(provider.error) : provider.error;
@@ -333,7 +453,7 @@ export async function discoverHostProviders(
       providers.repository.save(discovered);
       return view(providers, discovered);
     }
-    const { models: detected, models_origin: detectedOrigin, skippedRemote: _skipped, error: probeError, ...status } = probe;
+    const { models: detected, models_origin: detectedOrigin, capabilities: detectedCapabilities, skippedRemote: _skipped, error: probeError, ...status } = probe;
     const source = base?.models_source;
     const manual = Boolean(base && (source === 'manual' || (source === undefined && runtime !== 'codex')));
     const existingHasModels = Boolean(base?.models.length);
@@ -359,6 +479,7 @@ export async function discoverHostProviders(
           : source === 'builtin'
             ? 'default'
             : base ? source : 'default';
+    const model_capabilities = mergeDetectedModelCapabilities(base?.model_capabilities, models, detectedCapabilities);
     const discovered: Provider = {
       ...defaults, ...base, ...status,
       enabled: base?.enabled ?? true,
@@ -366,6 +487,7 @@ export async function discoverHostProviders(
       error: status.status === 'available' ? null : (probeError ? sanitizeProviderError(probeError) : null),
       models: [...models], default_model,
       ...(models_source !== undefined ? { models_source } : {}),
+      ...(model_capabilities !== undefined ? { model_capabilities } : {}),
     };
     providers.repository.save(discovered);
     return view(providers, discovered);
@@ -486,6 +608,7 @@ export interface CreateProviderInput {
   api_key: string;
   models: string[];
   disabled_models?: string[];
+  model_capabilities?: Record<string, ModelCapabilitiesPatch>;
   default_model?: string;
 }
 
@@ -520,6 +643,9 @@ export function createProvider(providers: Providers, input: CreateProviderInput)
   const models = normalizeModels(input.models);
   if (!models.length) throw new CmdError('INVALID_ARGUMENTS', '请至少添加一个模型');
   const disabled_models = normalizeDisabledModels(input.disabled_models ?? []);
+  const model_capabilities = input.model_capabilities
+    ? applyModelCapabilitiesPatch(undefined, input.model_capabilities, models)
+    : undefined;
   const default_model = input.default_model && models.includes(input.default_model)
     ? input.default_model
     : models.find(m => !disabled_models.includes(m)) ?? models[0];
@@ -528,6 +654,7 @@ export function createProvider(providers: Providers, input: CreateProviderInput)
   const provider: Provider = {
     id, name, enabled: true, ...(api === 'openai' ? { runtime: 'openai', api } : { runtime: 'claude', api }), auth: 'api_key', base_url,
     models, disabled_models, default_model, models_source: 'manual',
+    ...(model_capabilities !== undefined ? { model_capabilities } : {}),
     status: 'unchecked', checked_at: null, error: null,
   };
   try {
@@ -546,6 +673,7 @@ export interface UpdateProviderInput {
   api_key?: string;
   models?: string[];
   disabled_models?: string[];
+  model_capabilities?: Record<string, ModelCapabilitiesPatch>;
   default_model?: string;
   enabled?: boolean;
 }
@@ -565,6 +693,11 @@ export function updateProvider(providers: Providers, input: UpdateProviderInput)
       enabled: input.enabled ?? provider.enabled ?? true,
       disabled_models: normalizeDisabledModels(input.disabled_models ?? provider.disabled_models),
     };
+    if (input.model_capabilities !== undefined) {
+      const patched = applyModelCapabilitiesPatch(provider.model_capabilities, input.model_capabilities, provider.models);
+      if (patched !== undefined) next.model_capabilities = patched;
+      else delete next.model_capabilities;
+    }
     providers.repository.save(next);
     return view(providers, next);
   }
@@ -604,6 +737,11 @@ export function updateProvider(providers: Providers, input: UpdateProviderInput)
       if (Object.keys(kept).length) next.model_capabilities = kept;
       else delete next.model_capabilities;
     }
+  }
+  if (input.model_capabilities !== undefined) {
+    const patched = applyModelCapabilitiesPatch(next.model_capabilities, input.model_capabilities, next.models);
+    if (patched !== undefined) next.model_capabilities = patched;
+    else delete next.model_capabilities;
   }
   if (input.disabled_models !== undefined) {
     next.disabled_models = normalizeDisabledModels(input.disabled_models);
@@ -1026,6 +1164,7 @@ export function registerAccountCmds(
       api_key: z.string(),
       models: z.array(z.string()),
       disabled_models: disabledModelsSchema.optional(),
+      model_capabilities: modelCapabilitiesPatchSchema.optional(),
       default_model: z.string().optional(),
     }).strict(),
     roles: ['user'], ownerOnly: true, risk: 'internal',
@@ -1033,7 +1172,7 @@ export function registerAccountCmds(
   });
   add({
     name: 'account.update',
-    description: '更新 AI 提供商的启用状态和禁用模型；第三方 API Key 提供商还可更新名称、接口地址、密钥和模型列表',
+    description: '更新 AI 提供商的启用状态、禁用模型与模型能力声明；第三方 API Key 提供商还可更新名称、接口地址、密钥和模型列表',
     schema: z.object({
       id: z.string(),
       name: z.string().optional(),
@@ -1041,6 +1180,7 @@ export function registerAccountCmds(
       api_key: z.string().optional(),
       models: z.array(z.string()).optional(),
       disabled_models: disabledModelsSchema.optional(),
+      model_capabilities: modelCapabilitiesPatchSchema.optional(),
       default_model: z.string().optional(),
       enabled: z.boolean().optional(),
     }).strict(),

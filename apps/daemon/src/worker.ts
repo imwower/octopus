@@ -157,7 +157,7 @@ export function registerWorkerCmds(add: Register, { store, mailbox, models, prov
   }
   add({
     name: 'worker.spawn',
-    description: `派生一个 worker，返回它的地址、模型、授予的 cmd 前缀和目标；可附带 task 直接发首条任务（返回 message_id、chain_id），并可选 sleep_minutes 在同一次调用中挂起 main 等待。\ngrants 列出授予的 cmd 前缀（${GRANTS.join('、')}，以及程序名），可以为空。targets 列出授予的目标名（见 target.list），要凭证的程序命令只能在这些目标上用。\n默认 grants 和 targets 都填 ["*"]：grants 为 * 是全部前缀，targets 为 * 是你能看到的全部目标（按 worker 每次调用时你能看到的算）；任务要求收窄时再列具体名字，* 不能和名字混写。影响外部或不可逆的 cmd 照常确认。\nmodel 从 worker 的可用模型里选：describe 的 models 列出它们（模型引用 ref 和提供商 provider 的 id、name）；只有一个时可以不填（describe 的 default_model），有多个时必须填。同一频道运行中的 worker 不超过 ${maxRunning} 个。`,
+    description: `派生一个 worker，返回它的地址、模型、授予的 cmd 前缀和目标；可附带 task 直接发首条任务（返回 message_id、chain_id），并可选 sleep_minutes 在同一次调用中挂起 main 等待。\ngrants 列出授予的 cmd 前缀（${GRANTS.join('、')}，以及程序名），可以为空。targets 列出授予的目标名（见 target.list），要凭证的程序命令只能在这些目标上用。\n默认 grants 和 targets 都填 ["*"]：grants 为 * 是全部前缀，targets 为 * 是你能看到的全部目标（按 worker 每次调用时你能看到的算）；任务要求收窄时再列具体名字，* 不能和名字混写。影响外部或不可逆的 cmd 照常确认。\nmodel 从 worker 的可用模型里选：describe 的 models 列出它们（模型引用 ref、提供商 provider 的 id/name 以及已启用的 capabilities，如 web_search、image_generation）；只有一个时可以不填（describe 的 default_model），有多个时必须填并按任务所需能力选型。同一频道运行中的 worker 不超过 ${maxRunning} 个。`,
     schema: z.strictObject({
       grants: z.array(text),
       targets: z.array(text).optional(),

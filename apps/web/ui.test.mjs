@@ -920,8 +920,8 @@ test('CLI 编辑弹窗：刷新与保存保留用户勾选增量，合并服务�
   mod.acts['prov-cli-refresh']();
   await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(P.modal.models, [
-    { name: 'model-b', on: false },
-    { name: 'model-c', on: true },
+    { name: 'model-b', on: false, caps: { agent: true, web_search: false, image_generation: false } },
+    { name: 'model-c', on: true, caps: { agent: true, web_search: false, image_generation: false } },
   ]);
 
   // 刷新 2：model-a 重新出现，仍保持用户取消勾选；model-b 仍保持服务端禁用
@@ -933,9 +933,9 @@ test('CLI 编辑弹窗：刷新与保存保留用户勾选增量，合并服务�
   mod.acts['prov-cli-refresh']();
   await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(P.modal.models, [
-    { name: 'model-a', on: false },
-    { name: 'model-b', on: false },
-    { name: 'model-c', on: true },
+    { name: 'model-a', on: false, caps: { agent: true, web_search: false, image_generation: false } },
+    { name: 'model-b', on: false, caps: { agent: true, web_search: false, image_generation: false } },
+    { name: 'model-c', on: true, caps: { agent: true, web_search: false, image_generation: false } },
   ]);
 
   // 保存时合并服务端 disabled_models 与本地增量：model-b 与 model-a 均保留禁用
@@ -963,8 +963,8 @@ test('CLI 编辑弹窗：刷新与保存保留用户勾选增量，合并服务�
   mod.acts['prov-cli-refresh']();
   await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(P.modal.models, [
-    { name: 'model-b', on: false },
-    { name: 'model-d', on: true },
+    { name: 'model-b', on: false, caps: { agent: true, web_search: false, image_generation: false } },
+    { name: 'model-d', on: true, caps: { agent: true, web_search: false, image_generation: false } },
   ]);
   mod.acts['prov-save']();
   await new Promise(resolve => setImmediate(resolve));
@@ -3958,4 +3958,144 @@ test('交互卡片自适应宽度不设 560px 硬上限且放宽正文自适应�
   assert.equal(countsUnread(uiAnswer, 'user:bob'), false);
   assert.equal(timelineKind(plainUser, 'user:admin'), 'me');
   assert.equal(timelineKind(plainUser, 'user:bob'), 'other');
+});
+
+test('提供商模型能力声明：编辑弹窗渲染与切换 Agent/联网/生图，CLI 刷新保留本地覆盖，保存仅提交变更差分且三语齐全', async () => {
+  const { configPages } = await import('./pages/config.js');
+  const state = {};
+  const P = { modal: null, busy: {} };
+  const submitted = [];
+  let cliProvider = {
+    id: 'codex', name: 'Codex', runtime: 'codex', api: 'responses', auth: 'chatgpt',
+    enabled: true, status: 'available', cli_version: '0.121.0',
+    models: ['gpt-6.3-astra', 'gpt-6.2-sol'],
+    disabled_models: [],
+    model_capabilities: {
+      'gpt-6.3-astra': { agent: true, web_search: true, image_generation: true },
+      'gpt-6.2-sol': { agent: true, web_search: true },
+    },
+  };
+  let nextCliProvider = cliProvider;
+  const apiProvider = {
+    id: 'relay', name: 'Relay', runtime: 'claude', api: 'anthropic', auth: 'api_key',
+    base_url: 'https://relay.example/anthropic', key_set: true, enabled: true, status: 'available',
+    models: ['m1', 'm2'],
+    disabled_models: [],
+    model_capabilities: {
+      m1: { agent: null },
+      m2: { agent: null, web_search: true },
+    },
+  };
+  const ctx = {
+    S: { focus: null },
+    P,
+    state: (k, init) => (state[k] ??= init()),
+    data: k => (k === 'providers' ? { value: [cliProvider, apiProvider] } : { value: [] }),
+    openModal: m => { P.modal = { errs: {}, form: {}, ...m }; },
+    readModal: () => {},
+    failModal: (errs, focus) => { P.modal.errs = errs; ctx.S.focus = focus; },
+    closeModal: () => { P.modal = null; },
+    render: () => {},
+    cmd: async name => {
+      if (name === 'account.discover') return [nextCliProvider];
+      return {};
+    },
+    submit: async (_m, _key, cmd, args, opts) => {
+      submitted.push({ cmd, args });
+      opts.done?.();
+    },
+    refresh: async k => {
+      if (k === 'providers') cliProvider = nextCliProvider;
+    },
+    refreshRoles: () => {},
+    gone: () => false,
+  };
+  const mod = configPages(ctx);
+
+  // 1) CLI 编辑弹窗渲染三项能力开关并反映初始值
+  mod.acts['prov-edit']({ dataset: { id: 'codex' } });
+  const cliHtml = mod.modals.prov(P.modal).body;
+  assert.match(cliHtml, /id="pm-cap-agent-0" data-pm-cap="agent" data-i="0" checked><span>Agent<\/span>/);
+  assert.match(cliHtml, /id="pm-cap-web_search-0" data-pm-cap="web_search" data-i="0" checked><span>联网<\/span>/);
+  assert.match(cliHtml, /id="pm-cap-image_generation-0" data-pm-cap="image_generation" data-i="0" checked><span>生图<\/span>/);
+  assert.match(cliHtml, /id="pm-cap-image_generation-1" data-pm-cap="image_generation" data-i="1"><span>生图<\/span>/);
+
+  // 未改动能力直接保存：不传 model_capabilities
+  mod.acts['prov-save']();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(submitted.length, 1);
+  assert.deepEqual(submitted[0], { cmd: 'account.update', args: { id: 'codex', disabled_models: [] } });
+
+  // 切换能力不触发整页重绘（返回 false），且弹窗内 CLI 刷新保留本地覆盖、同时吸收服务端新模型能力
+  assert.equal(mod.onInput({ target: { dataset: { pmCap: 'image_generation', i: '0' }, checked: false } }), false);
+  assert.equal(P.modal.models[0].caps.image_generation, false);
+  nextCliProvider = {
+    ...cliProvider,
+    models: ['gpt-6.3-astra', 'gpt-6.2-sol', 'gpt-6.4-new'],
+    model_capabilities: {
+      'gpt-6.3-astra': { agent: true, web_search: true, image_generation: true },
+      'gpt-6.2-sol': { agent: true, web_search: true },
+      'gpt-6.4-new': { agent: true, web_search: true, image_generation: true },
+    },
+  };
+  mod.acts['prov-cli-refresh']();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(P.modal.models[0].caps.image_generation, false);
+  assert.equal(P.modal.models[2].caps.image_generation, true);
+
+  mod.acts['prov-save']();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(submitted[1], {
+    cmd: 'account.update',
+    args: {
+      id: 'codex',
+      disabled_models: [],
+      model_capabilities: { 'gpt-6.3-astra': { image_generation: false } },
+    },
+  });
+
+  // 2) 第三方提供商编辑与新建：按差分提交 model_capabilities
+  mod.acts['prov-edit']({ dataset: { id: 'relay' } });
+  mod.onInput({ target: { dataset: { pmCap: 'web_search', i: '0' }, checked: true } });
+  mod.onInput({ target: { dataset: { pmCap: 'web_search', i: '1' }, checked: false } });
+  mod.acts['prov-save']();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(submitted[2], {
+    cmd: 'account.update',
+    args: {
+      id: 'relay',
+      disabled_models: [],
+      model_capabilities: { m1: { web_search: true }, m2: { web_search: false } },
+    },
+  });
+
+  mod.acts['prov-add']({});
+  P.modal.form = { name: 'NewProv', url: 'https://new.example/v1', key: 'sk-new' };
+  mod.acts['pm-add']();
+  P.modal.form.model0 = 'custom-m';
+  mod.onInput({ target: { dataset: { pmCap: 'image_generation', i: '0' }, checked: true } });
+  mod.onInput({ target: { dataset: { pmCap: 'agent', i: '0' }, checked: false } });
+  mod.acts['prov-save']();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(submitted[3], {
+    cmd: 'account.create',
+    args: {
+      name: 'NewProv',
+      base_url: 'https://new.example/v1',
+      api_key: 'sk-new',
+      models: ['custom-m'],
+      disabled_models: [],
+      model_capabilities: { 'custom-m': { agent: false, image_generation: true } },
+    },
+  });
+
+  // 3) 中英日三语文案检查
+  const i18nSrc = readFileSync(new URL('./i18n.js', import.meta.url), 'utf8');
+  const i18nCtx = { window: {}, localStorage: { getItem: () => null, setItem() {} }, navigator: { language: 'zh-CN' }, document: { documentElement: {} }, Intl };
+  vm.runInNewContext(i18nSrc, i18nCtx);
+  const i18n = i18nCtx.window.OCTO_I18N;
+  assert.equal(i18n.tr('联网', 'en'), 'Web search');
+  assert.equal(i18n.tr('联网', 'ja'), 'Web 検索');
+  assert.equal(i18n.tr('生图', 'en'), 'Image gen');
+  assert.equal(i18n.tr('生图', 'ja'), '画像生成');
 });

@@ -1634,3 +1634,86 @@ test('checkProvider 同步发现模型：保留手动别名与已勾选禁用筛
   assert.equal(resFallback.added_models, 0);
   assert.deepEqual(resFallback.provider.models, ['manual-m1']);
 });
+
+test('结构化 model_capabilities：创建/更新增量合并与清除、CLI 自动探测且刷新保留管理员手工覆写', async t => {
+  const dir = tempDir(t);
+  const providers = openProviders(dir);
+
+  // 1) 第三方提供商：支持在 create/update 上配置 web_search 与 image_generation，默认未声明时不输出冗余键
+  const created = createProvider(providers, {
+    id: 'custom-caps',
+    name: 'Custom Caps',
+    base_url: 'https://caps.example/v1',
+    api_key: 'sk-caps-1',
+    models: ['m-default', 'm-rich'],
+    default_model: 'm-default',
+    model_capabilities: {
+      'm-rich': { web_search: true, image_generation: true },
+    },
+  });
+  assert.deepEqual(created.model_capabilities['m-default'], { agent: null });
+  assert.deepEqual(created.model_capabilities['m-rich'], { agent: null, web_search: true, image_generation: true });
+
+  // 增量更新只改单个字段，保留同模型其他能力；传 null 清除显式覆盖
+  const updated = updateProvider(providers, {
+    id: 'custom-caps',
+    model_capabilities: {
+      'm-rich': { web_search: false },
+      'm-default': { agent: false, web_search: true },
+    },
+  });
+  assert.deepEqual(updated.model_capabilities['m-rich'], { agent: null, web_search: false, image_generation: true });
+  assert.deepEqual(updated.model_capabilities['m-default'], { agent: false, web_search: true });
+
+  const cleared = updateProvider(providers, {
+    id: 'custom-caps',
+    model_capabilities: { 'm-rich': { image_generation: null } },
+  });
+  assert.deepEqual(cleared.model_capabilities['m-rich'], { agent: null, web_search: false });
+
+  // 2) 宿主机 CLI 自动探测填充 true 能力，但管理员显式改过的 false 跨刷新保留，新增模型仍继承探测值
+  const host = fakeHost(t, ['claude', 'codex', 'agy']);
+  let codexModels = ['gpt-6.3-astra', 'gpt-6.2-sol'];
+  const run = async (bin: string, args: string[]) => {
+    if (args[0] === '--version') return { code: 0, stdout: '1.0.0\n', stderr: '' };
+    if (bin.endsWith('/claude')) return { code: 0, stdout: '{"loggedIn":true}', stderr: '' };
+    if (bin.endsWith('/codex') && args[0] === 'login') return { code: 0, stdout: 'Logged in', stderr: '' };
+    if (bin.endsWith('/agy')) return { code: 0, stdout: 'Signed in', stderr: '' };
+    return { code: 0, stdout: '', stderr: '' };
+  };
+  const discovered = await discoverHostProviders(providers, { trigger: 'manual' }, {
+    ...host,
+    run,
+    probeCodexModels: async () => codexModels,
+    probeCodexCapabilities: async () => ({ web_search: true, image_generation: true }),
+  });
+  const claude = discovered.find(p => p.id === 'claude')!;
+  const codex = discovered.find(p => p.id === 'codex')!;
+  const agy = discovered.find(p => p.id === 'agy')!;
+  assert.equal(claude.model_capabilities[claude.models[0]].web_search, true);
+  assert.equal(claude.model_capabilities[claude.models[0]].image_generation, undefined);
+  assert.equal(codex.model_capabilities['gpt-6.3-astra'].web_search, true);
+  assert.equal(codex.model_capabilities['gpt-6.3-astra'].image_generation, true);
+  assert.equal(agy.model_capabilities[agy.models[0]].web_search, undefined);
+  assert.equal(agy.model_capabilities[agy.models[0]].image_generation, undefined);
+
+  // 管理员手动关闭 gpt-6.3-astra 的生图、开启 agy 某模型的联网
+  updateProvider(providers, { id: 'codex', model_capabilities: { 'gpt-6.3-astra': { image_generation: false } } });
+  updateProvider(providers, { id: 'agy', model_capabilities: { [agy.models[0]]: { web_search: true } } });
+
+  // 再次刷新且 Codex 发现一个新模型：已有模型的管理员覆写保留，新模型自动继承探测能力
+  codexModels = ['gpt-6.3-astra', 'gpt-6.2-sol', 'gpt-6.4-new'];
+  const refreshed = await discoverHostProviders(providers, { trigger: 'manual' }, {
+    ...host,
+    run,
+    probeCodexModels: async () => codexModels,
+    probeCodexCapabilities: async () => ({ web_search: true, image_generation: true }),
+  });
+  const codex2 = refreshed.find(p => p.id === 'codex')!;
+  const agy2 = refreshed.find(p => p.id === 'agy')!;
+  assert.equal(codex2.model_capabilities['gpt-6.3-astra'].web_search, true);
+  assert.equal(codex2.model_capabilities['gpt-6.3-astra'].image_generation, false);
+  assert.equal(codex2.model_capabilities['gpt-6.4-new'].web_search, true);
+  assert.equal(codex2.model_capabilities['gpt-6.4-new'].image_generation, true);
+  assert.equal(agy2.model_capabilities[agy.models[0]].web_search, true);
+});

@@ -122,3 +122,31 @@ test('提供商禁用后从候选排除，已有引用报 MODEL_DISABLED（优�
   assert.equal(models.error('fake/org/fake-pro'), 'MODEL_DISABLED');
   assert.ok(models.resolve('fake/fake-flash'));
 });
+
+test('available() 动态透出已启用的模型能力声明并排除 agent: false 模型', t => {
+  const w = world(t);
+  const fake = w.providers.repository.get('fake')!;
+  w.providers.repository.save({
+    ...fake,
+    model_capabilities: {
+      'fake-flash': { agent: true, web_search: true, image_generation: false },
+      'org/fake-pro': { agent: false, web_search: true },
+    },
+  });
+  const other = w.providers.repository.get('other')!;
+  w.providers.repository.save({
+    ...other,
+    model_capabilities: {
+      o1: { web_search: true, image_generation: true },
+    },
+  });
+  const models = openAgentModels(w.state, w.providers);
+  const avail = models.available();
+  assert.deepEqual(
+    avail.map(x => ({ ref: x.ref, capabilities: x.capabilities })),
+    [
+      { ref: 'fake/fake-flash', capabilities: ['web_search'] },
+      { ref: 'other/o1', capabilities: ['web_search', 'image_generation'] },
+    ],
+  );
+});

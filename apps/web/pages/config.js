@@ -280,6 +280,52 @@ export function configPages(ctx) {
       if (x.manual) m.form[`model${i}`] = x.name;
     });
   }
+  const CAP_OPTIONS = [
+    { key: 'agent', label: 'Agent' },
+    { key: 'web_search', label: '联网' },
+    { key: 'image_generation', label: '生图' },
+  ];
+  function modelCapState(p, name) {
+    const raw = p?.model_capabilities?.[name];
+    return {
+      agent: raw?.agent !== false,
+      web_search: raw?.web_search === true,
+      image_generation: raw?.image_generation === true,
+    };
+  }
+  function defaultCapState() {
+    return { agent: true, web_search: false, image_generation: false };
+  }
+  function renderModelCaps(x, j, busy, flush = false) {
+    const caps = x.caps ?? defaultCapState();
+    const items = CAP_OPTIONS.map(({ key, label }) => {
+      const checked = key === 'agent' ? caps.agent !== false : caps[key] === true;
+      return `<label class="pm-cap"><input type="checkbox" id="pm-cap-${key}-${j}" data-pm-cap="${key}" data-i="${j}"${checked ? ' checked' : ''}${busy ? ' disabled' : ''}><span>${label}</span></label>`;
+    }).join('');
+    return `<div class="pm-caps${flush ? ' pm-caps-flush' : ''}">${items}</div>`;
+  }
+  function buildCapabilitiesPatch(models, serverProvider) {
+    const patch = {};
+    for (const item of models) {
+      const name = item.name.trim();
+      if (!name) continue;
+      const caps = item.caps ?? defaultCapState();
+      const delta = {};
+      if (serverProvider) {
+        const base = modelCapState(serverProvider, name);
+        for (const { key } of CAP_OPTIONS) {
+          const cur = key === 'agent' ? caps.agent !== false : caps[key] === true;
+          if (cur !== base[key]) delta[key] = cur;
+        }
+      } else {
+        if (caps.agent === false) delta.agent = false;
+        if (caps.web_search === true) delta.web_search = true;
+        if (caps.image_generation === true) delta.image_generation = true;
+      }
+      if (Object.keys(delta).length) patch[name] = delta;
+    }
+    return Object.keys(patch).length ? patch : null;
+  }
   function provModal(m) {
     const p = m.id ? provOf(m.id) : null;
     const editing = !!p;
@@ -299,12 +345,12 @@ export function configPages(ctx) {
     const selectActs = m.models.some(x => !x.manual) ? `<div class="row prov-model-actions"><button type="button" class="link" data-ai-id="modal.provider.select_all" data-ai-safe-click="select_option" id="prov-select-all" data-act="prov-select-all"${busy ? ' disabled' : ''}>全选</button><button type="button" class="link" data-ai-id="modal.provider.select_none" data-ai-safe-click="select_option" id="prov-select-none" data-act="prov-select-none"${busy ? ' disabled' : ''}>全不选</button></div>` : '';
     const rows = visibleModels(m).map(({ model: x, index: j }) => {
       if (cli) {
-        return `<li class="prov-m"><div class="pm-row${x.on ? '' : ' pm-off'}"><label class="pm-pick"><input type="checkbox" id="pm-on-${j}" data-pm-on="${j}"${x.on ? ' checked' : ''}${busy ? ' disabled' : ''}><code translate="no">${esc(x.name)}</code></label></div></li>`;
+        return `<li class="prov-m${x.on ? '' : ' pm-off'}"><div class="pm-row${x.on ? '' : ' pm-off'}"><label class="pm-pick"><input type="checkbox" id="pm-on-${j}" data-pm-on="${j}"${x.on ? ' checked' : ''}${busy ? ' disabled' : ''}><code translate="no">${esc(x.name)}</code></label></div>${renderModelCaps(x, j, busy)}</li>`;
       }
       if (x.manual) {
-        return `<li class="prov-m"><div class="pm-row pm-row-edit"><input class="txt" id="pm-name-${j}" data-field="model${j}" value="${esc(m.form[`model${j}`] ?? x.name)}" placeholder="模型名称" aria-label="模型名称" autocomplete="off" spellcheck="false"${busy ? ' disabled' : ''}><button type="button" class="btn sm" data-act="pm-del" data-i="${j}" aria-label="删除模型"${busy ? ' disabled' : ''}>−</button></div></li>`;
+        return `<li class="prov-m"><div class="pm-row pm-row-edit"><input class="txt" id="pm-name-${j}" data-field="model${j}" value="${esc(m.form[`model${j}`] ?? x.name)}" placeholder="模型名称" aria-label="模型名称" autocomplete="off" spellcheck="false"${busy ? ' disabled' : ''}><button type="button" class="btn sm" data-act="pm-del" data-i="${j}" aria-label="删除模型"${busy ? ' disabled' : ''}>−</button></div>${renderModelCaps(x, j, busy, true)}</li>`;
       }
-      return `<li class="prov-m"><div class="pm-row pm-row-edit${x.on ? '' : ' pm-off'}"><label class="pm-pick"><input type="checkbox" id="pm-on-${j}" data-pm-on="${j}"${x.on ? ' checked' : ''}${busy ? ' disabled' : ''}><code translate="no">${esc(x.name)}</code></label><button type="button" class="btn sm" data-act="pm-del" data-i="${j}" aria-label="删除模型"${busy ? ' disabled' : ''}>−</button></div></li>`;
+      return `<li class="prov-m${x.on ? '' : ' pm-off'}"><div class="pm-row pm-row-edit${x.on ? '' : ' pm-off'}"><label class="pm-pick"><input type="checkbox" id="pm-on-${j}" data-pm-on="${j}"${x.on ? ' checked' : ''}${busy ? ' disabled' : ''}><code translate="no">${esc(x.name)}</code></label><button type="button" class="btn sm" data-act="pm-del" data-i="${j}" aria-label="删除模型"${busy ? ' disabled' : ''}>−</button></div>${renderModelCaps(x, j, busy)}</li>`;
     }).join('');
     const models = `<fieldset class="prov-edit" aria-labelledby="prov-models-l">
       <div class="prov-pane-head"><span class="field-label" id="prov-models-l" data-pl>模型${cli ? '' : ' <span class="req" aria-hidden="true">*</span>'}</span>${total ? `<span class="tag">已启用 ${count} / ${total}</span>` : ''}
@@ -382,7 +428,7 @@ export function configPages(ctx) {
       const existing = new Set(m.models.map(x => x.name.trim()).filter(Boolean));
       for (const name of models) {
         if (!existing.has(name)) {
-          m.models.push({ name, on: true });
+          m.models.push({ name, on: true, caps: defaultCapState() });
           existing.add(name);
         }
       }
@@ -427,9 +473,11 @@ export function configPages(ctx) {
       if (latest) {
         const latestDisabled = new Set(latest.disabled_models ?? []);
         const overrides = m.toggledOverrides ?? new Map();
+        const capOverrides = m.capOverrides ?? new Map();
         m.models = latest.models.map(name => ({
           name,
           on: overrides.has(name) ? overrides.get(name) : !latestDisabled.has(name),
+          caps: { ...modelCapState(latest, name), ...(capOverrides.get(name) ?? {}) },
         }));
         m.disabledModels = [...latestDisabled];
       }
@@ -452,7 +500,13 @@ export function configPages(ctx) {
     const p = m.id ? provOf(m.id) : null;
     if (p && isCli(p)) {
       const disabled_models = mergeDisabledModels(p.disabled_models ?? m.disabledModels, m.toggledOverrides);
-      await ctx.submit(m, `prov:${m.id}`, 'account.update', { id: m.id, disabled_models }, {
+      const model_capabilities = buildCapabilitiesPatch(m.models, p);
+      const args = {
+        id: m.id,
+        disabled_models,
+        ...(model_capabilities ? { model_capabilities } : {}),
+      };
+      await ctx.submit(m, `prov:${m.id}`, 'account.update', args, {
         done: refreshProviders,
         fail: error => ctx.failModal({ _: error.detail || '无法保存，请重试。' }, '.modal .btn.primary'),
       });
@@ -461,7 +515,9 @@ export function configPages(ctx) {
     const name = (m.form.name ?? '').trim();
     const url = (m.form.url ?? '').trim();
     const key = (m.form.key ?? '').trim();
-    const rows = m.models.map(x => ({ name: x.name.trim(), on: x.manual ? true : x.on })).filter(x => x.name);
+    const rows = m.models
+      .map(x => ({ name: x.name.trim(), on: x.manual ? true : x.on, caps: x.caps ?? defaultCapState() }))
+      .filter(x => x.name);
     const seen = new Set();
     const unique = rows.filter(x => !seen.has(x.name) && seen.add(x.name));
     const errs = {};
@@ -480,6 +536,7 @@ export function configPages(ctx) {
       ...unique.filter(x => !x.on).map(x => x.name),
       ...(p ? m.disabledModels.filter(x => !current.has(x)) : []),
     ])];
+    const model_capabilities = buildCapabilitiesPatch(unique, p);
     if (p) {
       const orig = m.original ?? { name: p.name, url: p.base_url, models: p.models };
       const urlChanged = url !== orig.url;
@@ -496,6 +553,7 @@ export function configPages(ctx) {
         ...(urlChanged ? { base_url: url } : {}),
         ...(modelsChanged ? { models } : {}),
         ...(key ? { api_key: key } : {}),
+        ...(model_capabilities ? { model_capabilities } : {}),
       };
       await ctx.submit(m, `prov:${p.id}`, 'account.update', args, {
         done: refreshProviders,
@@ -505,7 +563,14 @@ export function configPages(ctx) {
         },
       });
     } else {
-      const args = { name, base_url: url, api_key: key, models, disabled_models };
+      const args = {
+        name,
+        base_url: url,
+        api_key: key,
+        models,
+        disabled_models,
+        ...(model_capabilities ? { model_capabilities } : {}),
+      };
       await ctx.submit(m, 'prov:create', 'account.create', args, {
         done: refreshProviders,
         fail: error => ctx.failModal({ _: error.detail || '无法保存，请重试。' }, '.modal .btn.primary'),
@@ -543,7 +608,7 @@ export function configPages(ctx) {
         return false;
       },
       'prov-add': el => {
-        ctx.openModal({ kind: 'prov', models: [], disabledModels: [], toggledOverrides: new Map() }, el);
+        ctx.openModal({ kind: 'prov', models: [], disabledModels: [], toggledOverrides: new Map(), capOverrides: new Map() }, el);
         ctx.S.focus = '#f-name';
       },
       'prov-edit': el => {
@@ -551,9 +616,14 @@ export function configPages(ctx) {
         ctx.openModal({
           kind: 'prov', id: p.id, disabledModels: [...(p.disabled_models ?? [])],
           toggledOverrides: new Map(),
+          capOverrides: new Map(),
           form: isCli(p) ? {} : { name: p.name, url: p.base_url, key: '' },
           original: isCli(p) ? null : { name: p.name, url: p.base_url, models: [...p.models] },
-          models: p.models.map(name => ({ name, on: !p.disabled_models?.includes(name) })),
+          models: p.models.map(name => ({
+            name,
+            on: !p.disabled_models?.includes(name),
+            caps: modelCapState(p, name),
+          })),
         }, el);
       },
       'prov-read': () => { fetchModels(); return false; },
@@ -564,7 +634,7 @@ export function configPages(ctx) {
         ctx.readModal();
         syncManualModels(m);
         const idx = m.models.length;
-        m.models.push({ name: '', on: true, manual: true });
+        m.models.push({ name: '', on: true, manual: true, caps: defaultCapState() });
         m.form[`model${idx}`] = '';
         delete m.errs.models;
         ctx.S.focus = `#pm-name-${idx}`;
@@ -599,6 +669,22 @@ export function configPages(ctx) {
       if (ctx.P.modal?.kind === 'prov' && (e.target.dataset?.field === 'url' || e.target.dataset?.field === 'key')) {
         const btn = document.getElementById('prov-read');
         if (btn) btn.hidden = !shouldShowProbeBtn(ctx.P.modal, provOf(ctx.P.modal.id));
+        return false;
+      }
+      if (e.target.dataset?.pmCap) {
+        const m = ctx.P.modal;
+        if (!m) return false;
+        ctx.readModal();
+        syncManualModels(m);
+        const idx = +e.target.dataset.i;
+        const key = e.target.dataset.pmCap;
+        const model = m.models[idx];
+        if (!model) return false;
+        model.caps = { ...(model.caps ?? defaultCapState()), [key]: Boolean(e.target.checked) };
+        if (model.name) {
+          const capOverrides = m.capOverrides ??= new Map();
+          capOverrides.set(model.name, { ...(capOverrides.get(model.name) ?? {}), [key]: Boolean(e.target.checked) });
+        }
         return false;
       }
       if (e.target.id === 'prov-filter' || e.target.dataset?.pmOn !== undefined) {

@@ -477,3 +477,49 @@ test('P1-1：Codex 实时进度不泄露命令参数、非法工具名、轮次�
   assert.ok(lines.includes('调用工具'));
   assert.ok(lines.includes('正在汇总结果'));
 });
+
+test('Codex 能力透传：main 严格禁用联网与生图，worker 按 capabilities 透传并在能力变化时重启进程', { timeout: 10_000 }, async t => {
+  const stateDir = await mkdtemp(join(tmpdir(), 'octopus-codex-caps-state-'));
+  t.after(async () => { await rm(stateDir, { recursive: true, force: true }); });
+  const { runtime, turn, launches } = await codexFixture(t, fake, { stateDir });
+  const configOf = async (agentName: string) =>
+    readFile(join(stateDir, 'host-codex', `${agentName}-ch1`, 'home', '.codex', 'config.toml'), 'utf8');
+
+  // 1) main（disableBuiltinTools: true）即使传入 capabilities 也必须锁死禁用
+  const mainExit = await runtime.start({
+    ...turn,
+    agent: { name: 'main', channel: 'ch1' },
+    disableBuiltinTools: true,
+    capabilities: { web_search: true, image_generation: true },
+  });
+  assert.equal(mainExit.code, 0);
+  const mainCfg = await configOf('main');
+  assert.match(mainCfg, /web_search = "disabled"/);
+  assert.match(mainCfg, /image_generation = false/);
+
+  // 2) worker（disableBuiltinTools: false）按 capabilities 透传 web_search 与 image_generation
+  const w1Turn: TurnRequest = {
+    ...turn,
+    agent: { name: 'w1', channel: 'ch1' },
+    disableBuiltinTools: false,
+    capabilities: { web_search: true, image_generation: true },
+  };
+  assert.equal((await runtime.start(w1Turn)).code, 0);
+  const w1CfgOn = await configOf('w1');
+  assert.match(w1CfgOn, /web_search = "live"/);
+  assert.match(w1CfgOn, /image_generation = true/);
+  const afterFirst = await launches();
+  const w1Pid1 = afterFirst.at(-1)!.pid;
+
+  // 3) 同一 worker 能力变为关闭后，指纹变化触发重建 app-server 子进程并写入禁用配置
+  assert.equal((await runtime.start({
+    ...w1Turn,
+    capabilities: { web_search: false, image_generation: false },
+  })).code, 0);
+  const w1CfgOff = await configOf('w1');
+  assert.match(w1CfgOff, /web_search = "disabled"/);
+  assert.match(w1CfgOff, /image_generation = false/);
+  const afterSecond = await launches();
+  assert.equal(afterSecond.length, afterFirst.length + 1);
+  assert.notEqual(afterSecond.at(-1)!.pid, w1Pid1);
+});

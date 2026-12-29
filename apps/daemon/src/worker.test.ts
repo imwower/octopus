@@ -960,3 +960,29 @@ test('worker.stop：清理失败持久化脱敏原因且不泄露路径或凭据
   assert.equal(sanitized, '清理工作区容器或目录失败，请检查 Docker 后重试清理');
   assert.doesNotMatch(sanitized, /\/Users\/|sk-abc|desktop\.ts/);
 });
+
+test('worker.spawn 与 worker.update 的 describe 动态暴露候选模型 capabilities', async t => {
+  const w = world(t);
+  const prov = w.providers.repository.get('prov')!;
+  w.providers.repository.save({
+    ...prov,
+    models: ['m1', 'm2'],
+    model_capabilities: {
+      m1: { web_search: true },
+      m2: { web_search: true, image_generation: true },
+    },
+  });
+  w.models.setWorkers(['prov/m1', 'prov/m2']);
+  for (const name of ['worker.spawn', 'worker.update']) {
+    const described = w.daemon.catalog.describe(name, 'main.ch1.local');
+    assert.ok(!('error' in described));
+    const parsed = z.object({ models: z.array(z.object({ ref: z.string(), capabilities: z.array(z.string()) })) }).parse(described);
+    assert.deepEqual(
+      parsed.models,
+      [
+        { ref: 'prov/m1', capabilities: ['web_search'] },
+        { ref: 'prov/m2', capabilities: ['web_search', 'image_generation'] },
+      ],
+    );
+  }
+});

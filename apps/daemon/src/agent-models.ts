@@ -3,7 +3,7 @@
 // 不设默认值；main 每一轮读，worker 派生时从可用模型里定下来。
 import { join } from 'node:path';
 import { z } from 'zod';
-import { cachedStateFile, isProviderModelEnabled, modelAgentCapability, type Provider, type Providers } from './ai-provider.ts';
+import { cachedStateFile, isProviderModelEnabled, modelActiveCapabilities, modelAgentCapability, type Provider, type Providers } from './ai-provider.ts';
 import { ensurePrivateDir, writePrivate } from './state.ts';
 
 const refSchema = z.string().refine(value => value.trim().length > 0);
@@ -29,7 +29,7 @@ export function openAgentModels(dir: string, providers: Pick<Providers, 'reposit
   const missing = (ref: string) => new Error(`模型引用不存在：${ref}；可选：${refs().join('、') || '无，请先用 pnpm provider import 导入提供商'}`);
   // Agent 能用的模型（能力没有声明为 false 的），main 派 worker 时看（第 8.2 节）。
   const available = () => providers.repository.list().flatMap(p => p.models.filter(m => isProviderModelEnabled(p, m) && modelAgentCapability(p, m) !== false).map(m => ({
-    ref: `${p.id}/${m}`, provider: { id: p.id, name: p.name },
+    ref: `${p.id}/${m}`, provider: { id: p.id, name: p.name }, capabilities: modelActiveCapabilities(p, m),
   })));
   const refs = () => available().map(m => m.ref);
 

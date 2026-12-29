@@ -18,6 +18,11 @@ export interface TurnExit {
 }
 
 // 运行一轮要的全部输入。
+export interface TurnCapabilities {
+  web_search?: boolean;
+  image_generation?: boolean;
+}
+
 export interface TurnRequest {
   agent: Pick<Agent, 'name' | 'channel'>;
   provider_id: string;
@@ -25,6 +30,7 @@ export interface TurnRequest {
   model: string;
   effort?: Effort;
   disableBuiltinTools?: boolean;
+  capabilities?: TurnCapabilities;
   signal?: AbortSignal;
   onReady?: () => void;
   onOutput?: (line: string) => void;

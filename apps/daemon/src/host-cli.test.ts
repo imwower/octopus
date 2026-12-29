@@ -5,7 +5,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { AGY_PROBE_TIMEOUT_MS, hostTurnRegistry, PROBE_TIMEOUT_MS, probeCodexModelsViaAppServer, probeHostCli, readCodexModelsCache, signalGroup, VERSION_TIMEOUT_MS } from './host-cli.ts';
+import { AGY_PROBE_TIMEOUT_MS, hostTurnRegistry, parseCodexFeaturesCapabilities, PROBE_TIMEOUT_MS, probeCodexModelsViaAppServer, probeHostCli, readCodexModelsCache, signalGroup, VERSION_TIMEOUT_MS } from './host-cli.ts';
 
 for (const matching of [true, false]) {
   test(`启动回收按进程身份判断归属（${matching ? '相符' : '已复用'}）`, { timeout: 10_000 }, async t => {
@@ -234,4 +234,94 @@ rl.on('line', line => {
   assert.equal(staticProbe.status, 'available');
   assert.equal(staticProbe.models, undefined);
   assert.equal(staticProbe.models_origin, 'static');
+});
+
+test('宿主机 CLI 能力探测：Claude 报 web_search，Codex 优先走 app-server 并回退 features list，Agy 保持保守未声明', { timeout: 10_000 }, async t => {
+  const root = mkdtempSync(join(tmpdir(), 'octopus-host-cli-caps-'));
+  const binDir = join(root, 'bin');
+  const codexHome = join(root, 'codex-home');
+  mkdirSync(binDir, { recursive: true });
+  mkdirSync(codexHome, { recursive: true });
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  assert.deepEqual(parseCodexFeaturesCapabilities('other_flag\tstable\ttrue\nimage_generation\texperimental\ttrue\n'), { image_generation: true });
+  assert.deepEqual(parseCodexFeaturesCapabilities('image_generation\texperimental\tfalse\n'), { image_generation: false });
+  assert.equal(parseCodexFeaturesCapabilities('other_flag\tstable\ttrue\n'), null);
+
+  for (const name of ['claude', 'agy']) {
+    writeFileSync(join(binDir, name), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  }
+
+  // Claude 可用时自动声明 web_search: true；不可用时不声明能力
+  const claudeOk = await probeHostCli('claude', {
+    path: binDir, fallbackDirs: [],
+    run: async (_bin, args) => args[0] === '--version'
+      ? { code: 0, stdout: '2.1.0 (Claude Code)\n', stderr: '' }
+      : { code: 0, stdout: '{"loggedIn":true}', stderr: '' },
+  });
+  assert.equal(claudeOk.status, 'available');
+  assert.deepEqual(claudeOk.capabilities, { web_search: true });
+
+  const claudeUnauth = await probeHostCli('claude', {
+    path: binDir, fallbackDirs: [],
+    run: async (_bin, args) => args[0] === '--version'
+      ? { code: 0, stdout: '2.1.0 (Claude Code)\n', stderr: '' }
+      : { code: 0, stdout: '{"loggedIn":false}', stderr: '' },
+  });
+  assert.equal(claudeUnauth.status, 'login_required');
+  assert.equal(claudeUnauth.capabilities, undefined);
+
+  // Agy 保持保守：不虚报未核实的内置能力
+  const agyOk = await probeHostCli('agy', {
+    path: binDir, fallbackDirs: [],
+    run: async (_bin, args) => args[0] === '--version'
+      ? { code: 0, stdout: '1.5.28\n', stderr: '' }
+      : { code: 0, stdout: 'Signed in', stderr: '' },
+  });
+  assert.equal(agyOk.status, 'available');
+  assert.equal(agyOk.capabilities, undefined);
+
+  // Codex 手动刷新：真实子进程 app-server 返回 model/list + modelProvider/capabilities/read
+  const fakeCodex = join(binDir, 'codex');
+  writeFileSync(fakeCodex, `#!/usr/bin/env node
+const readline = require('node:readline');
+if (process.argv[2] === '--version') { console.log('codex-cli 0.121.0'); process.exit(0); }
+if (process.argv[2] === 'login') { console.log('Logged in'); process.exit(0); }
+if (process.argv[2] === 'features' && process.argv[3] === 'list') { console.log('image_generation\\texperimental\\tfalse'); process.exit(0); }
+if (process.argv[2] !== 'app-server') process.exit(0);
+const rl = readline.createInterface({ input: process.stdin });
+rl.on('line', line => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    process.stdout.write(JSON.stringify({ id: msg.id, result: { userAgent: 'fake-codex' } }) + '\\n');
+  } else if (msg.method === 'model/list') {
+    process.stdout.write(JSON.stringify({ id: msg.id, result: { data: [{ id: 'gpt-6.3-astra', hidden: false }], nextCursor: null } }) + '\\n');
+  } else if (msg.method === 'modelProvider/capabilities/read') {
+    process.stdout.write(JSON.stringify({ id: msg.id, result: { imageGeneration: true, webSearch: true } }) + '\\n');
+  }
+});
+`, { mode: 0o755 });
+
+  const codexRpc = await probeHostCli('codex', {
+    path: binDir, fallbackDirs: [], codexHome, trigger: 'manual',
+  });
+  assert.equal(codexRpc.status, 'available');
+  assert.deepEqual(codexRpc.models, ['gpt-6.3-astra']);
+  assert.deepEqual(codexRpc.capabilities, { image_generation: true, web_search: true });
+
+  // Codex 启动探测不跑 app-server，回退 codex features list 读取 image_generation
+  const codexStartup = await probeHostCli('codex', {
+    path: binDir, fallbackDirs: [], codexHome, trigger: 'startup',
+    run: async (_bin, args) => {
+      if (args[0] === '--version') return { code: 0, stdout: 'codex-cli 0.121.0\n', stderr: '' };
+      if (args[0] === 'login') return { code: 0, stdout: 'Logged in', stderr: '' };
+      if (args[0] === 'features' && args[1] === 'list') {
+        return { code: 0, stdout: 'skip_host_skill_discovery\texperimental\tfalse\nimage_generation\texperimental\ttrue\n', stderr: '' };
+      }
+      return { code: 1, stdout: '', stderr: '' };
+    },
+  });
+  assert.equal(codexStartup.status, 'available');
+  assert.deepEqual(codexStartup.capabilities, { image_generation: true });
 });

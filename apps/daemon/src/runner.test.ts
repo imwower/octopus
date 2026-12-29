@@ -5513,3 +5513,32 @@ test('P1-2/P1-3/P1-4：main 提示词委派搜网与生图、普通频道不吞�
   await until(() => d.store.peerRuns.get(dSameText)?.state === 'completed' && idle0(d.store, mainSame)(), 'Peer 同文案兜底完成');
   assert.equal(d.store.peerRuns.get(dSameText)?.result, '已同步完成');
 });
+
+test('runner 能力透传：worker 按模型声明携带 capabilities，main 保持锁定不带 capabilities 且提示词引用动态能力字段', async t => {
+  const w = world(t);
+  const prov = w.providers.repository.get('prov')!;
+  w.providers.repository.save({
+    ...prov,
+    model_capabilities: {
+      m1: { web_search: true, image_generation: false },
+    },
+  });
+  const d = await w.boot();
+  const w1 = await d.spawnWorker();
+  w.script('main.ch1', async run => {
+    await run.list();
+    await run.call('inbox.ack', { ids: promptIds(run.request.prompt) });
+    await run.call('outbox.send', { to: w1, body: '帮我查一下资料' }, 'cap-fwd-1');
+    return COMPLETED;
+  });
+  await d.post('查资料');
+  await until(() => w.startsOf('main.ch1').length === 1 && w.startsOf('w1.ch1').length === 1, 'main 与 worker 各跑一轮');
+  const mainReq = w.startsOf('main.ch1')[0];
+  const workerReq = w.startsOf('w1.ch1')[0];
+  assert.equal(mainReq.disableBuiltinTools, true);
+  assert.equal('capabilities' in mainReq, false);
+  assert.match(mainReq.system, /capabilities/);
+  assert.equal(workerReq.disableBuiltinTools, false);
+  assert.deepEqual(workerReq.capabilities, { web_search: true, image_generation: false });
+  await d.exit();
+});

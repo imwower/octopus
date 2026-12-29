@@ -13,9 +13,16 @@ export const VERSION_TIMEOUT_MS = 5_000;
 export const PROBE_TIMEOUT_MS = 8_000;
 export const AGY_PROBE_TIMEOUT_MS = 20_000;
 export const CODEX_MODELS_TIMEOUT_MS = 8_000;
+export const CODEX_FEATURES_TIMEOUT_MS = 3_000;
+const CODEX_CAPABILITIES_RPC_TIMEOUT_MS = 1_500;
 
 export type HostProbeError = 'probe_timeout' | 'probe_failed';
 export type HostProbeModelsOrigin = 'rpc' | 'cache' | 'static';
+
+export interface DetectedHostCapabilities {
+  web_search?: boolean;
+  image_generation?: boolean;
+}
 
 export interface HostCliOptions {
   path?: string;
@@ -24,6 +31,7 @@ export interface HostCliOptions {
   fallbackDirs?: readonly string[];
   run?: (bin: string, args: string[], timeout: number) => Promise<{ code: number | null; stdout: string; stderr: string; timedOut?: boolean }>;
   probeCodexModels?: (bin: string, opts: { timeout: number; codexHome?: string }) => Promise<string[] | null>;
+  probeCodexCapabilities?: (bin: string, opts: { timeout: number; codexHome?: string }) => Promise<DetectedHostCapabilities | null>;
   trigger?: 'startup' | 'manual';
 }
 
@@ -33,6 +41,7 @@ export interface HostCliProbe {
   status: 'unchecked' | 'not_installed' | 'login_required' | 'available' | 'unavailable';
   models?: string[];
   models_origin?: HostProbeModelsOrigin;
+  capabilities?: DetectedHostCapabilities;
   error?: HostProbeError | null;
   skippedRemote?: boolean;
 }
@@ -146,22 +155,50 @@ export function readCodexModelsCache(codexHome: string): string[] | null {
   return models.length ? models : null;
 }
 
-export async function probeCodexModelsViaAppServer(
+export function parseCodexFeaturesCapabilities(stdout: string): DetectedHostCapabilities | null {
+  const out: DetectedHostCapabilities = {};
+  for (const rawLine of stripVTControlCharacters(stdout).split('\n')) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const match = line.match(/^([a-z0-9_]+)\s+.*\b(true|false)\s*$/i);
+    if (!match) continue;
+    const name = match[1].toLowerCase();
+    const enabled = match[2].toLowerCase() === 'true';
+    if (name === 'image_generation') out.image_generation = enabled;
+    else if (name === 'web_search') out.web_search = enabled;
+  }
+  return Object.keys(out).length ? out : null;
+}
+
+function parseCodexProviderCapabilities(raw: unknown): DetectedHostCapabilities | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  const out: DetectedHostCapabilities = {};
+  const webSearch = typeof obj.webSearch === 'boolean' ? obj.webSearch
+    : typeof obj.web_search === 'boolean' ? obj.web_search : undefined;
+  const imageGen = typeof obj.imageGeneration === 'boolean' ? obj.imageGeneration
+    : typeof obj.image_generation === 'boolean' ? obj.image_generation : undefined;
+  if (webSearch !== undefined) out.web_search = webSearch;
+  if (imageGen !== undefined) out.image_generation = imageGen;
+  return Object.keys(out).length ? out : null;
+}
+
+async function probeCodexViaAppServer(
   bin: string,
-  { timeout = CODEX_MODELS_TIMEOUT_MS, codexHome }: { timeout?: number; codexHome?: string } = {},
-): Promise<string[] | null> {
+  { timeout = CODEX_MODELS_TIMEOUT_MS, codexHome, includeCapabilities = false }: { timeout?: number; codexHome?: string; includeCapabilities?: boolean } = {},
+): Promise<{ models: string[] | null; capabilities: DetectedHostCapabilities | null }> {
   const env = codexHome ? { ...process.env, CODEX_HOME: codexHome } : process.env;
   let child: ReturnType<typeof spawn>;
   try {
     child = spawn(bin, ['app-server', '--listen', 'stdio://'], { stdio: ['pipe', 'pipe', 'ignore'], env });
   } catch {
-    return null;
+    return { models: null, capabilities: null };
   }
   const stdin = child.stdin;
   const stdout = child.stdout;
   if (!stdin || !stdout) {
     try { child.kill('SIGKILL'); } catch {}
-    return null;
+    return { models: null, capabilities: null };
   }
   const rpc = createJsonRpc({ stdin, stdout }, { jsonrpcField: false });
   const ac = new AbortController();
@@ -190,9 +227,15 @@ export async function probeCodexModelsViaAppServer(
       seenCursors.add(parsed.nextCursor);
       cursor = parsed.nextCursor;
     }
-    return models.length ? models : null;
+    let capabilities: DetectedHostCapabilities | null = null;
+    if (includeCapabilities) {
+      const capSignal = AbortSignal.any([ac.signal, AbortSignal.timeout(Math.min(timeout, CODEX_CAPABILITIES_RPC_TIMEOUT_MS))]);
+      capabilities = await rpc.request<unknown>('modelProvider/capabilities/read', {}, capSignal)
+        .then(parseCodexProviderCapabilities, () => null);
+    }
+    return { models: models.length ? models : null, capabilities };
   } catch {
-    return null;
+    return { models: null, capabilities: null };
   } finally {
     clearTimeout(timer);
     rpc.close();
@@ -206,6 +249,14 @@ export async function probeCodexModelsViaAppServer(
       child.once('exit', () => clearTimeout(killTimer));
     }
   }
+}
+
+export async function probeCodexModelsViaAppServer(
+  bin: string,
+  { timeout = CODEX_MODELS_TIMEOUT_MS, codexHome }: { timeout?: number; codexHome?: string } = {},
+): Promise<string[] | null> {
+  const result = await probeCodexViaAppServer(bin, { timeout, codexHome, includeCapabilities: false });
+  return result.models;
 }
 
 export async function probeHostCli(runtime: HostRuntime, opts: HostCliOptions = {}): Promise<HostCliProbe> {
@@ -229,7 +280,9 @@ export async function probeHostCli(runtime: HostRuntime, opts: HostCliOptions = 
     try {
       const auth: unknown = JSON.parse(result.stdout);
       if (auth && typeof auth === 'object' && 'loggedIn' in auth && typeof auth.loggedIn === 'boolean') {
-        return { ...info, status: auth.loggedIn ? 'available' : 'login_required' };
+        return auth.loggedIn
+          ? { ...info, status: 'available', capabilities: { web_search: true } }
+          : { ...info, status: 'login_required' };
       }
     } catch (error) {
       if (!(error instanceof SyntaxError)) throw error;
@@ -243,22 +296,44 @@ export async function probeHostCli(runtime: HostRuntime, opts: HostCliOptions = 
     if (runtime === 'codex') {
       const codexHome = resolveCodexHome(opts);
       const explicitCodexHome = opts.codexHome ?? (opts.home ? codexHome : process.env.CODEX_HOME || undefined);
+      let rpcModels: string[] | null = null;
+      let capabilities: DetectedHostCapabilities | null = null;
       if (opts.trigger !== 'startup') {
-        const probe = opts.probeCodexModels ?? (opts.run ? undefined : probeCodexModelsViaAppServer);
-        if (probe) {
-          const rpcModels = await probe(cli_path, { timeout: CODEX_MODELS_TIMEOUT_MS, codexHome: explicitCodexHome }).catch(() => null);
-          if (rpcModels?.length) {
-            return { ...info, status: 'available', models: rpcModels, models_origin: 'rpc' };
+        if (opts.probeCodexModels) {
+          rpcModels = await opts.probeCodexModels(cli_path, { timeout: CODEX_MODELS_TIMEOUT_MS, codexHome: explicitCodexHome }).catch(() => null);
+          if (opts.probeCodexCapabilities) {
+            capabilities = await opts.probeCodexCapabilities(cli_path, { timeout: CODEX_MODELS_TIMEOUT_MS, codexHome: explicitCodexHome }).catch(() => null);
+          }
+        } else if (opts.probeCodexCapabilities) {
+          capabilities = await opts.probeCodexCapabilities(cli_path, { timeout: CODEX_MODELS_TIMEOUT_MS, codexHome: explicitCodexHome }).catch(() => null);
+        } else if (!opts.run) {
+          const probed = await probeCodexViaAppServer(cli_path, { timeout: CODEX_MODELS_TIMEOUT_MS, codexHome: explicitCodexHome, includeCapabilities: true });
+          rpcModels = probed.models;
+          capabilities = probed.capabilities;
+        }
+      }
+      if (capabilities?.image_generation === undefined) {
+        const featuresResult = await invoke(['features', 'list'], CODEX_FEATURES_TIMEOUT_MS);
+        if (featuresResult.code === 0) {
+          const featureCaps = parseCodexFeaturesCapabilities(featuresResult.stdout);
+          if (featureCaps) {
+            capabilities = { ...featureCaps, ...(capabilities ?? {}) };
           }
         }
       }
+      const capsField = capabilities && Object.keys(capabilities).length ? { capabilities } : {};
+      if (rpcModels?.length) {
+        return { ...info, status: 'available', models: rpcModels, models_origin: 'rpc', ...capsField };
+      }
       const cached = readCodexModelsCache(codexHome);
       if (cached?.length) {
-        return { ...info, status: 'available', models: cached, models_origin: 'cache' };
+        return { ...info, status: 'available', models: cached, models_origin: 'cache', ...capsField };
       }
-      return { ...info, status: 'available', models_origin: 'static' };
+      return { ...info, status: 'available', models_origin: 'static', ...capsField };
     }
-    return { ...info, status: 'available' };
+    return runtime === 'claude'
+      ? { ...info, status: 'available', capabilities: { web_search: true } }
+      : { ...info, status: 'available' };
   }
   const needsLogin = /not logged in|not authenticated|unauthenticated|login required|authentication required|(?:please|must|need to) (?:log[ -]?in|sign[ -]?in|authenticate)|(?:^|\D)401(?:\D|$)/i;
   const status = runtime !== 'agy' || needsLogin.test(`${result.stdout}\n${result.stderr}`) ? 'login_required' : 'unavailable';

@@ -9,7 +9,7 @@ import { z } from 'zod';
 import { CmdError } from '@octopus/catalog';
 import { agentAddress, callerOf, locateAgent, parseAgent, RESTRICTED_TRIGGERER, rowTriggerer, sanitizeChannelBody, userAccountOf, type Agent } from './address.ts';
 import { agentId } from './host-cli.ts';
-import { clearQuotaCooldown, markQuotaExhausted, type ProviderRepository } from './ai-provider.ts';
+import { clearQuotaCooldown, markQuotaExhausted, modelTurnCapabilities, type ProviderRepository } from './ai-provider.ts';
 import type { AgentModels } from './agent-models.ts';
 import type { AgentConfig } from './agent-config.ts';
 import type { Daemon, Register } from './index.ts';
@@ -577,7 +577,7 @@ export function systemPrompt(agent: Agent, duties = BUILTIN_DUTIES[agent.role].j
   return [duties, ...RUNTIME_ROLE_HINTS[agent.role], ...autoRunLines, ...PUBLIC_RULES, ...RUNTIME_PUBLIC_RULES,
     '需要定制当前用户系统界面或页面协助操作时，先调用 ui.manifest 获取前端变量、沙盒能力（js / runtime:wasm）与数据源契约，再用 ui.snapshot/ui.navigate/ui.act/ui.draft_save 预览，并经 ui.confirm 交由真人审批拍板；自定义视图与挂件优先显式声明 scope（channel.top 默认排除跨节点协作频道，除非显式包含 channel_kinds: ["peer"]）；壁纸、主题与布局切换优先用 presets + apply_preset（ui.preset_apply）确定性执行，不要发聊天 [视图操作]；常规界面优先 HTML/CSS，3D/粒子等重型图形用单线程 WebGL2 <canvas> 搭轻量 HTML HUD 浮层并保持局域网 HTTP 兼容。',
     agent.role === 'main'
-      ? '宿主 CLI 内置工具已禁用（含命令执行、文件读写、联网搜索、生图等），本角色只能通过 Octopus MCP 工具进行调度、查询与沟通；需要联网搜索、生图、执行命令、读写文件或操作代码/浏览器时，一律派给 worker 执行，并让 worker 将生成的图片或文件经 artifact.save 持久化后回传引用，由你通过 channel.post 作为附件发到频道。'
+      ? '宿主 CLI 内置工具已禁用（含命令执行、文件读写、联网搜索、生图等），本角色只能通过 Octopus MCP 工具进行调度、查询与沟通；需要联网搜索、生图、执行命令、读写文件或操作代码/浏览器时，一律派给 worker 执行（按 worker.spawn 候选模型的 capabilities 选择具备 web_search / image_generation 能力的模型），并让 worker 将生成的图片或文件经 artifact.save 持久化后回传引用，由你通过 channel.post 作为附件发到频道。'
       : 'CLI 自带工具在宿主机上以当前用户权限运行。',
     `你是 Octopus 里的 Agent，地址 ${agent.address}，在频道 ${agent.channel}。本频道的 main 是 ${main}。`,
     ...(appContext ? [appContext] : []),
@@ -1219,8 +1219,9 @@ export function createRunner({ store, mailbox, daemon, turns, models, providers,
               },
             }
           : undefined;
+        const turnCapabilities = agent.role === 'main' ? undefined : modelTurnCapabilities(resolved.provider, resolved.model);
         const execution = selected.start({
-          signal: abort.signal, disableBuiltinTools: agent.role === 'main', agent, provider_id: resolved.provider.id, session_id: record.session_id, model: resolved.model, effort, system: systemPrompt(agent, duties, buildAppIndex(store, agent, appAvailability), autoRun, buildSkillIndex(store, agent.project)), url: url(), token, prompt, revoke,
+          signal: abort.signal, disableBuiltinTools: agent.role === 'main', ...(turnCapabilities ? { capabilities: turnCapabilities } : {}), agent, provider_id: resolved.provider.id, session_id: record.session_id, model: resolved.model, effort, system: systemPrompt(agent, duties, buildAppIndex(store, agent, appAvailability), autoRun, buildSkillIndex(store, agent.project)), url: url(), token, prompt, revoke,
           onReady,
           onOutput: line => { if (activity.get(agent.address) === live) output(agent.address, line); },
           onTextDelta,

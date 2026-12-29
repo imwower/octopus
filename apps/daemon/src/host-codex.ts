@@ -107,7 +107,10 @@ export function createHostCodexRuntime(options: HostCliOptions): RunnerContainer
           'features.view_image': false,
           'sandbox_workspace_write.network_access': false,
           web_search: 'disabled',
-        } : {}),
+        } : {
+          ...(turn.capabilities?.web_search !== undefined ? { web_search: turn.capabilities.web_search ? 'live' : 'disabled' } : {}),
+          ...(turn.capabilities?.image_generation !== undefined ? { 'features.image_generation': turn.capabilities.image_generation } : {}),
+        }),
         ...(turn.effort ? { model_reasoning_effort: turn.effort === 'max' ? 'xhigh' : turn.effort } : {}),
         mcp_servers: {
           octopus: {
@@ -515,7 +518,8 @@ export function createHostCliRuntime(
           const argv = typeof args === 'function' ? await args(turn, binary) : args;
           const fingerprint = createHash('sha256').update(JSON.stringify([
             binary, argv, cwd, PROCESS_ENV.map(key => process.env[key]), turn.provider_id,
-            ...(jsonrpcField ? [turn.effort === undefined] : [turn.model, turn.effort]), turn.disableBuiltinTools, turn.system,
+            ...(jsonrpcField ? [turn.effort === undefined] : [turn.model, turn.effort]), turn.disableBuiltinTools,
+            turn.disableBuiltinTools ? null : (turn.capabilities ?? null), turn.system,
           ])).digest('hex');
           proc = processes.get(id);
           if (proc && (proc.fingerprint !== fingerprint || proc.logicalSessionId !== turn.session_id
