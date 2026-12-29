@@ -3990,6 +3990,16 @@ test('Gen UI 聊天内交互块：渲染、决策点击锁定、表单校验与�
       ],
     },
   });
+  const dupMsg = store.insert({
+    project: ch.project, channel: ch.id, from: `chat.${ch.id}.local`, to: 'channel', kind: 'message',
+    body: '发布申请\n• 应用：demo\n• 版本：v1.2', status: 'done', request_id: null, chain_id: null, hops: 0, created_at: new Date().toISOString(), origin: 'chat',
+    ui: {
+      version: 1, title: '发布申请',
+      blocks: [
+        { type: 'card', title: '发布申请', blocks: [{ type: 'text', content: '应用：demo\n版本：v1.2' }] },
+      ],
+    },
+  });
   store.close();
 
   const b = boot(base);
@@ -3997,8 +4007,12 @@ test('Gen UI 聊天内交互块：渲染、决策点击锁定、表单校验与�
   b.fields['#login-pass'] = PASSWORD;
   b.act('login');
   await b.until(new RegExp(`data-genui-msg="${actionMsg.id}"`), '渲染交互块');
+  await b.until(new RegExp(`data-genui-msg="${dupMsg.id}"`), '渲染重复正文卡片');
   assert.match(b.html(), /class="genui-bar-svg"/);
   assert.doesNotMatch(b.html(), /class="genui[^"]*"[^>]*style=/);
+  assert.match(b.html(), /<div class="md" translate="no"><p>请选择方案<\/p><\/div>/, '独立引导语正文照常渲染');
+  assert.doesNotMatch(b.html(), /class="md"[^>]*><p>发布申请/, '与卡片标题和内容重复的 body 不重复渲染');
+  assert.match(b.html(), new RegExp(`<div class="genui-title" translate="no">发布申请</div>[\\s\\S]*<span class="genui-card-title" translate="no">发布申请</span>`));
 
   const meBubbles = html => html.split('<div class="msg ').slice(1).filter(s => /^me(?:\s|")/.test(s));
   const initialMeCount = meBubbles(b.html()).length;

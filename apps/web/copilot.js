@@ -4786,7 +4786,8 @@ window.OCTO_COPILOT = (() => {
             ? window.OCTO_GENUI.renderUiBlock(m.ui, { messageId: m.id, answer: m.ui_answer, busy: Boolean(m.busy), error: m.error })
             : '';
           const sysI18n = m.ui?._system_i18n === true;
-          const textHtml = m.body
+          const hideText = Boolean(uiHtml && m.body && window.OCTO_GENUI?.isRedundantBody?.(m.body, m.ui));
+          const textHtml = m.body && !hideText
             ? `<div class="copilot-msg-text${useMd ? ' md' : ''}"${sysI18n ? '' : ' translate="no"'}>${useMd ? renderMarkdown(m.body, m) : esc(m.body)}</div>`
             : '';
           const attHtml = m.attachmentsHtml || '';

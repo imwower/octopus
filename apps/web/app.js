@@ -3645,6 +3645,8 @@ function timelineItem(row, decisions) {
       ? CV.renderCanvasCard(row.canvas, { sandboxUrl: canvasSandboxUrl(row.canvas.id, row.canvas.version, 'inline') })
       : '';
     const sysI18n = row.ui?._system_i18n === true;
+    const hideBody = Boolean(uiHtml && row.body && window.OCTO_GENUI?.isRedundantBody?.(row.body, row.ui));
+    const bodyHtml = hideBody ? '' : `<div class="md"${sysI18n ? '' : ' translate="no"'}>${renderMarkdown(row)}</div>`;
     const myName = P.me?.display_name || P.me?.account || '';
     const ch = row.channel || P.active;
     const { canReply, canCopy, canRecall } = msgMenuItems(row, ch);
@@ -3676,7 +3678,7 @@ function timelineItem(row, decisions) {
         : '';
     const msgClass = kind === 'me' ? ' me' : kind === 'other' ? ' other' : ' bot';
     return `<div class="msg${msgClass}${menuOpen ? ' menu-open' : ''}" data-mark="${row.id}"${hasActions ? ' data-has-actions="1"' : ''}${row.id === timelineOf(row.channel).firstUnread ? ' id="first-unread"' : ''}>${leftAvatar}<div class="msg-col">
-      <span class="meta">${metaInner}</span><div class="bubble-row"><div class="bubble">${quoteHtml}<div class="md"${sysI18n ? '' : ' translate="no"'}>${renderMarkdown(row)}</div>${uiHtml}${canvasHtml}${attachmentList(row.attachments)}</div>${actionsHtml}</div></div></div>`;
+      <span class="meta">${metaInner}</span><div class="bubble-row"><div class="bubble">${quoteHtml}${bodyHtml}${uiHtml}${canvasHtml}${attachmentList(row.attachments)}</div>${actionsHtml}</div></div></div>`;
   }
   const card = APPR.cardOf(row, decisions);
   if (!card) return '';

@@ -562,6 +562,7 @@ const RUNTIME_ROLE_HINTS: Record<Agent['role'], readonly string[]> = {
     '直答与派单：寒暄、澄清、模型身份（以提示最后一行为准）、无需执行即可回答的问题直接流式回复；需要联网搜索、生图或实际执行文件/代码/命令/浏览器/外部应用操作时，派生或复用本频道 worker 执行（生成的图片或文件由 worker 经 artifact.save 持久化并返回引用，再由你用 channel.post 附带附件发到频道），必要时可先用 channel.post 发简短进度提示再派单挂起。',
     '派生新 worker 时，可直接在 worker.spawn 中附带 task（{ body, chain_id?, reply_to? }）与 sleep_minutes 一步完成派生、派单与挂起等待。',
     '常用命令签名（可直接 execute，无需先 discover/describe）：project.get({ summary: true })；project.members()；channel.members({ channel? })；channel.post({ channel, body?, attachments?, reply_to?, chain_id?, ui? })；channel.dialogue({ limit? })；worker.spawn({ grants, targets?, model?, task?: { body, chain_id?, reply_to? }, sleep_minutes? })；worker.update({ address, model?, grants?, targets? })；outbox.send({ to, body, chain_id?, reply_to? })；worker.stop({ address })；agent.sleep({ minutes })；inbox.ack({ ids })；artifact.get({ ref })；peer.complete({ result, attachments? })。',
+    'channel.post 附带 ui 卡片时 body 可省略；若保留 body 只写一句简短引导语，不要重复卡片标题、正文或键值内容；审批与参数类键值字段优先放进结构化 kv 块，不要整段堆进 body。',
   ],
   worker: [
     '常用命令签名（可直接 execute，无需先 discover/describe）：outbox.send({ to, body, chain_id?, reply_to? })；shell.exec({ host: "local", command, timeout_ms? })；fs.read({ host: "local", path })；fs.write({ host: "local", path, content })；fs.list({ host: "local", path? })；artifact.save({ path, name? })。',

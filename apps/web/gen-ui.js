@@ -229,5 +229,60 @@ window.OCTO_GENUI = (() => {
     return null;
   }
 
-  return { renderUiBlock, collectUiForm, validateUiForm };
+  // 正文与卡片文案重复判定：用于抑制同一气泡上方重复渲染的 body。
+  const redundantPunctRe = /[•·\-–—*:：]/g;
+  const normalizeTextLines = value => String(value ?? '')
+    .replace(/\r\n?/g, '\n')
+    .split('\n')
+    .map(line => line.replace(redundantPunctRe, ' ').replace(/\s+/g, ' ').trim())
+    .filter(Boolean);
+
+  function collectBlockText(block, out) {
+    if (!block || typeof block !== 'object') return;
+    if (Array.isArray(block)) {
+      for (const child of block) collectBlockText(child, out);
+      return;
+    }
+    if (block.title) out.push(block.title);
+    if (block.badge) out.push(block.badge);
+    if (block.content) out.push(block.content);
+    if (block.submit_label) out.push(block.submit_label);
+    if (Array.isArray(block.items)) {
+      for (const item of block.items) {
+        if (!item || typeof item !== 'object') continue;
+        if (item.label) out.push(item.label);
+        if (item.value !== undefined && item.value !== null) out.push(String(item.value));
+        if (item.delta) out.push(item.delta);
+        if (item.unit) out.push(item.unit);
+      }
+    }
+    if (Array.isArray(block.fields)) {
+      for (const field of block.fields) {
+        if (!field || typeof field !== 'object') continue;
+        if (field.label) out.push(field.label);
+        if (Array.isArray(field.options)) {
+          for (const option of field.options) if (option?.label) out.push(option.label);
+        }
+      }
+    }
+    if (Array.isArray(block.blocks)) collectBlockText(block.blocks, out);
+  }
+
+  function uiPlainText(spec) {
+    if (!spec || typeof spec !== 'object') return '';
+    const out = [];
+    if (spec.title) out.push(spec.title);
+    collectBlockText(spec.blocks, out);
+    return out.join('\n');
+  }
+
+  function isRedundantBody(body, spec) {
+    const bodyLines = normalizeTextLines(body).map(line => line.replace(/\s+/g, ''));
+    if (!bodyLines.length) return false;
+    const haystack = normalizeTextLines(uiPlainText(spec)).join('').replace(/\s+/g, '');
+    if (!haystack) return false;
+    return bodyLines.every(line => haystack.includes(line));
+  }
+
+  return { renderUiBlock, collectUiForm, validateUiForm, uiPlainText, isRedundantBody };
 })();

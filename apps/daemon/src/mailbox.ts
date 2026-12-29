@@ -1942,10 +1942,10 @@ export function createMailbox({ store, turns, maxWorkers = 5, claimTimeoutMs = 1
 
       add({
         name: 'channel.post',
-        description: '在频道发一条消息。\nuser 从界面发，消息进本频道 main 的 inbox 并开启一条链路；main 回复用户，只能发到自己所在频道，不进任何 inbox，系统会自动脱敏内部标识。\nmain 需要展示方案对比、指标/图例、决策选项或简短参数表单时，可附带声明式 JSON 交互块 ui（支持 card/stack/text/kv/metrics/chart/actions/form，总大小 <= 16 KiB，节点 <= 40，深度 <= 5）。按钮或表单可通过 ui.manifest 所述 exec 绑定服务端白名单动作。',
+        description: '在频道发一条消息。\nuser 从界面发，消息进本频道 main 的 inbox 并开启一条链路；main 回复用户，只能发到自己所在频道，不进任何 inbox，系统会自动脱敏内部标识。\nmain 需要展示方案对比、指标/图例、决策选项或简短参数表单时，可附带声明式 JSON 交互块 ui（支持 card/stack/text/kv/metrics/chart/actions/form，总大小 <= 16 KiB，节点 <= 40，深度 <= 5）。按钮或表单可通过 ui.manifest 所述 exec 绑定服务端白名单动作。提供 ui 时 body 可省略；若保留 body 只写一句简短引导语，不重复卡片标题、正文或键值内容，审批与参数类键值字段优先用 kv 块展示而非长段文本。',
         schema: z.strictObject({
           channel: text,
-          body: z.string().trim().optional(),
+          body: z.string().trim().describe('可省略；附带 ui 时仅写简短引导语，不重复卡片内容').optional(),
           attachments: z.array(text).max(10).optional(),
           reply_to: z.int().positive().optional(),
           chain_id: text.optional(),

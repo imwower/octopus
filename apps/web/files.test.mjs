@@ -539,6 +539,43 @@ test('GenUI text 块按安全 Markdown 渲染并保留单行换行、列表与�
   assert.match(css, /\.genui-text\s+pre,\s*\.genui-text\s+:not\(pre\)\s*>\s*code\s*\{[^}]*background:\s*var\(--sunken\)/);
 });
 
+test('GenUI 卡片正文重复判定：重复标题与内容时抑制 body，含额外引导语时保留', () => {
+  const ctx = vm.createContext({ window: { OCTO_MARKDOWN: markdown } });
+  vm.runInContext(read('gen-ui.js').toString(), ctx);
+  const { uiPlainText, isRedundantBody } = ctx.window.OCTO_GENUI;
+
+  const cardSpec = {
+    version: 1,
+    title: '发布申请',
+    blocks: [{
+      type: 'card',
+      title: '发布申请',
+      blocks: [
+        { type: 'text', content: '发布申请\n• 应用：demo\n• 版本：v1.2' },
+        { type: 'kv', items: [{ label: '申请人', value: 'Alice' }] },
+      ],
+    }],
+  };
+  const plain = uiPlainText(cardSpec);
+  assert.match(plain, /发布申请/);
+  assert.match(plain, /应用：demo/);
+  assert.match(plain, /申请人/);
+  assert.match(plain, /Alice/);
+
+  // Image #73/#71 场景：body 与卡片标题和文本块完全重复
+  assert.equal(isRedundantBody('发布申请\n• 应用：demo\n• 版本：v1.2', cardSpec), true);
+  assert.equal(isRedundantBody('• 发布申请\n• 应用：demo', cardSpec), true);
+  // kv 键值被重复写进 body 也抑制
+  assert.equal(isRedundantBody('申请人：Alice', cardSpec), true);
+  // 卡片之外的引导语或补充信息必须保留
+  assert.equal(isRedundantBody('请确认以下发布单：', cardSpec), false);
+  assert.equal(isRedundantBody('请确认以下发布单：\n• 应用：demo\n• 版本：v1.2', cardSpec), false);
+  assert.equal(isRedundantBody('补充：请在下班前完成审批', cardSpec), false);
+  // 没有卡片文案或空 body 不触发抑制
+  assert.equal(isRedundantBody('', cardSpec), false);
+  assert.equal(isRedundantBody('发布申请', {}), false);
+});
+
 test('截屏与录屏：控制栏图标、选区与标注计算、视频附件展示和无音频当前页共享约束', () => {
   const ctx = vm.createContext({ window: {}, navigator: {}, console });
   vm.runInContext(read('capture.js').toString(), ctx);
