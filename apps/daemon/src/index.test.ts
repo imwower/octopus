@@ -510,18 +510,20 @@ test('/browser/vnc/<id>：登出立即以 4401 关闭，daemon 关闭时以 1001
   assert.deepEqual(closed, ['sess-1', 'sess-1']);
 });
 
-test('/browser/vnc/<id>：查会话期间登出或客户端断开，不升级', { timeout: 5000 }, async t => {
+test('/browser/vnc/<id>：查会话期间登出、客户端断开或握手失败，不升级且释放预占租期', { timeout: 5000 }, async t => {
   const gates: ((attach: VncAttach | null) => void)[] = [];
   let attached = 0;
+  let canceled = 0;
   const f = await vncFixture(t, () => new Promise(resolve => gates.push(resolve)));
-  const attach: VncAttach = () => { attached++; };
-  // 期间登出：回 401
+  const attach: VncAttach = Object.assign(() => { attached++; }, { cancel() { canceled++; } });
+  // 期间登出：回 401 并调用 cancel
   const pending = upgrade(f.base, '/browser/vnc/sess-1', { cookie: f.cookie, origin: f.origin });
   while (gates.length < 1) await new Promise(resolve => setImmediate(resolve));
   assert.equal((await fetch(`${f.base}/logout`, { method: 'POST', headers: { cookie: f.cookie } })).status, 200);
   gates[0](attach);
   assert.equal(await statusOf(await pending), 401);
-  // 期间客户端断开：不升级，不调用 attach
+  assert.equal(canceled, 1);
+  // 期间客户端断开：不升级，不调用 attach，调用 cancel
   const login = await fetch(`${f.base}/login`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ account: 'admin', password: 'test-password' }) });
   const cookie = (login.headers.get('set-cookie') ?? '').split(';')[0];
   const req = httpRequest(`${f.base}/browser/vnc/sess-1`, {
@@ -535,6 +537,14 @@ test('/browser/vnc/<id>：查会话期间登出或客户端断开，不升级', 
   gates[1](attach);
   await new Promise(resolve => setTimeout(resolve, 50));
   assert.equal(attached, 0);
+  assert.equal(canceled, 2);
+  // 握手失败（426 Upgrade Required）：不调用 attach，调用 cancel
+  const badHandshake = upgrade(f.base, '/browser/vnc/sess-1', { cookie, origin: f.origin, 'sec-websocket-version': '8' });
+  while (gates.length < 3) await new Promise(resolve => setImmediate(resolve));
+  gates[2](attach);
+  assert.equal(await statusOf(await badHandshake), 426);
+  assert.equal(attached, 0);
+  assert.equal(canceled, 3);
 });
 
 

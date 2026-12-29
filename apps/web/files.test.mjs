@@ -307,11 +307,12 @@ test('系统异常告警文案全模板中英日翻译，动态参数与未知�
     ['OpenAI 原生工具执行失败', ['OpenAI']],
     ['OpenAI 原生轮次处理失败', ['OpenAI']],
 
-    // schedules / peer / ui
+    // schedules / peer / ui / browser
     ['计划调度失败', []],
     ['计划运行失败（run_12345）', ['run_12345']],
     ['节点协作处理失败', []],
     ['交互动作执行失败，消息 42，错误 EXECUTION_FAILED', ['42', 'EXECUTION_FAILED']],
+    ['空闲浏览器 chrome 自动停止失败', ['chrome']],
 
     // bootloader
     ['octopus:v2 上次健康检查没有通过，继续运行 octopus:v1。换一个镜像引用才会再试', ['octopus:v2', 'octopus:v1']],

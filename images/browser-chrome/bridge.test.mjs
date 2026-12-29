@@ -148,6 +148,8 @@ function createFakeChromeProcess(behavior = {}) {
   child.sendCdp = send;
 
   let buf = '';
+  let controlPlaneWedged = false;
+  let answeredReady = false;
   cdpIn.setEncoding('utf8');
   cdpIn.on('data', (chunk) => {
     buf += chunk;
@@ -157,6 +159,14 @@ function createFakeChromeProcess(behavior = {}) {
       buf = buf.slice(idx + 1);
       child.cdpCalls.push(msg.method);
 
+      if (behavior.exitBeforeReady && !answeredReady) {
+        child.exitCode = 1;
+        cdpIn.destroy();
+        cdpOut.end();
+        stderr.end();
+        queueMicrotask(() => child.emit('exit', 1, null));
+        return;
+      }
       if (behavior.corruptOnMethod === msg.method) {
         cdpOut.write('{not-valid-json\0');
         return;
@@ -165,13 +175,24 @@ function createFakeChromeProcess(behavior = {}) {
         cdpOut.end();
         return;
       }
-      if (behavior.hangMethods?.includes(msg.method)) {
-        // 模拟渲染器或网络子进程假死：控制面或导航请求挂死不回包。
+      if (behavior.wedgeAllOnMethod === msg.method) {
+        controlPlaneWedged = true;
+      }
+      if (controlPlaneWedged || behavior.hangMethods?.includes(msg.method)) {
+        // 模拟渲染器或控制面假死：控制面或指定请求挂死不回包。
+        continue;
+      }
+      if (msg.method === 'Page.navigate' && behavior.hangNavigateUrls?.includes(msg.params?.url)) {
         continue;
       }
 
       if (msg.method === 'Target.getTargets') {
-        send({ id: msg.id, result: { targetInfos: [...targets.values()] } });
+        const reply = () => {
+          answeredReady = true;
+          send({ id: msg.id, result: { targetInfos: [...targets.values()] } });
+        };
+        if (!answeredReady && behavior.delayReadyMs) setTimeout(reply, behavior.delayReadyMs);
+        else reply();
       } else if (msg.method === 'Target.createTarget') {
         const targetId = `page-${nextTarget++}`;
         // 复现 Chromium 新建未提交目标：初始 url/title 为空串。
@@ -251,7 +272,7 @@ test('控制面或导航初始化假死时快速失败并自动重启自愈，�
         assert.ok(args.includes(`--user-data-dir=${profileDir}`));
         const index = spawned.length;
         const child = index === 0
-          ? createFakeChromeProcess({ hangMethods: [wedgedStage], ignoreSigterm: true })
+          ? createFakeChromeProcess({ wedgeAllOnMethod: wedgedStage, ignoreSigterm: true })
           : createFakeChromeProcess();
         spawned.push(child);
         if (index === 0) {
@@ -457,4 +478,263 @@ test('真实脱离进程组自愈：假死父子进程拒收 SIGTERM 时升级 S
   assert.throws(() => process.kill(helperPid, 0), { code: 'ESRCH' });
 
   await bridge.stop();
+});
+
+test('P1-1 慢导航与控制面假死解耦：Target.getTargets 健康时 Page.navigate/reload 超时仅回 TIMEOUT 不误杀 Chrome，控制面无响应才重启自愈', async (t) => {
+  // (a) 慢站点 Page.navigate / Page.reload 超时，但 Target.getTargets 健康 -> 返回 TIMEOUT，仅关闭失败的新页，保留 Chrome 与既有标签页
+  const slowProfile = mkdtempSync(join(tmpdir(), 'octopus-chrome-p1-1a-'));
+  t.after(() => rmSync(slowProfile, { recursive: true, force: true }));
+
+  const spawnedSlow = [];
+  const slowBridge = createBrowserBridge({
+    profileDir: slowProfile,
+    controlTimeoutMs: 80,
+    healthProbeTimeoutMs: 50,
+    navCommitTimeoutMs: 70,
+    navTimeoutMs: 300,
+    killGraceMs: 40,
+    logLine: () => {},
+    spawnImpl: () => {
+      const child = createFakeChromeProcess({
+        hangNavigateUrls: ['https://example.com/slow-ttfb'],
+        hangMethods: ['Page.reload'],
+      });
+      spawnedSlow.push(child);
+      return child;
+    },
+  });
+  t.after(() => slowBridge.stop());
+
+  await slowBridge.start();
+  const goodTab = await slowBridge.dispatch(JSON.stringify({
+    id: 1,
+    method: 'new_page',
+    params: { url: 'https://example.com/fast' },
+  }));
+  assert.equal(goodTab.error, undefined);
+  const keepPageId = goodTab.result.page_id;
+
+  const slowNav = await slowBridge.dispatch(JSON.stringify({
+    id: 2,
+    method: 'new_page',
+    params: { url: 'https://example.com/slow-ttfb' },
+  }));
+  assert.equal(slowNav.error?.code, 'TIMEOUT');
+  assert.match(slowNav.error?.message ?? '', /Page\.navigate timed out/);
+  assert.equal(spawnedSlow.length, 1);
+  assert.deepEqual(spawnedSlow[0].signals, []);
+  assert.ok(spawnedSlow[0].cdpCalls.includes('Target.closeTarget'));
+
+  const slowReload = await slowBridge.dispatch(JSON.stringify({
+    id: 3,
+    method: 'navigate',
+    params: { page_id: keepPageId, action: 'reload' },
+  }));
+  assert.equal(slowReload.error?.code, 'TIMEOUT');
+  assert.match(slowReload.error?.message ?? '', /Page\.reload timed out/);
+  assert.equal(spawnedSlow.length, 1);
+  assert.deepEqual(spawnedSlow[0].signals, []);
+
+  // 既有标签页仍然存活可正常访问
+  const stillAlive = await slowBridge.dispatch(JSON.stringify({
+    id: 4,
+    method: 'snapshot',
+    params: { page_id: keepPageId },
+  }));
+  assert.equal(stillAlive.error, undefined);
+  assert.equal(stillAlive.result?.url, 'https://example.com/fast');
+
+  // (b) Page.navigate 挂死且独立 Target.getTargets 探针也挂死 -> 判定控制面假死，重启并在下一请求自愈
+  const wedgedProfile = mkdtempSync(join(tmpdir(), 'octopus-chrome-p1-1b-'));
+  t.after(() => rmSync(wedgedProfile, { recursive: true, force: true }));
+
+  const spawnedWedged = [];
+  const wedgedBridge = createBrowserBridge({
+    profileDir: wedgedProfile,
+    controlTimeoutMs: 80,
+    healthProbeTimeoutMs: 45,
+    navCommitTimeoutMs: 60,
+    navTimeoutMs: 300,
+    killGraceMs: 40,
+    logLine: () => {},
+    spawnImpl: () => {
+      const child = spawnedWedged.length === 0
+        ? createFakeChromeProcess({ wedgeAllOnMethod: 'Page.navigate' })
+        : createFakeChromeProcess();
+      spawnedWedged.push(child);
+      return child;
+    },
+  });
+  t.after(() => wedgedBridge.stop());
+
+  await wedgedBridge.start();
+  const wedgedNav = await wedgedBridge.dispatch(JSON.stringify({
+    id: 10,
+    method: 'new_page',
+    params: { url: 'https://example.com/wedged' },
+  }));
+  assert.equal(wedgedNav.error?.code, 'BROWSER_RESTARTED');
+
+  const recoveredNav = await wedgedBridge.dispatch(JSON.stringify({
+    id: 11,
+    method: 'new_page',
+    params: { url: 'https://example.com/recovered' },
+  }));
+  assert.equal(recoveredNav.error, undefined);
+  assert.equal(recoveredNav.result?.url, 'https://example.com/recovered');
+  assert.equal(spawnedWedged.length, 2);
+});
+
+test('P1-2 补起进程就绪前退出不引发后台无限重启风暴，并发请求共享同一在途启动 Promise', async (t) => {
+  const profileDir = mkdtempSync(join(tmpdir(), 'octopus-chrome-p1-2-'));
+  t.after(() => rmSync(profileDir, { recursive: true, force: true }));
+
+  const spawned = [];
+  let mode = 'healthy';
+  const bridge = createBrowserBridge({
+    profileDir,
+    controlTimeoutMs: 80,
+    killGraceMs: 30,
+    logLine: () => {},
+    spawnImpl: () => {
+      let behavior = {};
+      if (mode === 'exit_before_ready') behavior = { exitBeforeReady: true };
+      else if (mode === 'slow_ready') behavior = { delayReadyMs: 40 };
+      const child = createFakeChromeProcess(behavior);
+      spawned.push(child);
+      return child;
+    },
+  });
+  t.after(() => bridge.stop());
+
+  await bridge.start();
+  assert.equal(spawned.length, 1);
+
+  // 已就绪实例意外崩溃 -> 仅触发 1 次后台自动补起；若替换进程就绪前再次退出，必须收敛停止，不得无限循环重启
+  mode = 'exit_before_ready';
+  spawned[0].exitCode = 139;
+  spawned[0].stdio[3].destroy();
+  spawned[0].stdio[4].end();
+  spawned[0].emit('exit', 139, null);
+
+  await new Promise((r) => setTimeout(r, 150));
+  assert.equal(spawned.length, 2);
+
+  // 3 个并发请求在启动失败时共享同一次在途启动，不排队连续拉起 3 次
+  const failedBatch = await Promise.all([
+    bridge.dispatch(JSON.stringify({ id: 1, method: 'ping' })),
+    bridge.dispatch(JSON.stringify({ id: 2, method: 'ping' })),
+    bridge.dispatch(JSON.stringify({ id: 3, method: 'ping' })),
+  ]);
+  for (const res of failedBatch) assert.equal(res.error?.code, 'BROWSER_UNAVAILABLE');
+  assert.equal(spawned.length, 3);
+
+  // 恢复正常但慢就绪：3 个并发请求共享同一个在途 startupPromise，仅拉起 1 个新进程并全部成功
+  mode = 'slow_ready';
+  const okBatch = await Promise.all([
+    bridge.dispatch(JSON.stringify({ id: 4, method: 'ping' })),
+    bridge.dispatch(JSON.stringify({ id: 5, method: 'ping' })),
+    bridge.dispatch(JSON.stringify({ id: 6, method: 'new_page', params: { url: 'https://example.com/shared' } })),
+  ]);
+  assert.equal(spawned.length, 4);
+  assert.deepEqual(okBatch[0], { id: 4, result: { ok: true } });
+  assert.deepEqual(okBatch[1], { id: 5, result: { ok: true } });
+  assert.equal(okBatch[2].result?.url, 'https://example.com/shared');
+});
+
+test('P1-3 旧进程组未退净前严禁清理 Singleton 锁或双开 Chrome，确认 ESRCH 后再清锁恢复', async (t) => {
+  const profileDir = mkdtempSync(join(tmpdir(), 'octopus-chrome-p1-3-'));
+  t.after(() => rmSync(profileDir, { recursive: true, force: true }));
+  mkdirSync(join(profileDir, 'Default'), { recursive: true });
+  writeFileSync(join(profileDir, 'Default', 'Cookies'), 'persisted-cookies');
+
+  let oldGroupAlive = true;
+  const groupSignals = [];
+  const spawned = [];
+
+  const bridge = createBrowserBridge({
+    profileDir,
+    controlTimeoutMs: 60,
+    killGraceMs: 35,
+    logLine: () => {},
+    killImpl: (targetPid, sig) => {
+      if (targetPid === -4100) {
+        groupSignals.push(sig);
+        if (!oldGroupAlive) {
+          throw Object.assign(new Error('kill ESRCH'), { code: 'ESRCH' });
+        }
+        return true;
+      }
+      return process.kill(targetPid, sig);
+    },
+    spawnImpl: () => {
+      const index = spawned.length;
+      const child = index === 0
+        ? createFakeChromeProcess({ wedgeAllOnMethod: 'Target.createTarget' })
+        : createFakeChromeProcess();
+      if (index === 0) {
+        child.pid = 4100;
+        child.detachedGroup = true;
+        // 主进程即便已退出，脱离进程组内仍有子进程卡在内核态未退净（未达 ESRCH）
+        symlinkSync('active-host-4100', join(profileDir, 'SingletonLock'));
+        symlinkSync('987654321', join(profileDir, 'SingletonCookie'));
+        writeFileSync(join(profileDir, 'SingletonSocket'), '');
+      }
+      spawned.push(child);
+      return child;
+    },
+  });
+  t.after(() => {
+    oldGroupAlive = false;
+    return bridge.stop();
+  });
+
+  await bridge.start();
+  assert.equal(spawned.length, 1);
+
+  // 触发第 1 个实例控制面超时回收；模拟主进程在 SIGKILL 后退出但同 PGID 子进程仍存活
+  const wedged = await bridge.dispatch(JSON.stringify({
+    id: 1,
+    method: 'new_page',
+    params: { url: 'https://example.com/a' },
+  }));
+  assert.equal(wedged.error?.code, 'BROWSER_RESTARTED');
+  spawned[0].exitCode = null;
+  spawned[0].signalCode = 'SIGKILL';
+  spawned[0].emit('exit', null, 'SIGKILL');
+
+  // 等待后台自动回收的 SIGTERM + SIGKILL 宽限期走完
+  await new Promise((r) => setTimeout(r, 120));
+  assert.ok(groupSignals.includes('SIGTERM'));
+  assert.ok(groupSignals.includes('SIGKILL'));
+  // 旧 PGID 仍存活：严禁拉起第 2 个 Chrome，且 Singleton* 锁必须原样保留
+  assert.equal(spawned.length, 1);
+  for (const lockName of ['SingletonLock', 'SingletonSocket', 'SingletonCookie']) {
+    assert.ok(lstatSync(join(profileDir, lockName)));
+  }
+
+  // 旧 PGID 仍未退净时再次请求：先复查并补发信号，确认仍存活则报错拒绝，依旧不删锁不双开
+  const signalCountBeforeRetry = groupSignals.filter((s) => s === 'SIGKILL').length;
+  const blocked = await bridge.dispatch(JSON.stringify({ id: 2, method: 'ping' }));
+  assert.equal(blocked.error?.code, 'BROWSER_UNAVAILABLE');
+  assert.ok(groupSignals.filter((s) => s === 'SIGKILL').length > signalCountBeforeRetry);
+  assert.equal(spawned.length, 1);
+  for (const lockName of ['SingletonLock', 'SingletonSocket', 'SingletonCookie']) {
+    assert.ok(lstatSync(join(profileDir, lockName)));
+  }
+
+  // 旧 PGID 终于完全退净（返回 ESRCH）：下次请求自动清理残留 Singleton* 锁并成功拉起新 Chrome
+  oldGroupAlive = false;
+  const recovered = await bridge.dispatch(JSON.stringify({
+    id: 3,
+    method: 'new_page',
+    params: { url: 'https://example.com/recovered' },
+  }));
+  assert.equal(recovered.error, undefined);
+  assert.equal(recovered.result?.url, 'https://example.com/recovered');
+  assert.equal(spawned.length, 2);
+  for (const lockName of ['SingletonLock', 'SingletonSocket', 'SingletonCookie']) {
+    assert.throws(() => lstatSync(join(profileDir, lockName)), { code: 'ENOENT' });
+  }
+  assert.equal(readFileSync(join(profileDir, 'Default', 'Cookies'), 'utf8'), 'persisted-cookies');
 });

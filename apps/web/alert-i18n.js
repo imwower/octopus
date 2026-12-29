@@ -558,6 +558,13 @@ const MESSAGE_RULES = [
     m => `インタラクティブ操作の実行に失敗しました（メッセージ ${m[1]}、エラー ${m[2]}）`,
   ],
 
+  // browser
+  [
+    /^空闲浏览器 (\S+) 自动停止失败$/,
+    m => `Failed to auto-stop idle browser ${m[1]}`,
+    m => `アイドル状態のブラウザ ${m[1]} の自動停止に失敗しました`,
+  ],
+
   // credential-refresh event notification
   [
     /^凭证 (.+) 刷新失败事件通知异常$/,

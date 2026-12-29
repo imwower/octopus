@@ -441,6 +441,79 @@ test('noVNC 最后一人断开后才开始计算空闲时间', async t => {
   assert.equal(w.fake.running.size, 0);
 });
 
+test('P1-4 noVNC 接入与空闲到期串行防竞态：容器检查期间到期定时器触发不误停，握手取消或异常自动释放并重新计时', async t => {
+  const w = leaseWorld(t);
+  ok(await w.user('browsers.start', { name: 'chrome' }));
+  await w.advance(HOUR - 10);
+
+  // 复现竞态：vnc() 已进入串行门禁并正在检查容器存活，此时 1 小时空闲定时器恰好到期触发。
+  const origIsRunning = w.container.isRunning;
+  const enteredInspect = Promise.withResolvers<void>();
+  const finishInspect = Promise.withResolvers<void>();
+  w.container.isRunning = async (...args) => {
+    enteredInspect.resolve();
+    await finishInspect.promise;
+    return origIsRunning(...args);
+  };
+
+  const pendingAttach = w.browser.vnc('svc:chrome');
+  await enteredInspect.promise;
+  // 推进时钟跨过原定到期点，使空闲回收回调排队在 vnc() 门禁之后。
+  await w.advance(20);
+  w.container.isRunning = origIsRunning;
+  finishInspect.resolve();
+
+  const attach = await pendingAttach;
+  assert.ok(attach);
+  // 握手完成（attach(ws) 调用）前即使再推进 1 小时，预占的 viewer 租期也必须阻止回收。
+  await w.advance(HOUR);
+  assert.ok(w.fake.running.has('svc-chrome'));
+
+  let onWsClose: (() => void) | undefined;
+  const makeWs = (): BinarySocket => ({
+    sendBinary: () => true,
+    onData() {},
+    onDrain() {},
+    onClose(fn) { onWsClose = fn; },
+    close() {},
+    closed: false,
+  });
+  attach(makeWs());
+  await w.advance(2 * HOUR);
+  assert.ok(w.fake.running.has('svc-chrome'));
+
+  // 断开连接后重新按 1 小时空闲计时回收。
+  assert.ok(onWsClose);
+  onWsClose();
+  await w.advance(HOUR - 1);
+  assert.ok(w.fake.running.has('svc-chrome'));
+  await w.advance(1);
+  assert.equal(w.fake.running.size, 0);
+
+  // 握手阶段失败或连接提前中断（调用 attach.cancel()）须立即释放预占租期并重新安排空闲回收。
+  ok(await w.user('browsers.start', { name: 'chrome' }));
+  const canceledAttach = await w.browser.vnc('svc:chrome');
+  assert.ok(canceledAttach);
+  canceledAttach.cancel?.();
+  await w.advance(HOUR - 1);
+  assert.ok(w.fake.running.has('svc-chrome'));
+  await w.advance(1);
+  assert.equal(w.fake.running.size, 0);
+
+  // attachVnc 同步抛错时也必须释放租期，不得泄漏 viewers 计数导致永久不回收。
+  ok(await w.user('browsers.start', { name: 'chrome' }));
+  const origAttachVnc = w.container.attachVnc;
+  w.container.attachVnc = () => { throw new Error('exec attach failed'); };
+  const throwingAttach = await w.browser.vnc('svc:chrome');
+  assert.ok(throwingAttach);
+  assert.throws(() => throwingAttach(makeWs()), /exec attach failed/);
+  w.container.attachVnc = origAttachVnc;
+  await w.advance(HOUR - 1);
+  assert.ok(w.fake.running.has('svc-chrome'));
+  await w.advance(1);
+  assert.equal(w.fake.running.size, 0);
+});
+
 test('daemon 退出取消回收，保留容器供下次接管', async t => {
   const w = leaseWorld(t);
   w.fake.running.add('svc-firefox');

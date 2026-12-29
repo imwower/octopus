@@ -986,6 +986,7 @@ window.OCTO_I18N = (() => {
     ['点击你打开的页面上第一个匹配 CSS 选择器的元素；点击触发了跳转时等新页面加载完。返回点击后的网址和标题。连接中断或超时时返回错误，点击可能已经生效。', 'Click the first element matching a CSS selector on an open page, waiting for navigation if triggered, and return the resulting URL and title.', '開いているページで CSS セレクタに一致する最初の要素をクリックし、遷移が発生した場合は読み込み完了を待って URL とタイトルを返します。'],
     ['在你打开的页面上第一个匹配 CSS 选择器的输入框里输入文字（插入到当前光标处）。输入的文字照常记入执行记录，密码等敏感内容请让用户在浏览器画面里自己输入。', 'Type text at the cursor in the first input matching a CSS selector on an open page; typed text is logged, so ask users to enter passwords directly in the browser.', '開いているページで CSS セレクタに一致する最初の入力欄のカーソル位置へ文字を入力します。入力内容は記録されるため、パスワードなどの機密情報はユーザーがブラウザ画面で直接入力してください。'],
     ['关闭你打开的一个页面。', 'Close one of your open pages.', '開いているページを 1 つ閉じます。'],
+    ['从现在起延长运行中浏览器的保留时间（默认 60 分钟，1 到 180 分钟），不缩短已有期限。返回 running、expires_at 和 remaining_sec，已停止时不会启动。', 'Extend a running browser retention window from now (default 60 min, 1-180 min) without shortening an existing deadline; returns running, expires_at, and remaining_sec without starting a stopped browser.', '現在時刻から稼働中ブラウザの保持時間を延長します（既定 60 分、1〜180 分、既存期限は短縮しません）。running・expires_at・remaining_sec を返し、停止中は起動しません。'],
     ['读取网页或 HTTP 接口的文本响应。', 'Fetch the text response from a web page or HTTP endpoint.', 'Web ページまたは HTTP エンドポイントのテキスト応答を取得します。'],
     ['提取网页标题和可读正文。', 'Extract the title and readable main content of a web page.', 'Web ページのタイトルと本文を抽出します。'],
     // 全局用户、多人群聊与统一预授权/审批

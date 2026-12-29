@@ -3046,7 +3046,7 @@ test('浏览器：容器引擎与内置应用指令', { timeout: 60000 }, async 
   await b.quiet();
   assert.deepEqual((await browser()).config, { allow_domains: ['docs.example.com'], deny_domains: ['private.example.com'] });
   b.act('svc-detail-tab', { v: 'cmds' });
-  assert.equal((b.html().match(/data-act="svc-cmd-toggle"/g) ?? []).length, 10);
+  assert.equal((b.html().match(/data-act="svc-cmd-toggle"/g) ?? []).length, 11);
   assert.ok((await browser()).engines.some(e => e.engine === 'container:chrome'));
   b.act('svc-cmd-toggle', { v: 'browser|browser.click' });
   await b.until(/data-v="browser\|browser\.click" aria-label="启用 browser\.click">/, '禁用浏览器指令');

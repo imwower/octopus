@@ -23,6 +23,7 @@ const CHROME_ENV = {
 };
 const OP_TIMEOUT_MS = 60_000;
 const CONTROL_TIMEOUT_MS = 10_000;
+const HEALTH_PROBE_TIMEOUT_MS = 5_000;
 const NAV_COMMIT_TIMEOUT_MS = 15_000;
 const NAV_TIMEOUT_MS = 30_000;
 const VISIBILITY_PROBE_MS = 800;
@@ -40,6 +41,10 @@ const HEAVY_CDP_METHODS = new Set([
   'Page.reload',
   'Page.captureScreenshot',
   'Accessibility.getFullAXTree',
+]);
+const NAV_COMMIT_CDP_METHODS = new Set([
+  'Page.navigate',
+  'Page.reload',
 ]);
 
 export class RpcError extends Error {
@@ -276,19 +281,19 @@ export function createPageCloser(call, forget) {
 
 // ---------- Chromium 进程组与 CDP 自愈桥 ----------
 
-function pgidExists(pgid) {
+function pgidExists(pgid, killImpl) {
   try {
-    process.kill(-pgid, 0);
+    killImpl(-pgid, 0);
     return true;
   } catch (err) {
     return err?.code !== 'ESRCH';
   }
 }
 
-function signalProcessGroup(child, detachedGroup, sig) {
+function signalProcessGroup(child, detachedGroup, sig, killImpl) {
   if (detachedGroup && typeof child.pid === 'number' && child.pid > 0) {
     try {
-      process.kill(-child.pid, sig);
+      killImpl(-child.pid, sig);
       return;
     } catch (err) {
       if (err?.code === 'ESRCH') return;
@@ -305,8 +310,10 @@ export function createBrowserBridge(options = {}) {
   const chromeArgs = options.chromeArgs ?? buildChromeArgs(profileDir);
   const chromeEnv = options.chromeEnv ?? CHROME_ENV;
   const spawnImpl = options.spawnImpl ?? spawn;
+  const killImpl = options.killImpl ?? process.kill.bind(process);
   const opTimeoutMs = options.opTimeoutMs ?? OP_TIMEOUT_MS;
   const controlTimeoutMs = options.controlTimeoutMs ?? CONTROL_TIMEOUT_MS;
+  const healthProbeTimeoutMs = options.healthProbeTimeoutMs ?? Math.min(HEALTH_PROBE_TIMEOUT_MS, controlTimeoutMs);
   const navCommitTimeoutMs = options.navCommitTimeoutMs ?? NAV_COMMIT_TIMEOUT_MS;
   const navTimeoutMs = options.navTimeoutMs ?? NAV_TIMEOUT_MS;
   const visibilityProbeMs = options.visibilityProbeMs ?? VISIBILITY_PROBE_MS;
@@ -316,44 +323,45 @@ export function createBrowserBridge(options = {}) {
 
   let stopping = false;
   let currentInst = null;
+  let launchingInst = null;
+  let lingeringInst = null;
+  let startupPromise = null;
   let cdpNextId = 1;
   let lifecycle = Promise.resolve();
-  let lifecycleDepth = 0;
 
   const logBridgeError = (msg) => logLine(`[bridge] ERROR ${msg}`);
 
   function runInLifecycle(fn) {
-    lifecycleDepth++;
-    const next = lifecycle.then(fn, fn).finally(() => {
-      lifecycleDepth--;
-    });
+    const next = lifecycle.then(fn, fn);
     lifecycle = next.then(() => {}, () => {});
     return next;
   }
 
   function cleanSingletonLocks() {
-    // 上一个实例被杀后残留的单实例锁（多为悬空符号链接）会让新进程误以为已有浏览器在跑。
+    // 上一个实例确认退净后残留的单实例锁（多为悬空符号链接）会让新进程误以为已有浏览器在跑。
     for (const name of SINGLETON_FILES) rmSync(`${profileDir}/${name}`, { force: true });
   }
 
   function isGroupAlive(inst) {
     if (!inst.childExited) return true;
     if (inst.detachedGroup && typeof inst.child.pid === 'number' && inst.child.pid > 0) {
-      return pgidExists(inst.child.pid);
+      return pgidExists(inst.child.pid, killImpl);
     }
     return false;
   }
 
-  async function waitGroupExit(inst, timeoutMs) {
+  async function waitForProcessGroupExit(inst, timeoutMs) {
     const deadline = Date.now() + timeoutMs;
-    let timer;
-    const timedOut = new Promise((resolve) => {
-      timer = setTimeout(() => resolve(true), timeoutMs);
-    });
-    try {
-      await Promise.race([inst.exitPromise, timedOut]);
-    } finally {
-      clearTimeout(timer);
+    if (!inst.childExited) {
+      let timer;
+      const timedOut = new Promise((resolve) => {
+        timer = setTimeout(() => resolve(true), timeoutMs);
+      });
+      try {
+        await Promise.race([inst.exitPromise, timedOut]);
+      } finally {
+        clearTimeout(timer);
+      }
     }
     while (isGroupAlive(inst) && Date.now() < deadline) {
       await delay(Math.min(20, Math.max(1, deadline - Date.now())));
@@ -362,23 +370,34 @@ export function createBrowserBridge(options = {}) {
   }
 
   async function stopInstance(inst) {
-    if (!inst) return;
+    if (!inst) return true;
     try {
       inst.child.stdio?.[3]?.destroy();
     } catch {}
-    if (isGroupAlive(inst)) {
-      signalProcessGroup(inst.child, inst.detachedGroup, 'SIGTERM');
-      if (!(await waitGroupExit(inst, killGraceMs)) && isGroupAlive(inst)) {
-        signalProcessGroup(inst.child, inst.detachedGroup, 'SIGKILL');
-        await waitGroupExit(inst, killGraceMs);
+    let exited = !isGroupAlive(inst);
+    if (!exited) {
+      if (!inst.sigkillSent) {
+        signalProcessGroup(inst.child, inst.detachedGroup, 'SIGTERM', killImpl);
+        exited = await waitForProcessGroupExit(inst, killGraceMs);
+      }
+      if (!exited && isGroupAlive(inst)) {
+        inst.sigkillSent = true;
+        signalProcessGroup(inst.child, inst.detachedGroup, 'SIGKILL', killImpl);
+        exited = await waitForProcessGroupExit(inst, killGraceMs);
       }
     }
+    if (!exited) {
+      lingeringInst = inst;
+      return false;
+    }
+    if (lingeringInst === inst) lingeringInst = null;
     try {
       inst.child.stdio?.[4]?.destroy();
     } catch {}
     try {
       inst.child.stderr?.destroy();
     } catch {}
+    return true;
   }
 
   function markInstanceDead(inst, reason, logError = true) {
@@ -400,21 +419,70 @@ export function createBrowserBridge(options = {}) {
     return true;
   }
 
-  function recycleInstance(inst, reason) {
-    if (!markInstanceDead(inst, reason, true)) return;
-    void runInLifecycle(async () => {
-      await stopInstance(inst);
-      if (stopping || (currentInst && !currentInst.dead)) return;
+  function startInFlight(stopFirst = null) {
+    if (startupPromise) {
+      if (!stopFirst) return startupPromise;
+      const prev = startupPromise;
+      let chained;
+      chained = prev.catch(() => {}).then(() => runInLifecycle(async () => {
+        try {
+          if (!(await stopInstance(stopFirst))) {
+            if (!stopping) logBridgeError('chromium relaunch aborted: previous process group still alive');
+            throw new RpcError('BROWSER_UNAVAILABLE', 'previous browser process group has not exited');
+          }
+          if (stopping) throw new RpcError('BROWSER_UNAVAILABLE', 'browser is shutting down');
+          if (currentInst && !currentInst.dead && currentInst.ready) return currentInst;
+          return await launchInstance();
+        } finally {
+          if (startupPromise === chained) startupPromise = null;
+        }
+      }));
+      startupPromise = chained;
+      return chained;
+    }
+    let active;
+    active = runInLifecycle(async () => {
       try {
-        await launchInstance();
-      } catch (err) {
-        logBridgeError(`chromium relaunch failed: ${formatErrorSummary(err)}`);
+        if (stopFirst && !(await stopInstance(stopFirst))) {
+          if (!stopping) logBridgeError('chromium relaunch aborted: previous process group still alive');
+          throw new RpcError('BROWSER_UNAVAILABLE', 'previous browser process group has not exited');
+        }
+        if (stopping) throw new RpcError('BROWSER_UNAVAILABLE', 'browser is shutting down');
+        if (currentInst && !currentInst.dead && currentInst.ready) return currentInst;
+        return await launchInstance();
+      } finally {
+        if (startupPromise === active) startupPromise = null;
       }
     });
+    startupPromise = active;
+    return active;
+  }
+
+  function recycleInstance(inst, reason) {
+    if (!markInstanceDead(inst, reason, true)) return;
+    if (stopping) {
+      void runInLifecycle(() => stopInstance(inst));
+      return;
+    }
+    void startInFlight(inst).catch(() => {});
+  }
+
+  function failOrRecycleInstance(inst, reason) {
+    if (stopping || inst.dead) return;
+    if (!inst.ready) {
+      inst.startupFailureReason ??= reason;
+      markInstanceDead(inst, reason, false);
+      return;
+    }
+    recycleInstance(inst, reason);
   }
 
   async function launchInstance() {
     if (stopping) throw new RpcError('BROWSER_UNAVAILABLE', 'browser is shutting down');
+    if (lingeringInst && !(await stopInstance(lingeringInst))) {
+      logBridgeError('chromium launch aborted: previous process group still alive');
+      throw new RpcError('BROWSER_UNAVAILABLE', 'previous browser process group has not exited');
+    }
     cleanSingletonLocks();
     const child = spawnImpl(chromeBin, chromeArgs, {
       env: chromeEnv,
@@ -438,7 +506,11 @@ export function createBrowserBridge(options = {}) {
         ? true
         : Boolean(child.signalCode),
       exitPromise,
+      sigkillSent: false,
+      ready: false,
       dead: false,
+      startupFailureReason: null,
+      healthProbePromise: null,
       pending: new Map(),
       listeners: new Set(),
       waiters: new Set(),
@@ -452,38 +524,45 @@ export function createBrowserBridge(options = {}) {
           return Promise.reject(new RpcError('BROWSER_RESTARTED', 'browser is restarting'));
         }
         const defaultTimeout = HEAVY_CDP_METHODS.has(method) ? navCommitTimeoutMs : controlTimeoutMs;
-        const timeoutMs = typeof callOptions === 'number'
-          ? callOptions
-          : (callOptions?.timeoutMs ?? defaultTimeout);
-        const recycleOnTimeout = typeof callOptions === 'object' && callOptions !== null && 'recycleOnTimeout' in callOptions
-          ? Boolean(callOptions.recycleOnTimeout)
-          : true;
+        const timeoutMs = callOptions?.timeoutMs ?? defaultTimeout;
+        const recycleOnTimeout = callOptions?.recycleOnTimeout ?? true;
         const input = child.stdio?.[3];
         if (!input || input.destroyed || !input.writable) {
-          recycleInstance(inst, 'CDP write pipe unavailable');
+          failOrRecycleInstance(inst, 'CDP write pipe unavailable');
           return Promise.reject(new RpcError('BROWSER_RESTARTED', 'browser restarted during the operation'));
         }
         const id = cdpNextId++;
         return new Promise((resolve, reject) => {
           const timer = setTimeout(() => {
             inst.pending.delete(id);
-            if (recycleOnTimeout) {
-              recycleInstance(inst, `${method} timed out after ${timeoutMs}ms`);
-              reject(new RpcError('BROWSER_RESTARTED', 'browser restarted after unresponsive control plane'));
-            } else {
+            if (!recycleOnTimeout) {
               reject(new RpcError('TIMEOUT', `${method} timed out`));
+              return;
             }
+            if (NAV_COMMIT_CDP_METHODS.has(method)) {
+              void probeControlPlane().then((healthy) => {
+                if (healthy) {
+                  reject(new RpcError('TIMEOUT', `${method} timed out`));
+                  return;
+                }
+                failOrRecycleInstance(inst, `${method} timed out after ${timeoutMs}ms`);
+                reject(new RpcError('BROWSER_RESTARTED', 'browser restarted after unresponsive control plane'));
+              });
+              return;
+            }
+            failOrRecycleInstance(inst, `${method} timed out after ${timeoutMs}ms`);
+            reject(new RpcError('BROWSER_RESTARTED', 'browser restarted after unresponsive control plane'));
           }, timeoutMs);
           inst.pending.set(id, { resolve, reject, timer });
           const payload = `${JSON.stringify({ id, method, params, sessionId })}\0`;
           try {
             input.write(payload, (err) => {
               if (err && inst.pending.has(id)) {
-                recycleInstance(inst, `CDP write failed (${err.code ?? 'write_error'})`);
+                failOrRecycleInstance(inst, `CDP write failed (${err.code ?? 'write_error'})`);
               }
             });
           } catch (err) {
-            recycleInstance(inst, `CDP write threw (${err?.code ?? 'write_error'})`);
+            failOrRecycleInstance(inst, `CDP write threw (${err?.code ?? 'write_error'})`);
           }
         });
       },
@@ -523,6 +602,22 @@ export function createBrowserBridge(options = {}) {
       },
     };
 
+    function probeControlPlane() {
+      if (inst.dead || stopping) return Promise.resolve(false);
+      if (!inst.healthProbePromise) {
+        inst.healthProbePromise = inst.cdp('Target.getTargets', {}, undefined, {
+          timeoutMs: healthProbeTimeoutMs,
+          recycleOnTimeout: false,
+        }).then(
+          () => !inst.dead && !stopping,
+          () => false,
+        ).finally(() => {
+          inst.healthProbePromise = null;
+        });
+      }
+      return inst.healthProbePromise;
+    }
+
     inst.closePage = createPageCloser(
       (method, params) => inst.cdp(method, params),
       (pageId) => {
@@ -536,93 +631,95 @@ export function createBrowserBridge(options = {}) {
     const onExit = (code, signal) => {
       inst.childExited = true;
       resolveExit();
-      if (!stopping && !inst.dead) {
-        recycleInstance(inst, `chromium exited (${code ?? signal ?? 'unknown'})`);
-      }
+      failOrRecycleInstance(inst, `chromium exited (${code ?? signal ?? 'unknown'})`);
     };
     child.once('exit', onExit);
     child.once('error', (err) => {
       inst.childExited = true;
       resolveExit();
-      if (!stopping && !inst.dead) {
-        recycleInstance(inst, `chromium process error (${err?.code ?? 'error'})`);
-      }
+      failOrRecycleInstance(inst, `chromium process error (${err?.code ?? 'error'})`);
     });
 
-    // ---------- CDP over --remote-debugging-pipe (fd 3 写入, fd 4 读出, 以 \0 分隔) ----------
-    const input = child.stdio?.[3];
-    const output = child.stdio?.[4];
-    if (!input || !output) {
-      markInstanceDead(inst, 'missing CDP stdio pipes', false);
-      await stopInstance(inst);
-      throw new RpcError('BROWSER_UNAVAILABLE', 'browser failed to open CDP pipe');
-    }
-
-    const onPipeClosed = (why) => {
-      if (!stopping && !inst.dead) recycleInstance(inst, why);
-    };
-    input.on('error', (err) => onPipeClosed(`CDP write pipe error (${err?.code ?? 'pipe'})`));
-    input.once('close', () => onPipeClosed('CDP write pipe closed'));
-    output.on('error', (err) => onPipeClosed(`CDP read pipe error (${err?.code ?? 'pipe'})`));
-    output.once('end', () => onPipeClosed('CDP read pipe ended'));
-    output.once('close', () => onPipeClosed('CDP read pipe closed'));
-
-    output.setEncoding('utf8');
-    let parts = [];
-    let bufferedBytes = 0;
-    output.on('data', (chunk) => {
-      if (inst.dead) return;
-      let end;
-      while ((end = chunk.indexOf('\0')) !== -1) {
-        const piece = chunk.slice(0, end);
-        bufferedBytes += piece.length;
-        if (bufferedBytes > MAX_CDP_FRAME_BYTES) {
-          parts = [];
-          bufferedBytes = 0;
-          recycleInstance(inst, 'CDP frame exceeded size limit');
-          return;
-        }
-        parts.push(piece);
-        const raw = parts.join('');
-        parts = [];
-        bufferedBytes = 0;
-        chunk = chunk.slice(end + 1);
-        let msg;
-        try {
-          msg = JSON.parse(raw);
-        } catch {
-          recycleInstance(inst, 'invalid CDP JSON frame');
-          return;
-        }
-        handleCdpMessage(inst, msg);
-        if (inst.dead) return;
-      }
-      if (chunk) {
-        bufferedBytes += chunk.length;
-        if (bufferedBytes > MAX_CDP_FRAME_BYTES) {
-          parts = [];
-          bufferedBytes = 0;
-          recycleInstance(inst, 'CDP frame exceeded size limit');
-          return;
-        }
-        parts.push(chunk);
-      }
-    });
-
+    launchingInst = inst;
     try {
+      // ---------- CDP over --remote-debugging-pipe (fd 3 写入, fd 4 读出, 以 \0 分隔) ----------
+      const input = child.stdio?.[3];
+      const output = child.stdio?.[4];
+      if (!input || !output) {
+        throw new RpcError('BROWSER_UNAVAILABLE', 'browser failed to open CDP pipe');
+      }
+
+      const onPipeClosed = (why) => failOrRecycleInstance(inst, why);
+      input.on('error', (err) => onPipeClosed(`CDP write pipe error (${err?.code ?? 'pipe'})`));
+      input.once('close', () => onPipeClosed('CDP write pipe closed'));
+      output.on('error', (err) => onPipeClosed(`CDP read pipe error (${err?.code ?? 'pipe'})`));
+      output.once('end', () => onPipeClosed('CDP read pipe ended'));
+      output.once('close', () => onPipeClosed('CDP read pipe closed'));
+
+      output.setEncoding('utf8');
+      let parts = [];
+      let bufferedBytes = 0;
+      output.on('data', (chunk) => {
+        if (inst.dead) return;
+        let end;
+        while ((end = chunk.indexOf('\0')) !== -1) {
+          const piece = chunk.slice(0, end);
+          bufferedBytes += piece.length;
+          if (bufferedBytes > MAX_CDP_FRAME_BYTES) {
+            parts = [];
+            bufferedBytes = 0;
+            failOrRecycleInstance(inst, 'CDP frame exceeded size limit');
+            return;
+          }
+          parts.push(piece);
+          const raw = parts.join('');
+          parts = [];
+          bufferedBytes = 0;
+          chunk = chunk.slice(end + 1);
+          let msg;
+          try {
+            msg = JSON.parse(raw);
+          } catch {
+            failOrRecycleInstance(inst, 'invalid CDP JSON frame');
+            return;
+          }
+          handleCdpMessage(inst, msg);
+          if (inst.dead) return;
+        }
+        if (chunk) {
+          bufferedBytes += chunk.length;
+          if (bufferedBytes > MAX_CDP_FRAME_BYTES) {
+            parts = [];
+            bufferedBytes = 0;
+            failOrRecycleInstance(inst, 'CDP frame exceeded size limit');
+            return;
+          }
+          parts.push(chunk);
+        }
+      });
+
       await inst.cdp('Target.getTargets', {}, undefined, {
         timeoutMs: controlTimeoutMs,
         recycleOnTimeout: false,
       });
+      if (stopping || inst.dead) {
+        throw new RpcError('BROWSER_UNAVAILABLE', stopping ? 'browser is shutting down' : 'browser exited before ready');
+      }
+      inst.ready = true;
+      currentInst = inst;
+      return inst;
     } catch (err) {
-      markInstanceDead(inst, 'startup readiness failed', false);
+      const detail = inst.startupFailureReason ?? formatErrorSummary(err);
+      markInstanceDead(inst, detail, false);
       await stopInstance(inst);
-      logBridgeError(`chromium startup readiness failed: ${formatErrorSummary(err)}`);
+      if (!stopping) {
+        logBridgeError(`chromium startup failed: ${sanitizeBrowserStderrLine(detail)}`);
+      }
+      if (err instanceof RpcError && err.code === 'BROWSER_UNAVAILABLE') throw err;
       throw new RpcError('BROWSER_UNAVAILABLE', 'browser failed readiness check');
+    } finally {
+      if (launchingInst === inst) launchingInst = null;
     }
-
-    currentInst = inst;
-    return inst;
   }
 
   function handleCdpMessage(inst, msg) {
@@ -646,12 +743,9 @@ export function createBrowserBridge(options = {}) {
 
   async function ensureChrome() {
     if (stopping) throw new RpcError('BROWSER_UNAVAILABLE', 'browser is shutting down');
-    if (currentInst && !currentInst.dead && lifecycleDepth === 0) return currentInst;
-    return runInLifecycle(async () => {
-      if (stopping) throw new RpcError('BROWSER_UNAVAILABLE', 'browser is shutting down');
-      if (currentInst && !currentInst.dead) return currentInst;
-      return launchInstance();
-    });
+    if (startupPromise) return startupPromise;
+    if (currentInst && !currentInst.dead && currentInst.ready) return currentInst;
+    return startInFlight();
   }
 
   async function evaluate(inst, sessionId, expression) {
@@ -1010,13 +1104,15 @@ export function createBrowserBridge(options = {}) {
     if (stopping) return;
     stopping = true;
     const active = currentInst;
+    const launching = launchingInst;
     if (active) markInstanceDead(active, 'shutdown', false);
+    if (launching && launching !== active) markInstanceDead(launching, 'shutdown', false);
     await runInLifecycle(async () => {
-      await stopInstance(active);
-      if (currentInst && currentInst !== active) {
-        const extra = currentInst;
-        markInstanceDead(extra, 'shutdown', false);
-        await stopInstance(extra);
+      for (const inst of new Set([active, launching, currentInst, lingeringInst])) {
+        if (inst) {
+          markInstanceDead(inst, 'shutdown', false);
+          await stopInstance(inst);
+        }
       }
     });
   }

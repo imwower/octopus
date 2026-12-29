@@ -315,7 +315,10 @@ export function createBrowser({ store, artifacts, container, log, emit = () => {
 
   function beginUse(name: string, kind: 'inFlightOps' | 'viewers') {
     const lease = extendLease(name, idleTtlMs, kind);
+    let released = false;
     return () => {
+      if (released) return;
+      released = true;
       lease[kind]--;
       if (leases.get(name) === lease) extendLease(name);
     };
@@ -831,7 +834,7 @@ export function createBrowser({ store, artifacts, container, log, emit = () => {
       });
     },
 
-    // docker exec 在 WebSocket 握手成功后才起。
+    // docker exec 在 WebSocket 握手成功后才起；租期占用在串行门禁内提前登记，握手放弃或失败时经 cancel 释放。
     async vnc(vncId: string): Promise<VncAttach | null> {
       const match = /^svc:(.+)$/.exec(vncId);
       const found = match && builtinBrowserTarget(match[1]);
@@ -839,10 +842,29 @@ export function createBrowser({ store, artifacts, container, log, emit = () => {
       const target = container.serviceName(found.name);
       return serviceTask<VncAttach | null>(found.name, async () => {
         if (!(await container.isRunning(target, knownEngine(found.engine).image))) return null;
-        return ws => {
-          ws.onClose(beginUse(found.name, 'viewers'));
-          container.attachVnc(target, ws);
+        let reserved: (() => void) | undefined = beginUse(found.name, 'viewers');
+        const takeReservation = () => {
+          const release = reserved;
+          reserved = undefined;
+          return release;
         };
+        return Object.assign(
+          (ws: Parameters<VncAttach>[0]) => {
+            const release = takeReservation() ?? beginUse(found.name, 'viewers');
+            ws.onClose(release);
+            try {
+              container.attachVnc(target, ws);
+            } catch (e) {
+              release();
+              throw e;
+            }
+          },
+          {
+            cancel() {
+              takeReservation()?.();
+            },
+          },
+        );
       });
     },
 

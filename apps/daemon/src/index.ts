@@ -196,8 +196,8 @@ const CANVAS_CALL_PATH = '/api/canvas/call';
 const CANVAS_GRANTS_PATH = /^\/api\/canvas\/grants(?:\/([^/?#]+?)(?:\/revoke)?)?(?:\?.*)?$/;
 const PROJECT_DELETE_PATH = /^\/api\/projects\/([^/?#]+)$/;
 const CHANNEL_DELETE_PATH = /^\/api\/channels\/([^/?#]+)$/;
-// 浏览器会话的 VNC 转发：vnc(id) 只查有没有这个会话，没有返回 null；连上游放在返回的 attach 里，握手成功后才调用。
-export type VncAttach = (ws: BinarySocket) => void;
+// 浏览器会话的 VNC 转发：vnc(id) 只查有没有这个会话，没有返回 null；连上游放在返回的 attach 里，握手成功后才调用，放弃时调 cancel 释放预占租期。
+export type VncAttach = ((ws: BinarySocket) => void) & { cancel?: () => void };
 const CMD_ENTRIES = ['discover', 'describe', 'execute', 'execute_batch'] as const;
 type Entry = typeof CMD_ENTRIES[number];
 const isEntry = (name: unknown): name is Entry => CMD_ENTRIES.some(entry => entry === name);
@@ -1687,15 +1687,33 @@ export function createDaemon({ auth, mailbox, web, pingMs, turns, onMcpCall, onA
       return;
     }
     // 客户端已断开：http server 交出连接前可能已读到对端的结束，readableEnded 为真。
-    if (socket.destroyed || socket.readableEnded) return void socket.destroy();
-    if (!identity.valid()) return refuseUpgrade(socket, 401, 'Unauthorized');
+    if (socket.destroyed || socket.readableEnded) {
+      attach?.cancel?.();
+      return void socket.destroy();
+    }
+    if (!identity.valid()) {
+      attach?.cancel?.();
+      return refuseUpgrade(socket, 401, 'Unauthorized');
+    }
     if (!attach) return refuseUpgrade(socket, 404, 'Not Found');
-    const ws = sockets.acceptBinary(request, socket, head, identity);
-    if (!ws) return;
+    let ws: BinarySocket | undefined;
+    try {
+      ws = sockets.acceptBinary(request, socket, head, identity);
+    } catch (e) {
+      attach.cancel?.();
+      console.error(`VNC 握手失败：${e instanceof Error ? `${e.name}: ${e.message}` : typeof e}`);
+      if (!socket.destroyed) socket.destroy();
+      return;
+    }
+    if (!ws) {
+      attach.cancel?.();
+      return;
+    }
     // 这里在 void 掉的 promise 里，抛出会成为未处理的拒绝。
     try {
       attach(ws);
     } catch (e) {
+      attach.cancel?.();
       console.error(`VNC 连接失败：${e instanceof Error ? `${e.name}: ${e.message}` : typeof e}`);
       ws.close(1011);
     }
