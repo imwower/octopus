@@ -1,0 +1,17 @@
+{
+  "name": "octopus-connector-dingtalk",
+  "version": "1.0.0",
+  "private": true,
+  "license": "0BSD",
+  "type": "module",
+  "scripts": {
+    "start": "node server.mjs",
+    "test": "node --test server.test.mjs"
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "dependencies": {
+    "ws": "^8.23.1"
+  }
+}

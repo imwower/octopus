@@ -1,0 +1,679 @@
+import assert from 'node:assert/strict';
+import { once } from 'node:events';
+import { createServer } from 'node:http';
+import test from 'node:test';
+import WebSocket from 'ws';
+import { openApiCmds, openApiOptionsSchema } from '../../apps/daemon/src/http-connector.ts';
+import { convertSchema, targetSchema, validateAppSchema } from '../../apps/daemon/src/connector.ts';
+import { connectorEventFrame } from '../../apps/daemon/src/events.ts';
+import { createSpugServer } from './server.mjs';
+
+const COMMIT_A = 'a'.repeat(40);
+const COMMIT_B = 'b'.repeat(40);
+const PERSONAL_TOKEN = 'synthetic-spug-personal-token-001';
+const WEB_USER = 'demo_operator';
+const WEB_PASS = 'synthetic-spug-pass-001';
+const WS_PROTOCOL = 'octopus-http-ws-v1';
+
+function encodeOptions(obj) {
+  return Buffer.from(JSON.stringify(obj), 'utf8').toString('base64url');
+}
+
+function hasForbiddenSchemaKeys(node) {
+  if (!node || typeof node !== 'object') return false;
+  if (Array.isArray(node)) return node.some(hasForbiddenSchemaKeys);
+  if (Object.hasOwn(node, 'pattern') || Object.hasOwn(node, 'patternProperties')) return true;
+  return Object.values(node).some(hasForbiddenSchemaKeys);
+}
+
+async function listen(t, server) {
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise(resolve => server.close(() => resolve())));
+  const addr = server.address();
+  return addr.port;
+}
+
+async function createMockSpug(t) {
+  let activeWebToken = 'web-token-initial';
+  let loginCalls = 0;
+  let forceExpireNextWebCall = false;
+  let executeCalls = 0;
+  let reviewCalls = 0;
+  let submitCalls = 0;
+  let nextReqId = 102;
+  let executeDelayMs = 0;
+  let execPollsAfterDispatch = new Map();
+
+  const requests = new Map([
+    ['100', {
+      id: 100,
+      deploy_id: 10,
+      app_key: 'demo_api',
+      env_key: 'staging',
+      branch: 'main',
+      commit: COMMIT_A,
+      status: '0',
+      status_alias: 'pending_review',
+      approver_ids: [1, 2],
+      reason: '',
+      message: 'Initial release',
+      created_by: 'alice',
+    }],
+    ['101', {
+      id: 101,
+      deploy_id: 10,
+      app_key: 'demo_api',
+      env_key: 'staging',
+      branch: 'release/1.0',
+      commit: COMMIT_B,
+      status: '1',
+      status_alias: 'approved',
+      approver_ids: [1],
+      reason: 'LGTM',
+      message: 'Approved release',
+      created_by: 'bob',
+      reviewed_by: 'approver_1',
+    }],
+  ]);
+
+  const sendJson = (res, status, data) => {
+    const body = JSON.stringify(data);
+    res.writeHead(status, { 'content-type': 'application/json' });
+    res.end(body);
+  };
+
+  const readBody = async req => {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    return chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {};
+  };
+
+  const server = createServer(async (req, res) => {
+    const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+    const path = url.pathname;
+
+    // Web login
+    if (req.method === 'POST' && path === '/api/account/login/') {
+      loginCalls += 1;
+      const body = await readBody(req);
+      if (body.username !== WEB_USER || body.password !== WEB_PASS) {
+        sendJson(res, 401, { data: null, error: 'Invalid credentials' });
+        return;
+      }
+      activeWebToken = `web-token-${loginCalls}`;
+      sendJson(res, 200, {
+        data: { id: 7, username: WEB_USER, nickname: 'Demo Operator', is_supper: false, access_token: activeWebToken },
+        error: '',
+      });
+      return;
+    }
+
+    // Personal API routes
+    if (path.startsWith('/api/apis/personal/')) {
+      if (req.headers.authorization !== `Bearer ${PERSONAL_TOKEN}`) {
+        sendJson(res, 401, { error: 'Unauthorized personal token' });
+        return;
+      }
+      if (req.method === 'GET' && path === '/api/apis/personal/me/') {
+        sendJson(res, 200, {
+          data: { id: 1, username: 'ci_bot', nickname: 'CI Bot', scopes: ['deploy:read', 'deploy:write'], secret_token: 'must-be-stripped' },
+          error: '',
+        });
+        return;
+      }
+      if (req.method === 'GET' && path === '/api/apis/personal/targets/') {
+        sendJson(res, 200, {
+          data: [
+            { deploy_id: 10, app_key: 'demo_api', app_name: 'Demo API', env_key: 'staging', env_name: 'Staging', is_audit: true, host_private_key: 'SHOULD_STRIP' },
+            { deploy_id: 11, app_key: 'demo_web', app_name: 'Demo Web', env_key: 'prod', env_name: 'Prod', is_audit: true, ssh_key: 'SHOULD_STRIP' },
+          ],
+          error: '',
+        });
+        return;
+      }
+      if (req.method === 'GET' && path === '/api/apis/personal/targets/10/versions/') {
+        const kind = url.searchParams.get('kind');
+        const items = kind === 'branches'
+          ? [{ name: 'main' }, { name: 'release/1.0' }]
+          : kind === 'tags'
+            ? [{ name: 'v1.0.0' }]
+            : [{ id: COMMIT_A, message: 'feat: init' }];
+        sendJson(res, 200, { data: items, error: '' });
+        return;
+      }
+      if (req.method === 'GET' && path === '/api/apis/personal/targets/10/approvers/') {
+        sendJson(res, 200, {
+          data: [{ id: 1, username: 'lead_a', nickname: 'Lead A', password: 'secret' }],
+          error: '',
+        });
+        return;
+      }
+      if (req.method === 'POST' && path === '/api/apis/personal/deploy/') {
+        const body = await readBody(req);
+        if (body.execute === false) {
+          sendJson(res, 200, {
+            data: {
+              deploy_id: body.deploy_id ?? 10,
+              app_key: body.app ?? 'demo_api',
+              env_key: body.env ?? 'staging',
+              branch: body.branch,
+              commit: body.commit ?? COMMIT_A,
+              is_audit: true,
+              approvers: [{ id: 1, username: 'lead_a', nickname: 'Lead A' }],
+            },
+            error: '',
+          });
+          return;
+        }
+        submitCalls += 1;
+        const id = nextReqId++;
+        const created = {
+          id,
+          deploy_id: body.deploy_id ?? 10,
+          app_key: body.app ?? 'demo_api',
+          env_key: body.env ?? 'staging',
+          branch: body.branch,
+          commit: body.commit,
+          status: '0',
+          status_alias: 'pending_review',
+          approver_ids: body.approver_ids ?? [1],
+          reason: '',
+          message: body.message ?? '',
+        };
+        requests.set(String(id), created);
+        sendJson(res, 200, { data: created, error: '' });
+        return;
+      }
+      if (req.method === 'GET' && path === '/api/apis/personal/requests/') {
+        sendJson(res, 200, { data: [...requests.values()], error: '' });
+        return;
+      }
+      const getReq = /^\/api\/apis\/personal\/requests\/([^/]+)\/$/.exec(path);
+      if (req.method === 'GET' && getReq) {
+        const item = requests.get(getReq[1]);
+        if (!item) { sendJson(res, 404, { error: 'Not found' }); return; }
+        if (execPollsAfterDispatch.has(getReq[1])) {
+          const left = execPollsAfterDispatch.get(getReq[1]) - 1;
+          if (left <= 0) {
+            execPollsAfterDispatch.delete(getReq[1]);
+            item.status = '3';
+            item.status_alias = 'succeeded';
+          } else {
+            execPollsAfterDispatch.set(getReq[1], left);
+          }
+        }
+        sendJson(res, 200, { data: item, error: '' });
+        return;
+      }
+      const revReq = /^\/api\/apis\/personal\/requests\/([^/]+)\/review\/$/.exec(path);
+      if (req.method === 'POST' && revReq) {
+        reviewCalls += 1;
+        const item = requests.get(revReq[1]);
+        if (!item) { sendJson(res, 404, { error: 'Not found' }); return; }
+        const body = await readBody(req);
+        item.status = body.decision === 'approve' ? '1' : '-1';
+        item.status_alias = body.decision === 'approve' ? 'approved' : 'rejected';
+        item.reason = body.reason ?? '';
+        item.reviewed_by = body.actor_external_id ?? 'reviewer';
+        sendJson(res, 200, { data: item, error: '' });
+        return;
+      }
+      const execReq = /^\/api\/apis\/personal\/requests\/([^/]+)\/execute\/$/.exec(path);
+      if (req.method === 'POST' && execReq) {
+        executeCalls += 1;
+        if (executeDelayMs > 0) await new Promise(r => setTimeout(r, executeDelayMs));
+        const item = requests.get(execReq[1]);
+        if (!item) { sendJson(res, 404, { error: 'Not found' }); return; }
+        item.status = '2';
+        item.status_alias = 'deploying';
+        execPollsAfterDispatch.set(execReq[1], 2);
+        sendJson(res, 200, { data: item, error: '' });
+        return;
+      }
+    }
+
+    // Custom review path test
+    const customRev = /^\/api\/custom\/review\/([^/]+)$/.exec(path);
+    if (req.method === 'POST' && customRev) {
+      reviewCalls += 1;
+      const item = requests.get(customRev[1]);
+      const body = await readBody(req);
+      item.status = body.decision === 'approve' ? '1' : '-1';
+      item.reason = body.reason ?? '';
+      sendJson(res, 200, { data: item, error: '' });
+      return;
+    }
+
+    // Web API routes (X-Token)
+    if (path.startsWith('/api/')) {
+      if (forceExpireNextWebCall) {
+        forceExpireNextWebCall = false;
+        sendJson(res, 401, { data: null, error: 'Token expired' });
+        return;
+      }
+      if (req.headers['x-token'] !== activeWebToken) {
+        sendJson(res, 401, { data: null, error: 'Unauthorized X-Token' });
+        return;
+      }
+      if (req.method === 'GET' && path === '/api/account/self/') {
+        sendJson(res, 200, { data: { id: 7, username: WEB_USER, nickname: 'Demo Operator', is_supper: false }, error: '' });
+        return;
+      }
+      if (req.method === 'GET' && path === '/api/app/deploy/') {
+        sendJson(res, 200, {
+          data: [{ id: 10, app_key: 'demo_api', app_name: 'Demo API', env_key: 'staging', env_name: 'Staging', is_audit: true }],
+          error: '',
+        });
+        return;
+      }
+      if (req.method === 'GET' && path === '/api/app/deploy/10/versions/') {
+        sendJson(res, 200, { data: [{ id: COMMIT_A }], error: '' });
+        return;
+      }
+      if (req.method === 'GET' && path === '/api/app/deploy/10/approvers/') {
+        sendJson(res, 200, { data: [{ id: 1, username: 'lead_a', nickname: 'Lead A' }], error: '' });
+        return;
+      }
+      if (req.method === 'GET' && path === '/api/deploy/request/') {
+        sendJson(res, 200, { data: [...requests.values()], error: '' });
+        return;
+      }
+      if (req.method === 'PATCH' && path === '/api/deploy/request/') {
+        reviewCalls += 1;
+        const body = await readBody(req);
+        const item = requests.get(String(body.id));
+        if (!item) { sendJson(res, 404, { error: 'Not found' }); return; }
+        item.status = body.is_pass ? '1' : '-1';
+        item.status_alias = body.is_pass ? 'approved' : 'rejected';
+        item.reason = body.reason ?? '';
+        sendJson(res, 200, { data: item, error: '' });
+        return;
+      }
+      const webReq = /^\/api\/deploy\/request\/([^/]+)\/$/.exec(path);
+      if (req.method === 'GET' && webReq) {
+        const item = requests.get(webReq[1]);
+        if (!item) { sendJson(res, 404, { error: 'Not found' }); return; }
+        sendJson(res, 200, { data: item, error: '' });
+        return;
+      }
+      if (req.method === 'POST' && webReq) {
+        executeCalls += 1;
+        const item = requests.get(webReq[1]);
+        item.status = '3';
+        item.status_alias = 'succeeded';
+        sendJson(res, 200, { data: item, error: '' });
+        return;
+      }
+    }
+
+    sendJson(res, 404, { error: `Unhandled mock route ${req.method} ${path}` });
+  });
+
+  const port = await listen(t, server);
+  return {
+    baseUrl: `http://127.0.0.1:${port}`,
+    requests,
+    getCounts: () => ({ loginCalls, executeCalls, reviewCalls, submitCalls }),
+    triggerWeb401Once: () => { forceExpireNextWebCall = true; },
+    setExecuteDelayMs: ms => { executeDelayMs = ms; },
+  };
+}
+
+test('OpenAPI 3.1 schema passes Octopus openApiCmds, convertSchema, targetSchema, and validateAppSchema', async t => {
+  const spugServer = createSpugServer();
+  const port = await listen(t, spugServer);
+  const res = await fetch(`http://127.0.0.1:${port}/openapi.json`);
+  assert.equal(res.status, 200);
+  const doc = await res.json();
+
+  assert.equal(doc.openapi, '3.1.0');
+  assert.equal(doc['x-octopus'].id, 'spug');
+  assert.deepEqual(doc['x-octopus'].ws, { path: '/ws', protocol: WS_PROTOCOL });
+
+  const optionsSchema = validateAppSchema(openApiOptionsSchema(doc), ['token', 'password', 'headers', 'key']);
+  assert.equal(optionsSchema.auth.mode, 'required');
+  assert.deepEqual(optionsSchema.events, ['spug.request.created', 'spug.request.reviewed', 'spug.deploy.finished']);
+  assert.ok(!optionsSchema.fields.some(f => f.name === 'base_url'));
+
+  const cmds = openApiCmds(doc);
+  assert.equal(cmds.length, 10);
+  let readCount = 0;
+  let writeCount = 0;
+
+  for (const cmd of cmds) {
+    assert.notEqual(cmd.supported, false, `${cmd.name} should be supported`);
+    assert.equal(hasForbiddenSchemaKeys(cmd.input_schema), false, `${cmd.name} must not contain pattern/patternProperties`);
+    const target = targetSchema(cmd.input_schema);
+    assert.ok(target, `${cmd.name} targetSchema failed`);
+    assert.ok(convertSchema(cmd.input_schema), `${cmd.name} convertSchema failed`);
+    if (cmd.op.startsWith('GET ')) {
+      readCount += 1;
+    } else {
+      assert.equal(cmd.op.startsWith('POST '), true);
+      writeCount += 1;
+    }
+  }
+  assert.equal(readCount, 7);
+  assert.equal(writeCount, 3);
+
+  const execCmd = cmds.find(c => c.name === 'request_execute');
+  assert.equal(execCmd?.timeout_ms, 300000);
+});
+
+test('healthz and personal mode endpoints, sensitive field stripping, deploy_submit validation & dedupe_open', async t => {
+  const mock = await createMockSpug(t);
+  const spugServer = createSpugServer({ pollWaitMs: 25 });
+  const port = await listen(t, spugServer);
+  const headers = {
+    authorization: `Bearer ${PERSONAL_TOKEN}`,
+    'x-octopus-options': encodeOptions({ upstream_url: mock.baseUrl, api_mode: 'personal' }),
+  };
+
+  // healthz requires no auth
+  const healthRes = await fetch(`http://127.0.0.1:${port}/healthz`);
+  assert.equal(healthRes.status, 200);
+  assert.deepEqual(await healthRes.json(), { ok: true, connector: 'spug' });
+
+  // me (strips secret_token)
+  const meRes = await fetch(`http://127.0.0.1:${port}/me`, { headers });
+  assert.equal(meRes.status, 200);
+  const me = await meRes.json();
+  assert.equal(me.username, 'ci_bot');
+  assert.equal('secret_token' in me, false);
+
+  // targets_list (strips host_private_key / ssh_key)
+  const targetsRes = await fetch(`http://127.0.0.1:${port}/targets?app=demo_api`, { headers });
+  assert.equal(targetsRes.status, 200);
+  const targets = await targetsRes.json();
+  assert.equal(targets.items.length, 1);
+  assert.equal(targets.items[0].deploy_id, 10);
+  assert.equal('host_private_key' in targets.items[0], false);
+
+  // target_versions & target_approvers & deploy_preview
+  const versRes = await fetch(`http://127.0.0.1:${port}/targets/10/versions?kind=branches`, { headers });
+  assert.equal(versRes.status, 200);
+  assert.equal((await versRes.json()).items.length, 2);
+
+  const appRes = await fetch(`http://127.0.0.1:${port}/targets/10/approvers`, { headers });
+  assert.equal(appRes.status, 200);
+  const approvers = await appRes.json();
+  assert.equal(approvers.items[0].username, 'lead_a');
+  assert.equal('password' in approvers.items[0], false);
+
+  const previewRes = await fetch(`http://127.0.0.1:${port}/deploy/preview?deploy_id=10&branch=main&commit=${COMMIT_A}`, { headers });
+  assert.equal(previewRes.status, 200);
+  const preview = await previewRes.json();
+  assert.equal(preview.is_audit, true);
+  assert.equal(preview.commit, COMMIT_A);
+
+  // deploy_submit rejects non-40-char hex commit
+  const badSubmit = await fetch(`http://127.0.0.1:${port}/deploy/submit`, {
+    method: 'POST',
+    headers: { ...headers, 'content-type': 'application/json' },
+    body: JSON.stringify({ deploy_id: 10, branch: 'main', commit: 'shortsha' }),
+  });
+  assert.equal(badSubmit.status, 400);
+
+  // deploy_submit dedupe_open returns existing open request (100) idempotently
+  const dedupedRes = await fetch(`http://127.0.0.1:${port}/deploy/submit`, {
+    method: 'POST',
+    headers: { ...headers, 'content-type': 'application/json' },
+    body: JSON.stringify({ deploy_id: 10, branch: 'main', commit: COMMIT_A }),
+  });
+  assert.equal(dedupedRes.status, 200);
+  const deduped = await dedupedRes.json();
+  assert.equal(deduped.deduplicated, true);
+  assert.equal(deduped.request.id, '100');
+  assert.equal(mock.getCounts().submitCalls, 0);
+
+  // deploy_submit creates new request for new commit
+  const commitC = 'c'.repeat(40);
+  const createdRes = await fetch(`http://127.0.0.1:${port}/deploy/submit`, {
+    method: 'POST',
+    headers: { ...headers, 'content-type': 'application/json' },
+    body: JSON.stringify({ deploy_id: 10, branch: 'main', commit: commitC, message: 'New build' }),
+  });
+  assert.equal(createdRes.status, 201);
+  const created = await createdRes.json();
+  assert.equal(created.deduplicated, false);
+  assert.equal(created.request.commit, commitC);
+  assert.equal(mock.getCounts().submitCalls, 1);
+});
+
+test('request_review enforces expected_commit 409, idempotency, custom review_path, and never triggers execute', async t => {
+  const mock = await createMockSpug(t);
+  const spugServer = createSpugServer({ pollWaitMs: 25 });
+  const port = await listen(t, spugServer);
+  const headers = {
+    authorization: `Bearer ${PERSONAL_TOKEN}`,
+    'x-octopus-options': encodeOptions({
+      upstream_url: mock.baseUrl,
+      api_mode: 'personal',
+      review_path: '/api/custom/review/{request_id}',
+    }),
+    'content-type': 'application/json',
+  };
+
+  // Mismatched expected_commit -> 409
+  const mismatch = await fetch(`http://127.0.0.1:${port}/requests/100/review`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ decision: 'approve', expected_commit: COMMIT_B }),
+  });
+  assert.equal(mismatch.status, 409);
+
+  // Approve 100 (0 -> 1)
+  const approved = await fetch(`http://127.0.0.1:${port}/requests/100/review`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ decision: 'approve', expected_commit: COMMIT_A, reason: 'Approved in test' }),
+  });
+  assert.equal(approved.status, 200);
+  const appBody = await approved.json();
+  assert.equal(appBody.idempotent, false);
+  assert.equal(appBody.request.status, '1');
+  assert.equal(mock.getCounts().executeCalls, 0);
+
+  // Repeating approve on status=1 returns 200 idempotent: true without calling upstream review again
+  const repeat = await fetch(`http://127.0.0.1:${port}/requests/100/review`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ decision: 'approve', expected_commit: COMMIT_A }),
+  });
+  assert.equal(repeat.status, 200);
+  const repBody = await repeat.json();
+  assert.equal(repBody.idempotent, true);
+  assert.equal(mock.getCounts().reviewCalls, 1);
+  assert.equal(mock.getCounts().executeCalls, 0);
+});
+
+test('request_execute enforces status=1, expected_commit, wait polling, and already_dispatched idempotency', async t => {
+  const mock = await createMockSpug(t);
+  const spugServer = createSpugServer({ pollWaitMs: 20 });
+  const port = await listen(t, spugServer);
+  const headers = {
+    authorization: `Bearer ${PERSONAL_TOKEN}`,
+    'x-octopus-options': encodeOptions({ upstream_url: mock.baseUrl, api_mode: 'personal' }),
+    'content-type': 'application/json',
+  };
+
+  // Request 100 is still pending review (status=0) -> 409
+  const notApproved = await fetch(`http://127.0.0.1:${port}/requests/100/execute`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({}),
+  });
+  assert.equal(notApproved.status, 409);
+
+  // Request 101 is approved (status=1), mismatch commit -> 409
+  const wrongCommit = await fetch(`http://127.0.0.1:${port}/requests/101/execute`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ expected_commit: COMMIT_A }),
+  });
+  assert.equal(wrongCommit.status, 409);
+
+  // Execute 101 with wait: true -> polls until terminal succeeded (status=3)
+  const execRes = await fetch(`http://127.0.0.1:${port}/requests/101/execute`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ expected_commit: COMMIT_B, wait: true, timeout_sec: 10 }),
+  });
+  assert.equal(execRes.status, 200);
+  const execBody = await execRes.json();
+  assert.equal(execBody.already_dispatched, false);
+  assert.equal(execBody.request.status, '3');
+  assert.equal(execBody.request.terminal, true);
+  assert.equal(execBody.request.success, true);
+  assert.equal(mock.getCounts().executeCalls, 1);
+
+  // Calling execute again on succeeded request returns already_dispatched: true without re-triggering
+  const replayRes = await fetch(`http://127.0.0.1:${port}/requests/101/execute`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ expected_commit: COMMIT_B }),
+  });
+  assert.equal(replayRes.status, 200);
+  const replayBody = await replayRes.json();
+  assert.equal(replayBody.already_dispatched, true);
+  assert.equal(mock.getCounts().executeCalls, 1);
+});
+
+test('web mode logs in via Basic Auth, caches X-Token, refreshes single-flight on 401, and reviews via PATCH', async t => {
+  const mock = await createMockSpug(t);
+  const spugServer = createSpugServer({ pollWaitMs: 20 });
+  const port = await listen(t, spugServer);
+  const headers = {
+    authorization: `Basic ${Buffer.from(`${WEB_USER}:${WEB_PASS}`).toString('base64')}`,
+    'x-octopus-options': encodeOptions({ upstream_url: mock.baseUrl, api_mode: 'web' }),
+  };
+
+  // First call logs in once
+  const me1 = await fetch(`http://127.0.0.1:${port}/me`, { headers });
+  assert.equal(me1.status, 200);
+  assert.equal((await me1.json()).mode, 'web');
+  assert.equal(mock.getCounts().loginCalls, 1);
+
+  // Second call reuses cached X-Token
+  const preview = await fetch(`http://127.0.0.1:${port}/deploy/preview?app=demo_api&env=staging&branch=main`, { headers });
+  assert.equal(preview.status, 200);
+  assert.equal((await preview.json()).commit, COMMIT_A);
+  assert.equal(mock.getCounts().loginCalls, 1);
+
+  // Force 401 -> single-flight refresh & retry succeeds
+  mock.triggerWeb401Once();
+  const rev = await fetch(`http://127.0.0.1:${port}/requests/100/review`, {
+    method: 'POST',
+    headers: { ...headers, 'content-type': 'application/json' },
+    body: JSON.stringify({ decision: 'reject', reason: 'Hold release' }),
+  });
+  assert.equal(rev.status, 200);
+  assert.equal((await rev.json()).request.status, '-1');
+  assert.equal(mock.getCounts().loginCalls, 2);
+});
+
+test('WebSocket octopus-http-ws-v1 supports http_request and polling event emission', async t => {
+  const mock = await createMockSpug(t);
+  const spugServer = createSpugServer({ pollIntervalScaleMs: 60 });
+  const port = await listen(t, spugServer);
+
+  const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`, WS_PROTOCOL, {
+    headers: {
+      authorization: `Bearer ${PERSONAL_TOKEN}`,
+      'x-octopus-options': encodeOptions({
+        upstream_url: mock.baseUrl,
+        api_mode: 'personal',
+        poll_interval_sec: 1,
+      }),
+    },
+  });
+  t.after(() => ws.terminate());
+  await once(ws, 'open');
+
+  const frames = [];
+  const waiters = [];
+  ws.on('message', raw => {
+    const frame = JSON.parse(raw.toString('utf8'));
+    const waiter = waiters.shift();
+    if (waiter) waiter(frame);
+    else frames.push(frame);
+  });
+  const nextFrame = () => frames.length ? Promise.resolve(frames.shift()) : new Promise(r => waiters.push(r));
+
+  // Send http_request over WS
+  ws.send(JSON.stringify({ type: 'http_request', id: 'req-1', method: 'GET', path: '/requests/100', query: {}, body: null }));
+  const resp = await nextFrame();
+  assert.equal(resp.type, 'http_response');
+  assert.equal(resp.id, 'req-1');
+  assert.equal(resp.status, 200);
+  assert.equal(resp.body.id, '100');
+
+  // Wait for initial seed poll to complete, then mutate mock state to trigger created, reviewed, and finished events
+  await new Promise(r => setTimeout(r, 90));
+  mock.requests.set('200', {
+    id: 200,
+    deploy_id: 10,
+    app_key: 'demo_api',
+    env_key: 'staging',
+    branch: 'main',
+    commit: COMMIT_A,
+    status: '0',
+    status_alias: 'pending_review',
+    created_by: 'alice',
+  });
+  const req100 = mock.requests.get('100');
+  req100.status = '1';
+  req100.status_alias = 'approved';
+  req100.reviewed_by = 'lead_a';
+  const req101 = mock.requests.get('101');
+  req101.status = '3';
+  req101.status_alias = 'succeeded';
+
+  const events = [await nextFrame(), await nextFrame(), await nextFrame()];
+  for (const ev of events) {
+    const parsed = connectorEventFrame.safeParse(ev);
+    assert.equal(parsed.success, true, `Event frame failed Octopus connectorEventFrame validation: ${JSON.stringify(ev)}`);
+  }
+  const byType = new Map(events.map(e => [e.event_type, e]));
+  assert.ok(byType.has('spug.request.created'));
+  assert.equal(byType.get('spug.request.created').dedupe_key, 'spug:req:200:created');
+  assert.equal(byType.get('spug.request.created').payload.actor_id, 'alice');
+  assert.ok(byType.has('spug.request.reviewed'));
+  assert.equal(byType.get('spug.request.reviewed').dedupe_key, 'spug:req:100:reviewed:1');
+  assert.equal(byType.get('spug.request.reviewed').payload.actor_id, 'lead_a');
+  assert.ok(byType.has('spug.deploy.finished'));
+  assert.equal(byType.get('spug.deploy.finished').dedupe_key, 'spug:req:101:finished:3');
+  assert.equal(byType.get('spug.deploy.finished').payload.success, true);
+});
+
+test('request_execute process-level mutex prevents double upstream execution under concurrency', async t => {
+  const mock = await createMockSpug(t);
+  mock.setExecuteDelayMs(60);
+  const spugServer = createSpugServer({ pollWaitMs: 20 });
+  const port = await listen(t, spugServer);
+  const headers = {
+    authorization: `Bearer ${PERSONAL_TOKEN}`,
+    'x-octopus-options': encodeOptions({ upstream_url: mock.baseUrl, api_mode: 'personal' }),
+    'content-type': 'application/json',
+  };
+
+  const [res1, res2] = await Promise.all([
+    fetch(`http://127.0.0.1:${port}/requests/101/execute`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ expected_commit: COMMIT_B }),
+    }),
+    fetch(`http://127.0.0.1:${port}/requests/101/execute`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ expected_commit: COMMIT_B }),
+    }),
+  ]);
+  assert.equal(res1.status, 200);
+  assert.equal(res2.status, 200);
+  const [body1, body2] = await Promise.all([res1.json(), res2.json()]);
+  assert.equal(mock.getCounts().executeCalls, 1);
+  const dispatchedFlags = [body1.already_dispatched, body2.already_dispatched].sort();
+  assert.deepEqual(dispatchedFlags, [false, true]);
+});
