@@ -214,7 +214,7 @@ ul { margin: 0; padding: 0; list-style: none; }
 .msg.me { justify-content: flex-end; }
 .msg-col { display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px; max-width: min(85%, var(--msg-prose-max)); min-width: 0; }
 .msg.me .msg-col { justify-items: end; }
-.msg.me:has(.md-table, pre) .msg-col { max-width: min(94%, var(--msg-wide-max)); }
+.msg.me:has(.md-table, pre, .canvas-card) .msg-col { max-width: min(94%, var(--msg-wide-max)); }
 .meta { color: var(--muted); font-size: 12px; }
 .bubble { padding: 10px 14px; border-radius: 14px 14px 14px 4px; background: var(--surface); border: 1px solid var(--line); overflow-wrap: anywhere; line-height: 1.55; min-width: 0; max-width: 100%; }
 .msg.me .bubble { border-radius: 14px 14px 4px 14px; background: var(--me); border-color: var(--me-line); color: var(--me-ink); }
@@ -1332,7 +1332,7 @@ button.pg-item-main:focus-visible { outline-offset: -2px; }
 .bubble th, .bubble td { border: 1px solid var(--line); padding: 6px 10px; text-align: start; vertical-align: top; overflow-wrap: normal; word-break: normal; }
 .bubble th { background: color-mix(in oklch, var(--ink) 4%, transparent); font-weight: 600; white-space: nowrap; }
 .bubble a { color: var(--accent-text); }
-.msg:has(.md-table, pre) .bubble .md > :is(p, ul, ol, blockquote, h1, h2, h3, h4) { max-width: min(100%, var(--chat-prose-measure)); }
+.msg:has(.md-table, pre, .canvas-card) .bubble .md > :is(p, ul, ol, blockquote, h1, h2, h3, h4) { max-width: min(100%, var(--chat-prose-measure)); }
 .composer.dragging .composer-box { border-color: var(--accent); background: var(--accent-soft); }
 .attachment-draft, .attachments { display: flex; flex-wrap: wrap; gap: 6px; }
 .attachment-draft { width: 100%; }
@@ -1471,8 +1471,11 @@ button.conn:active:not(:disabled) { transform: scale(0.99); }
 .msg.other .bubble { background: var(--sunken); border-color: var(--line-strong); }
 .msg.bot { align-items: flex-start; gap: 10px; }
 .msg.bot .msg-col, .msg.other .msg-col { max-width: min(calc(85% - var(--msg-av-offset)), calc(var(--msg-prose-max) - var(--msg-av-offset))); }
-.msg.bot:has(.md-table, pre) .msg-col,
-.msg.other:has(.md-table, pre) .msg-col { max-width: min(calc(100% - var(--msg-av-offset)), var(--msg-wide-max)); }
+.msg.bot:has(.md-table, pre, .canvas-card) .msg-col,
+.msg.other:has(.md-table, pre, .canvas-card) .msg-col { max-width: min(calc(100% - var(--msg-av-offset)), var(--msg-wide-max)); }
+.msg:has(.canvas-card) .msg-col { flex: 1 1 auto; }
+.msg:has(.canvas-card) .bubble-row { width: 100%; }
+.msg:has(.canvas-card) .bubble { flex: 1 1 auto; }
 .msg-bot-av, .msg-other-av {
   flex: none; display: inline-flex; align-items: center; justify-content: center;
   width: 32px; height: 32px; margin-top: 22px; border-radius: 50%;
@@ -1811,7 +1814,7 @@ button.msg-quote:focus-visible { outline: 2px solid var(--accent); outline-offse
   .tl { --msg-av-offset: 36px; }
   .msg.bot, .msg.other { gap: 8px; }
   .msg.bot .msg-col, .msg.other .msg-col { max-width: calc(100% - var(--msg-av-offset)); }
-  .msg.me:has(.md-table, pre) .msg-col { max-width: 100%; }
+  .msg.me:has(.md-table, pre, .canvas-card) .msg-col { max-width: 100%; }
   .tl-appr { margin-inline-start: 36px; max-width: calc(100% - 36px); }
   .msg-bot-av, .msg-other-av { width: 28px; height: 28px; }
   .msg-other-av { font-size: 12px; }
@@ -1926,7 +1929,8 @@ button.msg-quote:focus-visible { outline: 2px solid var(--accent); outline-offse
 @media (max-width: 900px) { .schedule-split { grid-template-columns: minmax(0, 1fr); } }
 
 /* 聊天内声明式交互块（Gen UI Phase 1） */
-.bubble:has(.genui) { max-width: min(560px, 100%); }
+.bubble:has(.genui):not(:has(.canvas-card)) { max-width: min(560px, 100%); }
+.bubble:has(.canvas-card) .genui { max-width: min(560px, 100%); }
 .genui { display: grid; gap: 10px; margin-top: 8px; min-width: 0; }
 .md:empty + .genui { margin-top: 0; }
 .genui-title { font-size: 14px; font-weight: 600; color: var(--ink); }

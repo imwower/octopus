@@ -3922,5 +3922,17 @@ test('时间线 Markdown 表格包裹与单元格自然断词契约', () => {
   assert.match(css, /\.bubble th,\s*\.bubble td\s*\{[^}]*overflow-wrap:\s*normal;[^}]*word-break:\s*normal;/);
   assert.match(css, /\.bubble th\s*\{[^}]*white-space:\s*nowrap;/);
   assert.match(css, /\.bubble pre,\s*\.bubble \.md-table\s*\{[^}]*overflow-x:\s*auto;/);
-  assert.match(css, /\.msg:has\(\.md-table,\s*pre\)\s+\.bubble\s+\.md\s*>\s*:is\(/);
+  assert.match(css, /\.msg:has\(\.md-table,\s*pre,\s*\.canvas-card\)\s+\.bubble\s+\.md\s*>\s*:is\(/);
+});
+
+test('时间线内嵌画布预览卡宽气泡自适应不变量', () => {
+  const css = readFileSync(new URL('./app.css', import.meta.url), 'utf8');
+  assert.match(css, /\.msg\.bot:has\(\.md-table,\s*pre,\s*\.canvas-card\)\s+\.msg-col,\s*\.msg\.other:has\(\.md-table,\s*pre,\s*\.canvas-card\)\s+\.msg-col\s*\{[^}]*var\(--msg-wide-max\)/);
+  assert.match(css, /\.msg\.me:has\(\.md-table,\s*pre,\s*\.canvas-card\)\s+\.msg-col\s*\{[^}]*var\(--msg-wide-max\)/);
+  // 内嵌 iframe 固有宽度较窄，须沿 .msg-col -> .bubble-row -> .bubble 撑开以填满宽气泡可用宽度
+  assert.match(css, /\.msg:has\(\.canvas-card\)\s+\.msg-col\s*\{[^}]*flex:\s*1 1 auto;/);
+  assert.match(css, /\.msg:has\(\.canvas-card\)\s+\.bubble-row\s*\{[^}]*width:\s*100%;/);
+  assert.match(css, /\.msg:has\(\.canvas-card\)\s+\.bubble\s*\{[^}]*flex:\s*1 1 auto;/);
+  // .genui 紧凑上限不应截断同时包含 .canvas-card 的消息气泡
+  assert.match(css, /\.bubble:has\(\.genui\):not\(:has\(\.canvas-card\)\)\s*\{/);
 });
