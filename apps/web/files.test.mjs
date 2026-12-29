@@ -408,6 +408,26 @@ test('Markdown 仅解析支持的格式，用户 HTML 和不安全链接保持�
   assert.match(html, /<table>.*<td>正常<\/td>.*<\/table><\/div><pre><code>\*\*代码\*\*<\/code><\/pre>/);
 });
 
+test('Markdown 行内代码先提取为占位符，内部符号不破坏相邻粗体与后续代码配对', () => {
+  const line = '目前已接入的外部目标只有 **`dingtalk`**（在线）、**7 个 `git_*` 代码仓库**以及 **`chrome` / `firefox` 浏览器**，**尚未看到 `spug` 应用或目标**，也没有可用的 `spug` 命令。';
+  assert.equal(
+    markdown(line),
+    '<p>目前已接入的外部目标只有 <strong><code>dingtalk</code></strong>（在线）、<strong>7 个 <code>git_*</code> 代码仓库</strong>以及 <strong><code>chrome</code> / <code>firefox</code> 浏览器</strong>，<strong>尚未看到 <code>spug</code> 应用或目标</strong>，也没有可用的 <code>spug</code> 命令。</p>',
+  );
+  // 代码内部保留原文并转义 HTML，不解析粗体、链接或标签
+  assert.equal(
+    markdown('前 **`a*b_c**d [x](https://e.com) <script>alert(1)</script>`** 后'),
+    '<p>前 <strong><code>a*b_c**d [x](https://e.com) &lt;script&gt;alert(1)&lt;/script&gt;</code></strong> 后</p>',
+  );
+  // 多反引号代码段可包含单个反引号与 Markdown 符号
+  assert.equal(markdown('**``code with ` tick * _``**'), '<p><strong><code>code with ` tick * _</code></strong></p>');
+  // 未配对反引号保持原文，不影响后续粗体
+  assert.equal(markdown('前 ` 未闭合 **重点**'), '<p>前 ` 未闭合 <strong>重点</strong></p>');
+  // 用户输入中的占位符样式文本（含 NUL 哨兵）不参与替换，不产生注入或损坏
+  const literal = markdown('**`x`** 与 \u00000\u0000 及 __CODE_0__ 及 \u0000C0\u0000 及 {{CODE_0}}');
+  assert.equal(literal, '<p><strong><code>x</code></strong> 与 \u00000\u0000 及 __CODE_0__ 及 \u0000C0\u0000 及 {{CODE_0}}</p>');
+});
+
 test('附件引用编码为同源路径，输入框增高至 220px 后复位', () => {
   const html = attachmentList([{ ref: 'artifact:pic/1', kind: 'image', name: '<图>.png', size: 2048 }]);
   assert.match(html, /src="\/assets\/artifact%3Apic%2F1" alt="&lt;图&gt;\.png"/);
@@ -452,7 +472,7 @@ test('用户可见文案不回退到第二人称「等你确认」', () => {
 });
 
 test('gen-ui.js 渲染全部 8 种组件、防 XSS、无内联 style 与裸色值', () => {
-  const ctx = vm.createContext({ window: {} });
+  const ctx = vm.createContext({ window: { OCTO_MARKDOWN: markdown } });
   vm.runInContext(read('gen-ui.js').toString(), ctx);
   const { renderUiBlock, validateUiForm } = ctx.window.OCTO_GENUI;
   const spec = {
@@ -489,6 +509,34 @@ test('gen-ui.js 渲染全部 8 种组件、防 XSS、无内联 style 与裸色�
   const css = read('app.css').toString();
   const genuiCss = css.slice(css.indexOf('/* 聊天内声明式交互块'));
   assert.doesNotMatch(genuiCss, /#[0-9a-f]{3,8}\b|rgb\(/i);
+});
+
+test('GenUI text 块按安全 Markdown 渲染并保留单行换行、列表与转义', () => {
+  const ctx = vm.createContext({ window: { OCTO_MARKDOWN: markdown } });
+  vm.runInContext(read('gen-ui.js').toString(), ctx);
+  const render = content => ctx.window.OCTO_GENUI.renderUiBlock({
+    version: 1,
+    blocks: [{ type: 'text', content, tone: 'muted' }],
+  }, { messageId: 7 });
+
+  const bullets = '这是一张用于演示的卡片。\n• 申请事项：测试\n• 影响范围：无\n• 发起人：Admin';
+  assert.equal(
+    render(bullets),
+    '<div class="genui" data-genui-msg="7"><div class="genui-text genui-tone-muted" translate="no"><p>这是一张用于演示的卡片。<br>• 申请事项：测试<br>• 影响范围：无<br>• 发起人：Admin</p></div></div>',
+  );
+
+  const md = render('说明 **重点 `git_*` 项**\n\n- 第一项\n- 第二项\n\n<script>alert(1)</script> [x](javascript:alert(1)) [ok](https://example.com)');
+  assert.match(md, /<p>说明 <strong>重点 <code>git_\*<\/code> 项<\/strong><\/p>/);
+  assert.match(md, /<ul><li>第一项<\/li><li>第二项<\/li><\/ul>/);
+  assert.match(md, /&lt;script&gt;alert\(1\)&lt;\/script&gt;/);
+  assert.doesNotMatch(md, /<script|href="javascript:/);
+  assert.match(md, /href="https:\/\/example\.com" target="_blank" rel="noopener noreferrer">ok<\/a>/);
+
+  // 文本块内的 Markdown 段落、列表、代码需重置间距并继承色调与断词规则
+  const css = read('app.css').toString();
+  assert.match(css, /\.genui-text\s*>\s*\*\s*\{[^}]*margin:\s*0;/);
+  assert.match(css, /\.genui-text\s+ul,\s*\.genui-text\s+ol\s*\{[^}]*padding-inline-start:/);
+  assert.match(css, /\.genui-text\s+pre,\s*\.genui-text\s+:not\(pre\)\s*>\s*code\s*\{[^}]*background:\s*var\(--sunken\)/);
 });
 
 test('截屏与录屏：控制栏图标、选区与标注计算、视频附件展示和无音频当前页共享约束', () => {
@@ -4003,7 +4051,7 @@ test('i18n.js 界面能力标签中/英/日三语对齐', () => {
 
 test('i18n 6 项缺口修复：内置连接器描述、能力审批卡、画布版本标记、默认空态、默认标题与角色提示词 aria-label', () => {
   const ctx = vm.createContext({
-    window: {},
+    window: { OCTO_MARKDOWN: markdown },
     console,
     localStorage: { getItem: () => null, setItem() {} },
     navigator: { language: 'zh-CN' },
@@ -4134,7 +4182,7 @@ test('i18n 6 项缺口修复：内置连接器描述、能力审批卡、画布�
   };
   const sysHtml = ctx.window.OCTO_GENUI.renderUiBlock(approvalCardSpec, { messageId: 101 });
   assert.match(sysHtml, /<span class="genui-card-title">界面能力授权确认<\/span>/);
-  assert.match(sysHtml, /<p class="genui-text genui-tone-default">界面草稿「交互看板草稿」申请以下能力（共 4 项），请一次性确认授权范围：<\/p>/);
+  assert.match(sysHtml, /<div class="genui-text genui-tone-default"><p>界面草稿「交互看板草稿」申请以下能力（共 4 项），请一次性确认授权范围：<\/p><\/div>/);
   assert.match(sysHtml, /<dt translate="no">js<\/dt><dd>沙盒脚本（js）<\/dd>/);
   assert.match(sysHtml, /<dt translate="no">runtime:wasm<\/dt><dd>高性能渲染与计算（runtime:wasm）<\/dd>/);
   assert.match(sysHtml, /<span>仅本次允许<\/span>/);
@@ -4176,7 +4224,7 @@ test('i18n 6 项缺口修复：内置连接器描述、能力审批卡、画布�
     }],
   }, { messageId: 102 });
   assert.match(userCardHtml, /<span class="genui-card-title" translate="no">用户卡片<\/span>/);
-  assert.match(userCardHtml, /<p class="genui-text genui-tone-default" translate="no">拒绝<\/p>/);
+  assert.match(userCardHtml, /<div class="genui-text genui-tone-default" translate="no"><p>拒绝<\/p><\/div>/);
   assert.match(userCardHtml, /<dd translate="no">沙盒脚本（js）<\/dd>/);
   assert.match(userCardHtml, /<span translate="no">拒绝<\/span>/);
 

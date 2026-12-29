@@ -2,6 +2,10 @@
 // 严禁内联 style= 与裸色值。
 window.OCTO_GENUI = (() => {
   const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  const markdown = value => {
+    if (typeof window.OCTO_MARKDOWN !== 'function') throw new Error('OCTO_MARKDOWN is not loaded');
+    return window.OCTO_MARKDOWN(String(value ?? ''));
+  };
   const TEXT_TONES = new Set(['default', 'muted', 'accent', 'danger']);
   const METRIC_TONES = new Set(['default', 'good', 'warn', 'danger']);
   const CHART_TONES = new Set(['accent', 'good', 'warn', 'danger', 'muted']);
@@ -118,7 +122,7 @@ window.OCTO_GENUI = (() => {
       }
       case 'text': {
         const tone = TEXT_TONES.has(block.tone) ? block.tone : 'default';
-        return `<p class="genui-text genui-tone-${tone}"${trAttr}>${esc(block.content)}</p>`;
+        return `<div class="genui-text genui-tone-${tone}"${trAttr}>${markdown(block.content)}</div>`;
       }
       case 'kv': {
         const rows = (block.items ?? []).map(item => `<div class="genui-kv-row"><dt translate="no">${esc(item.label)}</dt><dd${trAttr}>${esc(item.value)}</dd></div>`).join('');

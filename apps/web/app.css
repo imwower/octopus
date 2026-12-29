@@ -1974,7 +1974,17 @@ button.msg-quote:focus-visible { outline: 2px solid var(--accent); outline-offse
 .genui-card-body { display: grid; gap: 10px; padding: 10px 12px; }
 .genui-stack { display: grid; gap: 8px; min-width: 0; }
 .genui-stack.is-row { grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); align-items: stretch; }
-.genui-text { margin: 0; font-size: 13.5px; line-height: 1.5; color: var(--ink); overflow-wrap: anywhere; }
+.genui-text { min-width: 0; font-size: 13.5px; line-height: 1.5; color: var(--ink); overflow-wrap: anywhere; }
+.genui-text > * { margin: 0; }
+.genui-text > * + * { margin-top: 6px; }
+.genui-text h1, .genui-text h2, .genui-text h3, .genui-text h4 { font-size: 1.08em; line-height: 1.35; }
+.genui-text ul, .genui-text ol { padding-inline-start: 20px; }
+.genui-text pre, .genui-text .md-table { max-width: 100%; overflow-x: auto; }
+.genui-text pre, .genui-text :not(pre) > code { background: var(--sunken); border-radius: 5px; color: var(--ink); }
+.genui-text pre { padding: 8px 10px; white-space: pre; overflow-wrap: normal; }
+.genui-text :not(pre) > code { padding: 1px 4px; }
+.genui-text blockquote { padding-inline-start: 10px; border-inline-start: 2px solid var(--line-strong); color: var(--muted); }
+.genui-text a { color: var(--accent-text); }
 .genui-text.genui-tone-muted { color: var(--muted); }
 .genui-text.genui-tone-accent { color: var(--accent-text); }
 .genui-text.genui-tone-danger { color: var(--bad); }

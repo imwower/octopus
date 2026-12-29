@@ -246,31 +246,58 @@ export const effortSelect = (id, role, value, attributes) => `<select class="sel
 export function markdown(text) {
   return markdownBlocks(text);
 }
+// gen-ui.js 等非模块脚本共用同一套安全 Markdown 渲染。
+if (typeof window !== 'undefined') window.OCTO_MARKDOWN = markdown;
 
 function markdownBlocks(text, checkpoint) {
-  const inline = (s, links = true) => s.replace(/`([^`\n]+)`|\[([^\]\n]+)\]\((https?:\/\/(?:[^\s<>()]|\([^\s<>()]*\))+)\)|\*\*([^*\n]+)\*\*|\*([^*\n]+)\*|(https?:\/\/[^\s<>]+)/gi,
-    (match, code, label, href, bold, italic, bare) => {
-      const a = (url, title) => `<a href="${url}" target="_blank" rel="noopener noreferrer">${title}</a>`;
-      if (code) return `<code>${code}</code>`;
-      if (href) return links ? a(href, inline(label, false)) : match;
-      if (bold || italic) return bold ? `<strong>${inline(bold.trim(), links)}</strong>` : `<em>${inline(italic.trim(), links)}</em>`;
-      if (!links) return match;
-      let url = bare.split(/&(?:lt|gt|quot|#39);/)[0];
-      let balance = 0;
-      for (const char of url) {
-        if (char === '(') balance++;
-        else if (char === ')') balance--;
+  const inline = (s, links = true) => {
+    // 行内代码先换成动态占位符，避免内部 *、_、链接等符号打断外层粗体或翻转反引号配对。
+    const codes = [];
+    let prefix = '\u0000';
+    while (s.includes(prefix)) prefix += prefix;
+    let body = '';
+    for (let i = 0; i < s.length;) {
+      if (s[i] !== '`') { body += s[i++]; continue; }
+      let j = i + 1;
+      while (j < s.length && s[j] === '`') j++;
+      const ticks = j - i;
+      let k = j, close = -1;
+      while (k < s.length && s[k] !== '\n') {
+        if (s[k] !== '`') { k++; continue; }
+        let m = k + 1;
+        while (m < s.length && s[m] === '`') m++;
+        if (m - k === ticks) { close = k; break; }
+        k = m;
       }
-      let end = url.length;
-      while (end > 0) {
-        const char = url[end - 1];
-        if (char === ')' && balance < 0) balance++;
-        else if (!'.,;:!?]}，。；：！？、）】》」』`*'.includes(char)) break;
-        end--;
-      }
-      url = url.slice(0, end);
-      return url.length > url.indexOf('//') + 2 ? a(url, url) + bare.slice(url.length) : match;
-    });
+      if (close < 0) { body += s.slice(i, j); i = j; continue; }
+      body += `${prefix}${codes.push(s.slice(j, close)) - 1}${prefix}`;
+      i = close + ticks;
+    }
+    let html = body.replace(/\[([^\]\n]+)\]\((https?:\/\/(?:[^\s<>()\u0000]|\([^\s<>()\u0000]*\))+)\)|\*\*([^*\n]+)\*\*|\*([^*\n]+)\*|(https?:\/\/[^\s<>\u0000]+)/gi,
+      (match, label, href, bold, italic, bare) => {
+        const a = (url, title) => `<a href="${url}" target="_blank" rel="noopener noreferrer">${title}</a>`;
+        if (href) return links ? a(href, inline(label, false)) : match;
+        if (bold || italic) return bold ? `<strong>${inline(bold.trim(), links)}</strong>` : `<em>${inline(italic.trim(), links)}</em>`;
+        if (!links) return match;
+        let url = bare.split(/&(?:lt|gt|quot|#39);/)[0];
+        let balance = 0;
+        for (const char of url) {
+          if (char === '(') balance++;
+          else if (char === ')') balance--;
+        }
+        let end = url.length;
+        while (end > 0) {
+          const char = url[end - 1];
+          if (char === ')' && balance < 0) balance++;
+          else if (!'.,;:!?]}，。；：！？、）】》」』`*'.includes(char)) break;
+          end--;
+        }
+        url = url.slice(0, end);
+        return url.length > url.indexOf('//') + 2 ? a(url, url) + bare.slice(url.length) : match;
+      });
+    codes.forEach((code, i) => { html = html.split(`${prefix}${i}${prefix}`).join(`<code>${code}</code>`); });
+    return html;
+  };
   const lines = esc(text).replace(/\r\n?/g, '\n').split('\n');
   const blocks = [];
   const cells = row => row.trim().replace(/^\||\|$/g, '').split('|').map(s => s.trim());
