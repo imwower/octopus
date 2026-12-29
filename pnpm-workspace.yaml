@@ -2,3 +2,5 @@ packages:
   - packages/*
   - apps/*
   - connectors/ssh
+  - connectors/spug
+  - connectors/dingtalk

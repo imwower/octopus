@@ -33,6 +33,18 @@ importers:
         specifier: ^8.18.2
         version: 8.18.2
 
+  connectors/dingtalk:
+    dependencies:
+      ws:
+        specifier: ^8.23.1
+        version: 8.23.1
+
+  connectors/spug:
+    dependencies:
+      ws:
+        specifier: ^8.23.1
+        version: 8.23.1
+
   connectors/ssh:
     dependencies:
       ssh2:
