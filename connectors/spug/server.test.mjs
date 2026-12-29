@@ -45,6 +45,7 @@ async function createMockSpug(t) {
   let nextReqId = 102;
   let executeDelayMs = 0;
   let execPollsAfterDispatch = new Map();
+  const personalRequestQueries = [];
 
   const requests = new Map([
     ['100', {
@@ -187,7 +188,18 @@ async function createMockSpug(t) {
         return;
       }
       if (req.method === 'GET' && path === '/api/apis/personal/requests/') {
-        sendJson(res, 200, { data: [...requests.values()], error: '' });
+        personalRequestQueries.push(Object.fromEntries(url.searchParams.entries()));
+        if (url.searchParams.has('page') || url.searchParams.has('page_size')) {
+          sendJson(res, 400, { error: '查询参数错误或重复' });
+          return;
+        }
+        const limit = url.searchParams.get('limit') === null ? 50 : Number(url.searchParams.get('limit'));
+        const offset = url.searchParams.get('offset') === null ? 0 : Number(url.searchParams.get('offset'));
+        const all = [...requests.values()];
+        sendJson(res, 200, {
+          data: { items: all.slice(offset, offset + limit), limit, offset, has_more: offset + limit < all.length },
+          error: '',
+        });
         return;
       }
       const getReq = /^\/api\/apis\/personal\/requests\/([^/]+)\/$/.exec(path);
@@ -316,6 +328,7 @@ async function createMockSpug(t) {
     baseUrl: `http://127.0.0.1:${port}`,
     requests,
     getCounts: () => ({ loginCalls, executeCalls, reviewCalls, submitCalls }),
+    getPersonalRequestQueries: () => personalRequestQueries,
     triggerWeb401Once: () => { forceExpireNextWebCall = true; },
     setExecuteDelayMs: ms => { executeDelayMs = ms; },
   };
@@ -766,35 +779,43 @@ test('mixed selector rejection (P1 #8), paginated dedupe & concurrent submit mut
       return;
     }
     if (req.method === 'GET' && url.pathname === '/api/apis/personal/requests/') {
-      const page = Number(url.searchParams.get('page') || 1);
-      if (page === 1) {
-        // Page 1 has unrelated closed requests + any newly created requests
+      if (url.searchParams.has('page') || url.searchParams.has('page_size')) {
+        send(400, { error: '查询参数错误或重复' });
+        return;
+      }
+      const offset = Number(url.searchParams.get('offset') || 0);
+      if (offset === 0) {
+        // First page has unrelated closed requests + any newly created requests
         send(200, {
           data: {
             items: [
               ...dynamicRequests,
               { id: 1, deploy_id: 10, app_key: 'demo_api', env_key: 'staging', branch: 'main', commit: '1'.repeat(40), status: '3' },
             ],
+            limit: 100,
+            offset: 0,
             has_more: true,
           },
           error: '',
         });
         return;
       }
-      if (page === 2) {
-        // Page 2 holds the matching open request (using request_id field)
+      if (offset === 100) {
+        // Second page holds the matching open request (using request_id field)
         send(200, {
           data: {
             items: [
               { request_id: 777, deploy_id: 10, app_key: 'demo_api', env_key: 'staging', branch: 'main', commit: commitPage2, status: '0' },
             ],
+            limit: 100,
+            offset: 100,
             has_more: false,
           },
           error: '',
         });
         return;
       }
-      send(200, { data: { items: [], has_more: false }, error: '' });
+      send(200, { data: { items: [], limit: 100, offset, has_more: false }, error: '' });
       return;
     }
     if (req.method === 'POST' && url.pathname === '/api/apis/personal/deploy/') {
@@ -920,4 +941,130 @@ test('WS polling checkpoint survives reconnect and emits transitions missed whil
   }
   const finished = frames.find(f => f.event_type === 'spug.deploy.finished');
   assert.equal(finished.payload.success, true);
+});
+
+test('personal mode sends only limit/offset (never page/page_size); web mode keeps page/page_size', async t => {
+  const seen = [];
+  const upstream = createServer(async (req, res) => {
+    const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+    const send = (status, data) => {
+      res.writeHead(status, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(data));
+    };
+    if (req.method === 'POST' && url.pathname === '/api/account/login/') {
+      send(200, { data: { id: 7, username: WEB_USER, access_token: 'web-token-1' }, error: '' });
+      return;
+    }
+    if (url.pathname.startsWith('/api/apis/personal/')) {
+      const params = Object.fromEntries(url.searchParams.entries());
+      seen.push({ mode: 'personal', path: url.pathname, params });
+      if (url.searchParams.has('page') || url.searchParams.has('page_size')) {
+        send(400, { error: '查询参数错误或重复' });
+        return;
+      }
+      if (url.pathname === '/api/apis/personal/targets/') {
+        send(200, {
+          data: {
+            items: [{ deploy_id: 10, app_key: 'demo_api', app_name: 'Demo API', env_key: 'staging', env_name: 'Staging', is_audit: true }],
+            limit: 2,
+            offset: 0,
+            has_more: true,
+          },
+          error: '',
+        });
+        return;
+      }
+      if (url.pathname === '/api/apis/personal/targets/10/versions/') {
+        send(200, { data: { items: [{ name: 'main' }], limit: 1, offset: 1, has_more: true }, error: '' });
+        return;
+      }
+      if (url.pathname === '/api/apis/personal/requests/') {
+        for (const key of url.searchParams.keys()) {
+          if (!['app', 'env', 'mine', 'limit', 'offset'].includes(key)) {
+            send(400, { error: '查询参数错误或重复' });
+            return;
+          }
+        }
+        send(200, {
+          data: {
+            items: [{ id: 100, deploy_id: 10, app_key: 'demo_api', env_key: 'staging', branch: 'main', commit: COMMIT_A, status: '0' }],
+            limit: 2,
+            offset: 4,
+            has_more: true,
+          },
+          error: '',
+        });
+        return;
+      }
+    }
+    if (url.pathname.startsWith('/api/')) {
+      const params = Object.fromEntries(url.searchParams.entries());
+      seen.push({ mode: 'web', path: url.pathname, params });
+      if (url.pathname === '/api/deploy/request/') {
+        send(200, {
+          data: {
+            items: [{ id: 100, deploy_id: 10, app_key: 'demo_api', env_key: 'staging', branch: 'main', commit: COMMIT_A, status: '0' }],
+            page: 3,
+            count: 100,
+          },
+          error: '',
+        });
+        return;
+      }
+    }
+    send(404, { error: 'not found' });
+  });
+  const upPort = await listen(t, upstream);
+  const spugServer = createSpugServer({ allowHosts: ['127.0.0.1'] });
+  const port = await listen(t, spugServer);
+  const personalHeaders = {
+    authorization: `Bearer ${PERSONAL_TOKEN}`,
+    'x-octopus-options': encodeOptions({ upstream_url: `http://127.0.0.1:${upPort}`, api_mode: 'personal' }),
+  };
+
+  const targetsRes = await fetch(`http://127.0.0.1:${port}/targets?limit=2&offset=0`, { headers: personalHeaders });
+  assert.equal(targetsRes.status, 200);
+  const targetsBody = await targetsRes.json();
+  assert.equal(targetsBody.has_more, true);
+
+  const versionsRes = await fetch(`http://127.0.0.1:${port}/targets/10/versions?kind=branches&limit=1&offset=1`, { headers: personalHeaders });
+  assert.equal(versionsRes.status, 200);
+  assert.equal((await versionsRes.json()).has_more, true);
+
+  const requestsRes = await fetch(`http://127.0.0.1:${port}/requests?app=demo_api&env=staging&status=0&mine=true&limit=2&offset=4`, { headers: personalHeaders });
+  assert.equal(requestsRes.status, 200);
+  const requestsBody = await requestsRes.json();
+  assert.equal(requestsBody.items.length, 1);
+  assert.equal(requestsBody.limit, 2);
+  assert.equal(requestsBody.offset, 4);
+  assert.equal(requestsBody.has_more, true);
+
+  assert.deepEqual(seen[0], {
+    mode: 'personal',
+    path: '/api/apis/personal/targets/',
+    params: { limit: '2', offset: '0' },
+  });
+  assert.deepEqual(seen[1], {
+    mode: 'personal',
+    path: '/api/apis/personal/targets/10/versions/',
+    params: { kind: 'branches', limit: '1', offset: '1' },
+  });
+  assert.deepEqual(seen[2], {
+    mode: 'personal',
+    path: '/api/apis/personal/requests/',
+    params: { app: 'demo_api', env: 'staging', mine: '1', limit: '2', offset: '4' },
+  });
+
+  const webHeaders = {
+    authorization: `Basic ${Buffer.from(`${WEB_USER}:${WEB_PASS}`).toString('base64')}`,
+    'x-octopus-options': encodeOptions({ upstream_url: `http://127.0.0.1:${upPort}`, api_mode: 'web' }),
+  };
+  const webRes = await fetch(`http://127.0.0.1:${port}/requests?limit=2&offset=4`, { headers: webHeaders });
+  assert.equal(webRes.status, 200);
+  const webReq = seen.find(entry => entry.mode === 'web' && entry.path === '/api/deploy/request/');
+  assert.ok(webReq, 'web requests query should be recorded');
+  assert.equal(webReq.params.page, '3');
+  assert.equal(webReq.params.page_size, '2');
+  assert.equal(webReq.params.limit, '2');
+  assert.equal(webReq.params.offset, '4');
 });

@@ -230,6 +230,17 @@ function toArray(data) {
   return [];
 }
 
+// Returns null when the upstream response is a plain list rather than a paginated envelope.
+function upstreamHasMore(data, offset, itemCount, pageSize) {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return null;
+  if (!('has_more' in data || 'next' in data || 'total' in data || 'count' in data || 'page' in data)) return null;
+  if (typeof data.has_more === 'boolean') return data.has_more;
+  if ('next' in data) return Boolean(data.next);
+  if (typeof data.total === 'number') return offset + itemCount < data.total;
+  if (typeof data.count === 'number') return offset + itemCount < data.count;
+  return itemCount >= pageSize;
+}
+
 function sleep(ms, signal) {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
@@ -476,8 +487,14 @@ export function createSpugClient({ fetchImpl = fetch, pollWaitMs = 3000, request
   }
 
   async function targetsList(options, auth, { app, env, limit = 50, offset = 0 } = {}) {
-    const path = options.api_mode === 'personal' ? `${prefixOf(options)}/targets/` : '/api/app/deploy/';
-    const { data } = await upstreamCall(options, auth, 'GET', path, { query: { app, env } });
+    const isPersonal = options.api_mode === 'personal';
+    const path = isPersonal ? `${prefixOf(options)}/targets/` : '/api/app/deploy/';
+    const pageSize = Math.max(1, limit);
+    const normalizedOffset = Math.max(0, offset);
+    const query = isPersonal
+      ? { app, env, limit: Math.min(pageSize, 100), offset: normalizedOffset }
+      : { app, env };
+    const { data } = await upstreamCall(options, auth, 'GET', path, { query });
     const rawItems = toArray(data).map(item => {
       const clean = stripSensitive(item ?? {});
       return {
@@ -497,19 +514,35 @@ export function createSpugClient({ fetchImpl = fetch, pollWaitMs = 3000, request
       if (env && item.env_key !== env && item.env_name !== env) return false;
       return true;
     });
-    return paginate(filtered, limit, offset);
+    const upstreamMore = isPersonal ? upstreamHasMore(data, normalizedOffset, rawItems.length, pageSize) : null;
+    if (upstreamMore !== null) {
+      return {
+        items: filtered.slice(0, pageSize),
+        limit,
+        offset: normalizedOffset,
+        has_more: upstreamMore,
+      };
+    }
+    return paginate(filtered, pageSize, normalizedOffset);
   }
 
   async function targetVersions(options, auth, deployId, { kind, ref, ref_type, limit = 50, offset = 0 }) {
+    const isPersonal = options.api_mode === 'personal';
     const encodedId = encodeURIComponent(String(deployId));
-    const path = options.api_mode === 'personal'
+    const path = isPersonal
       ? `${prefixOf(options)}/targets/${encodedId}/versions/`
       : `/api/app/deploy/${encodedId}/versions/`;
-    const { data } = await upstreamCall(options, auth, 'GET', path, {
-      query: { kind, ref, ref_type },
-    });
+    const pageSize = Math.max(1, limit);
+    const normalizedOffset = Math.max(0, offset);
+    const query = isPersonal
+      ? { kind, ref, ref_type, limit: Math.min(pageSize, 100), offset: normalizedOffset }
+      : { kind, ref, ref_type };
+    const { data } = await upstreamCall(options, auth, 'GET', path, { query });
     const rawItems = toArray(data).map(item => stripSensitive(item));
-    const page = paginate(rawItems, limit, offset);
+    const upstreamMore = isPersonal ? upstreamHasMore(data, normalizedOffset, rawItems.length, pageSize) : null;
+    const page = upstreamMore !== null
+      ? { items: rawItems.slice(0, pageSize), limit, offset: normalizedOffset, has_more: upstreamMore }
+      : paginate(rawItems, pageSize, normalizedOffset);
     return {
       deploy_id: Number.isFinite(Number(deployId)) ? Number(deployId) : deployId,
       kind,
@@ -617,21 +650,30 @@ export function createSpugClient({ fetchImpl = fetch, pollWaitMs = 3000, request
   }
 
   async function requestsList(options, auth, { app, env, status, mine, limit = 50, offset = 0 } = {}) {
-    const path = options.api_mode === 'personal' ? `${prefixOf(options)}/requests/` : '/api/deploy/request/';
+    const isPersonal = options.api_mode === 'personal';
+    const path = isPersonal ? `${prefixOf(options)}/requests/` : '/api/deploy/request/';
     const pageSize = Math.max(1, limit);
-    const page = Math.floor(Math.max(0, offset) / pageSize) + 1;
-    const { data } = await upstreamCall(options, auth, 'GET', path, {
-      query: {
-        app,
-        env,
-        status: status !== undefined && status !== null ? String(status) : undefined,
-        mine: mine !== undefined ? String(Boolean(mine)) : undefined,
-        limit: pageSize,
-        offset,
-        page,
-        page_size: pageSize,
-      },
-    });
+    const normalizedOffset = Math.max(0, offset);
+    // Personal API accepts only limit/offset (limit 1-100); web API paginates with page/page_size.
+    const query = isPersonal
+      ? {
+          app,
+          env,
+          mine: mine ? '1' : undefined,
+          limit: Math.min(pageSize, 100),
+          offset: normalizedOffset,
+        }
+      : {
+          app,
+          env,
+          status: status !== undefined && status !== null ? String(status) : undefined,
+          mine: mine !== undefined ? String(Boolean(mine)) : undefined,
+          limit: pageSize,
+          offset: normalizedOffset,
+          page: Math.floor(normalizedOffset / pageSize) + 1,
+          page_size: pageSize,
+        };
+    const { data } = await upstreamCall(options, auth, 'GET', path, { query });
     const rawItems = toArray(data);
     const normalized = rawItems.map(normalizeRequest).filter(item => {
       if (app && item.app_key !== app) return false;
@@ -639,25 +681,16 @@ export function createSpugClient({ fetchImpl = fetch, pollWaitMs = 3000, request
       if (status !== undefined && status !== null && status !== '' && item.status !== String(status)) return false;
       return true;
     });
-    const isUpstreamPaginated = Boolean(
-      data && typeof data === 'object' && !Array.isArray(data)
-      && ('has_more' in data || 'next' in data || 'total' in data || 'count' in data || 'page' in data),
-    );
-    if (isUpstreamPaginated) {
-      let hasMore = false;
-      if (typeof data.has_more === 'boolean') hasMore = data.has_more;
-      else if ('next' in data) hasMore = Boolean(data.next);
-      else if (typeof data.total === 'number') hasMore = offset + rawItems.length < data.total;
-      else if (typeof data.count === 'number') hasMore = offset + rawItems.length < data.count;
-      else hasMore = rawItems.length >= pageSize;
+    const upstreamMore = upstreamHasMore(data, normalizedOffset, rawItems.length, pageSize);
+    if (upstreamMore !== null) {
       return {
-        items: normalized.slice(0, limit),
+        items: normalized.slice(0, pageSize),
         limit,
-        offset,
-        has_more: hasMore,
+        offset: normalizedOffset,
+        has_more: upstreamMore,
       };
     }
-    return paginate(normalized, limit, offset);
+    return paginate(normalized, pageSize, normalizedOffset);
   }
 
   async function requestGet(options, auth, requestId) {
