@@ -1,8 +1,8 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { CmdError, type ExecuteRequest, type ExecuteResult } from '@octopus/catalog';
 import { z } from 'zod';
-import { locateAgent, RESTRICTED_TRIGGERER, roleOf, userCaller } from './address.ts';
-import type { ApprovalChange } from './approval.ts';
+import { cardCaller, locateAgent, RESTRICTED_TRIGGERER, roleOf, userCaller } from './address.ts';
+import type { ApprovalChange, GrantCommandPolicy, Risk } from './approval.ts';
 import { eventApp, type BusEvent } from './events.ts';
 import type { Register } from './index.ts';
 import { FORBIDDEN_GRANT_WILDCARD_APPS, type Channel, type Store, type User } from './store.ts';
@@ -69,6 +69,7 @@ export function openCardActions(db: DatabaseSync) {
   const finish = db.prepare("UPDATE card_actions SET state = ?, result_summary = ?, resolved_at = ? WHERE id = ? AND state = 'executing'");
   const settle = db.prepare("UPDATE card_actions SET state = ?, result_summary = ?, resolved_at = ? WHERE id = ? AND state = 'pending'");
   const pendingByApproval = db.prepare("SELECT * FROM card_actions WHERE approval_call_id = ? AND state = 'pending' ORDER BY id");
+  const listExecuting = db.prepare("SELECT * FROM card_actions WHERE state = 'executing' ORDER BY id");
   const row = (value: unknown) => cardRow.parse(value);
   return {
     create(input: NewCardAction): CardActionRow {
@@ -100,14 +101,18 @@ export function openCardActions(db: DatabaseSync) {
     listPendingByApproval(approvalId: number): CardActionRow[] {
       return pendingByApproval.all(approvalId).map(row);
     },
+    listExecuting(): CardActionRow[] {
+      return listExecuting.all().map(row);
+    },
   };
 }
 
 type Execute = (request: ExecuteRequest, caller: string) => Promise<ExecuteResult>;
 type ExecuteInChannel = (request: ExecuteRequest, project: string, channel: string, cardActionId: number) => Promise<ExecuteResult>;
+type ResolveCardTarget = (caller: string, cmd: string, host: string) => { target_id: string } | undefined;
 type CommandClass =
-  | { kind: 'static'; userAllowed: boolean; ownerOnly: boolean }
-  | { kind: 'dynamic'; readOnly: boolean };
+  | { kind: 'static'; userAllowed: boolean; ownerOnly: boolean; risk: Risk }
+  | { kind: 'dynamic'; readOnly: boolean; risk: Risk };
 type CardLog = (level: 'warn' | 'error', message: string, project: string, channel: string) => void;
 type Resolved = { row: CardActionRow; state: CardState; summary: string; actor?: User; actionId?: string };
 
@@ -117,6 +122,13 @@ const isSensitiveCmd = (cmd: string) => {
   return FORBIDDEN_GRANT_WILDCARD_APPS.has(prefix) || ['auth', 'session', 'secret', 'card'].includes(prefix);
 };
 const isCardEvent = (type: string) => type === 'card.action' || type.endsWith('.card.action');
+
+function isCardUpdateCmd(connectorName: string, cmd: string): boolean {
+  const prefix = `${connectorName}.`;
+  if (!cmd.startsWith(prefix)) return false;
+  const op = cmd.slice(prefix.length);
+  return op === 'card_update' || op === 'cards_update' || op.endsWith('_card_update') || op.endsWith('_cards_update');
+}
 
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
 
@@ -128,79 +140,71 @@ function buildRefreshArgs(
   actor?: User,
   actionId?: string,
 ): Record<string, unknown> {
-  const fields: Record<string, string> = {
-    card_id: row.card_id,
+  const props = isObj(schema?.properties) ? schema.properties : undefined;
+  const bodySchema = props && isObj(props.body) ? props.body : undefined;
+  const base = { ...row.update_base_args };
+  delete base.host;
+  const statusFields: Record<string, string> = {
     state,
     summary,
     ...(actionId === undefined ? {} : { action_id: actionId }),
     ...(actor ? { actor_name: actor.display_name } : {}),
   };
-  const props = isObj(schema?.properties) ? schema.properties : undefined;
-  const bodySchema = props && isObj(props.body) ? props.body : undefined;
-  const assignAllowed = (
-    target: Record<string, unknown>,
-    targetProps: Record<string, unknown> | undefined,
-    additionalAllowed: boolean,
-    entries: [string, string][],
-  ) => {
+  const fillTarget = (target: Record<string, unknown>, targetProps: Record<string, unknown> | undefined, allowExtra: boolean) => {
+    delete target.out_track_id;
+    delete target.card_id;
     const cardDataSchema = targetProps && isObj(targetProps.card_data) ? targetProps.card_data : undefined;
-    if (cardDataSchema && cardDataSchema.type === 'object') {
-      // 类似钉钉 POST /cards/update 的结构化协议：卡片标识写顶层，终态状态写入 card_data。
-      if ('out_track_id' in targetProps!) target.out_track_id = row.card_id;
-      else if ('card_id' in targetProps!) target.card_id = row.card_id;
-      const baseCardData = isObj(target.card_data) ? { ...target.card_data } : {};
-      target.card_data = {
-        ...baseCardData,
-        state,
-        status: state,
-        summary,
-        ...(actionId === undefined ? {} : { action_id: actionId }),
-        ...(actor ? { actor_name: actor.display_name } : {}),
-      };
+    if (cardDataSchema?.type === 'object') {
+      if (targetProps && 'out_track_id' in targetProps) target.out_track_id = row.card_id;
+      else target.card_id = row.card_id;
+      const baseData = isObj(target.card_data) ? { ...target.card_data } : {};
+      target.card_data = { ...baseData, ...statusFields, status: state };
       return;
     }
-    for (const [k, v] of entries) {
-      if (!targetProps || k in targetProps || additionalAllowed) target[k] = v;
-    }
-    if (targetProps && 'out_track_id' in targetProps && !('card_id' in targetProps)) {
-      target.out_track_id = row.card_id;
+    if (targetProps && 'out_track_id' in targetProps && !('card_id' in targetProps)) target.out_track_id = row.card_id;
+    else if (!targetProps || 'card_id' in targetProps || allowExtra) target.card_id = row.card_id;
+    for (const [k, v] of Object.entries(statusFields)) {
+      if (!targetProps || k in targetProps || allowExtra) target[k] = v;
     }
   };
   if (bodySchema) {
-    // OpenAPI HTTP 连接器 POST/PUT/PATCH 的 JSON 请求体嵌套在 body 字段下。
-    const base = { ...row.update_base_args };
-    const baseBody = isObj(base.body) ? { ...base.body } : {};
+    const body = isObj(base.body) ? { ...base.body } : {};
     delete base.body;
-    const bodyProps = isObj(bodySchema.properties) ? bodySchema.properties : undefined;
-    const topArgs: Record<string, unknown> = { ...base, host: row.source_app };
-    const forBody: [string, string][] = [];
-    for (const [k, v] of Object.entries(fields)) {
-      if (props && k in props) topArgs[k] = v;
-      else forBody.push([k, v]);
-    }
-    if (props && 'out_track_id' in props && !('card_id' in props)) {
-      topArgs.out_track_id = row.card_id;
-    }
-    assignAllowed(baseBody, bodyProps, bodySchema.additionalProperties !== false, forBody);
-    topArgs.body = baseBody;
-    return topArgs;
+    const top: Record<string, unknown> = { ...base, host: row.source_app };
+    if (props && 'out_track_id' in props) top.out_track_id = row.card_id;
+    else if (props && 'card_id' in props) top.card_id = row.card_id;
+    fillTarget(body, isObj(bodySchema.properties) ? bodySchema.properties : undefined, bodySchema.additionalProperties !== false);
+    top.body = body;
+    return top;
   }
-  const topArgs: Record<string, unknown> = { ...row.update_base_args, host: row.source_app };
-  assignAllowed(topArgs, props, schema?.additionalProperties !== false, Object.entries(fields));
-  return topArgs;
+  const top: Record<string, unknown> = { ...base, host: row.source_app };
+  fillTarget(top, props, schema?.additionalProperties !== false);
+  return top;
 }
 
-export function createCardActions({ store, now, canSee, resolvedEvent }: {
+export function createCardActions({ store, now, canSee, resolvedEvent, resolveTarget, checkMemberAction }: {
   store: Store;
   now: () => Date;
   canSee: (caller: string, channel: Channel) => boolean;
   // 写入 card.action_resolved 系统事件并在提交后推送频道通知。
   resolvedEvent: (channel: string, body: string, payload: Record<string, string | number | boolean | null>, triggeredBy: string | null) => void;
+  resolveTarget?: ResolveCardTarget;
+  checkMemberAction?: (opts: {
+    risk: Risk;
+    project: string;
+    channel: string;
+    cmd: string;
+    targetKey: string | null;
+    actorId: string;
+    nowIso: string;
+    commandPolicy?: GrantCommandPolicy;
+  }) => boolean;
 }) {
   let execute: Execute | undefined;
   let executeInChannel: ExecuteInChannel | undefined;
   let classifyCommand: (name: string) => CommandClass | undefined = () => undefined;
   let isOwnerTurn: (caller: string) => boolean = () => false;
+  let commandPolicy: GrantCommandPolicy | undefined;
   let log: CardLog = () => {};
 
   function failureCode(outcome: ExecuteResult) {
@@ -275,9 +279,15 @@ export function createCardActions({ store, now, canSee, resolvedEvent }: {
       return ref === undefined ? undefined : store.cardActions.getByCard(app, ref);
     },
 
-    // 在事件事务提交后调用：校验点击人 → 过期 → 原子抢占 → 以点击人身份执行。
+    // 在事件事务提交后调用：校验频道/应用启用态 → 点击人 → 成员命令授权 → 过期 → 原子抢占 → 执行。
     handle(row: CardActionRow, event: BusEvent) {
       if (row.state !== 'pending') return;
+      const ch = store.getChannel(row.channel);
+      const source = eventApp(store, row.source_app);
+      if (!ch || ch.project !== row.project || ch.archived_at !== null || !source || store.appStates(row.project, row.channel).get(row.source_app) !== true) {
+        log('warn', `卡片点击被忽略：card_action=${row.id} 频道已归档或来源应用已停用`, row.project, row.channel);
+        return;
+      }
       const actionId = typeof event.payload.action_id === 'string' && Object.hasOwn(row.actions, event.payload.action_id) ? event.payload.action_id : undefined;
       const actor = event.triggered_by && event.triggered_by !== RESTRICTED_TRIGGERER ? store.getUser(event.triggered_by) : undefined;
       const permitted = actor?.status === 'active'
@@ -295,6 +305,49 @@ export function createCardActions({ store, now, canSee, resolvedEvent }: {
         return;
       }
       const at = now().toISOString();
+      if (row.kind === 'command' && actor.role !== 'owner') {
+        const steps = [
+          { cmd: action.cmd ?? '', args: action.args ?? {} },
+          ...(action.followup ? [{ cmd: action.followup.cmd, args: action.followup.args ?? {} }] : []),
+        ];
+        const cardAddr = cardCaller(row.id, row.project, row.channel);
+        for (const step of steps) {
+          const info = classifyCommand(step.cmd);
+          if (!info || (info.kind === 'static' && (!info.userAllowed || info.ownerOnly))) {
+            log('warn', `卡片点击被拒绝：card_action=${row.id} 命令不可执行`, row.project, row.channel);
+            return;
+          }
+          const host = typeof step.args.host === 'string' ? step.args.host : '';
+          let targetKey: string | null = host || null;
+          if (resolveTarget) {
+            try {
+              const resolved = resolveTarget(cardAddr, step.cmd, host);
+              targetKey = resolved?.target_id ?? (host || null);
+            } catch {
+              log('warn', `卡片点击被拒绝：card_action=${row.id} 目标应用不可用`, row.project, row.channel);
+              return;
+            }
+          } else if (info.kind === 'dynamic' && host) {
+            targetKey = `app:${host}`;
+          }
+          const allowedByPolicy = checkMemberAction
+            ? checkMemberAction({
+              risk: info.risk,
+              project: row.project,
+              channel: row.channel,
+              cmd: step.cmd,
+              targetKey,
+              actorId: actor.id,
+              nowIso: at,
+              commandPolicy,
+            })
+            : false;
+          if (!allowedByPolicy) {
+            log('warn', `卡片点击被拒绝：card_action=${row.id} 成员缺少动作授权`, row.project, row.channel);
+            return;
+          }
+        }
+      }
       if (row.expires_at !== null && row.expires_at <= at) {
         const summary = '卡片已过期';
         if (store.cardActions.settle(row.id, 'expired', summary, at)) {
@@ -319,6 +372,35 @@ export function createCardActions({ store, now, canSee, resolvedEvent }: {
       });
     },
 
+    // 服务重启后回收遗留的 executing 卡片：绝不回退为 pending（避免重复触发外部写操作），统一转为 failed 并通知频道。
+    recoverStaleExecuting() {
+      const stale = store.cardActions.listExecuting();
+      if (!stale.length) return 0;
+      const at = now().toISOString();
+      const summary = '服务重启中断，执行结果需人工核对';
+      let recovered = 0;
+      for (const row of stale) {
+        if (!store.cardActions.finish(row.id, 'failed', summary, at)) continue;
+        recovered++;
+        log('error', `启动恢复中断卡片：card_action=${row.id} kind=${row.kind}`, row.project, row.channel);
+        const actor = row.actor_id ? store.getUser(row.actor_id) : undefined;
+        const resolved: Resolved = {
+          row: { ...row, state: 'failed', result_summary: summary, resolved_at: at },
+          state: 'failed',
+          summary,
+          actor,
+          actionId: row.action_id ?? undefined,
+        };
+        scheduleRefresh(resolved);
+        try {
+          announce(resolved);
+        } catch (e) {
+          log('error', `启动恢复卡片通知失败：card_action=${row.id} ${e instanceof Error ? e.name : 'Error'}`, row.project, row.channel);
+        }
+      }
+      return recovered;
+    },
+
     // 网页端处理或确认过期后，同一审批的待点卡片转为终态并刷新，避免外部卡片留着可点的旧按钮。
     syncApproval(change: ApprovalChange) {
       if (change.state === 'waiting') return;
@@ -335,12 +417,14 @@ export function createCardActions({ store, now, canSee, resolvedEvent }: {
       executeInChannel: ExecuteInChannel;
       classifyCommand: (name: string) => CommandClass | undefined;
       isOwnerTurn: (caller: string) => boolean;
+      commandPolicy?: GrantCommandPolicy;
       log?: CardLog;
     }) {
       execute = deps.execute;
       executeInChannel = deps.executeInChannel;
       classifyCommand = deps.classifyCommand;
       isOwnerTurn = deps.isOwnerTurn;
+      commandPolicy = deps.commandPolicy;
       if (deps.log) log = deps.log;
       add({
         name: 'card.action_bind',
@@ -351,34 +435,48 @@ export function createCardActions({ store, now, canSee, resolvedEvent }: {
           const agent = roleOf(caller) === 'user' ? undefined : locateAgent(store, caller);
           const channelId = input.channel_id ?? (agent?.role === 'worker' || agent?.role === 'main' ? agent.channel : undefined);
           const channel = channelId === undefined ? undefined : store.getChannel(channelId);
-          if (!channel || !canSee(caller, channel)) throw new CmdError('NOT_FOUND', '频道不存在或无权访问');
+          if (!channel || channel.archived_at !== null || !canSee(caller, channel)) throw new CmdError('NOT_FOUND', '频道不存在或无权访问');
           const source = eventApp(store, input.source_app);
           if (!source || store.appStates(channel.project, channel.id).get(input.source_app) !== true) {
             throw new CmdError('INVALID_ARGUMENTS', `来源应用未启用事件回调或未在当前频道开启：${input.source_app}`);
           }
           const binderIsOwner = roleOf(caller) === 'user' ? store.isOwner(caller) : isOwnerTurn(caller);
+          const bindCardAddr = cardCaller(0, channel.project, channel.id);
           for (const [id, action] of Object.entries(input.actions)) {
             if (input.kind === 'approval') {
               if (!action.decision || action.cmd || action.args || action.followup) throw new CmdError('INVALID_ARGUMENTS', `审批卡动作只能指定 decision：${id}`);
               continue;
             }
             if (!action.cmd || action.decision) throw new CmdError('INVALID_ARGUMENTS', `命令卡动作须指定 cmd：${id}`);
-            for (const cmd of [action.cmd, ...(action.followup ? [action.followup.cmd] : [])]) {
-              if (isSensitiveCmd(cmd)) throw new CmdError('FORBIDDEN', `命令不可绑定到卡片：${cmd}`);
-              const info = classifyCommand(cmd);
-              if (!info) throw new CmdError('FORBIDDEN', `命令不可绑定到卡片：${cmd}`);
+            const steps = [
+              { cmd: action.cmd, args: action.args ?? {} },
+              ...(action.followup ? [{ cmd: action.followup.cmd, args: action.followup.args ?? {} }] : []),
+            ];
+            for (const step of steps) {
+              if (isSensitiveCmd(step.cmd)) throw new CmdError('FORBIDDEN', `命令不可绑定到卡片：${step.cmd}`);
+              const info = classifyCommand(step.cmd);
+              if (!info) throw new CmdError('FORBIDDEN', `命令不可绑定到卡片：${step.cmd}`);
               if (info.kind === 'static' && (!info.userAllowed || info.ownerOnly)) {
-                throw new CmdError('FORBIDDEN', `命令不可绑定到卡片：${cmd}`);
+                throw new CmdError('FORBIDDEN', `命令不可绑定到卡片：${step.cmd}`);
               }
-              if (info.kind === 'dynamic' && !binderIsOwner) {
-                throw new CmdError('FORBIDDEN', `非管理员不可绑定外部扩展命令到卡片：${cmd}`);
+              if (info.kind === 'dynamic') {
+                if (!binderIsOwner) throw new CmdError('FORBIDDEN', `非管理员不可绑定外部扩展命令到卡片：${step.cmd}`);
+                const host = typeof step.args.host === 'string' ? step.args.host : '';
+                if (resolveTarget) {
+                  resolveTarget(bindCardAddr, step.cmd, host);
+                } else {
+                  const targetApp = host ? store.getApp(host) : undefined;
+                  if (!targetApp || !targetApp.enabled || store.appStates(channel.project, channel.id).get(host) !== true) {
+                    throw new CmdError('CMD_DISABLED', `目标应用未在当前频道启用：${host || step.cmd}`);
+                  }
+                }
               }
             }
           }
           if (input.update_cmd) {
             if (
               isSensitiveCmd(input.update_cmd)
-              || !input.update_cmd.startsWith(`${source.connector.name}.`)
+              || !isCardUpdateCmd(source.connector.name, input.update_cmd)
               || classifyCommand(input.update_cmd)?.kind !== 'dynamic'
             ) {
               throw new CmdError('FORBIDDEN', `命令不可用于刷新卡片：${input.update_cmd}`);

@@ -6,7 +6,8 @@ import WebSocket from 'ws';
 import { openApiCmds, openApiOptionsSchema } from '../../apps/daemon/src/http-connector.ts';
 import { convertSchema, targetSchema, validateAppSchema } from '../../apps/daemon/src/connector.ts';
 import { connectorEventFrame } from '../../apps/daemon/src/events.ts';
-import { createSpugServer } from './server.mjs';
+import { assertSafeBindHost, createSpugServer } from './server.mjs';
+import { normalizeRequest } from './client.mjs';
 
 const COMMIT_A = 'a'.repeat(40);
 const COMMIT_B = 'b'.repeat(40);
@@ -363,7 +364,7 @@ test('OpenAPI 3.1 schema passes Octopus openApiCmds, convertSchema, targetSchema
 
 test('healthz and personal mode endpoints, sensitive field stripping, deploy_submit validation & dedupe_open', async t => {
   const mock = await createMockSpug(t);
-  const spugServer = createSpugServer({ pollWaitMs: 25 });
+  const spugServer = createSpugServer({ pollWaitMs: 25, allowHosts: ['127.0.0.1'] });
   const port = await listen(t, spugServer);
   const headers = {
     authorization: `Bearer ${PERSONAL_TOKEN}`,
@@ -443,7 +444,7 @@ test('healthz and personal mode endpoints, sensitive field stripping, deploy_sub
 
 test('request_review enforces expected_commit 409, idempotency, custom review_path, and never triggers execute', async t => {
   const mock = await createMockSpug(t);
-  const spugServer = createSpugServer({ pollWaitMs: 25 });
+  const spugServer = createSpugServer({ pollWaitMs: 25, allowHosts: ['127.0.0.1'] });
   const port = await listen(t, spugServer);
   const headers = {
     authorization: `Bearer ${PERSONAL_TOKEN}`,
@@ -490,7 +491,7 @@ test('request_review enforces expected_commit 409, idempotency, custom review_pa
 
 test('request_execute enforces status=1, expected_commit, wait polling, and already_dispatched idempotency', async t => {
   const mock = await createMockSpug(t);
-  const spugServer = createSpugServer({ pollWaitMs: 20 });
+  const spugServer = createSpugServer({ pollWaitMs: 20, allowHosts: ['127.0.0.1'] });
   const port = await listen(t, spugServer);
   const headers = {
     authorization: `Bearer ${PERSONAL_TOKEN}`,
@@ -542,7 +543,7 @@ test('request_execute enforces status=1, expected_commit, wait polling, and alre
 
 test('web mode logs in via Basic Auth, caches X-Token, refreshes single-flight on 401, and reviews via PATCH', async t => {
   const mock = await createMockSpug(t);
-  const spugServer = createSpugServer({ pollWaitMs: 20 });
+  const spugServer = createSpugServer({ pollWaitMs: 20, allowHosts: ['127.0.0.1'] });
   const port = await listen(t, spugServer);
   const headers = {
     authorization: `Basic ${Buffer.from(`${WEB_USER}:${WEB_PASS}`).toString('base64')}`,
@@ -575,7 +576,7 @@ test('web mode logs in via Basic Auth, caches X-Token, refreshes single-flight o
 
 test('WebSocket octopus-http-ws-v1 supports http_request and polling event emission', async t => {
   const mock = await createMockSpug(t);
-  const spugServer = createSpugServer({ pollIntervalScaleMs: 60 });
+  const spugServer = createSpugServer({ pollIntervalScaleMs: 60, allowHosts: ['127.0.0.1'] });
   const port = await listen(t, spugServer);
 
   const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`, WS_PROTOCOL, {
@@ -652,7 +653,7 @@ test('WebSocket octopus-http-ws-v1 supports http_request and polling event emiss
 test('request_execute process-level mutex prevents double upstream execution under concurrency', async t => {
   const mock = await createMockSpug(t);
   mock.setExecuteDelayMs(60);
-  const spugServer = createSpugServer({ pollWaitMs: 20 });
+  const spugServer = createSpugServer({ pollWaitMs: 20, allowHosts: ['127.0.0.1'] });
   const port = await listen(t, spugServer);
   const headers = {
     authorization: `Bearer ${PERSONAL_TOKEN}`,
@@ -678,4 +679,245 @@ test('request_execute process-level mutex prevents double upstream execution und
   assert.equal(mock.getCounts().executeCalls, 1);
   const dispatchedFlags = [body1.already_dispatched, body2.already_dispatched].sort();
   assert.deepEqual(dispatchedFlags, [false, true]);
+});
+
+test('SSRF allowlist, redirect blocking, CONNECTOR_SECRET, and non-loopback bind guard (P1 #5)', async t => {
+  assert.throws(() => assertSafeBindHost('0.0.0.0', ''), /CONNECTOR_SECRET/);
+  assert.doesNotThrow(() => assertSafeBindHost('127.0.0.1', ''));
+  assert.doesNotThrow(() => assertSafeBindHost('0.0.0.0', 'secret-token'));
+
+  // Empty allowHosts blocks loopback & metadata; connectorSecret protects HTTP & WS except /healthz
+  const strictServer = createSpugServer({ connectorSecret: 'spug-shared-secret' });
+  const strictPort = await listen(t, strictServer);
+
+  assert.equal((await fetch(`http://127.0.0.1:${strictPort}/healthz`)).status, 200);
+  assert.equal((await fetch(`http://127.0.0.1:${strictPort}/openapi.json`)).status, 401);
+  assert.equal((await fetch(`http://127.0.0.1:${strictPort}/openapi.json`, {
+    headers: { 'x-connector-secret': 'spug-shared-secret' },
+  })).status, 200);
+
+  for (const blockedUrl of ['http://127.0.0.1:9999', 'http://169.254.169.254', 'http://[::1]:9999']) {
+    const res = await fetch(`http://127.0.0.1:${strictPort}/me`, {
+      headers: {
+        'x-connector-secret': 'spug-shared-secret',
+        authorization: `Bearer ${PERSONAL_TOKEN}`,
+        'x-octopus-options': encodeOptions({ upstream_url: blockedUrl }),
+      },
+    });
+    assert.equal(res.status, 400, `expected 400 for blocked upstream ${blockedUrl}`);
+  }
+
+  // Redirect from upstream is never followed -> 502
+  const redirectUpstream = createServer((_req, res) => {
+    res.writeHead(302, { location: 'http://169.254.169.254/latest/meta-data/' });
+    res.end();
+  });
+  const redirectPort = await listen(t, redirectUpstream);
+  const redirServer = createSpugServer({ allowHosts: ['127.0.0.1'], connectorSecret: 'spug-shared-secret' });
+  const redirServerPort = await listen(t, redirServer);
+  const redirRes = await fetch(`http://127.0.0.1:${redirServerPort}/me`, {
+    headers: {
+      'x-connector-secret': 'spug-shared-secret',
+      authorization: `Bearer ${PERSONAL_TOKEN}`,
+      'x-octopus-options': encodeOptions({ upstream_url: `http://127.0.0.1:${redirectPort}` }),
+    },
+  });
+  assert.equal(redirRes.status, 502);
+
+  // WS upgrade rejects missing X-Connector-Secret with 401
+  const wsErr = await new Promise(resolve => {
+    const ws = new WebSocket(`ws://127.0.0.1:${redirServerPort}/ws`, WS_PROTOCOL, {
+      headers: {
+        authorization: `Bearer ${PERSONAL_TOKEN}`,
+        'x-octopus-options': encodeOptions({ upstream_url: `http://127.0.0.1:${redirectPort}` }),
+      },
+    });
+    ws.once('unexpected-response', (_req, res) => resolve(res.statusCode));
+    ws.once('open', () => { ws.close(); resolve(200); });
+  });
+  assert.equal(wsErr, 401);
+});
+
+test('mixed selector rejection (P1 #8), paginated dedupe & concurrent submit mutex (P1 #9), and request_id / empty-id 502 (P1 #10)', async t => {
+  // P1 #10: normalizeRequest accepts request_id when id is absent
+  assert.equal(normalizeRequest({ request_id: 555, status: '0' }).id, '555');
+
+  const commitPage2 = 'd'.repeat(40);
+  const commitRace = 'e'.repeat(40);
+  const commitEmptyId = 'f'.repeat(40);
+  let submitCount = 0;
+  const dynamicRequests = [];
+
+  const paginatedUpstream = createServer(async (req, res) => {
+    const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+    const send = (status, data) => {
+      res.writeHead(status, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(data));
+    };
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {};
+
+    if (req.method === 'GET' && url.pathname === '/api/apis/personal/targets/') {
+      send(200, {
+        data: [{ deploy_id: 10, app_key: 'demo_api', app_name: 'Demo API', env_key: 'staging', env_name: 'Staging', is_audit: true }],
+        error: '',
+      });
+      return;
+    }
+    if (req.method === 'GET' && url.pathname === '/api/apis/personal/requests/') {
+      const page = Number(url.searchParams.get('page') || 1);
+      if (page === 1) {
+        // Page 1 has unrelated closed requests + any newly created requests
+        send(200, {
+          data: {
+            items: [
+              ...dynamicRequests,
+              { id: 1, deploy_id: 10, app_key: 'demo_api', env_key: 'staging', branch: 'main', commit: '1'.repeat(40), status: '3' },
+            ],
+            has_more: true,
+          },
+          error: '',
+        });
+        return;
+      }
+      if (page === 2) {
+        // Page 2 holds the matching open request (using request_id field)
+        send(200, {
+          data: {
+            items: [
+              { request_id: 777, deploy_id: 10, app_key: 'demo_api', env_key: 'staging', branch: 'main', commit: commitPage2, status: '0' },
+            ],
+            has_more: false,
+          },
+          error: '',
+        });
+        return;
+      }
+      send(200, { data: { items: [], has_more: false }, error: '' });
+      return;
+    }
+    if (req.method === 'POST' && url.pathname === '/api/apis/personal/deploy/') {
+      if (body.commit === commitEmptyId) {
+        send(200, { data: { status: '0', commit: commitEmptyId }, error: '' });
+        return;
+      }
+      submitCount += 1;
+      await new Promise(r => setTimeout(r, 50));
+      const created = {
+        request_id: 800 + submitCount,
+        deploy_id: 10,
+        app_key: 'demo_api',
+        env_key: 'staging',
+        branch: body.branch,
+        commit: body.commit,
+        status: '0',
+      };
+      dynamicRequests.push(created);
+      send(200, { data: created, error: '' });
+      return;
+    }
+    send(404, { error: 'not found' });
+  });
+
+  const upPort = await listen(t, paginatedUpstream);
+  const spugServer = createSpugServer({ allowHosts: ['127.0.0.1'] });
+  const port = await listen(t, spugServer);
+  const headers = {
+    authorization: `Bearer ${PERSONAL_TOKEN}`,
+    'x-octopus-options': encodeOptions({ upstream_url: `http://127.0.0.1:${upPort}`, api_mode: 'personal' }),
+    'content-type': 'application/json',
+  };
+
+  // P1 #8: mixed deploy_id + app/env rejected with 400 on preview & submit
+  const mixedPreview = await fetch(`http://127.0.0.1:${port}/deploy/preview?deploy_id=10&app=demo_api&env=staging&branch=main`, { headers });
+  assert.equal(mixedPreview.status, 400);
+  const mixedSubmit = await fetch(`http://127.0.0.1:${port}/deploy/submit`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ deploy_id: 10, app: 'demo_api', env: 'staging', branch: 'main', commit: commitRace }),
+  });
+  assert.equal(mixedSubmit.status, 400);
+
+  // P1 #9: dedupe_open scans page 2 and finds request 777 without creating duplicate
+  const dedupedPage2 = await fetch(`http://127.0.0.1:${port}/deploy/submit`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ deploy_id: 10, branch: 'main', commit: commitPage2 }),
+  });
+  assert.equal(dedupedPage2.status, 200);
+  const dBody = await dedupedPage2.json();
+  assert.equal(dBody.deduplicated, true);
+  assert.equal(dBody.request.id, '777');
+  assert.equal(submitCount, 0);
+
+  // P1 #9: concurrent submits (one by deploy_id, one by app+env) serialize on the same mutex -> only 1 create
+  const [r1, r2] = await Promise.all([
+    fetch(`http://127.0.0.1:${port}/deploy/submit`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ deploy_id: 10, branch: 'main', commit: commitRace }),
+    }),
+    fetch(`http://127.0.0.1:${port}/deploy/submit`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ app: 'demo_api', env: 'staging', branch: 'main', commit: commitRace }),
+    }),
+  ]);
+  assert.equal(submitCount, 1);
+  assert.deepEqual([r1.status, r2.status].sort(), [200, 201]);
+  const [b1, b2] = await Promise.all([r1.json(), r2.json()]);
+  assert.equal(b1.request.id, '801');
+  assert.equal(b2.request.id, '801');
+  assert.deepEqual([b1.deduplicated, b2.deduplicated].sort(), [false, true]);
+
+  // P1 #10: empty created id fails with 502 instead of fake 201
+  const emptyIdRes = await fetch(`http://127.0.0.1:${port}/deploy/submit`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ deploy_id: 10, branch: 'main', commit: commitEmptyId }),
+  });
+  assert.equal(emptyIdRes.status, 502);
+});
+
+test('WS polling checkpoint survives reconnect and emits transitions missed while disconnected (P1 #12)', async t => {
+  const mock = await createMockSpug(t);
+  const spugServer = createSpugServer({ pollIntervalScaleMs: 60, allowHosts: ['127.0.0.1'] });
+  const port = await listen(t, spugServer);
+  const wsHeaders = {
+    authorization: `Bearer ${PERSONAL_TOKEN}`,
+    'x-octopus-options': encodeOptions({
+      upstream_url: mock.baseUrl,
+      api_mode: 'personal',
+      poll_interval_sec: 1,
+    }),
+  };
+
+  // First WS connection seeds checkpoint (101 is status '1')
+  const ws1 = new WebSocket(`ws://127.0.0.1:${port}/ws`, WS_PROTOCOL, { headers: wsHeaders });
+  t.after(() => ws1.terminate());
+  await once(ws1, 'open');
+  await new Promise(r => setTimeout(r, 90));
+  ws1.close();
+  await once(ws1, 'close');
+
+  // While disconnected, request 101 finishes (status '1' -> '3')
+  const req101 = mock.requests.get('101');
+  req101.status = '3';
+  req101.status_alias = 'succeeded';
+
+  // Reconnect WS -> checkpoint is reused so spug.deploy.finished is emitted on the first tick
+  const ws2 = new WebSocket(`ws://127.0.0.1:${port}/ws`, WS_PROTOCOL, { headers: wsHeaders });
+  t.after(() => ws2.terminate());
+  const frames = [];
+  ws2.on('message', raw => frames.push(JSON.parse(raw.toString('utf8'))));
+  await once(ws2, 'open');
+
+  const deadline = Date.now() + 2000;
+  while (!frames.some(f => f.event_type === 'spug.deploy.finished' && f.dedupe_key === 'spug:req:101:finished:3')) {
+    if (Date.now() > deadline) throw new Error('Timed out waiting for reconnect spug.deploy.finished event');
+    await new Promise(r => setTimeout(r, 15));
+  }
+  const finished = frames.find(f => f.event_type === 'spug.deploy.finished');
+  assert.equal(finished.payload.success, true);
 });

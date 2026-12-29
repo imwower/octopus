@@ -545,7 +545,7 @@ test('C3：命令卡执行（含 followup 失败进入终态 failed、脱敏 ERR
   w.http.followEvents(() => w.apps.eventPeers());
   await w.waitFor(() => w.wsUpgrades.length === 1);
 
-  // 1. 管理员绑定命令卡（允许频道成员 bob 点击），成功执行主命令 + followup
+  // 1. 管理员绑定命令卡（允许频道成员 bob 点击），未命中放行规则时拒绝执行，命中规则后成功执行主命令 + followup
   const cmdCard = ok(await w.exec('card.action_bind', {
     source_app: 'dingtalk_ops',
     card_id: 'card-cmd-ok',
@@ -568,6 +568,18 @@ test('C3：命令卡执行（含 followup 失败进入终态 failed、脱敏 ERR
     event_type: 'dingtalk.card.action', actor_id: 'dt-carol', payload: { card_id: 'card-cmd-ok', action_id: 'deploy_dev' }, dedupe_key: 'cmd-c1',
   });
   assert.equal(w.store.cardActions.get(cmdCard.id)?.state, 'pending');
+
+  // 无放行规则的普通成员 bob 点击被策略引擎拒绝，保持 pending 且不触发外部写命令
+  w.mailbox.ingestEvent('dingtalk_ops', {
+    event_type: 'dingtalk.card.action', actor_id: 'dt-bob', payload: { card_id: 'card-cmd-ok', action_id: 'deploy_dev' }, dedupe_key: 'cmd-c1b',
+  });
+  assert.equal(w.store.cardActions.get(cmdCard.id)?.state, 'pending');
+  assert.equal(w.httpCalls.filter(c => c.path === '/spug/deploy').length, 0);
+
+  // 为主命令与 followup 添加成员放行规则后，bob 点击即可确定性执行
+  const ruleAt = w.now().toISOString();
+  w.store.addRule({ scope: 'project', project: 'p1', cmd: 'spug.deploy', target_id: 'app:spug_ops', created_from: null, created_at: ruleAt, grantee_type: 'user', grantee_id: 'bob', app: 'spug_ops', source: 'pregrant' });
+  w.store.addRule({ scope: 'project', project: 'p1', cmd: 'dingtalk.send_dm', target_id: 'app:dingtalk_ops', created_from: null, created_at: ruleAt, grantee_type: 'user', grantee_id: 'bob', app: 'dingtalk_ops', source: 'pregrant' });
 
   w.mailbox.ingestEvent('dingtalk_ops', {
     event_type: 'dingtalk.card.action', actor_id: 'dt-bob', payload: { card_id: 'card-cmd-ok', action_id: 'deploy_dev' }, dedupe_key: 'cmd-c2',
@@ -618,4 +630,157 @@ test('C3：命令卡执行（含 followup 失败进入终态 failed、脱敏 ERR
   });
   assert.equal(w.store.cardActions.get(expCard.id)?.state, 'expired');
   assert.equal(w.httpCalls.filter(c => c.path === '/spug/deploy').length, deploysBefore);
+});
+
+test('C4：update_cmd 白名单与身份锁定（P1 #1）及停用应用/归档频道拦截（P1 #4）', async t => {
+  const w = await createWorld(t);
+  w.http.followEvents(() => w.apps.eventPeers());
+  await w.waitFor(() => w.wsUpgrades.length === 1);
+
+  // 1. update_cmd 不允许绑定非卡片更新命令（如 dingtalk.send_dm）
+  const badUpdate = failed(await w.exec('card.action_bind', {
+    source_app: 'dingtalk_ops',
+    card_id: 'card-bad-update',
+    channel_id: 'ch1',
+    kind: 'command',
+    actions: {
+      go: { cmd: 'spug.deploy', args: { host: 'spug_ops', body: { env: 'dev' } } },
+    },
+    update_cmd: 'dingtalk.send_dm',
+  }));
+  assert.equal(badUpdate.code, 'FORBIDDEN');
+
+  // 2. 即使 update_base_args 试图覆盖 card_id，刷新时仍无条件锁死为绑定的 card_id
+  const lockedCard = ok(await w.exec('card.action_bind', {
+    source_app: 'dingtalk_ops',
+    card_id: 'card-locked-id',
+    channel_id: 'ch1',
+    kind: 'command',
+    actions: {
+      go: { cmd: 'spug.deploy', args: { host: 'spug_ops', body: { env: 'dev' } } },
+    },
+    update_cmd: 'dingtalk.card_update',
+    update_base_args: { body: { card_id: 'hijacked-card-id', template_id: 'tpl-1' } },
+  })) as { id: number };
+
+  const framesBefore = w.wsFrames.length;
+  w.mailbox.ingestEvent('dingtalk_ops', {
+    event_type: 'dingtalk.card.action', actor_id: 'dt-owner', payload: { card_id: 'card-locked-id', action_id: 'go' }, dedupe_key: 'c4-lock',
+  });
+  await w.waitFor(() => w.store.cardActions.get(lockedCard.id)?.state === 'succeeded' && w.wsFrames.length > framesBefore);
+  const updateFrame = w.wsFrames.find(f => f.path === '/cards/update');
+  assert.equal((updateFrame?.body as { card_id?: string })?.card_id, 'card-locked-id');
+
+  // 3. 来源应用在频道停用时，点击回调被拒绝且保持 pending
+  const disabledAppCard = ok(await w.exec('card.action_bind', {
+    source_app: 'dingtalk_ops',
+    card_id: 'card-app-disabled',
+    channel_id: 'ch1',
+    kind: 'command',
+    actions: {
+      go: { cmd: 'spug.deploy', args: { host: 'spug_ops', body: { env: 'dev' } } },
+    },
+    update_cmd: 'dingtalk.card_update',
+  })) as { id: number };
+  w.store.setChannelApps('ch1', { dingtalk_ops: false });
+  const deploysBeforeDisable = w.httpCalls.filter(c => c.path === '/spug/deploy').length;
+  w.mailbox.ingestEvent('dingtalk_ops', {
+    event_type: 'dingtalk.card.action', actor_id: 'dt-owner', payload: { card_id: 'card-app-disabled', action_id: 'go' }, dedupe_key: 'c4-disabled',
+  });
+  assert.equal(w.store.cardActions.get(disabledAppCard.id)?.state, 'pending');
+  assert.equal(w.httpCalls.filter(c => c.path === '/spug/deploy').length, deploysBeforeDisable);
+  w.store.setChannelApps('ch1', { dingtalk_ops: true });
+
+  // 4. 频道归档后禁止新绑定，也拒绝既有待点卡片执行
+  w.store.updateChannel('ch1', { archived_at: w.now().getTime() });
+  const bindArchived = failed(await w.exec('card.action_bind', {
+    source_app: 'dingtalk_ops',
+    card_id: 'card-after-archive',
+    channel_id: 'ch1',
+    kind: 'command',
+    actions: {
+      go: { cmd: 'spug.deploy', args: { host: 'spug_ops', body: { env: 'dev' } } },
+    },
+  }));
+  assert.equal(bindArchived.code, 'NOT_FOUND');
+
+  w.mailbox.ingestEvent('dingtalk_ops', {
+    event_type: 'dingtalk.card.action', actor_id: 'dt-owner', payload: { card_id: 'card-app-disabled', action_id: 'go' }, dedupe_key: 'c4-archived',
+  });
+  assert.equal(w.store.cardActions.get(disabledAppCard.id)?.state, 'pending');
+});
+
+test('C5：多应用 external_ids 按应用名隔离，重复映射 fail-closed（P1 #3）', async t => {
+  const w = await createWorld(t);
+  const at = w.now().toISOString();
+
+  // 安装第二个同连接器应用 dingtalk_alt -> 多启用应用时不再回退按连接器名 'dingtalk' 查找
+  const cred = ok(await w.exec('credential.add', { name: 'conn-token-2', type: 'token', secret: TOKEN })) as { id: string };
+  ok(await w.exec('app.add', {
+    name: 'dingtalk_alt',
+    connector: 'dingtalk',
+    credential: cred.id,
+    config: { base_url: w.origin, robot_code: 'bot-alt' },
+    cmds: ['dingtalk.card_update'],
+  }));
+
+  // bob 仅绑定通用键 'dingtalk'，未绑定应用键 'dingtalk_ops' -> 多应用下不得命中
+  w.mailbox.ingestEvent('dingtalk_ops', {
+    event_type: 'dingtalk.message', actor_id: 'dt-bob', payload: { text: 'multi-app-fallback-blocked' }, dedupe_key: 'c5-multi-1',
+  });
+  const ev1 = w.store.events.query(null, undefined, 0, 20).find(e => e.dedupe_key === 'c5-multi-1');
+  assert.equal(ev1?.triggered_by, RESTRICTED_TRIGGERER);
+
+  // 为 bob 绑定应用级键 'dingtalk_ops' -> 精确命中 bob
+  w.store.updateUser('bob', { external_ids: { dingtalk_ops: 'dt-bob-scoped' }, updated_at: at });
+  w.mailbox.ingestEvent('dingtalk_ops', {
+    event_type: 'dingtalk.message', actor_id: 'dt-bob-scoped', payload: { text: 'app-scoped-ok' }, dedupe_key: 'c5-scoped-1',
+  });
+  const ev2 = w.store.events.query(null, undefined, 0, 20).find(e => e.dedupe_key === 'c5-scoped-1');
+  assert.equal(ev2?.triggered_by, 'bob');
+
+  // 直接构造历史库中两个用户共享同一 external_id -> fail-closed 映射到 RESTRICTED_TRIGGERER
+  w.store.updateUser('carol', { external_ids: { dingtalk_ops: 'dt-bob-scoped' }, updated_at: at });
+  w.mailbox.ingestEvent('dingtalk_ops', {
+    event_type: 'dingtalk.message', actor_id: 'dt-bob-scoped', payload: { text: 'dup-blocked' }, dedupe_key: 'c5-dup-1',
+  });
+  const ev3 = w.store.events.query(null, undefined, 0, 20).find(e => e.dedupe_key === 'c5-dup-1');
+  assert.equal(ev3?.triggered_by, RESTRICTED_TRIGGERER);
+  assert.equal(w.store.getUserByExternalId('dingtalk_ops', 'dt-bob-scoped'), undefined);
+});
+
+test('C6：重启恢复将残留 executing 卡片转为 failed 并通知频道，不重放命令（P1 #7）', async t => {
+  const w = await createWorld(t);
+  w.http.followEvents(() => w.apps.eventPeers());
+  await w.waitFor(() => w.wsUpgrades.length === 1);
+
+  const stuck = ok(await w.exec('card.action_bind', {
+    source_app: 'dingtalk_ops',
+    card_id: 'card-stuck-exec',
+    channel_id: 'ch1',
+    kind: 'command',
+    actions: {
+      go: { cmd: 'spug.deploy', args: { host: 'spug_ops', body: { env: 'prod' } } },
+    },
+    update_cmd: 'dingtalk.card_update',
+  })) as { id: number };
+
+  // 模拟进程在 executing 态崩溃
+  assert.equal(w.store.cardActions.claim(stuck.id, 'admin', 'go'), true);
+  assert.equal(w.store.cardActions.get(stuck.id)?.state, 'executing');
+
+  const deploysBefore = w.httpCalls.filter(c => c.path === '/spug/deploy').length;
+  const framesBefore = w.wsFrames.length;
+  w.mailbox.recoverStaleCards();
+
+  const recovered = w.store.cardActions.get(stuck.id);
+  assert.equal(recovered?.state, 'failed');
+  assert.equal(recovered?.result_summary, '服务重启中断，执行结果需人工核对');
+  assert.equal(w.httpCalls.filter(c => c.path === '/spug/deploy').length, deploysBefore, '重启恢复绝不重放外部命令');
+
+  await w.waitFor(() => w.wsFrames.length > framesBefore);
+  const resolvedEv = w.store.events.query('p1', 'ch1', 0, 20).find(
+    e => e.type === 'card.action_resolved' && e.payload.card_action_id === stuck.id && e.payload.state === 'failed',
+  );
+  assert.ok(resolvedEv, '应发布 card.action_resolved 通知频道');
 });

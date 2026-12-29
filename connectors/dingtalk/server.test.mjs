@@ -10,7 +10,7 @@ import {
 } from '../../apps/daemon/src/connector.ts';
 import { connectorEventFrame } from '../../apps/daemon/src/events.ts';
 import { openApiCmds, openApiOptionsSchema } from '../../apps/daemon/src/http-connector.ts';
-import { createDingTalkConnector } from './server.mjs';
+import { assertSafeBindHost, createDingTalkConnector } from './server.mjs';
 import { extractCardActionId, TOPIC_CARD, TOPIC_ROBOT } from './stream.mjs';
 
 function basicAuth(clientId, clientSecret) {
@@ -315,7 +315,7 @@ async function startConnector(opts = {}) {
     warn: msg => logs.push(String(msg)),
     info: msg => logs.push(String(msg)),
   };
-  const connector = createDingTalkConnector({ logger, ...opts });
+  const connector = createDingTalkConnector({ logger, allowHosts: ['127.0.0.1'], ...opts });
   await new Promise(resolve => connector.server.listen(0, '127.0.0.1', resolve));
   const addr = connector.server.address();
   return {
@@ -336,16 +336,21 @@ async function waitFor(predicate, { timeoutMs = 3000, intervalMs = 15 } = {}) {
   throw new Error('Timed out waiting for condition');
 }
 
-function connectWs(wsUrl, { auth, options }) {
+function connectWs(wsUrl, { auth, options, secret, autoAck = false }) {
   const headers = {
     ...(auth ? { authorization: auth } : {}),
     ...(options ? { 'x-octopus-options': encodeAppOptions(options) } : {}),
+    ...(secret ? { 'x-connector-secret': secret } : {}),
   };
   return new Promise((resolve, reject) => {
     const ws = new WebSocket(wsUrl, 'octopus-http-ws-v1', { headers });
     const frames = [];
     ws.on('message', raw => {
-      frames.push(JSON.parse(raw.toString('utf8')));
+      const frame = JSON.parse(raw.toString('utf8'));
+      frames.push(frame);
+      if (autoAck && frame?.type === 'event' && typeof frame.ack_id === 'string') {
+        ws.send(JSON.stringify({ type: 'event_ack', ack_id: frame.ack_id, ok: true }));
+      }
     });
     ws.once('open', () => resolve({ ws, frames }));
     ws.once('unexpected-response', (_req, res) => {
@@ -827,11 +832,11 @@ test('TOPIC_CARD extracts strict action_id, fast non-mutating ACK online (<100ms
   const options = { api_base_url: mockUrl, oapi_base_url: mockUrl, stream_enabled: true, robot_code: 'bot_example_01' };
 
   try {
-    const active = await connectWs(wsUrl, { auth, options });
+    const active = await connectWs(wsUrl, { auth, options, autoAck: true });
     const upstreamWs = await waitFor(() => mock.state.streamSockets[0]);
     await waitFor(() => active.frames.find(f => f.event_type === 'dingtalk.stream.state' && f.payload.state === 'connected'));
 
-    // Online card callback: fast ACK (<100ms) and non-mutating (no cardData)
+    // Online card callback: waits for daemon event_ack, then sends fast non-mutating 200 ACK
     const t0 = Date.now();
     upstreamWs.send(JSON.stringify({
       type: 'CALLBACK',
@@ -854,10 +859,11 @@ test('TOPIC_CARD extracts strict action_id, fast non-mutating ACK online (<100ms
     const onlineElapsed = Date.now() - t0;
     assert.equal(onlineAck.code, 200);
     assert.equal(onlineAck.data, '{}', 'online card ACK must never optimistically mutate cardData');
-    assert.ok(onlineElapsed < 100, `expected <100ms online card ACK, got ${onlineElapsed}ms`);
+    assert.ok(onlineElapsed < 500, `expected fast online card ACK after event_ack, got ${onlineElapsed}ms`);
 
     const cardEv = await waitFor(() => active.frames.find(f => f.event_type === 'dingtalk.card.action'));
     assert.equal(connectorEventFrame.safeParse(cardEv).success, true);
+    assert.equal(typeof cardEv.ack_id, 'string');
     assert.equal(cardEv.actor_id, 'u_01');
     assert.equal(cardEv.payload.action_id, 'approve');
     assert.equal(cardEv.payload.out_track_id, 'track_01');
@@ -886,6 +892,146 @@ test('TOPIC_CARD extracts strict action_id, fast non-mutating ACK online (<100ms
     assert.equal(offlineAck.code, 503);
     assert.equal(offlineAck.data.includes('cardData'), false);
     assert.ok(offlineElapsed >= 100 && offlineElapsed < 2000, `unexpected offline wait elapsed=${offlineElapsed}ms`);
+  } finally {
+    await connector.close();
+    await mock.close();
+  }
+});
+
+test('SSRF allowlist, redirect blocking, CONNECTOR_SECRET, bind guard (P1 #5), event_ack failure/timeout 503 (P1 #6), and 1 MiB download cap (P1 #11)', async () => {
+  // 1. Non-loopback bind guard
+  assert.throws(() => assertSafeBindHost('0.0.0.0', ''), /CONNECTOR_SECRET/);
+  assert.doesNotThrow(() => assertSafeBindHost('127.0.0.1', ''));
+  assert.doesNotThrow(() => assertSafeBindHost('0.0.0.0', 'shared-secret-01'));
+
+  // 2. Default SSRF allowlist rejects loopback & metadata URLs; default media_download cap is 1 MiB
+  const { connector: strictConn, baseUrl: strictUrl } = await startConnector({
+    allowHosts: [],
+    connectorSecret: 'top-secret-key',
+  });
+  try {
+    // /healthz bypasses CONNECTOR_SECRET; /openapi.json and /status enforce it
+    assert.equal((await fetch(`${strictUrl}/healthz`)).status, 200);
+    assert.equal((await fetch(`${strictUrl}/openapi.json`)).status, 401);
+    const specRes = await fetch(`${strictUrl}/openapi.json`, {
+      headers: { 'x-connector-secret': 'top-secret-key' },
+    });
+    assert.equal(specRes.status, 200);
+    const spec = await specRes.json();
+    assert.equal(spec.paths['/media/download'].post.requestBody.content['application/json'].schema.properties.max_bytes.maximum, 1 * 1024 * 1024);
+
+    // Loopback api_base_url rejected when allowHosts is empty
+    const ssrfLoopback = await fetch(`${strictUrl}/status`, {
+      headers: {
+        'x-connector-secret': 'top-secret-key',
+        authorization: basicAuth('test-app-key', 'test-app-secret'),
+        'x-octopus-options': encodeAppOptions({ api_base_url: 'http://127.0.0.1:9999' }),
+      },
+    });
+    assert.equal(ssrfLoopback.status, 400);
+
+    // Metadata IP rejected even on HTTP
+    const ssrfMeta = await fetch(`${strictUrl}/status`, {
+      headers: {
+        'x-connector-secret': 'top-secret-key',
+        authorization: basicAuth('test-app-key', 'test-app-secret'),
+        'x-octopus-options': encodeAppOptions({ api_base_url: 'http://169.254.169.254' }),
+      },
+    });
+    assert.equal(ssrfMeta.status, 400);
+
+    // WS rejects missing/wrong secret
+    await assert.rejects(
+      () => connectWs(strictUrl.replace(/^http/, 'ws') + '/ws', {
+        auth: basicAuth('test-app-key', 'test-app-secret'),
+        options: { stream_enabled: false },
+      }),
+      err => err.statusCode === 401,
+    );
+  } finally {
+    await strictConn.close();
+  }
+
+  // 3. Redirect blocking (302 from upstream must never be followed)
+  const redirectSrv = createServer((_req, res) => {
+    res.writeHead(302, { location: 'http://169.254.169.254/latest/meta-data/' });
+    res.end();
+  });
+  await new Promise(resolve => redirectSrv.listen(0, '127.0.0.1', resolve));
+  const redirectUrl = `http://127.0.0.1:${redirectSrv.address().port}`;
+  const { connector: redirConn, baseUrl: redirBaseUrl } = await startConnector();
+  try {
+    const res = await fetch(`${redirBaseUrl}/status`, {
+      headers: {
+        authorization: basicAuth('test-app-key', 'test-app-secret'),
+        'x-octopus-options': encodeAppOptions({ api_base_url: redirectUrl, oapi_base_url: redirectUrl }),
+      },
+    });
+    assert.equal(res.status, 502);
+  } finally {
+    await redirConn.close();
+    await new Promise(resolve => redirectSrv.close(resolve));
+  }
+
+  // 4. Default 1 MiB media_download cap rejects > 1 MiB blob with 413
+  const mock = createMockDingTalk();
+  const mockUrl = await mock.listen();
+  mock.state.downloadBody = Buffer.alloc(1 * 1024 * 1024 + 64, 0x41);
+  const { connector, baseUrl, wsUrl } = await startConnector({
+    cardAckTimeoutMs: 120,
+    streamGraceMs: 500,
+  });
+  const auth = basicAuth('test-app-key', 'test-app-secret');
+  const options = { api_base_url: mockUrl, oapi_base_url: mockUrl, stream_enabled: true, robot_code: 'bot_example_01' };
+  try {
+    const overCap = await fetch(`${baseUrl}/media/download`, {
+      method: 'POST',
+      headers: {
+        authorization: auth,
+        'x-octopus-options': encodeAppOptions(options),
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ download_code: 'over_1mib' }),
+    });
+    assert.equal(overCap.status, 413);
+
+    // 5. TOPIC_CARD returns 503 when subscriber does not send event_ack in time or sends ok: false
+    const silentSub = await connectWs(wsUrl, { auth, options, autoAck: false });
+    const upstreamWs = await waitFor(() => mock.state.streamSockets[0]);
+    await waitFor(() => silentSub.frames.find(f => f.event_type === 'dingtalk.stream.state' && f.payload.state === 'connected'));
+
+    // Case A: silent subscriber -> timeout -> 503
+    upstreamWs.send(JSON.stringify({
+      type: 'CALLBACK',
+      headers: { topic: TOPIC_CARD, messageId: 'card_cb_no_ack' },
+      data: JSON.stringify({
+        outTrackId: 'track_no_ack',
+        userId: 'u_01',
+        content: JSON.stringify({ cardPrivateData: { actionIds: ['approve'] } }),
+      }),
+    }));
+    const timeoutAck = await waitFor(() => mock.state.streamAcks.find(a => a.headers?.messageId === 'card_cb_no_ack'));
+    assert.equal(timeoutAck.code, 503);
+
+    // Case B: subscriber replies ok: false -> immediate 503
+    silentSub.ws.on('message', raw => {
+      const f = JSON.parse(raw.toString('utf8'));
+      if (f.event_type === 'dingtalk.card.action' && f.payload?.out_track_id === 'track_nack' && f.ack_id) {
+        silentSub.ws.send(JSON.stringify({ type: 'event_ack', ack_id: f.ack_id, ok: false }));
+      }
+    });
+    upstreamWs.send(JSON.stringify({
+      type: 'CALLBACK',
+      headers: { topic: TOPIC_CARD, messageId: 'card_cb_nack' },
+      data: JSON.stringify({
+        outTrackId: 'track_nack',
+        userId: 'u_01',
+        content: JSON.stringify({ cardPrivateData: { actionIds: ['approve'] } }),
+      }),
+    }));
+    const nackAck = await waitFor(() => mock.state.streamAcks.find(a => a.headers?.messageId === 'card_cb_nack'));
+    assert.equal(nackAck.code, 503);
+    silentSub.ws.close();
   } finally {
     await connector.close();
     await mock.close();

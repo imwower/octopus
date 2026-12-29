@@ -35,8 +35,10 @@ interface DingTalkConnectorModule {
   createDingTalkConnector: (opts?: {
     streamGraceMs?: number;
     cardOfflineWaitMs?: number;
+    cardAckTimeoutMs?: number;
     baseReconnectMs?: number;
     maxReconnectMs?: number;
+    allowHosts?: string[];
     logger?: { error: (...args: unknown[]) => void; warn: (...args: unknown[]) => void };
   }) => { server: Server; close: () => Promise<void> };
 }
@@ -45,6 +47,7 @@ interface SpugConnectorModule {
   createSpugServer: (opts?: {
     pollWaitMs?: number;
     pollIntervalScaleMs?: number;
+    allowHosts?: string[];
   }) => Server;
 }
 
@@ -243,6 +246,7 @@ test('跨包端到端集成：真实 DingTalk 连接器 + 真实 Spug 连接器 
     cardOfflineWaitMs: 120,
     baseReconnectMs: 40,
     maxReconnectMs: 80,
+    allowHosts: ['127.0.0.1'],
     logger: {
       error: (...args: unknown[]) => dtLogs.push(args.map(String).join(' ')),
       warn: (...args: unknown[]) => dtLogs.push(args.map(String).join(' ')),
@@ -250,7 +254,7 @@ test('跨包端到端集成：真实 DingTalk 连接器 + 真实 Spug 连接器 
   });
   const dtBaseUrl = await listenServer(dtConnector.server);
 
-  const spugServer = spugMod.createSpugServer({ pollWaitMs: 25, pollIntervalScaleMs: 1000 });
+  const spugServer = spugMod.createSpugServer({ pollWaitMs: 25, pollIntervalScaleMs: 1000, allowHosts: ['127.0.0.1'] });
   const spugBaseUrl = await listenServer(spugServer);
 
   const dir = mkdtempSync(join(tmpdir(), 'octopus-dt-spug-e2e-'));

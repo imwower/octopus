@@ -20,6 +20,8 @@ const STATUS_ALIASES = {
 };
 const TERMINAL_STATUSES = new Set(['3', '-1', '-3']);
 const OPEN_STATUSES = new Set(['0', '1', '2']);
+const MAX_DEDUPE_PAGES = 10;
+const DEDUPE_PAGE_SIZE = 100;
 const AUTH_ERROR_RE = /(?:unauthori[sz]ed|invalid token|token expired|not logged in|登录已过期|未登录|无效令牌)/i;
 
 const IGNORED_CUSTOM_HEADERS = new Set([
@@ -27,8 +29,40 @@ const IGNORED_CUSTOM_HEADERS = new Set([
   'proxy-authorization', 'proxy-authenticate', 'content-length', 'content-type',
   'accept', 'accept-encoding', 'accept-language', 'user-agent', 'origin', 'referer',
   'cache-control', 'pragma', 'cookie', 'sec-websocket-key', 'sec-websocket-version',
-  'sec-websocket-protocol', 'sec-websocket-extensions',
+  'sec-websocket-protocol', 'sec-websocket-extensions', 'x-connector-secret',
 ]);
+
+export function validateTargetSelector({ deploy_id, app, env } = {}) {
+  const normApp = typeof app === 'string' && app.trim() ? app.trim() : undefined;
+  const normEnv = typeof env === 'string' && env.trim() ? env.trim() : undefined;
+
+  let normDeployId;
+  if (deploy_id !== undefined && deploy_id !== null && deploy_id !== '') {
+    if (typeof deploy_id === 'number') {
+      if (!Number.isSafeInteger(deploy_id) || deploy_id < 1 || deploy_id > 1_000_000_000) {
+        throw new HttpError(400, 'Parameter deploy_id must be a positive integer');
+      }
+      normDeployId = deploy_id;
+    } else if (typeof deploy_id === 'string' && /^\d+$/.test(deploy_id.trim())) {
+      const parsed = Number(deploy_id.trim());
+      if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > 1_000_000_000) {
+        throw new HttpError(400, 'Parameter deploy_id must be a positive integer');
+      }
+      normDeployId = parsed;
+    } else {
+      throw new HttpError(400, 'Parameter deploy_id must be a positive integer');
+    }
+  }
+
+  if (normDeployId !== undefined && (normApp !== undefined || normEnv !== undefined)) {
+    throw new HttpError(400, 'Provide either deploy_id or app + env, not both');
+  }
+  if (normDeployId === undefined && (!normApp || !normEnv)) {
+    throw new HttpError(400, 'Provide deploy_id or both app and env');
+  }
+
+  return { deploy_id: normDeployId, app: normApp, env: normEnv };
+}
 
 export function validateCommitSha(commit, fieldName = 'commit') {
   if (typeof commit !== 'string' || !COMMIT_HEX_RE.test(commit.trim())) {
@@ -152,8 +186,9 @@ export function normalizeRequest(raw) {
   const deployIdRaw = clean.deploy_id ?? clean.deploy?.id ?? null;
   const deployId = deployIdRaw === null || deployIdRaw === '' ? null : (Number.isFinite(Number(deployIdRaw)) ? Number(deployIdRaw) : deployIdRaw);
 
+  const rawId = clean.id ?? clean.request_id;
   const normalized = {
-    id: clean.id !== undefined && clean.id !== null ? String(clean.id) : '',
+    id: rawId !== undefined && rawId !== null ? String(rawId).trim() : '',
     deploy_id: deployId,
     app_key: String(clean.app_key ?? clean.app?.key ?? clean.app_name ?? ''),
     env_key: String(clean.env_key ?? clean.env?.key ?? clean.env_name ?? ''),
@@ -218,22 +253,23 @@ export function createSpugClient({ fetchImpl = fetch, pollWaitMs = 3000, request
   // In-memory web-mode X-Token cache keyed by `${upstreamUrl}\0${credHash}`.
   const webSessions = new Map();
   const inFlightLogins = new Map();
-  // Process-level per-request execution mutex keyed by `${upstreamUrl}\0${requestId}`.
+  // Process-level mutexes for per-request execution and per-(upstream, target, commit) submit dedupe.
   const executeLocks = new Map();
+  const submitLocks = new Map();
 
-  async function withExecuteLock(lockKey, fn) {
-    const previous = executeLocks.get(lockKey) ?? Promise.resolve();
+  async function withKeyedLock(lockMap, lockKey, fn) {
+    const previous = lockMap.get(lockKey) ?? Promise.resolve();
     let release;
     const current = new Promise(resolve => { release = resolve; });
     const tail = previous.catch(() => {}).then(() => current);
-    executeLocks.set(lockKey, tail);
+    lockMap.set(lockKey, tail);
     await previous.catch(() => {});
     try {
       return await fn();
     } finally {
       release();
-      if (executeLocks.get(lockKey) === tail) {
-        executeLocks.delete(lockKey);
+      if (lockMap.get(lockKey) === tail) {
+        lockMap.delete(lockKey);
       }
     }
   }
@@ -254,6 +290,7 @@ export function createSpugClient({ fetchImpl = fetch, pollWaitMs = 3000, request
           method: 'POST',
           headers: { 'content-type': 'application/json', accept: 'application/json' },
           body: JSON.stringify({ username: auth.username, password: auth.password, type: 'default' }),
+          redirect: 'error',
           signal: AbortSignal.timeout(requestTimeoutMs),
         });
       } catch {
@@ -348,6 +385,7 @@ export function createSpugClient({ fetchImpl = fetch, pollWaitMs = 3000, request
       const init = {
         method,
         headers: body !== undefined ? { ...headers, 'content-type': 'application/json' } : headers,
+        redirect: 'error',
         signal: AbortSignal.timeout(requestTimeoutMs),
       };
       if (body !== undefined && method !== 'GET' && method !== 'HEAD') {
@@ -499,13 +537,38 @@ export function createSpugClient({ fetchImpl = fetch, pollWaitMs = 3000, request
     };
   }
 
+  async function resolveTarget(options, auth, rawSelector) {
+    const selector = validateTargetSelector(rawSelector);
+    const targets = await targetsList(options, auth, {
+      app: selector.app,
+      env: selector.env,
+      limit: 200,
+      offset: 0,
+    });
+    if (selector.deploy_id !== undefined) {
+      const target = targets.items.find(item => String(item.deploy_id) === String(selector.deploy_id));
+      if (!target) throw new HttpError(404, 'Matching Spug deploy target not found');
+      return target;
+    }
+    const matches = targets.items.filter(item => (
+      (item.app_key === selector.app || item.app_name === selector.app)
+      && (item.env_key === selector.env || item.env_name === selector.env)
+    ));
+    if (matches.length === 0) throw new HttpError(404, 'Matching Spug deploy target not found');
+    if (matches.length > 1) {
+      throw new HttpError(409, 'Multiple Spug deploy targets matched app and env; specify deploy_id');
+    }
+    return matches[0];
+  }
+
   async function deployPreview(options, auth, { deploy_id, app, env, branch, commit }) {
+    const selector = validateTargetSelector({ deploy_id, app, env });
     const normalizedCommit = commit ? validateCommitSha(commit, 'commit') : undefined;
     if (options.api_mode === 'personal') {
       const payload = {
-        ...(deploy_id !== undefined ? { deploy_id } : {}),
-        ...(app ? { app } : {}),
-        ...(env ? { env } : {}),
+        ...(selector.deploy_id !== undefined ? { deploy_id: selector.deploy_id } : {}),
+        ...(selector.app ? { app: selector.app } : {}),
+        ...(selector.env ? { env: selector.env } : {}),
         branch,
         ...(normalizedCommit ? { commit: normalizedCommit } : {}),
         execute: false,
@@ -513,9 +576,9 @@ export function createSpugClient({ fetchImpl = fetch, pollWaitMs = 3000, request
       const { data } = await upstreamCall(options, auth, 'POST', `${prefixOf(options)}/deploy/`, { body: payload });
       const clean = stripSensitive(data ?? {});
       return {
-        deploy_id: clean.deploy_id ?? deploy_id ?? null,
-        app_key: String(clean.app_key ?? app ?? ''),
-        env_key: String(clean.env_key ?? env ?? ''),
+        deploy_id: clean.deploy_id ?? selector.deploy_id ?? null,
+        app_key: String(clean.app_key ?? selector.app ?? ''),
+        env_key: String(clean.env_key ?? selector.env ?? ''),
         branch: String(clean.branch ?? branch),
         commit: String(clean.commit ?? normalizedCommit ?? ''),
         is_audit: Boolean(clean.is_audit),
@@ -526,12 +589,7 @@ export function createSpugClient({ fetchImpl = fetch, pollWaitMs = 3000, request
     }
 
     // web mode: resolve target + optional approvers read-only
-    const targets = await targetsList(options, auth, { app, env, limit: 200, offset: 0 });
-    const target = targets.items.find(item => (
-      (deploy_id !== undefined && String(item.deploy_id) === String(deploy_id))
-      || (app && env && (item.app_key === app || item.app_name === app) && (item.env_key === env || item.env_name === env))
-    ));
-    if (!target) throw new HttpError(404, 'Matching Spug deploy target not found');
+    const target = await resolveTarget(options, auth, selector);
 
     let resolvedCommit = normalizedCommit ?? '';
     if (!resolvedCommit) {
@@ -560,20 +618,45 @@ export function createSpugClient({ fetchImpl = fetch, pollWaitMs = 3000, request
 
   async function requestsList(options, auth, { app, env, status, mine, limit = 50, offset = 0 } = {}) {
     const path = options.api_mode === 'personal' ? `${prefixOf(options)}/requests/` : '/api/deploy/request/';
+    const pageSize = Math.max(1, limit);
+    const page = Math.floor(Math.max(0, offset) / pageSize) + 1;
     const { data } = await upstreamCall(options, auth, 'GET', path, {
       query: {
         app,
         env,
         status: status !== undefined && status !== null ? String(status) : undefined,
         mine: mine !== undefined ? String(Boolean(mine)) : undefined,
+        limit: pageSize,
+        offset,
+        page,
+        page_size: pageSize,
       },
     });
-    const normalized = toArray(data).map(normalizeRequest).filter(item => {
+    const rawItems = toArray(data);
+    const normalized = rawItems.map(normalizeRequest).filter(item => {
       if (app && item.app_key !== app) return false;
       if (env && item.env_key !== env) return false;
       if (status !== undefined && status !== null && status !== '' && item.status !== String(status)) return false;
       return true;
     });
+    const isUpstreamPaginated = Boolean(
+      data && typeof data === 'object' && !Array.isArray(data)
+      && ('has_more' in data || 'next' in data || 'total' in data || 'count' in data || 'page' in data),
+    );
+    if (isUpstreamPaginated) {
+      let hasMore = false;
+      if (typeof data.has_more === 'boolean') hasMore = data.has_more;
+      else if ('next' in data) hasMore = Boolean(data.next);
+      else if (typeof data.total === 'number') hasMore = offset + rawItems.length < data.total;
+      else if (typeof data.count === 'number') hasMore = offset + rawItems.length < data.count;
+      else hasMore = rawItems.length >= pageSize;
+      return {
+        items: normalized.slice(0, limit),
+        limit,
+        offset,
+        has_more: hasMore,
+      };
+    }
     return paginate(normalized, limit, offset);
   }
 
@@ -588,59 +671,80 @@ export function createSpugClient({ fetchImpl = fetch, pollWaitMs = 3000, request
   }
 
   async function deploySubmit(options, auth, { deploy_id, app, env, branch, commit, message, approver_ids, dedupe_open = true }) {
+    const selector = validateTargetSelector({ deploy_id, app, env });
     const normalizedCommit = validateCommitSha(commit, 'commit');
+    const target = await resolveTarget(options, auth, selector);
+    const targetKey = target.deploy_id !== null && target.deploy_id !== undefined
+      ? `deploy:${target.deploy_id}`
+      : `app:${target.app_key}\0env:${target.env_key}`;
+    const lockKey = `${options.upstream_url}\0${targetKey}\0${normalizedCommit}`;
 
-    if (dedupe_open) {
-      const existing = await requestsList(options, auth, { app, env, limit: 200, offset: 0 });
-      const matched = existing.items.find(req => {
-        if (!OPEN_STATUSES.has(req.status)) return false;
-        if (req.commit.toLowerCase() !== normalizedCommit) return false;
-        if (deploy_id !== undefined) {
-          if (req.deploy_id !== null) return String(req.deploy_id) === String(deploy_id);
-          return Boolean(app && env && req.app_key === app && req.env_key === env);
+    return withKeyedLock(submitLocks, lockKey, async () => {
+      if (dedupe_open) {
+        const seenIds = new Set();
+        for (let pageIdx = 0; pageIdx < MAX_DEDUPE_PAGES; pageIdx += 1) {
+          const existing = await requestsList(options, auth, {
+            app: target.app_key || selector.app,
+            env: target.env_key || selector.env,
+            limit: DEDUPE_PAGE_SIZE,
+            offset: pageIdx * DEDUPE_PAGE_SIZE,
+          });
+          const matched = existing.items.find(req => {
+            if (!OPEN_STATUSES.has(req.status)) return false;
+            if (req.commit.toLowerCase() !== normalizedCommit) return false;
+            if (req.deploy_id !== null && target.deploy_id !== null) {
+              return String(req.deploy_id) === String(target.deploy_id);
+            }
+            return Boolean(target.app_key && target.env_key && req.app_key === target.app_key && req.env_key === target.env_key);
+          });
+          if (matched) {
+            return { status: 200, body: { deduplicated: true, request: matched } };
+          }
+          let sawNew = false;
+          for (const req of existing.items) {
+            if (req.id && !seenIds.has(req.id)) {
+              seenIds.add(req.id);
+              sawNew = true;
+            }
+          }
+          if (!existing.has_more || existing.items.length === 0 || !sawNew) break;
         }
-        if (app && env) {
-          return req.app_key === app && req.env_key === env;
-        }
-        return false;
-      });
-      if (matched) {
-        return { status: 200, body: { deduplicated: true, request: matched } };
       }
-    }
 
-    if (options.api_mode === 'personal') {
+      if (options.api_mode === 'personal') {
+        const payload = {
+          ...(selector.deploy_id !== undefined ? { deploy_id: selector.deploy_id } : {}),
+          ...(selector.app ? { app: selector.app } : {}),
+          ...(selector.env ? { env: selector.env } : {}),
+          branch,
+          commit: normalizedCommit,
+          ...(message ? { message } : {}),
+          ...(Array.isArray(approver_ids) ? { approver_ids } : {}),
+          execute: true,
+        };
+        const { data } = await upstreamCall(options, auth, 'POST', `${prefixOf(options)}/deploy/`, { body: payload });
+        const created = normalizeRequest(data?.request ?? data);
+        if (!created.id) {
+          throw new HttpError(502, 'Spug deploy submit response missing request id');
+        }
+        return { status: 201, body: { deduplicated: false, request: created } };
+      }
+
+      // web mode
       const payload = {
-        ...(deploy_id !== undefined ? { deploy_id } : {}),
-        ...(app ? { app } : {}),
-        ...(env ? { env } : {}),
-        branch,
-        commit: normalizedCommit,
-        ...(message ? { message } : {}),
+        deploy_id: target.deploy_id,
+        name: message || `${branch}@${normalizedCommit.slice(0, 8)}`,
+        type: '1',
+        extra: JSON.stringify(['branch', branch, normalizedCommit]),
         ...(Array.isArray(approver_ids) ? { approver_ids } : {}),
-        execute: true,
       };
-      const { data } = await upstreamCall(options, auth, 'POST', `${prefixOf(options)}/deploy/`, { body: payload });
-      return { status: 201, body: { deduplicated: false, request: normalizeRequest(data?.request ?? data) } };
-    }
-
-    // web mode
-    let targetDeployId = deploy_id;
-    if (targetDeployId === undefined) {
-      const targets = await targetsList(options, auth, { app, env, limit: 200, offset: 0 });
-      const found = targets.items.find(item => (item.app_key === app || item.app_name === app) && (item.env_key === env || item.env_name === env));
-      if (!found) throw new HttpError(404, 'Matching Spug deploy target not found');
-      targetDeployId = found.deploy_id;
-    }
-    const payload = {
-      deploy_id: targetDeployId,
-      name: message || `${branch}@${normalizedCommit.slice(0, 8)}`,
-      type: '1',
-      extra: JSON.stringify(['branch', branch, normalizedCommit]),
-      ...(Array.isArray(approver_ids) ? { approver_ids } : {}),
-    };
-    const { data } = await upstreamCall(options, auth, 'POST', '/api/deploy/request/', { body: payload });
-    return { status: 201, body: { deduplicated: false, request: normalizeRequest(data?.request ?? data) } };
+      const { data } = await upstreamCall(options, auth, 'POST', '/api/deploy/request/', { body: payload });
+      const created = normalizeRequest(data?.request ?? data);
+      if (!created.id) {
+        throw new HttpError(502, 'Spug deploy submit response missing request id');
+      }
+      return { status: 201, body: { deduplicated: false, request: created } };
+    });
   }
 
   async function requestReview(options, auth, requestId, { decision, reason, expected_commit, actor_external_id, callback_id }) {
@@ -705,7 +809,7 @@ export function createSpugClient({ fetchImpl = fetch, pollWaitMs = 3000, request
     }
 
     const { data } = await upstreamCall(options, auth, reviewMethod, reviewPath, { body: reviewBody });
-    const updated = data && typeof data === 'object' && ('status' in data || 'id' in data)
+    const updated = data && typeof data === 'object' && ('status' in data || 'id' in data || 'request_id' in data)
       ? normalizeRequest(data)
       : await requestGet(options, auth, requestId);
     return { idempotent: false, request: updated };
@@ -728,7 +832,7 @@ export function createSpugClient({ fetchImpl = fetch, pollWaitMs = 3000, request
     }
 
     const lockKey = `${options.upstream_url}\0${String(requestId)}`;
-    const dispatchResult = await withExecuteLock(lockKey, async () => {
+    const dispatchResult = await withKeyedLock(executeLocks, lockKey, async () => {
       const current = await requestGet(options, auth, requestId);
       if (expected !== undefined && current.commit.toLowerCase() !== expected) {
         throw new HttpError(409, 'Request commit does not match expected_commit', {
@@ -754,7 +858,7 @@ export function createSpugClient({ fetchImpl = fetch, pollWaitMs = 3000, request
         : `/api/deploy/request/${encodedId}/`;
       const { data } = await upstreamCall(options, auth, 'POST', execPath, { body: {} });
 
-      const latest = data && typeof data === 'object' && ('status' in data || 'id' in data)
+      const latest = data && typeof data === 'object' && ('status' in data || 'id' in data || 'request_id' in data)
         ? normalizeRequest(data)
         : await requestGet(options, auth, requestId);
       return { alreadyDispatched: false, latest };

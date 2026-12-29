@@ -21,6 +21,8 @@ type RequestFrame = {
   event_context?: { chain_id: string; depth: number };
 };
 
+export type EventHandleResult = boolean | { ok: boolean; retire?: boolean };
+
 type Peer = {
   key: string;
   socket: WebSocket;
@@ -28,7 +30,7 @@ type Peer = {
   apps: Set<string>;
   pending: Map<string, (response?: ResponseFrame) => void>;
   inUse: number;
-  onEvent?: (frame: ConnectorEvent) => boolean;
+  onEvent?: (frame: ConnectorEvent) => EventHandleResult | Promise<EventHandleResult>;
   timer: NodeJS.Timeout;
 };
 
@@ -80,8 +82,30 @@ export function createWsTransport(maxPayload: number, onConnectFailed?: () => vo
         const event = connectorEventFrame.safeParse(frame);
         if (!event.success) retire(peer);
         else {
-          const { type, ...input } = event.data;
-          if (!peer.onEvent(input)) retire(peer);
+          const { type: _type, ack_id, ...input } = event.data;
+          const finish = (outcome: EventHandleResult) => {
+            const ok = typeof outcome === 'boolean' ? outcome : outcome.ok;
+            const shouldRetire = typeof outcome === 'boolean' ? !outcome : Boolean(outcome.retire);
+            if (ack_id !== undefined && peer.socket.readyState === WebSocket.OPEN) {
+              try {
+                peer.socket.send(JSON.stringify({ type: 'event_ack', ack_id, ok }), error => {
+                  if (error || shouldRetire) retire(peer);
+                });
+                return;
+              } catch {
+                retire(peer);
+                return;
+              }
+            }
+            if (shouldRetire) retire(peer);
+          };
+          try {
+            const result = peer.onEvent(input);
+            if (result instanceof Promise) result.then(finish, () => finish({ ok: false, retire: false }));
+            else finish(result);
+          } catch {
+            finish({ ok: false, retire: false });
+          }
         }
       } else retire(peer);
     });

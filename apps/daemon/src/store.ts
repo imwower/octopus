@@ -1471,7 +1471,7 @@ export function openStore(path: string) {
   const statements = {
     getUser: db.prepare('SELECT * FROM users WHERE id = ?'),
     getUserByAccount: db.prepare('SELECT * FROM users WHERE account = ?'),
-    getUserByExternalId: db.prepare('SELECT u.* FROM users u, json_each(u.external_ids) e WHERE LOWER(e.key) = ? AND e.value = ? ORDER BY u.created_at LIMIT 1'),
+    usersByExternalId: db.prepare('SELECT u.* FROM users u, json_each(u.external_ids) e WHERE LOWER(e.key) = ? AND e.value = ? ORDER BY u.created_at, u.id LIMIT 2'),
     listUsers: db.prepare('SELECT * FROM users ORDER BY created_at, id'),
     addUser: db.prepare('INSERT INTO users (id, account, display_name, role, password_hash, status, external_ids, created_at, updated_at, last_login_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *'),
     activeOwnerCount: db.prepare("SELECT COUNT(*) AS n FROM users WHERE role = 'owner' AND status = 'active'"),
@@ -2067,9 +2067,16 @@ export function openStore(path: string) {
       const r = statements.getUserByAccount.get(account.trim().toLowerCase());
       return r && user(r);
     },
+    listUsersByExternalId(provider: string, externalId: string): User[] {
+      return statements.usersByExternalId.all(provider.trim().toLowerCase(), externalId.trim()).map(user);
+    },
     getUserByExternalId(provider: string, externalId: string): User | undefined {
-      const r = statements.getUserByExternalId.get(provider.trim().toLowerCase(), externalId.trim());
-      return r && user(r);
+      const rows = statements.usersByExternalId.all(provider.trim().toLowerCase(), externalId.trim()).map(user);
+      if (rows.length > 1) {
+        console.error('外部账号映射存在多条冲突记录，已按未映射处理');
+        return undefined;
+      }
+      return rows[0];
     },
     listUsers(): User[] {
       return statements.listUsers.all().map(user);

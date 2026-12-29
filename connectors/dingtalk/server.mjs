@@ -1,14 +1,21 @@
+import { timingSafeEqual } from 'node:crypto';
 import { createServer } from 'node:http';
 import { pathToFileURL } from 'node:url';
 import { WebSocketServer } from 'ws';
 import {
   createDingTalkClient,
   createSessionWebhookStore,
+  DEFAULT_MAX_MEDIA_DOWNLOAD_BYTES,
+  hostMatchesAllowlist,
   HttpError,
+  isBlockedMetadataOrLinkLocal,
+  isLoopbackHostname,
+  normalizeAllowHosts,
   parseBasicAuth,
 } from './client.mjs';
 import {
   createStreamHub,
+  DEFAULT_CARD_ACK_TIMEOUT_MS,
   DEFAULT_CARD_OFFLINE_WAIT_MS,
   DEFAULT_MAX_BUFFER_SIZE,
   DEFAULT_STREAM_GRACE_MS,
@@ -21,6 +28,21 @@ const WS_PROTOCOL = 'octopus-http-ws-v1';
 
 const DEFAULT_API_BASE_URL = 'https://api.dingtalk.com';
 const DEFAULT_OAPI_BASE_URL = 'https://oapi.dingtalk.com';
+const DEFAULT_ALLOWED_ORIGINS = new Set([DEFAULT_API_BASE_URL, DEFAULT_OAPI_BASE_URL]);
+
+function constantTimeSecretEqual(supplied, expected) {
+  const a = Buffer.from(String(supplied || ''), 'utf8');
+  const b = Buffer.from(String(expected || ''), 'utf8');
+  if (a.length !== b.length || b.length === 0) return false;
+  return timingSafeEqual(a, b);
+}
+
+export function assertSafeBindHost(host, connectorSecret) {
+  const normalized = String(host || '127.0.0.1').trim();
+  if (!isLoopbackHostname(normalized) && !String(connectorSecret || '').trim()) {
+    throw new Error('Refusing to bind DingTalk connector to non-loopback host without CONNECTOR_SECRET');
+  }
+}
 
 export function openApi(baseUrl) {
   return {
@@ -341,7 +363,7 @@ export function openApi(baseUrl) {
       '/media/download': {
         post: {
           operationId: 'media_download',
-          summary: 'Download a DingTalk robot message attachment by download_code',
+          summary: 'Download a DingTalk robot message attachment by download_code (1 MiB max)',
           requestBody: {
             required: true,
             content: {
@@ -351,7 +373,7 @@ export function openApi(baseUrl) {
                   properties: {
                     download_code: { type: 'string', minLength: 1, maxLength: 512 },
                     robot_code: { type: 'string', minLength: 1, maxLength: 128 },
-                    max_bytes: { type: 'integer', minimum: 1, maximum: 20971520 },
+                    max_bytes: { type: 'integer', minimum: 1, maximum: DEFAULT_MAX_MEDIA_DOWNLOAD_BYTES },
                   },
                   required: ['download_code'],
                 },
@@ -392,7 +414,7 @@ export function openApi(baseUrl) {
   };
 }
 
-function normalizeUrlOption(raw, fallback, fieldName) {
+function normalizeUrlOption(raw, fallback, fieldName, allowHostSet) {
   const value = raw === undefined || raw === null || raw === '' ? fallback : raw;
   if (typeof value !== 'string') {
     throw new HttpError(400, `Option ${fieldName} must be a valid HTTP(S) URL`);
@@ -401,10 +423,19 @@ function normalizeUrlOption(raw, fallback, fieldName) {
   if (!parsed || (parsed.protocol !== 'http:' && parsed.protocol !== 'https:')) {
     throw new HttpError(400, `Option ${fieldName} must be a valid HTTP(S) URL`);
   }
+  if (isBlockedMetadataOrLinkLocal(parsed.hostname)) {
+    throw new HttpError(400, `Option ${fieldName} points to a disallowed host`);
+  }
+  const allowedByDefault = DEFAULT_ALLOWED_ORIGINS.has(parsed.origin.toLowerCase());
+  const allowedByOverride = allowHostSet && allowHostSet.size > 0 && hostMatchesAllowlist(parsed, allowHostSet);
+  if (!allowedByDefault && !allowedByOverride) {
+    throw new HttpError(400, `Option ${fieldName} host is not allowed`);
+  }
   return parsed.href.replace(/\/+$/, '');
 }
 
-export function parseOptions(headers = {}) {
+export function parseOptions(headers = {}, { allowHosts } = {}) {
+  const allowHostSet = allowHosts instanceof Set ? allowHosts : normalizeAllowHosts(allowHosts);
   const raw = headers['x-octopus-options'];
   let obj = {};
   if (raw !== undefined && raw !== null && String(raw).trim() !== '') {
@@ -444,8 +475,8 @@ export function parseOptions(headers = {}) {
 
   const robotCode = obj.robot_code !== undefined && obj.robot_code !== null ? String(obj.robot_code).trim() : '';
   const corpId = obj.corp_id !== undefined && obj.corp_id !== null ? String(obj.corp_id).trim() : '';
-  const apiBaseUrl = normalizeUrlOption(obj.api_base_url, DEFAULT_API_BASE_URL, 'api_base_url');
-  const oapiBaseUrl = normalizeUrlOption(obj.oapi_base_url, DEFAULT_OAPI_BASE_URL, 'oapi_base_url');
+  const apiBaseUrl = normalizeUrlOption(obj.api_base_url, DEFAULT_API_BASE_URL, 'api_base_url', allowHostSet);
+  const oapiBaseUrl = normalizeUrlOption(obj.oapi_base_url, DEFAULT_OAPI_BASE_URL, 'oapi_base_url', allowHostSet);
 
   return {
     stream_enabled: streamEnabled,
@@ -577,13 +608,25 @@ export function createDingTalkConnector({
   streamGraceMs = DEFAULT_STREAM_GRACE_MS,
   maxBufferSize = DEFAULT_MAX_BUFFER_SIZE,
   cardOfflineWaitMs = DEFAULT_CARD_OFFLINE_WAIT_MS,
+  cardAckTimeoutMs = DEFAULT_CARD_ACK_TIMEOUT_MS,
   baseReconnectMs = 1_000,
   maxReconnectMs = 30_000,
   maxMediaUploadBytes,
   maxMediaDownloadBytes,
   sessionMaxTtlMs,
+  allowHosts,
+  connectorSecret = '',
   logger = console,
 } = {}) {
+  const allowHostSet = normalizeAllowHosts(allowHosts);
+  const expectedSecret = String(connectorSecret || '').trim();
+  const checkCallerSecret = headers => {
+    if (!expectedSecret) return;
+    const supplied = typeof headers['x-connector-secret'] === 'string' ? headers['x-connector-secret'] : '';
+    if (!constantTimeSecretEqual(supplied, expectedSecret)) {
+      throw new HttpError(401, 'Missing or invalid X-Connector-Secret header');
+    }
+  };
   const sessionStore = createSessionWebhookStore(
     sessionMaxTtlMs !== undefined ? { maxTtlMs: sessionMaxTtlMs } : undefined,
   );
@@ -593,6 +636,7 @@ export function createDingTalkConnector({
     maxMediaUploadBytes,
     maxMediaDownloadBytes,
     sessionStore,
+    allowHosts: allowHostSet,
   });
   const streamHub = createStreamHub({
     sessionStore,
@@ -601,6 +645,7 @@ export function createDingTalkConnector({
     streamGraceMs,
     maxBufferSize,
     cardOfflineWaitMs,
+    cardAckTimeoutMs,
     baseReconnectMs,
     maxReconnectMs,
     requestTimeoutMs,
@@ -694,6 +739,8 @@ export function createDingTalkConnector({
         return;
       }
 
+      checkCallerSecret(req.headers);
+
       if (method === 'GET' && pathname === '/openapi.json') {
         const hostHeader = req.headers.host || '';
         const baseUrl = hostHeader ? `http://${hostHeader}` : undefined;
@@ -702,7 +749,7 @@ export function createDingTalkConnector({
       }
 
       const auth = parseBasicAuth(req.headers);
-      const options = parseOptions(req.headers);
+      const options = parseOptions(req.headers, { allowHosts: allowHostSet });
       const query = Object.fromEntries(url.searchParams.entries());
       const bodyLimit = pathname === '/media/upload' ? MAX_UPLOAD_BODY_BYTES : MAX_BODY_BYTES;
       const body = method === 'POST' || method === 'PUT' || method === 'PATCH'
@@ -741,8 +788,9 @@ export function createDingTalkConnector({
     let auth;
     let options;
     try {
+      checkCallerSecret(req.headers);
       auth = parseBasicAuth(req.headers);
-      options = parseOptions(req.headers);
+      options = parseOptions(req.headers, { allowHosts: allowHostSet });
     } catch (err) {
       const status = err instanceof HttpError ? err.status : 400;
       const reason = status === 401 ? 'Unauthorized' : 'Bad Request';
@@ -779,6 +827,10 @@ export function createDingTalkConnector({
           return;
         }
         if (!frame || typeof frame !== 'object') return;
+        if (frame.type === 'event_ack' && typeof frame.ack_id === 'string') {
+          streamHub.handleEventAck(auth.credHash, frame);
+          return;
+        }
         if (frame.type !== 'http_request' || typeof frame.id !== 'string') return;
 
         try {
@@ -844,10 +896,31 @@ function isMainModule() {
   return import.meta.url === pathToFileURL(process.argv[1]).href;
 }
 
+function parseCliArgs(argv) {
+  const out = {};
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === '--host' && argv[i + 1]) out.host = argv[++i];
+    else if (arg === '--port' && argv[i + 1]) out.port = Number(argv[++i]);
+    else if (arg === '--allow-hosts' && argv[i + 1]) out.allowHosts = argv[++i];
+    else if (arg === '--connector-secret' && argv[i + 1]) out.connectorSecret = argv[++i];
+  }
+  return out;
+}
+
 if (isMainModule()) {
-  const host = process.env.HOST || '127.0.0.1';
-  const port = Number(process.env.PORT || 8791);
-  const { server, close } = createDingTalkConnector();
+  const cli = parseCliArgs(process.argv.slice(2));
+  const host = cli.host || process.env.HOST || '127.0.0.1';
+  const port = Number(cli.port || process.env.PORT || 8791);
+  const allowHosts = cli.allowHosts ?? process.env.DINGTALK_ALLOW_HOSTS ?? '';
+  const connectorSecret = cli.connectorSecret ?? process.env.CONNECTOR_SECRET ?? '';
+  try {
+    assertSafeBindHost(host, connectorSecret);
+  } catch (err) {
+    console.error(`[dingtalk-connector] ${err.message}`);
+    process.exit(1);
+  }
+  const { server, close } = createDingTalkConnector({ allowHosts, connectorSecret });
   server.listen(port, host, () => {
     console.log(`DingTalk connector listening on http://${host}:${port}`);
   });

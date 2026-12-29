@@ -18,8 +18,9 @@ const externalIdsSchema = z.record(
 
 function assertExternalIdsFree(store: Store, userId: string, externalIds: Record<string, string>) {
   for (const [provider, externalId] of Object.entries(externalIds)) {
-    const owner = store.getUserByExternalId(provider, externalId);
-    if (owner && owner.id !== userId) throw new CmdError('CONFLICT', `外部账号已映射到其他用户：${provider}`);
+    if (store.listUsersByExternalId(provider, externalId).some(owner => owner.id !== userId)) {
+      throw new CmdError('CONFLICT', `外部账号已映射到其他用户：${provider}`);
+    }
   }
 }
 

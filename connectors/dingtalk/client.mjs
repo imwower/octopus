@@ -9,9 +9,37 @@ export class HttpError extends Error {
 }
 
 export const MAX_MEDIA_UPLOAD_BYTES = 20 * 1024 * 1024;
-export const DEFAULT_MAX_MEDIA_DOWNLOAD_BYTES = 10 * 1024 * 1024;
+// 1 MiB 原始字节 Base64 编码后约 1.33 MiB，含 JSON 信封严格落在 daemon 2 MiB 响应上限内。
+export const DEFAULT_MAX_MEDIA_DOWNLOAD_BYTES = 1 * 1024 * 1024;
 const DEFAULT_SESSION_TTL_MS = 2 * 60 * 60 * 1000;
 const MAX_SESSION_ENTRIES = 5000;
+
+export function normalizeAllowHosts(raw) {
+  if (!raw) return new Set();
+  const list = raw instanceof Set ? [...raw] : Array.isArray(raw) ? raw : String(raw).split(',');
+  return new Set(list.map(item => String(item).trim().toLowerCase()).filter(Boolean));
+}
+
+export function isLoopbackHostname(hostname) {
+  const h = String(hostname || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  return h === 'localhost' || h === '::1' || h === '127.0.0.1' || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(h);
+}
+
+export function isBlockedMetadataOrLinkLocal(hostname) {
+  const h = String(hostname || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!h) return true;
+  if (h === 'metadata.google.internal' || h === 'metadata' || h === '0.0.0.0' || h === '::') return true;
+  if (/^169\.254\.\d{1,3}\.\d{1,3}$/.test(h) || /^0\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(h)) return true;
+  if (/^fe[89ab][0-9a-f]:/i.test(h)) return true;
+  if (/^::ffff:169\.254\.\d{1,3}\.\d{1,3}$/i.test(h) || /^::ffff:0\.\d{1,3}\.\d{1,3}\.\d{1,3}$/i.test(h)) return true;
+  return false;
+}
+
+export function hostMatchesAllowlist(parsedUrl, allowSet) {
+  const host = parsedUrl.host.toLowerCase();
+  const hostname = parsedUrl.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  return allowSet.has(host) || allowSet.has(hostname) || allowSet.has(`[${hostname}]`);
+}
 
 const SENSITIVE_KEY_RE = /(?:password|passwd|secret|token|authorization|cookie|credential|api_?key|access_?key|private_?key|session_?webhook)/i;
 const OAPI_AUTH_ERROR_CODES = new Set([40014, 41001, 42001]);
@@ -219,7 +247,9 @@ export function createDingTalkClient({
   maxMediaUploadBytes = MAX_MEDIA_UPLOAD_BYTES,
   maxMediaDownloadBytes = DEFAULT_MAX_MEDIA_DOWNLOAD_BYTES,
   sessionStore = createSessionWebhookStore(),
+  allowHosts = [],
 } = {}) {
+  const allowHostSet = normalizeAllowHosts(allowHosts);
   // In-memory OAuth2 access_token cache keyed by `${apiBaseUrl}\0${credHash}`.
   const tokenCache = new Map();
   const inFlightTokens = new Map();
@@ -247,6 +277,7 @@ export function createDingTalkClient({
           method: 'POST',
           headers: { 'content-type': 'application/json', accept: 'application/json' },
           body: JSON.stringify({ appKey: auth.clientId, appSecret: auth.clientSecret }),
+          redirect: 'error',
           signal: AbortSignal.timeout(requestTimeoutMs),
         });
       } catch {
@@ -320,6 +351,7 @@ export function createDingTalkClient({
       const init = {
         method,
         headers,
+        redirect: 'error',
         signal: AbortSignal.timeout(requestTimeoutMs),
         ...(body !== undefined && method !== 'GET' && method !== 'HEAD' ? { body: JSON.stringify(body) } : {}),
       };
@@ -382,6 +414,7 @@ export function createDingTalkClient({
           accept: 'application/json',
           ...(body !== undefined && !formData ? { 'content-type': 'application/json' } : {}),
         },
+        redirect: 'error',
         signal: AbortSignal.timeout(requestTimeoutMs),
         ...(formData ? { body: formData } : body !== undefined && method !== 'GET' ? { body: JSON.stringify(body) } : {}),
       };
@@ -562,6 +595,7 @@ export function createDingTalkClient({
             method: 'POST',
             headers: { 'content-type': 'application/json', accept: 'application/json' },
             body: JSON.stringify(webhookBody),
+            redirect: 'error',
             signal: AbortSignal.timeout(requestTimeoutMs),
           });
         } catch {
@@ -807,11 +841,18 @@ export function createDingTalkClient({
     if (!parsedUrl || (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:')) {
       throw new HttpError(502, 'DingTalk download response missing valid downloadUrl');
     }
+    if (
+      isBlockedMetadataOrLinkLocal(parsedUrl.hostname)
+      || (isLoopbackHostname(parsedUrl.hostname) && !hostMatchesAllowlist(parsedUrl, allowHostSet))
+    ) {
+      throw new HttpError(400, 'Disallowed media download host');
+    }
 
     let response;
     try {
       response = await fetchImpl(parsedUrl.href, {
         method: 'GET',
+        redirect: 'error',
         signal: AbortSignal.timeout(requestTimeoutMs),
       });
     } catch {

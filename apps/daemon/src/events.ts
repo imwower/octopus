@@ -52,7 +52,10 @@ const fields = {
 };
 // actor_id 是外部平台上的操作人标识，仅用于按 users.external_ids 反查本地用户，不直接作为身份。
 export const connectorEvent = z.strictObject({ ...fields, actor_id: z.string().trim().min(1).max(128).optional() });
-export const connectorEventFrame = connectorEvent.extend({ type: z.literal('event') });
+export const connectorEventFrame = connectorEvent.extend({
+  type: z.literal('event'),
+  ack_id: z.string().min(1).max(128).optional(),
+});
 export type ConnectorEvent = z.infer<typeof connectorEvent>;
 type Payload = z.infer<typeof eventPayload>;
 const cursor = z.int().nonnegative();
@@ -468,10 +471,23 @@ function deliveryTriggerer(store: Store, event: BusEvent, subOwner: string) {
   return owner?.status === 'active' ? owner.id : RESTRICTED_TRIGGERER;
 }
 
-// 按连接器名、再按应用名反查 external_ids；未映射或已停用的外部操作人一律记为受限哨兵。
+// 优先按具体应用名反查 external_ids；仅当该连接器全局只有一个启用应用时才回退连接器名。
+// 命中多条冲突映射或账号已停用时一律 fail-closed 返回 undefined（入站记为受限哨兵）。
 export function externalActor(store: Store, connector: string, app: string, actorId: string) {
-  const user = store.getUserByExternalId(connector, actorId) ?? store.getUserByExternalId(app, actorId);
-  return user?.status === 'active' ? user : undefined;
+  const byApp = store.listUsersByExternalId(app, actorId);
+  if (byApp.length > 1) {
+    console.error('外部账号按应用映射存在多条冲突记录，已按未映射处理');
+    return undefined;
+  }
+  if (byApp.length === 1) return byApp[0].status === 'active' ? byApp[0] : undefined;
+  const enabledConnectorApps = store.listApps().filter(entry => entry.enabled && entry.connector === connector);
+  if (enabledConnectorApps.length !== 1) return undefined;
+  const byConnector = store.listUsersByExternalId(connector, actorId);
+  if (byConnector.length > 1) {
+    console.error('外部账号按连接器映射存在多条冲突记录，已按未映射处理');
+    return undefined;
+  }
+  return byConnector[0]?.status === 'active' ? byConnector[0] : undefined;
 }
 
 export function emitConnectorEvent(store: Store, app: string, frame: ConnectorEvent, at: string) {

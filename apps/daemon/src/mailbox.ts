@@ -720,7 +720,19 @@ export function createMailbox({ store, turns, maxWorkers = 5, claimTimeoutMs = 1
   }
 
   const cards = createCardActions({
-    store, now, canSee: canSeeCaller,
+    store, now, canSee: canSeeCaller, resolveTarget,
+    checkMemberAction({ risk, project, channel, cmd, targetKey, actorId, nowIso, commandPolicy }) {
+      const decision = verdict(store, risk, project, cmd, targetKey, {
+        allowAuto: false,
+        triggeredBy: actorId,
+        channel,
+        app: appOfCmd(cmd, targetKey),
+        isReadOnly: risk === 'read',
+        nowIso,
+        commandPolicy,
+      });
+      return decision !== 'ask';
+    },
     resolvedEvent(channel, body, payload, triggeredBy) {
       const row = store.transaction(() => systemEvent(channel, body, {
         type: 'card.action_resolved', object: `card_action:${payload.card_action_id}`, payload, triggered_by: triggeredBy,
@@ -1251,6 +1263,7 @@ export function createMailbox({ store, turns, maxWorkers = 5, claimTimeoutMs = 1
     connectorUpdated,
     credentialRefreshFailed,
     ingestEvent,
+    recoverStaleCards: () => cards.recoverStaleExecuting(),
     eventAppForToken: store.events.appForKey,
     currentChain(caller: string, supplied?: string) {
       const chains = turns?.chains(caller);
@@ -1602,7 +1615,7 @@ export function createMailbox({ store, turns, maxWorkers = 5, claimTimeoutMs = 1
 
     register(add: Register, { executeUi, uiError, commandPolicy, cards: cardDeps }: { executeUi: (name: string, args: unknown, call: Call) => unknown; uiError?: (message: string, project: string, channel?: string) => void; commandPolicy?: GrantCommandPolicy; cards?: Parameters<typeof cards.register>[1] }) {
       approvals.register(add, { commandPolicy });
-      if (cardDeps) cards.register(add, cardDeps);
+      if (cardDeps) cards.register(add, { ...cardDeps, commandPolicy: cardDeps.commandPolicy ?? commandPolicy });
       schedules.register(add);
       add({
         name: 'outbox.send',

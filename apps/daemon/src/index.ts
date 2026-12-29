@@ -557,11 +557,12 @@ export function createDaemon({ auth, mailbox, web, pingMs, turns, onMcpCall, onA
             kind: 'static',
             userAllowed: staticEntry.roles.includes('user'),
             ownerOnly: staticEntry.ownerOnly || staticEntry.hostOnly,
+            risk: staticEntry.risk,
           };
         }
         const dynRisk = dynamic?.risk(name);
         if (dynRisk) {
-          return { kind: 'dynamic', readOnly: dynRisk.risk === 'read' };
+          return { kind: 'dynamic', readOnly: dynRisk.risk === 'read', risk: dynRisk.risk };
         }
         return undefined;
       },
@@ -569,6 +570,7 @@ export function createDaemon({ auth, mailbox, web, pingMs, turns, onMcpCall, onA
       log: (level, message, project, channel) => log?.write(level, 'card', message, project, channel),
     },
   });
+  mailbox?.recoverStaleCards();
   const canvasDirectStore = uiStore ?? assets?.store;
   const canvasDirect = canvasDirectStore && mailbox ? createCanvasDirect({
     store: canvasDirectStore,

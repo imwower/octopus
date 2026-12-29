@@ -521,10 +521,13 @@ export function createHttpConnector({ read, refresher, timeoutMs = 30_000, log, 
     const baseKey = createHash('sha256').update(JSON.stringify([base.href, credential, encodedOptions ?? null])).digest('hex');
     return token ? `${baseKey}:${createHash('sha256').update(token).digest('hex').slice(0, 16)}` : baseKey;
   };
-  // 事件长连接与命令调用使用同一份选项编码，保证两者共用一个连接池条目；超限时不带选项（execute 会拒绝调用）。
-  const eventOptions = (options: Record<string, ConfigValue> | undefined) => {
+  // 事件长连接与命令调用共用同一套选项编码与上限检查。
+  const encodeCheckedOptions = (options: Record<string, ConfigValue> | undefined): { encoded?: string; oversized: boolean } => {
     const encoded = options ? encodeAppOptions(options) : undefined;
-    return encoded && Buffer.byteLength(encoded) > MAX_OPTIONS_HEADER_BYTES ? undefined : encoded;
+    if (encoded && Buffer.byteLength(encoded) > MAX_OPTIONS_HEADER_BYTES) {
+      return { encoded: undefined, oversized: true };
+    }
+    return { encoded, oversized: false };
   };
   const socketUrl = (base: URL, path: string) => {
     const url = new URL(base.origin);
@@ -534,23 +537,26 @@ export function createHttpConnector({ read, refresher, timeoutMs = 30_000, log, 
   };
   const handler = (app: string, url: URL, key: string, auth: Record<string, string>, secrets: string[]) => receiveEvent && ((frame: ConnectorEvent) => {
     const current = eventBindings?.().find(binding => binding.app === app);
-    if (eventBindings && (!current || socketUrl(current.endpoint, current.config.path).href !== url.href)) return false;
+    if (eventBindings && (!current || socketUrl(current.endpoint, current.config.path).href !== url.href)) {
+      return { ok: false, retire: true };
+    }
+    const currentOptions = current ? encodeCheckedOptions(current.options).encoded : undefined;
     if (eventBindings && current && current.credential_ref?.id !== undefined) {
       // 凭证版本或引用变更时停止旧连接；令牌刷新由 followEvents 轮询平滑切换。
-      const expectedKey = keyFor(current.endpoint, current.credential_ref, eventOptions(current.options));
-      if (!key.startsWith(expectedKey) && key !== expectedKey) return false;
-    } else if (eventBindings && current && key !== keyFor(current.endpoint, current.credential_ref, eventOptions(current.options))) {
-      return false;
+      const expectedKey = keyFor(current.endpoint, current.credential_ref, currentOptions);
+      if (!key.startsWith(expectedKey) && key !== expectedKey) return { ok: false, retire: true };
+    } else if (eventBindings && current && key !== keyFor(current.endpoint, current.credential_ref, currentOptions)) {
+      return { ok: false, retire: true };
     }
     try {
       const payload = z.record(z.string(), z.json()).parse(parseHidden(JSON.stringify(frame.payload), secrets, auth));
       receiveEvent(app, { ...frame, payload });
-      return true;
+      return { ok: true };
     } catch (error) {
-      if (error instanceof CmdError) return false;
+      if (error instanceof CmdError) return { ok: false, retire: true };
       if (log) log.write('error', 'events', 'WebSocket 事件入站写入失败');
       else console.error('WebSocket 事件入站写入失败');
-      return true;
+      return { ok: false, retire: false };
     }
   });
 
@@ -812,8 +818,8 @@ export function createHttpConnector({ read, refresher, timeoutMs = 30_000, log, 
       const base = unixName ? new URL('http://localhost') : endpoint;
       if (!op) throw new Error(`${cmd} 没有读到的操作`);
       const { method, path: relative, body } = operation(op, z.record(z.string(), z.unknown()).parse(args));
-      const encodedOptions = options ? encodeAppOptions(options) : undefined;
-      if (encodedOptions && Buffer.byteLength(encodedOptions) > MAX_OPTIONS_HEADER_BYTES) {
+      const { encoded: encodedOptions, oversized } = encodeCheckedOptions(options);
+      if (oversized) {
         throw new CmdError('INVALID_ARGUMENTS', `应用配置项总大小超过上限（${MAX_OPTIONS_HEADER_BYTES} 字节）`);
       }
       let workspaceKey: string | undefined;
@@ -879,8 +885,7 @@ export function createHttpConnector({ read, refresher, timeoutMs = 30_000, log, 
               const prepared = credential_ref && refresher ? await refresher.prepare(credential_ref, transport.signal) : null;
               if (transport.signal.aborted) return;
               const { auth, secrets } = credentialAuth(read, credential_ref, endpoint, prepared ?? undefined);
-              const encodedOptions = eventOptions(options);
-              const oversized = !encodedOptions && options !== undefined && encodeAppOptions(options) !== undefined;
+              const { encoded: encodedOptions, oversized } = encodeCheckedOptions(options);
               if (oversized && !oversizedOptions.has(app)) log?.write('error', 'events', `应用 ${app} 配置项总大小超过上限，事件连接未携带配置项`);
               if (oversized) oversizedOptions.add(app);
               else oversizedOptions.delete(app);

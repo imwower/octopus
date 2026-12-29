@@ -7,6 +7,7 @@ export const TOPIC_CARD = '/v1.0/card/instances/callback';
 export const DEFAULT_STREAM_GRACE_MS = 300_000;
 export const DEFAULT_MAX_BUFFER_SIZE = 500;
 export const DEFAULT_CARD_OFFLINE_WAIT_MS = 1_500;
+export const DEFAULT_CARD_ACK_TIMEOUT_MS = 2_200;
 export const MAX_EVENT_PAYLOAD_BYTES = 8_192;
 
 function clampStringToBytes(str, maxBytes) {
@@ -124,6 +125,7 @@ export function createStreamHub({
   streamGraceMs = DEFAULT_STREAM_GRACE_MS,
   maxBufferSize = DEFAULT_MAX_BUFFER_SIZE,
   cardOfflineWaitMs = DEFAULT_CARD_OFFLINE_WAIT_MS,
+  cardAckTimeoutMs = DEFAULT_CARD_ACK_TIMEOUT_MS,
   baseReconnectMs = 1_000,
   maxReconnectMs = 30_000,
   requestTimeoutMs = 15_000,
@@ -293,6 +295,39 @@ export function createStreamHub({
     sendStreamAck(upstreamWs, messageId, { code: 200, data: JSON.stringify({ response: null }) });
   }
 
+  function failPendingAcks(entry) {
+    for (const [, waiter] of entry.pendingAcks) {
+      clearTimeout(waiter.timer);
+      waiter.resolve(false);
+    }
+    entry.pendingAcks.clear();
+  }
+
+  function sendAndAwaitAck(entry, eventFrame, timeoutMs) {
+    const ackId = randomUUID();
+    const frameWithAck = { ...eventFrame, ack_id: ackId };
+    if (!sendToSubscriber(entry, frameWithAck)) return Promise.resolve(false);
+    const waitMs = Math.max(50, timeoutMs);
+    return new Promise(resolve => {
+      const timer = setTimeout(() => {
+        if (entry.pendingAcks.delete(ackId)) resolve(false);
+      }, waitMs);
+      timer.unref?.();
+      entry.pendingAcks.set(ackId, { resolve, timer });
+    });
+  }
+
+  function handleEventAck(credHash, frame) {
+    const entry = entries.get(credHash);
+    if (!entry || typeof frame?.ack_id !== 'string') return false;
+    const waiter = entry.pendingAcks.get(frame.ack_id);
+    if (!waiter) return false;
+    entry.pendingAcks.delete(frame.ack_id);
+    clearTimeout(waiter.timer);
+    waiter.resolve(frame.ok === true);
+    return true;
+  }
+
   async function handleCardCallback(entry, upstreamWs, frame) {
     const messageId = frame?.headers?.messageId || '';
     const data = parseJsonSafe(frame?.data);
@@ -333,23 +368,31 @@ export function createStreamHub({
       }, 'params_json'),
     };
 
-    // Fast path: Octopus WS online -> emit & fast non-mutating ACK (<100ms).
-    if (sendToSubscriber(entry, eventFrame)) {
-      sendStreamAck(upstreamWs, messageId, { code: 200, data: '{}' });
-      return;
+    const deadline = Date.now() + cardAckTimeoutMs;
+    const online = Boolean(entry.subscriber && entry.subscriber.readyState === WebSocket.OPEN);
+    if (online) {
+      const acked = await sendAndAwaitAck(entry, eventFrame, cardAckTimeoutMs);
+      if (acked) {
+        sendStreamAck(upstreamWs, messageId, { code: 200, data: '{}' });
+        return;
+      }
+    } else {
+      const offlineBudget = Math.min(cardOfflineWaitMs, Math.max(0, deadline - Date.now()));
+      const reconnected = await waitForSubscriber(entry, offlineBudget);
+      const remaining = deadline - Date.now();
+      if (reconnected && remaining > 0) {
+        const acked = await sendAndAwaitAck(entry, eventFrame, remaining);
+        if (acked) {
+          sendStreamAck(upstreamWs, messageId, { code: 200, data: '{}' });
+          return;
+        }
+      }
     }
 
-    // Offline path: wait up to cardOfflineWaitMs (default 1500ms) for reconnect.
-    const reconnected = await waitForSubscriber(entry, cardOfflineWaitMs);
-    if (reconnected && sendToSubscriber(entry, eventFrame)) {
-      sendStreamAck(upstreamWs, messageId, { code: 200, data: '{}' });
-      return;
-    }
-
-    // Still offline: return non-mutating retry response (<2s total), never flipping card state.
+    // 未收到 daemon 落库回执：返回可重试 503，绝不先回 200 吞掉卡片点击。
     sendStreamAck(upstreamWs, messageId, {
       code: 503,
-      message: 'Subscriber temporarily unavailable, please retry',
+      message: 'Subscriber did not acknowledge card callback, please retry',
       data: JSON.stringify({ retry: true }),
     });
   }
@@ -380,6 +423,7 @@ export function createStreamHub({
       const response = await fetchImpl(openUrl, {
         method: 'POST',
         headers: { 'content-type': 'application/json', accept: 'application/json' },
+        redirect: 'error',
         body: JSON.stringify({
           clientId: entry.auth.clientId,
           clientSecret: entry.auth.clientSecret,
@@ -496,6 +540,7 @@ export function createStreamHub({
       entry.reconnectTimer = null;
     }
     resolveOfflineWaiters(entry, false);
+    failPendingAcks(entry);
     if (entry.upstreamWs) {
       try { entry.upstreamWs.close(1000, reason); } catch { /* ignore */ }
       entry.upstreamWs = null;
@@ -532,6 +577,7 @@ export function createStreamHub({
         graceTimer: null,
         buffer: [],
         offlineWaiters: [],
+        pendingAcks: new Map(),
       };
       entries.set(credHash, entry);
       void connectUpstream(entry);
@@ -556,6 +602,7 @@ export function createStreamHub({
       detach: () => {
         if (entry.subscriber !== ws) return;
         entry.subscriber = null;
+        failPendingAcks(entry);
         if (entry.stopped) return;
         if (streamGraceMs <= 0) {
           teardownEntry(credHash, 'subscriber_closed');
@@ -601,6 +648,7 @@ export function createStreamHub({
   return {
     hasActiveSubscriber,
     attachSubscriber,
+    handleEventAck,
     getStatus,
     closeAll,
   };

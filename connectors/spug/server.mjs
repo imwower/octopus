@@ -1,14 +1,71 @@
+import { timingSafeEqual } from 'node:crypto';
 import { createServer } from 'node:http';
 import { pathToFileURL } from 'node:url';
 import { WebSocketServer } from 'ws';
-import { createSpugClient, HttpError, parseAuthHeaders } from './client.mjs';
+import { createSpugClient, HttpError, parseAuthHeaders, validateTargetSelector } from './client.mjs';
 
 const MAX_BODY_BYTES = 256 * 1024;
 const MAX_OPTIONS_BYTES = 8192;
 const MAX_EVENT_PAYLOAD_BYTES = 8192;
+const DEFAULT_POLL_CHECKPOINT_TTL_MS = 30 * 60 * 1000;
+const MAX_POLL_CHECKPOINTS = 128;
 const WS_PROTOCOL = 'octopus-http-ws-v1';
 const API_MODES = new Set(['personal', 'web']);
 const VERSION_KINDS = new Set(['branches', 'tags', 'commits']);
+
+function constantTimeSecretEqual(actual, expected) {
+  if (typeof actual !== 'string' || typeof expected !== 'string' || !expected) return false;
+  const a = Buffer.from(actual, 'utf8');
+  const b = Buffer.from(expected, 'utf8');
+  if (a.length !== b.length) return false;
+  return timingSafeEqual(a, b);
+}
+
+function normalizeAllowHosts(allowHosts) {
+  const list = Array.isArray(allowHosts)
+    ? allowHosts
+    : (typeof allowHosts === 'string' ? allowHosts.split(',') : []);
+  const set = new Set();
+  for (const raw of list) {
+    const item = String(raw ?? '').trim().toLowerCase();
+    if (item) set.add(item);
+  }
+  return set;
+}
+
+function isLoopbackHostname(hostname) {
+  const host = String(hostname ?? '').toLowerCase().replace(/^\[|\]$/g, '');
+  if (host === 'localhost' || host === '::1' || host === '0:0:0:0:0:0:0:1') return true;
+  if (/^127(?:\.\d{1,3}){3}$/.test(host)) return true;
+  return false;
+}
+
+function isBlockedMetadataOrLinkLocal(hostname) {
+  const host = String(hostname ?? '').toLowerCase().replace(/^\[|\]$/g, '');
+  if (!host) return true;
+  if (host === '0.0.0.0' || host === '::' || host === 'metadata.google.internal' || host === 'metadata.goog') return true;
+  if (/^169\.254\.\d{1,3}\.\d{1,3}$/.test(host)) return true;
+  if (/^0\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host)) return true;
+  if (host.startsWith('fe80:') || host.startsWith('fd00:ec2::254')) return true;
+  if (host.startsWith('::ffff:')) {
+    const v4 = host.slice('::ffff:'.length);
+    if (/^169\.254\./.test(v4) || /^0\./.test(v4)) return true;
+  }
+  return false;
+}
+
+function hostMatchesAllowlist(parsedUrl, allowHostSet) {
+  if (!allowHostSet || allowHostSet.size === 0) return false;
+  const hostname = parsedUrl.hostname.toLowerCase();
+  const host = parsedUrl.host.toLowerCase();
+  return allowHostSet.has(hostname) || allowHostSet.has(host) || allowHostSet.has(parsedUrl.origin.toLowerCase());
+}
+
+export function assertSafeBindHost(host, connectorSecret) {
+  if (!isLoopbackHostname(host) && !String(connectorSecret ?? '').trim()) {
+    throw new Error(`Refusing to bind non-loopback host "${host}" without CONNECTOR_SECRET (--connector-secret)`);
+  }
+}
 
 function buildEventPayloadSchema() {
   return {
@@ -256,7 +313,7 @@ function validateSafePath(value, fieldName, { allowRequestId = false } = {}) {
   return value.length > 1 ? value.replace(/\/+$/, '') : value;
 }
 
-export function parseOptions(raw) {
+export function parseOptions(raw, { allowHosts } = {}) {
   if (raw === undefined) {
     throw new HttpError(400, 'Missing X-Octopus-Options header with upstream_url');
   }
@@ -280,6 +337,17 @@ export function parseOptions(raw) {
   const parsedUrl = URL.parse(parsed.upstream_url.trim());
   if (!parsedUrl || (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') || parsedUrl.username || parsedUrl.password || parsedUrl.search || parsedUrl.hash) {
     throw new HttpError(400, 'Option upstream_url must be a valid http(s) URL without credentials or query string');
+  }
+  if (isBlockedMetadataOrLinkLocal(parsedUrl.hostname)) {
+    throw new HttpError(400, 'Option upstream_url points to a blocked host');
+  }
+  const allowHostSet = allowHosts instanceof Set ? allowHosts : normalizeAllowHosts(allowHosts);
+  if (allowHostSet.size > 0) {
+    if (!hostMatchesAllowlist(parsedUrl, allowHostSet)) {
+      throw new HttpError(400, 'Option upstream_url host is not in allowlist');
+    }
+  } else if (isLoopbackHostname(parsedUrl.hostname)) {
+    throw new HttpError(400, 'Option upstream_url loopback host requires explicit allow_hosts');
   }
   const upstream_url = parsedUrl.href.replace(/\/+$/, '');
 
@@ -389,7 +457,18 @@ function buildSpugEventFrame(eventType, dedupeKey, req, actorId) {
   };
 }
 
-export function createSpugServer({ baseUrl, fetchImpl, pollWaitMs = 3000, pollIntervalScaleMs = 1000, requestTimeoutMs = 20_000 } = {}) {
+export function createSpugServer({
+  baseUrl,
+  fetchImpl,
+  pollWaitMs = 3000,
+  pollIntervalScaleMs = 1000,
+  requestTimeoutMs = 20_000,
+  allowHosts = [],
+  connectorSecret = '',
+  pollCheckpointTtlMs = DEFAULT_POLL_CHECKPOINT_TTL_MS,
+} = {}) {
+  const allowHostSet = normalizeAllowHosts(allowHosts);
+  const expectedSecret = typeof connectorSecret === 'string' ? connectorSecret.trim() : '';
   const client = createSpugClient({ fetchImpl, pollWaitMs, requestTimeoutMs });
   const wss = new WebSocketServer({
     noServer: true,
@@ -397,6 +476,45 @@ export function createSpugServer({ baseUrl, fetchImpl, pollWaitMs = 3000, pollIn
     handleProtocols: protocols => (protocols.has(WS_PROTOCOL) ? WS_PROTOCOL : false),
   });
   const activePollers = new Set();
+  // Persist polling checkpoints across short WS reconnects (bounded & TTL-pruned).
+  const pollCheckpoints = new Map();
+
+  function checkCallerSecret(req) {
+    if (!expectedSecret) return;
+    const raw = req.headers['x-connector-secret'];
+    const headerVal = Array.isArray(raw) ? raw[0] : raw;
+    if (!constantTimeSecretEqual(headerVal, expectedSecret)) {
+      throw new HttpError(401, 'Invalid or missing X-Connector-Secret header');
+    }
+  }
+
+  function acquirePollCheckpoint(key) {
+    const now = Date.now();
+    for (const [existingKey, entry] of pollCheckpoints) {
+      if (now - entry.updatedAt > pollCheckpointTtlMs) {
+        pollCheckpoints.delete(existingKey);
+      }
+    }
+    const existing = pollCheckpoints.get(key);
+    if (existing) {
+      existing.updatedAt = now;
+      return { seen: existing.seen, seeded: true, entry: existing };
+    }
+    if (pollCheckpoints.size >= MAX_POLL_CHECKPOINTS) {
+      let oldestKey = null;
+      let oldestTime = Infinity;
+      for (const [k, entry] of pollCheckpoints) {
+        if (entry.updatedAt < oldestTime) {
+          oldestTime = entry.updatedAt;
+          oldestKey = k;
+        }
+      }
+      if (oldestKey !== null) pollCheckpoints.delete(oldestKey);
+    }
+    const entry = { seen: new Map(), updatedAt: now };
+    pollCheckpoints.set(key, entry);
+    return { seen: entry.seen, seeded: false, entry };
+  }
 
   async function dispatch(method, pathname, query, body, auth, options, signal) {
     const m = method.toUpperCase();
@@ -453,15 +571,13 @@ export function createSpugServer({ baseUrl, fetchImpl, pollWaitMs = 3000, pollIn
       const branch = firstParam(query, 'branch');
       const commit = firstParam(query, 'commit');
       if (!branch || !branch.trim()) throw new HttpError(400, 'Parameter branch is required');
-      if (deployId === undefined && (!app || !env)) {
-        throw new HttpError(400, 'Provide deploy_id or both app and env');
-      }
+      const selector = validateTargetSelector({ deploy_id: deployId, app, env });
       return {
         status: 200,
         body: await client.deployPreview(options, auth, {
-          deploy_id: deployId,
-          app,
-          env,
+          deploy_id: selector.deploy_id,
+          app: selector.app,
+          env: selector.env,
           branch: branch.trim(),
           commit,
         }),
@@ -498,16 +614,18 @@ export function createSpugServer({ baseUrl, fetchImpl, pollWaitMs = 3000, pollIn
       if (typeof payload.commit !== 'string') {
         throw new HttpError(400, 'Field commit is required');
       }
-      if (payload.deploy_id === undefined && (!payload.app || !payload.env)) {
-        throw new HttpError(400, 'Provide deploy_id or both app and env');
-      }
+      const selector = validateTargetSelector({
+        deploy_id: payload.deploy_id,
+        app: payload.app,
+        env: payload.env,
+      });
       if (payload.dedupe_open !== undefined && typeof payload.dedupe_open !== 'boolean') {
         throw new HttpError(400, 'Field dedupe_open must be a boolean');
       }
       return client.deploySubmit(options, auth, {
-        deploy_id: payload.deploy_id,
-        app: payload.app,
-        env: payload.env,
+        deploy_id: selector.deploy_id,
+        app: selector.app,
+        env: selector.env,
         branch: payload.branch.trim(),
         commit: payload.commit,
         message: payload.message,
@@ -560,9 +678,11 @@ export function createSpugServer({ baseUrl, fetchImpl, pollWaitMs = 3000, pollIn
 
   function startPolling(ws, auth, options) {
     if (!options.poll_interval_sec || options.poll_interval_sec <= 0) return () => {};
-    let seeded = false;
+    const checkpointKey = `${options.upstream_url}\0${options.api_mode}\0${options.api_prefix}\0${auth.credHash}`;
+    const checkpoint = acquirePollCheckpoint(checkpointKey);
+    let seeded = checkpoint.seeded;
     let running = false;
-    const seen = new Map();
+    const seen = checkpoint.seen;
     const intervalMs = Math.max(50, Math.round(options.poll_interval_sec * pollIntervalScaleMs));
 
     const sendEvent = frame => {
@@ -576,6 +696,7 @@ export function createSpugServer({ baseUrl, fetchImpl, pollWaitMs = 3000, pollIn
       running = true;
       try {
         const { items } = await client.requestsList(options, auth, { limit: 100, offset: 0 });
+        checkpoint.entry.updatedAt = Date.now();
         if (!seeded) {
           for (const item of items) {
             if (item.id) seen.set(item.id, item.status);
@@ -638,6 +759,7 @@ export function createSpugServer({ baseUrl, fetchImpl, pollWaitMs = 3000, pollIn
         sendJson(res, 200, { ok: true, connector: 'spug' });
         return;
       }
+      checkCallerSecret(req);
       if (req.method === 'GET' && url.pathname === '/openapi.json') {
         const origin = baseUrl ?? `http://${req.headers.host || '127.0.0.1:8792'}`;
         sendJson(res, 200, openApi(origin));
@@ -645,7 +767,7 @@ export function createSpugServer({ baseUrl, fetchImpl, pollWaitMs = 3000, pollIn
       }
 
       const auth = parseAuthHeaders(req.headers);
-      const options = parseOptions(req.headers['x-octopus-options']);
+      const options = parseOptions(req.headers['x-octopus-options'], { allowHosts: allowHostSet });
       const query = {};
       for (const [key, value] of url.searchParams) {
         if (Object.hasOwn(query, key)) {
@@ -700,8 +822,9 @@ export function createSpugServer({ baseUrl, fetchImpl, pollWaitMs = 3000, pollIn
     let auth;
     let options;
     try {
+      checkCallerSecret(req);
       auth = parseAuthHeaders(req.headers);
-      options = parseOptions(req.headers['x-octopus-options']);
+      options = parseOptions(req.headers['x-octopus-options'], { allowHosts: allowHostSet });
     } catch (error) {
       if (error instanceof HttpError) {
         rejectUpgrade(error.status, error.message);
@@ -768,6 +891,8 @@ export function createSpugServer({ baseUrl, fetchImpl, pollWaitMs = 3000, pollIn
 export function parseCliArgs(argv) {
   let host = process.env.HOST || '127.0.0.1';
   let port = Number(process.env.PORT || 8792);
+  let allowHostsRaw = process.env.SPUG_ALLOW_HOSTS || '';
+  let connectorSecret = process.env.CONNECTOR_SECRET || '';
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === '--host' && argv[i + 1]) {
@@ -778,14 +903,28 @@ export function parseCliArgs(argv) {
       port = Number(argv[++i]);
     } else if (arg.startsWith('--port=')) {
       port = Number(arg.slice('--port='.length));
+    } else if (arg === '--allow-hosts' && argv[i + 1]) {
+      allowHostsRaw = argv[++i];
+    } else if (arg.startsWith('--allow-hosts=')) {
+      allowHostsRaw = arg.slice('--allow-hosts='.length);
+    } else if (arg === '--connector-secret' && argv[i + 1]) {
+      connectorSecret = argv[++i];
+    } else if (arg.startsWith('--connector-secret=')) {
+      connectorSecret = arg.slice('--connector-secret='.length);
     }
   }
-  return { host, port };
+  const allowHosts = allowHostsRaw.split(',').map(s => s.trim()).filter(Boolean);
+  return { host, port, allowHosts, connectorSecret };
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const { host, port } = parseCliArgs(process.argv.slice(2));
-  const server = createSpugServer({ baseUrl: process.env.BASE_URL || `http://${host}:${port}` });
+  const { host, port, allowHosts, connectorSecret } = parseCliArgs(process.argv.slice(2));
+  assertSafeBindHost(host, connectorSecret);
+  const server = createSpugServer({
+    baseUrl: process.env.BASE_URL || `http://${host}:${port}`,
+    allowHosts,
+    connectorSecret,
+  });
   server.listen(port, host, () => {
     console.log(`spug connector listening on http://${host}:${port} (OpenAPI: /openapi.json, WS: /ws)`);
   });
