@@ -312,8 +312,11 @@ export function configPages(ctx) {
       const caps = item.caps ?? defaultCapState();
       const delta = {};
       if (serverProvider) {
+        const edited = item.capDirty;
+        if (!edited) continue;
         const base = modelCapState(serverProvider, name);
         for (const { key } of CAP_OPTIONS) {
+          if (!Object.hasOwn(edited, key)) continue;
           const cur = key === 'agent' ? caps.agent !== false : caps[key] === true;
           if (cur !== base[key]) delta[key] = cur;
         }
@@ -345,12 +348,12 @@ export function configPages(ctx) {
     const selectActs = m.models.some(x => !x.manual) ? `<div class="row prov-model-actions"><button type="button" class="link" data-ai-id="modal.provider.select_all" data-ai-safe-click="select_option" id="prov-select-all" data-act="prov-select-all"${busy ? ' disabled' : ''}>全选</button><button type="button" class="link" data-ai-id="modal.provider.select_none" data-ai-safe-click="select_option" id="prov-select-none" data-act="prov-select-none"${busy ? ' disabled' : ''}>全不选</button></div>` : '';
     const rows = visibleModels(m).map(({ model: x, index: j }) => {
       if (cli) {
-        return `<li class="prov-m${x.on ? '' : ' pm-off'}"><div class="pm-row${x.on ? '' : ' pm-off'}"><label class="pm-pick"><input type="checkbox" id="pm-on-${j}" data-pm-on="${j}"${x.on ? ' checked' : ''}${busy ? ' disabled' : ''}><code translate="no">${esc(x.name)}</code></label></div>${renderModelCaps(x, j, busy)}</li>`;
+        return `<li class="prov-m${x.on ? '' : ' pm-off'}"><div class="pm-row"><label class="pm-pick"><input type="checkbox" id="pm-on-${j}" data-pm-on="${j}"${x.on ? ' checked' : ''}${busy ? ' disabled' : ''}><code translate="no">${esc(x.name)}</code></label></div>${renderModelCaps(x, j, busy)}</li>`;
       }
       if (x.manual) {
         return `<li class="prov-m"><div class="pm-row pm-row-edit"><input class="txt" id="pm-name-${j}" data-field="model${j}" value="${esc(m.form[`model${j}`] ?? x.name)}" placeholder="模型名称" aria-label="模型名称" autocomplete="off" spellcheck="false"${busy ? ' disabled' : ''}><button type="button" class="btn sm" data-act="pm-del" data-i="${j}" aria-label="删除模型"${busy ? ' disabled' : ''}>−</button></div>${renderModelCaps(x, j, busy, true)}</li>`;
       }
-      return `<li class="prov-m${x.on ? '' : ' pm-off'}"><div class="pm-row pm-row-edit${x.on ? '' : ' pm-off'}"><label class="pm-pick"><input type="checkbox" id="pm-on-${j}" data-pm-on="${j}"${x.on ? ' checked' : ''}${busy ? ' disabled' : ''}><code translate="no">${esc(x.name)}</code></label><button type="button" class="btn sm" data-act="pm-del" data-i="${j}" aria-label="删除模型"${busy ? ' disabled' : ''}>−</button></div>${renderModelCaps(x, j, busy)}</li>`;
+      return `<li class="prov-m${x.on ? '' : ' pm-off'}"><div class="pm-row pm-row-edit"><label class="pm-pick"><input type="checkbox" id="pm-on-${j}" data-pm-on="${j}"${x.on ? ' checked' : ''}${busy ? ' disabled' : ''}><code translate="no">${esc(x.name)}</code></label><button type="button" class="btn sm" data-act="pm-del" data-i="${j}" aria-label="删除模型"${busy ? ' disabled' : ''}>−</button></div>${renderModelCaps(x, j, busy)}</li>`;
     }).join('');
     const models = `<fieldset class="prov-edit" aria-labelledby="prov-models-l">
       <div class="prov-pane-head"><span class="field-label" id="prov-models-l" data-pl>模型${cli ? '' : ' <span class="req" aria-hidden="true">*</span>'}</span>${total ? `<span class="tag">已启用 ${count} / ${total}</span>` : ''}
@@ -474,11 +477,15 @@ export function configPages(ctx) {
         const latestDisabled = new Set(latest.disabled_models ?? []);
         const overrides = m.toggledOverrides ?? new Map();
         const capOverrides = m.capOverrides ?? new Map();
-        m.models = latest.models.map(name => ({
-          name,
-          on: overrides.has(name) ? overrides.get(name) : !latestDisabled.has(name),
-          caps: { ...modelCapState(latest, name), ...(capOverrides.get(name) ?? {}) },
-        }));
+        m.models = latest.models.map(name => {
+          const dirty = capOverrides.get(name);
+          return {
+            name,
+            on: overrides.has(name) ? overrides.get(name) : !latestDisabled.has(name),
+            caps: { ...modelCapState(latest, name), ...(dirty ?? {}) },
+            ...(dirty ? { capDirty: { ...dirty } } : {}),
+          };
+        });
         m.disabledModels = [...latestDisabled];
       }
       ctx.S.focus = '#prov-cli-refresh';
@@ -516,7 +523,7 @@ export function configPages(ctx) {
     const url = (m.form.url ?? '').trim();
     const key = (m.form.key ?? '').trim();
     const rows = m.models
-      .map(x => ({ name: x.name.trim(), on: x.manual ? true : x.on, caps: x.caps ?? defaultCapState() }))
+      .map(x => ({ name: x.name.trim(), on: x.manual ? true : x.on, caps: x.caps ?? defaultCapState(), capDirty: x.capDirty }))
       .filter(x => x.name);
     const seen = new Set();
     const unique = rows.filter(x => !seen.has(x.name) && seen.add(x.name));
@@ -680,10 +687,12 @@ export function configPages(ctx) {
         const key = e.target.dataset.pmCap;
         const model = m.models[idx];
         if (!model) return false;
-        model.caps = { ...(model.caps ?? defaultCapState()), [key]: Boolean(e.target.checked) };
+        const checked = Boolean(e.target.checked);
+        model.caps = { ...(model.caps ?? defaultCapState()), [key]: checked };
+        model.capDirty = { ...(model.capDirty ?? {}), [key]: checked };
         if (model.name) {
           const capOverrides = m.capOverrides ??= new Map();
-          capOverrides.set(model.name, { ...(capOverrides.get(model.name) ?? {}), [key]: Boolean(e.target.checked) });
+          capOverrides.set(model.name, { ...(capOverrides.get(model.name) ?? {}), [key]: checked });
         }
         return false;
       }

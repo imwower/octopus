@@ -178,6 +178,49 @@ test('远端 HEAD 悬空时浅克隆与完整克隆均自动检出可用分支',
   assert.match(ok(await call('/branches?dir=full&all=true')), /dev/);
 });
 
+test('远端 HEAD 悬空且 HTTPS 凭据密文命中远端分支名子串时，内部枚举不误脱敏且对外输出仍脱敏', async t => {
+  const httpsUrl = 'https://example.invalid/repo.git';
+  const { call, dir, workspace } = await world(t, { allowedRemotes: [httpsUrl] });
+  const { bare, url: localUrl } = await gitRemote(t, dir, { danglingHead: true, extraBranches: ['release-tok9'] });
+  git(bare, 'branch', '-D', 'main');
+  const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+  const bin = join(dir, 'bin');
+  mkdirSync(bin);
+  const wrapper = join(bin, 'git');
+  writeFileSync(wrapper, `#!/bin/sh
+set -e
+args=""
+i=0
+for a in "$@"; do
+  if [ "$a" = "${httpsUrl}" ]; then
+    set -- "$@" "${localUrl}"
+  else
+    set -- "$@" "$a"
+  fi
+  i=$((i + 1))
+done
+shift "$i"
+exec "${realGit}" "$@"
+`);
+  chmodSync(wrapper, 0o755);
+  const priorPath = process.env.PATH;
+  process.env.PATH = `${bin}:${priorPath}`;
+  t.after(() => { process.env.PATH = priorPath; });
+
+  const secret = 'tok9';
+  const headers = { authorization: `Bearer ${secret}` };
+  const res = await call('/clone', { body: { url: httpsUrl, depth: 1, dir: 'dangling-auth' }, headers });
+  assert.equal(res.status, 200, JSON.stringify(res.body));
+  assert.equal(res.body.exit_code, 0, JSON.stringify(res.body));
+  assert.equal(readFileSync(join(workspace, 'dangling-auth', 'README.md'), 'utf8'), 'first\n');
+  assert.doesNotMatch(`${res.body.stdout}${res.body.stderr}`, /tok9/);
+  const statusRes = await call('/status?dir=dangling-auth', { headers });
+  assert.equal(statusRes.status, 200);
+  assert.equal(statusRes.body.exit_code, 0);
+  assert.doesNotMatch(statusRes.body.stdout, /tok9/);
+  assert.match(statusRes.body.stdout, /## release-\[已隐去\]/);
+});
+
 test('远端为空仓库时 clone 正常返回且保持空工作树', async t => {
   const { call, dir, workspace } = await world(t);
   const { url } = await gitRemote(t, dir, { empty: true });

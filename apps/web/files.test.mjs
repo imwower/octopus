@@ -408,12 +408,16 @@ test('Markdown 仅解析支持的格式，用户 HTML 和不安全链接保持�
   assert.match(html, /<table>.*<td>正常<\/td>.*<\/table><\/div><pre><code>\*\*代码\*\*<\/code><\/pre>/);
 });
 
-test('Markdown 行内代码先提取为占位符，内部符号不破坏相邻粗体与后续代码配对', () => {
-  const line = '目前已接入的外部目标只有 **`dingtalk`**（在线）、**7 个 `git_*` 代码仓库**以及 **`chrome` / `firefox` 浏览器**，**尚未看到 `spug` 应用或目标**，也没有可用的 `spug` 命令。';
+test('Markdown 行内代码先提取为起止区分占位符，内部符号与相邻数字均不破坏配对', () => {
+  const line = '当前可用目标包括 **`alpha`**（在线）、**3 个 `repo_*` 项目**以及 **`item_a` / `item_b` 工具**，**暂未配置 `beta` 目标**，也没有可用的 `beta` 命令。';
   assert.equal(
     markdown(line),
-    '<p>目前已接入的外部目标只有 <strong><code>dingtalk</code></strong>（在线）、<strong>7 个 <code>git_*</code> 代码仓库</strong>以及 <strong><code>chrome</code> / <code>firefox</code> 浏览器</strong>，<strong>尚未看到 <code>spug</code> 应用或目标</strong>，也没有可用的 <code>spug</code> 命令。</p>',
+    '<p>当前可用目标包括 <strong><code>alpha</code></strong>（在线）、<strong>3 个 <code>repo_*</code> 项目</strong>以及 <strong><code>item_a</code> / <code>item_b</code> 工具</strong>，<strong>暂未配置 <code>beta</code> 目标</strong>，也没有可用的 <code>beta</code> 命令。</p>',
   );
+  // 相邻行内代码夹带数字时不跨占位符边界错位替换
+  assert.equal(markdown('`A` / `B`0`C`'), '<p><code>A</code> / <code>B</code>0<code>C</code></p>');
+  assert.equal(markdown('**`A` / `B`0`C`**'), '<p><strong><code>A</code> / <code>B</code>0<code>C</code></strong></p>');
+  assert.equal(markdown('`x`0`y`1`z`'), '<p><code>x</code>0<code>y</code>1<code>z</code></p>');
   // 代码内部保留原文并转义 HTML，不解析粗体、链接或标签
   assert.equal(
     markdown('前 **`a*b_c**d [x](https://e.com) <script>alert(1)</script>`** 后'),
@@ -423,9 +427,9 @@ test('Markdown 行内代码先提取为占位符，内部符号不破坏相邻�
   assert.equal(markdown('**``code with ` tick * _``**'), '<p><strong><code>code with ` tick * _</code></strong></p>');
   // 未配对反引号保持原文，不影响后续粗体
   assert.equal(markdown('前 ` 未闭合 **重点**'), '<p>前 ` 未闭合 <strong>重点</strong></p>');
-  // 用户输入中的占位符样式文本（含 NUL 哨兵）不参与替换，不产生注入或损坏
-  const literal = markdown('**`x`** 与 \u00000\u0000 及 __CODE_0__ 及 \u0000C0\u0000 及 {{CODE_0}}');
-  assert.equal(literal, '<p><strong><code>x</code></strong> 与 \u00000\u0000 及 __CODE_0__ 及 \u0000C0\u0000 及 {{CODE_0}}</p>');
+  // 用户输入中的占位符样式文本（含控制字符哨兵）不参与替换，不产生注入或损坏
+  const literal = markdown('**`x`** 与 \u00000\u0000 及 \u00010\u0002 及 __CODE_0__ 及 {{CODE_0}}');
+  assert.equal(literal, '<p><strong><code>x</code></strong> 与 \u00000\u0000 及 \u00010\u0002 及 __CODE_0__ 及 {{CODE_0}}</p>');
 });
 
 test('附件引用编码为同源路径，输入框增高至 220px 后复位', () => {
@@ -539,10 +543,11 @@ test('GenUI text 块按安全 Markdown 渲染并保留单行换行、列表与�
   assert.match(css, /\.genui-text\s+pre,\s*\.genui-text\s+:not\(pre\)\s*>\s*code\s*\{[^}]*background:\s*var\(--sunken\)/);
 });
 
-test('GenUI 卡片正文重复判定：重复标题与内容时抑制 body，含额外引导语时保留', () => {
+test('GenUI 卡片正文重复判定：按完整行与键值严格匹配，保留负号与边界且不导出内部辅助函数', () => {
   const ctx = vm.createContext({ window: { OCTO_MARKDOWN: markdown } });
   vm.runInContext(read('gen-ui.js').toString(), ctx);
-  const { uiPlainText, isRedundantBody } = ctx.window.OCTO_GENUI;
+  assert.equal('uiPlainText' in ctx.window.OCTO_GENUI, false);
+  const { isRedundantBody } = ctx.window.OCTO_GENUI;
 
   const cardSpec = {
     version: 1,
@@ -552,21 +557,23 @@ test('GenUI 卡片正文重复判定：重复标题与内容时抑制 body，含
       title: '发布申请',
       blocks: [
         { type: 'text', content: '发布申请\n• 应用：demo\n• 版本：v1.2' },
-        { type: 'kv', items: [{ label: '申请人', value: 'Alice' }] },
+        { type: 'kv', items: [{ label: '申请人', value: 'Alice' }, { label: '金额调整', value: '100 元' }] },
       ],
     }],
   };
-  const plain = uiPlainText(cardSpec);
-  assert.match(plain, /发布申请/);
-  assert.match(plain, /应用：demo/);
-  assert.match(plain, /申请人/);
-  assert.match(plain, /Alice/);
 
-  // Image #73/#71 场景：body 与卡片标题和文本块完全重复
+  // body 与卡片标题和文本块完全重复时抑制
   assert.equal(isRedundantBody('发布申请\n• 应用：demo\n• 版本：v1.2', cardSpec), true);
-  assert.equal(isRedundantBody('• 发布申请\n• 应用：demo', cardSpec), true);
+  assert.equal(isRedundantBody('• 发布申请\n- 应用：demo', cardSpec), true);
   // kv 键值被重复写进 body 也抑制
   assert.equal(isRedundantBody('申请人：Alice', cardSpec), true);
+  assert.equal(isRedundantBody('金额调整：100 元', cardSpec), true);
+  // 正负号差异绝不能误判重复而吞掉正文
+  assert.equal(isRedundantBody('金额调整：-100 元', cardSpec), false);
+  assert.equal(isRedundantBody('-100 元', cardSpec), false);
+  // 局部子串或跨字段拼接不构成重复
+  assert.equal(isRedundantBody('10', cardSpec), false);
+  assert.equal(isRedundantBody('Alice金额调整', cardSpec), false);
   // 卡片之外的引导语或补充信息必须保留
   assert.equal(isRedundantBody('请确认以下发布单：', cardSpec), false);
   assert.equal(isRedundantBody('请确认以下发布单：\n• 应用：demo\n• 版本：v1.2', cardSpec), false);

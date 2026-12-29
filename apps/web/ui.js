@@ -251,29 +251,33 @@ if (typeof window !== 'undefined') window.OCTO_MARKDOWN = markdown;
 
 function markdownBlocks(text, checkpoint) {
   const inline = (s, links = true) => {
-    // 行内代码先换成动态占位符，避免内部 *、_、链接等符号打断外层粗体或翻转反引号配对。
+    // 行内代码先换成起止区分的动态占位符并单次还原，避免内部符号打断外层粗体，也避免相邻占位符跨边界拼出伪标记。
     const codes = [];
-    let prefix = '\u0000';
-    while (s.includes(prefix)) prefix += prefix;
+    let open = '\u0001';
+    let close = '\u0002';
+    while (s.includes(open) || s.includes(close)) {
+      open += '\u0001';
+      close += '\u0002';
+    }
     let body = '';
     for (let i = 0; i < s.length;) {
       if (s[i] !== '`') { body += s[i++]; continue; }
       let j = i + 1;
       while (j < s.length && s[j] === '`') j++;
       const ticks = j - i;
-      let k = j, close = -1;
+      let k = j, closeTick = -1;
       while (k < s.length && s[k] !== '\n') {
         if (s[k] !== '`') { k++; continue; }
         let m = k + 1;
         while (m < s.length && s[m] === '`') m++;
-        if (m - k === ticks) { close = k; break; }
+        if (m - k === ticks) { closeTick = k; break; }
         k = m;
       }
-      if (close < 0) { body += s.slice(i, j); i = j; continue; }
-      body += `${prefix}${codes.push(s.slice(j, close)) - 1}${prefix}`;
-      i = close + ticks;
+      if (closeTick < 0) { body += s.slice(i, j); i = j; continue; }
+      body += `${open}${codes.push(s.slice(j, closeTick)) - 1}${close}`;
+      i = closeTick + ticks;
     }
-    let html = body.replace(/\[([^\]\n]+)\]\((https?:\/\/(?:[^\s<>()\u0000]|\([^\s<>()\u0000]*\))+)\)|\*\*([^*\n]+)\*\*|\*([^*\n]+)\*|(https?:\/\/[^\s<>\u0000]+)/gi,
+    const html = body.replace(/\[([^\]\n]+)\]\((https?:\/\/(?:[^\s<>()\u0001\u0002]|\([^\s<>()\u0001\u0002]*\))+)\)|\*\*([^*\n]+)\*\*|\*([^*\n]+)\*|(https?:\/\/[^\s<>\u0001\u0002]+)/gi,
       (match, label, href, bold, italic, bare) => {
         const a = (url, title) => `<a href="${url}" target="_blank" rel="noopener noreferrer">${title}</a>`;
         if (href) return links ? a(href, inline(label, false)) : match;
@@ -295,8 +299,9 @@ function markdownBlocks(text, checkpoint) {
         url = url.slice(0, end);
         return url.length > url.indexOf('//') + 2 ? a(url, url) + bare.slice(url.length) : match;
       });
-    codes.forEach((code, i) => { html = html.split(`${prefix}${i}${prefix}`).join(`<code>${code}</code>`); });
-    return html;
+    if (!codes.length) return html;
+    const placeholderRe = new RegExp(`${open}(\\d+)${close}`, 'g');
+    return html.replace(placeholderRe, (_m, idx) => `<code>${codes[Number(idx)]}</code>`);
   };
   const lines = esc(text).replace(/\r\n?/g, '\n').split('\n');
   const blocks = [];

@@ -400,12 +400,12 @@ async function operate(name, input, root, data, settings) {
             ...(input.branch ? ['--branch', input.branch] : []),
             ...(input.depth ? [...(input.branch ? [] : ['--no-single-branch']), '--depth', String(input.depth)] : []),
             '--', repositoryUrl, join(temp, 'clone')]);
-          const checkout = await inRepo(['for-each-ref', '--count=1', 'refs/heads']);
+          const checkout = await inRepo(['for-each-ref', '--count=1', 'refs/heads'], {}, { raw: true });
           if (checkout.stdout) {
             await inRepo(['reset', '--hard', 'HEAD']);
           } else {
             // 远端 HEAD 悬空时 clone 不会生成本地分支，回退检出可用的远端分支。
-            const remoteBranches = (await inRepo(['for-each-ref', '--format=%(refname:lstrip=3)', 'refs/remotes/origin'])).stdout
+            const remoteBranches = (await inRepo(['for-each-ref', '--format=%(refname:lstrip=3)', 'refs/remotes/origin'], {}, { raw: true })).stdout
               .split('\n').map(name => name.trim()).filter(name => name && name !== 'HEAD');
             const branchName = ['main', 'master'].find(name => remoteBranches.includes(name)) ?? remoteBranches[0];
             if (branchName) await inRepo(['checkout', '-b', branchName, '--track', `refs/remotes/origin/${branchName}`]);

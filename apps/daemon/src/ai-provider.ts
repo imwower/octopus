@@ -47,6 +47,7 @@ export interface ProviderCommon {
   models: string[];
   disabled_models?: string[];
   model_capabilities?: Record<string, ModelCapabilities>;
+  detected_capabilities?: DetectedHostCapabilities;
   default_model: string;
   status: ProviderStatus;
   cli_path?: string | null;
@@ -112,6 +113,13 @@ const modelCapabilitiesPatchSchema = z.record(
     image_generation: z.boolean().nullable().optional(),
   }),
 );
+const detectedCapabilitiesSchema = z.strictObject({
+  web_search: z.boolean().optional(),
+  image_generation: z.boolean().optional(),
+}).refine(
+  entry => entry.web_search !== undefined || entry.image_generation !== undefined,
+  '自动探测能力至少包含一项布尔能力',
+);
 const capabilitySchema = z.object({
   auth: z.string().optional(),
   enabled: z.boolean().optional(),
@@ -122,6 +130,7 @@ const capabilitySchema = z.object({
   disabled_models: disabledModelsSchema.optional(),
   models_source: z.enum(['default', 'discovered', 'manual', 'cli', 'builtin']).optional(),
   model_capabilities: z.record(z.string(), storedModelCapabilitiesEntrySchema).optional(),
+  detected_capabilities: detectedCapabilitiesSchema.optional(),
 }).refine(
   provider => (provider.auth !== undefined && provider.auth !== 'api_key')
     || Object.keys(provider.model_capabilities ?? {}).every(model => provider.models.includes(model)),
@@ -133,7 +142,10 @@ export function isProviderModelEnabled(provider: Provider, model: string): boole
 }
 
 export function modelCapabilitiesOf(provider: Provider, model: string): ModelCapabilities | undefined {
-  return Object.hasOwn(provider.model_capabilities ?? {}, model) ? provider.model_capabilities?.[model] : undefined;
+  const detected = provider.detected_capabilities;
+  const manual = Object.hasOwn(provider.model_capabilities ?? {}, model) ? provider.model_capabilities?.[model] : undefined;
+  if (!detected && !manual) return undefined;
+  return { ...(detected ?? {}), ...(manual ?? {}) };
 }
 
 export function modelAgentCapability(provider: Provider, model: string): boolean | null {
@@ -196,28 +208,20 @@ function applyModelCapabilitiesPatch(
   return Object.keys(next).length ? next : undefined;
 }
 
-function mergeDetectedModelCapabilities(
-  existing: Record<string, ModelCapabilities> | undefined,
-  models: readonly string[],
+function mergeDetectedCapabilities(
+  existing: DetectedHostCapabilities | undefined,
   detected: DetectedHostCapabilities | undefined,
-): Record<string, ModelCapabilities> | undefined {
+): DetectedHostCapabilities | undefined {
   if (!detected) return existing;
-  const detectedTrue = (['web_search', 'image_generation'] as const).filter(key => detected[key] === true);
-  if (!detectedTrue.length) return existing;
-  const next: Record<string, ModelCapabilities> = {};
-  if (existing) {
-    for (const [model, caps] of Object.entries(existing)) {
-      next[model] = { ...caps };
-    }
-  }
-  for (const model of models) {
-    const entry: ModelCapabilities = { ...(Object.hasOwn(next, model) ? next[model] : {}) };
-    for (const key of detectedTrue) {
-      if (entry[key] === undefined) entry[key] = true;
-    }
-    next[model] = entry;
+  const next: DetectedHostCapabilities = { ...(existing ?? {}) };
+  for (const key of ['web_search', 'image_generation'] as const) {
+    if (typeof detected[key] === 'boolean') next[key] = detected[key];
   }
   return Object.keys(next).length ? next : undefined;
+}
+
+function withoutDetected({ detected_capabilities: _detected, ...provider }: Provider): Provider {
+  return provider;
 }
 
 export function isQuotaCooling(provider: Pick<Provider, 'quota_reset_at'>, now = Date.now()) {
@@ -372,8 +376,9 @@ export function importProvider({ repository, keys }: Providers, { id, name, file
 }
 
 function view({ keys }: Providers, stored: Provider, now = Date.now()) {
-  const provider = isQuotaCooling(stored, now) ? stored : withoutQuota(stored);
-  const model_capabilities = Object.fromEntries(provider.models.map(model => [model, modelCapabilitiesView(provider, model)]));
+  const cooled = isQuotaCooling(stored, now) ? stored : withoutQuota(stored);
+  const model_capabilities = Object.fromEntries(cooled.models.map(model => [model, modelCapabilitiesView(cooled, model)]));
+  const provider = withoutDetected(cooled);
   const disabled_models = provider.disabled_models ?? [];
   const enabled = provider.enabled ?? true;
   const error = provider.error ? sanitizeProviderError(provider.error) : provider.error;
@@ -479,7 +484,7 @@ export async function discoverHostProviders(
           : source === 'builtin'
             ? 'default'
             : base ? source : 'default';
-    const model_capabilities = mergeDetectedModelCapabilities(base?.model_capabilities, models, detectedCapabilities);
+    const detected_capabilities = mergeDetectedCapabilities(base?.detected_capabilities, detectedCapabilities);
     const discovered: Provider = {
       ...defaults, ...base, ...status,
       enabled: base?.enabled ?? true,
@@ -487,7 +492,7 @@ export async function discoverHostProviders(
       error: status.status === 'available' ? null : (probeError ? sanitizeProviderError(probeError) : null),
       models: [...models], default_model,
       ...(models_source !== undefined ? { models_source } : {}),
-      ...(model_capabilities !== undefined ? { model_capabilities } : {}),
+      ...(detected_capabilities !== undefined ? { detected_capabilities } : {}),
     };
     providers.repository.save(discovered);
     return view(providers, discovered);

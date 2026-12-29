@@ -169,6 +169,13 @@ test('OAuth 保留 HOME，启用内置工具并接 MCP，按角色和提供商�
   assert.ok(chatArgs.includes('--session-id'));
   assert.equal(chatArgs[chatArgs.indexOf('--tools') + 1], '');
   assert.ok(chatArgs.includes('--strict-mcp-config'));
+  assert.ok(!chatArgs.includes('--disallowedTools'));
+  await f.runtime.start(f.turn({ agent: { name: 'w1', channel: 'test' }, disableBuiltinTools: false, capabilities: { web_search: false } }));
+  const noWebArgs = f.read().args;
+  assert.ok(!noWebArgs.includes('--tools'));
+  assert.equal(noWebArgs[noWebArgs.indexOf('--disallowedTools') + 1], 'WebSearch,WebFetch');
+  await f.runtime.start(f.turn({ agent: { name: 'w2', channel: 'test' }, disableBuiltinTools: false, capabilities: { web_search: true } }));
+  assert.ok(!f.read().args.includes('--disallowedTools'));
   await f.runtime.resetSession('main.test', 'claude');
   await f.runtime.start(f.turn());
   const reset = f.read();

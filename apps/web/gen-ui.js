@@ -229,60 +229,75 @@ window.OCTO_GENUI = (() => {
     return null;
   }
 
-  // 正文与卡片文案重复判定：用于抑制同一气泡上方重复渲染的 body。
-  const redundantPunctRe = /[•·\-–—*:：]/g;
-  const normalizeTextLines = value => String(value ?? '')
+  // 正文与卡片文案重复判定：按完整展示行或完整键值严格匹配，仅剥离行首列表符号，保留正负号与字段边界。
+  const leadingBulletRe = /^\s*(?:[•·‣▪▫◦–—]|[-*+](?=\s)|\d+[.)、](?=\s))\s*/;
+  const normalizeLine = line => String(line ?? '')
+    .replace(leadingBulletRe, '')
+    .replace(/\s*[:：]\s*/g, ':')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const splitNormalizedLines = value => String(value ?? '')
     .replace(/\r\n?/g, '\n')
     .split('\n')
-    .map(line => line.replace(redundantPunctRe, ' ').replace(/\s+/g, ' ').trim())
+    .map(normalizeLine)
     .filter(Boolean);
 
-  function collectBlockText(block, out) {
+  function addNormalizedLines(value, set) {
+    for (const line of splitNormalizedLines(value)) set.add(line);
+  }
+
+  function collectBlockLines(block, set) {
     if (!block || typeof block !== 'object') return;
     if (Array.isArray(block)) {
-      for (const child of block) collectBlockText(child, out);
+      for (const child of block) collectBlockLines(child, set);
       return;
     }
-    if (block.title) out.push(block.title);
-    if (block.badge) out.push(block.badge);
-    if (block.content) out.push(block.content);
-    if (block.submit_label) out.push(block.submit_label);
+    if (block.title) addNormalizedLines(block.title, set);
+    if (block.badge) addNormalizedLines(block.badge, set);
+    if (block.content) addNormalizedLines(block.content, set);
+    if (block.submit_label) addNormalizedLines(block.submit_label, set);
     if (Array.isArray(block.items)) {
       for (const item of block.items) {
         if (!item || typeof item !== 'object') continue;
-        if (item.label) out.push(item.label);
-        if (item.value !== undefined && item.value !== null) out.push(String(item.value));
-        if (item.delta) out.push(item.delta);
-        if (item.unit) out.push(item.unit);
+        const hasLabel = Boolean(item.label);
+        const hasValue = item.value !== undefined && item.value !== null && String(item.value).trim() !== '';
+        if (hasLabel && hasValue) {
+          const val = String(item.value).trim();
+          const unit = item.unit ? String(item.unit).trim() : '';
+          const delta = item.delta ? String(item.delta).trim() : '';
+          const variants = [val];
+          if (unit) variants.push(`${val}${unit}`, `${val} ${unit}`);
+          if (delta) {
+            variants.push(`${val} ${delta}`);
+            if (unit) variants.push(`${val}${unit} ${delta}`, `${val} ${unit} ${delta}`);
+          }
+          for (const v of variants) addNormalizedLines(`${item.label}:${v}`, set);
+        } else if (hasLabel) {
+          addNormalizedLines(item.label, set);
+        } else if (hasValue) {
+          addNormalizedLines(String(item.value), set);
+        }
       }
     }
     if (Array.isArray(block.fields)) {
       for (const field of block.fields) {
         if (!field || typeof field !== 'object') continue;
-        if (field.label) out.push(field.label);
-        if (Array.isArray(field.options)) {
-          for (const option of field.options) if (option?.label) out.push(option.label);
-        }
+        if (field.label) addNormalizedLines(field.label, set);
       }
     }
-    if (Array.isArray(block.blocks)) collectBlockText(block.blocks, out);
-  }
-
-  function uiPlainText(spec) {
-    if (!spec || typeof spec !== 'object') return '';
-    const out = [];
-    if (spec.title) out.push(spec.title);
-    collectBlockText(spec.blocks, out);
-    return out.join('\n');
+    if (Array.isArray(block.blocks)) collectBlockLines(block.blocks, set);
   }
 
   function isRedundantBody(body, spec) {
-    const bodyLines = normalizeTextLines(body).map(line => line.replace(/\s+/g, ''));
+    if (!spec || typeof spec !== 'object') return false;
+    const bodyLines = splitNormalizedLines(body);
     if (!bodyLines.length) return false;
-    const haystack = normalizeTextLines(uiPlainText(spec)).join('').replace(/\s+/g, '');
-    if (!haystack) return false;
-    return bodyLines.every(line => haystack.includes(line));
+    const cardLines = new Set();
+    if (spec.title) addNormalizedLines(spec.title, cardLines);
+    collectBlockLines(spec.blocks, cardLines);
+    if (!cardLines.size) return false;
+    return bodyLines.every(line => cardLines.has(line));
   }
 
-  return { renderUiBlock, collectUiForm, validateUiForm, uiPlainText, isRedundantBody };
+  return { renderUiBlock, collectUiForm, validateUiForm, isRedundantBody };
 })();

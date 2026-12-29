@@ -4054,13 +4054,44 @@ test('提供商模型能力声明：编辑弹窗渲染与切换 Agent/联网/生
     },
   });
 
+  // 并发刷新场景：弹窗打开时服务端尚未探测出能力，随后后台「全部刷新」补齐了服务端能力；
+  // 此时保存其他无关改动（如停用另一个模型）不得把未改动模型的新能力写回 false
+  cliProvider = {
+    ...cliProvider,
+    models: ['gpt-6.3-astra', 'gpt-6.2-sol'],
+    model_capabilities: {
+      'gpt-6.3-astra': { agent: null },
+      'gpt-6.2-sol': { agent: null },
+    },
+  };
+  mod.acts['prov-edit']({ dataset: { id: 'codex' } });
+  // 模拟后台刷新完成并更新了全局 providers 缓存
+  cliProvider = {
+    ...cliProvider,
+    model_capabilities: {
+      'gpt-6.3-astra': { agent: null, web_search: true, image_generation: true },
+      'gpt-6.2-sol': { agent: null, web_search: true, image_generation: true },
+    },
+  };
+  // 仅停用 gpt-6.2-sol，未触碰任何能力勾选框
+  mod.onInput({ target: { dataset: { pmOn: '1' }, checked: false } });
+  mod.acts['prov-save']();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(submitted[2], {
+    cmd: 'account.update',
+    args: {
+      id: 'codex',
+      disabled_models: ['gpt-6.2-sol'],
+    },
+  });
+
   // 2) 第三方提供商编辑与新建：按差分提交 model_capabilities
   mod.acts['prov-edit']({ dataset: { id: 'relay' } });
   mod.onInput({ target: { dataset: { pmCap: 'web_search', i: '0' }, checked: true } });
   mod.onInput({ target: { dataset: { pmCap: 'web_search', i: '1' }, checked: false } });
   mod.acts['prov-save']();
   await new Promise(resolve => setImmediate(resolve));
-  assert.deepEqual(submitted[2], {
+  assert.deepEqual(submitted[3], {
     cmd: 'account.update',
     args: {
       id: 'relay',
@@ -4077,7 +4108,7 @@ test('提供商模型能力声明：编辑弹窗渲染与切换 Agent/联网/生
   mod.onInput({ target: { dataset: { pmCap: 'agent', i: '0' }, checked: false } });
   mod.acts['prov-save']();
   await new Promise(resolve => setImmediate(resolve));
-  assert.deepEqual(submitted[3], {
+  assert.deepEqual(submitted[4], {
     cmd: 'account.create',
     args: {
       name: 'NewProv',

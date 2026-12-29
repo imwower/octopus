@@ -336,6 +336,7 @@ export function createHostClaudeRuntime({ stateDir, providers, sessions, binary,
           '--model', turn.model, '--append-system-prompt', turn.system, '--mcp-config', mcp, '--permission-mode', 'bypassPermissions',
           '--disable-slash-commands', '--system-prompt-snapshot', 'off'];
         if (turn.disableBuiltinTools) list.push('--tools', '', '--strict-mcp-config');
+        else if (turn.capabilities?.web_search === false) list.push('--disallowedTools', 'WebSearch,WebFetch');
         if (turn.effort) list.push('--effort', turn.effort);
         if (provider.auth === 'api_key') list.push('--settings', join(dir, 'settings.json'), '--setting-sources', '');
         return list;

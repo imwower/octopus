@@ -1716,4 +1716,36 @@ test('结构化 model_capabilities：创建/更新增量合并与清除、CLI �
   assert.equal(codex2.model_capabilities['gpt-6.4-new'].web_search, true);
   assert.equal(codex2.model_capabilities['gpt-6.4-new'].image_generation, true);
   assert.equal(agy2.model_capabilities[agy.models[0]].web_search, true);
+  assert.equal('detected_capabilities' in codex2, false);
+
+  // 3) 宿主关闭生图后再次探测返回 false：未覆写的模型自动撤回为 false，手工显式开启的模型继续保留覆写
+  updateProvider(providers, { id: 'codex', model_capabilities: { 'gpt-6.2-sol': { image_generation: true } } });
+  const retracted = await discoverHostProviders(providers, { trigger: 'manual' }, {
+    ...host,
+    run,
+    probeCodexModels: async () => codexModels,
+    probeCodexCapabilities: async () => ({ web_search: true, image_generation: false }),
+  });
+  const codex3 = retracted.find(p => p.id === 'codex')!;
+  assert.equal(codex3.model_capabilities['gpt-6.4-new'].web_search, true);
+  assert.equal(codex3.model_capabilities['gpt-6.4-new'].image_generation, false);
+  assert.equal(codex3.model_capabilities['gpt-6.2-sol'].image_generation, true);
+
+  // 清除人工覆盖（null）后回退到最新自动探测的 false
+  const clearedCodex = updateProvider(providers, {
+    id: 'codex',
+    model_capabilities: { 'gpt-6.2-sol': { image_generation: null } },
+  });
+  assert.equal(clearedCodex.model_capabilities['gpt-6.2-sol'].image_generation, false);
+
+  // 探测失败（返回 null）时保留上次自动探测的能力，不误清空
+  const failedProbe = await discoverHostProviders(providers, { trigger: 'manual' }, {
+    ...host,
+    run,
+    probeCodexModels: async () => codexModels,
+    probeCodexCapabilities: async () => null,
+  });
+  const codex4 = failedProbe.find(p => p.id === 'codex')!;
+  assert.equal(codex4.model_capabilities['gpt-6.4-new'].web_search, true);
+  assert.equal(codex4.model_capabilities['gpt-6.4-new'].image_generation, false);
 });
