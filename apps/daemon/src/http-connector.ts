@@ -7,7 +7,7 @@ import { request as httpRequest, type IncomingMessage } from 'node:http';
 import { posix } from 'node:path';
 import { z } from 'zod';
 import { CmdError } from '@octopus/catalog';
-import { encodeAppOptions, MAX_OPTIONS_HEADER_BYTES, parseHttpUrl, type CmdSnapshot, type Connector, type ConnectorCall, type TargetSnapshot } from './connector.ts';
+import { encodeAppOptions, MAX_OPTIONS_HEADER_BYTES, parseHttpUrl, type CmdSnapshot, type ConfigValue, type Connector, type ConnectorCall, type TargetSnapshot } from './connector.ts';
 import type { credentialReader } from './credential.ts';
 import type { CredentialRefresher, PreparedToken } from './credential-refresh.ts';
 import type { ConnectorEvent } from './events.ts';
@@ -492,7 +492,7 @@ function openApiAppSchema(doc: Record<string, unknown>): unknown {
   };
 }
 
-type EventPeer = { app: string; endpoint: URL; credential_ref: CredentialRef | null; config: NonNullable<ConnectorCall['http_ws']>['config'] };
+type EventPeer = { app: string; endpoint: URL; credential_ref: CredentialRef | null; config: NonNullable<ConnectorCall['http_ws']>['config']; options?: Record<string, ConfigValue> };
 
 export type HttpConnector = Connector & {
   followEvents(bindings: () => EventPeer[]): void;
@@ -521,6 +521,11 @@ export function createHttpConnector({ read, refresher, timeoutMs = 30_000, log, 
     const baseKey = createHash('sha256').update(JSON.stringify([base.href, credential, encodedOptions ?? null])).digest('hex');
     return token ? `${baseKey}:${createHash('sha256').update(token).digest('hex').slice(0, 16)}` : baseKey;
   };
+  // 事件长连接与命令调用使用同一份选项编码，保证两者共用一个连接池条目；超限时不带选项（execute 会拒绝调用）。
+  const eventOptions = (options: Record<string, ConfigValue> | undefined) => {
+    const encoded = options ? encodeAppOptions(options) : undefined;
+    return encoded && Buffer.byteLength(encoded) > MAX_OPTIONS_HEADER_BYTES ? undefined : encoded;
+  };
   const socketUrl = (base: URL, path: string) => {
     const url = new URL(base.origin);
     url.protocol = base.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -532,9 +537,9 @@ export function createHttpConnector({ read, refresher, timeoutMs = 30_000, log, 
     if (eventBindings && (!current || socketUrl(current.endpoint, current.config.path).href !== url.href)) return false;
     if (eventBindings && current && current.credential_ref?.id !== undefined) {
       // 凭证版本或引用变更时停止旧连接；令牌刷新由 followEvents 轮询平滑切换。
-      const expectedKey = keyFor(current.endpoint, current.credential_ref);
+      const expectedKey = keyFor(current.endpoint, current.credential_ref, eventOptions(current.options));
       if (!key.startsWith(expectedKey) && key !== expectedKey) return false;
-    } else if (eventBindings && current && key !== keyFor(current.endpoint, current.credential_ref)) {
+    } else if (eventBindings && current && key !== keyFor(current.endpoint, current.credential_ref, eventOptions(current.options))) {
       return false;
     }
     try {
@@ -861,20 +866,28 @@ export function createHttpConnector({ read, refresher, timeoutMs = 30_000, log, 
     followEvents(bindings: () => EventPeer[]) {
       if (!receiveEvent || eventBindings) return;
       eventBindings = bindings;
+      const oversizedOptions = new Set<string>();
       let reconciling = false;
       const reconcile = async () => {
         if (reconciling || transport.signal.aborted) return;
         reconciling = true;
         try {
           const resolved = [];
-          for (const { app, endpoint, credential_ref, config } of bindings()) {
+          for (const { app, endpoint, credential_ref, config, options } of bindings()) {
             if (transport.signal.aborted) return;
             try {
               const prepared = credential_ref && refresher ? await refresher.prepare(credential_ref, transport.signal) : null;
               if (transport.signal.aborted) return;
               const { auth, secrets } = credentialAuth(read, credential_ref, endpoint, prepared ?? undefined);
+              const encodedOptions = eventOptions(options);
+              const oversized = !encodedOptions && options !== undefined && encodeAppOptions(options) !== undefined;
+              if (oversized && !oversizedOptions.has(app)) log?.write('error', 'events', `应用 ${app} 配置项总大小超过上限，事件连接未携带配置项`);
+              if (oversized) oversizedOptions.add(app);
+              else oversizedOptions.delete(app);
+              delete auth['x-octopus-options'];
+              if (encodedOptions) auth['x-octopus-options'] = encodedOptions;
               const url = socketUrl(endpoint, config.path);
-              const credKey = keyFor(endpoint, credential_ref, undefined, prepared?.token);
+              const credKey = keyFor(endpoint, credential_ref, encodedOptions, prepared?.token);
               const onEvent = handler(app, url, credKey, auth, secrets);
               if (onEvent) resolved.push({ app, url, credKey, protocol: config.protocol, auth, onEvent });
             } catch (error) {

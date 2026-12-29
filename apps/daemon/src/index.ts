@@ -13,7 +13,7 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { Duplex, Readable, Writable } from 'node:stream';
 import { CmdError, createCatalog, type Cmd, type DisabledReason, type Dynamic, type ExecuteResult, type Failure } from '@octopus/catalog';
-import { roleOf, userAccountOf, type Role } from './address.ts';
+import { cardCaller, roleOf, userAccountOf, type Role } from './address.ts';
 import { ADMIN, createAgentTokens, type Auth } from './auth.ts';
 import type { GrantCommandPolicy, Risk } from './approval.ts';
 import type { RevealedCredential } from './credential.ts';
@@ -537,7 +537,38 @@ export function createDaemon({ auth, mailbox, web, pingMs, turns, onMcpCall, onA
     }
     return false;
   }
-  mailbox?.register(register, { executeUi: base.executeInTransaction, uiError: (message, project, channel) => log?.write('error', 'ui', message, project, channel), commandPolicy });
+  mailbox?.register(register, {
+    executeUi: base.executeInTransaction,
+    uiError: (message, project, channel) => log?.write('error', 'ui', message, project, channel),
+    commandPolicy,
+    cards: {
+      execute: (request, caller) => catalog.execute(request, caller),
+      executeInChannel: (request, project, channel, cardActionId) => {
+        const caller = cardCaller(cardActionId, project, channel);
+        return base.execute(request, caller, undefined, {
+          allows: () => true,
+          enabled: name => (enabled ? enabled(name, caller) : true),
+        });
+      },
+      classifyCommand(name) {
+        const staticEntry = permitted.get(name);
+        if (staticEntry) {
+          return {
+            kind: 'static',
+            userAllowed: staticEntry.roles.includes('user'),
+            ownerOnly: staticEntry.ownerOnly || staticEntry.hostOnly,
+          };
+        }
+        const dynRisk = dynamic?.risk(name);
+        if (dynRisk) {
+          return { kind: 'dynamic', readOnly: dynRisk.risk === 'read' };
+        }
+        return undefined;
+      },
+      isOwnerTurn,
+      log: (level, message, project, channel) => log?.write(level, 'card', message, project, channel),
+    },
+  });
   const canvasDirectStore = uiStore ?? assets?.store;
   const canvasDirect = canvasDirectStore && mailbox ? createCanvasDirect({
     store: canvasDirectStore,

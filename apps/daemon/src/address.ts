@@ -61,9 +61,9 @@ export function roleOf(caller: string): Role | undefined {
   return parseAgent(caller)?.role;
 }
 
-// 写进消息的来源类别：只由可信的 caller 推出，不接受参数。daemon 是系统；认不出的 caller 不记。
+// 写进消息的来源类别：只由可信的 caller 推出，不接受参数。daemon 与卡片动作是系统；认不出的 caller 不记。
 export function originOf(caller: string): Role | 'system' | 'canvas' | undefined {
-  if (caller === 'daemon') return 'system';
+  if (caller === 'daemon' || parseCard(caller)) return 'system';
   if (parseCanvas(caller)) return 'canvas';
   return roleOf(caller);
 }
@@ -76,6 +76,16 @@ export function canvasCaller(canvasId: string, project: string, channel: string)
 export function parseCanvas(caller: string): { canvasId: string; project: string; channel: string } | undefined {
   const match = /^canvas:([^@]+)@([^/]+)\/(.+)$/.exec(caller);
   return match ? { canvasId: match[1], project: match[2], channel: match[3] } : undefined;
+}
+
+// 外部交互卡片确定性动作调用者：绑定卡片所属项目与频道，供扩展程序命令按频道边界解析应用与开关。
+export function cardCaller(cardActionId: number, project: string, channel: string) {
+  return `card:${cardActionId}@${project}/${channel}`;
+}
+
+export function parseCard(caller: string): { cardActionId: number; project: string; channel: string } | undefined {
+  const match = /^card:(\d+)@([^/]+)\/(.+)$/.exec(caller);
+  return match ? { cardActionId: Number(match[1]), project: match[2], channel: match[3] } : undefined;
 }
 
 // 地址合法、host 是本机且频道存在才是 Agent。

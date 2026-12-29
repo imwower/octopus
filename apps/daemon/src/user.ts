@@ -10,7 +10,18 @@ const text = z.string().trim().min(1);
 const ACCOUNT_RE = /^[a-z][a-z0-9_.-]{0,63}$/;
 const RESERVED_ACCOUNTS = new Set(['daemon', 'system', 'main', 'chat', 'channel', 'all', 'owner', 'member', 'bot', 'octopus']);
 
-const externalIdsSchema = z.record(z.string().trim().min(1).max(64), z.string().trim().min(1).max(128));
+// 键为外部来源名（连接器名或应用名），统一小写；同一来源下的外部账号全局只能映射到一个用户。
+const externalIdsSchema = z.record(
+  z.string().trim().toLowerCase().regex(/^[a-z0-9_-]{1,64}$/, '外部来源名仅含小写字母、数字、_ 和 -，最长 64 字符'),
+  z.string().trim().min(1).max(128),
+);
+
+function assertExternalIdsFree(store: Store, userId: string, externalIds: Record<string, string>) {
+  for (const [provider, externalId] of Object.entries(externalIds)) {
+    const owner = store.getUserByExternalId(provider, externalId);
+    if (owner && owner.id !== userId) throw new CmdError('CONFLICT', `外部账号已映射到其他用户：${provider}`);
+  }
+}
 
 export const userPregrantSchema = z.strictObject({
   scope: z.enum(['project', 'all']).default('project'),
@@ -188,6 +199,7 @@ export function registerUserCmds(
           throw new CmdError('CONFLICT', `账号已存在：${account}`);
         }
         for (const item of pregrants ?? []) validatePregrantInput(store, item, options?.commandPolicy);
+        if (external_ids) assertExternalIdsFree(store, account, external_ids);
         const created = store.addUser({
           id: account,
           account,
@@ -245,6 +257,7 @@ export function registerUserCmds(
         if (existing.role === 'owner' && role === 'member' && existing.status === 'active' && store.activeOwnerCount() <= 1) {
           throw new CmdError('CONFLICT', '不能降级系统最后一个活跃管理员');
         }
+        if (external_ids) assertExternalIdsFree(store, id, external_ids);
         const next = store.updateUser(id, {
           ...(display_name === undefined ? {} : { display_name }),
           ...(role === undefined ? {} : { role }),

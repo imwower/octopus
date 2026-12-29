@@ -5,7 +5,7 @@ import { PeerError } from './peer-rpc.ts';
 import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
 import { CmdError, type DisabledReason, type Dynamic, type Entry } from '@octopus/catalog';
-import { locateAgent, parseAgent, parseCanvas } from './address.ts';
+import { locateAgent, parseAgent, parseCanvas, parseCard } from './address.ts';
 import { FORBIDDEN_GRANT_WILDCARD_APPS, type Risk } from './approval.ts';
 import { BUILTIN_VERSION, type Register } from './index.ts';
 import type { Mailbox } from './mailbox.ts';
@@ -329,10 +329,10 @@ export function createApps({ store, connectors, managedConnectors, cmds = () => 
   // 统一解析受管程序命令（固定命令与扩展命令）的调用目标，返回服务绑定的纯凭证引用与目标地址。
   function resolveCall(caller: string, host: string, cmd: string): { service: App; config: App['config']; credential_ref: CredentialRef | null; endpoint?: URL } {
     const program = programOf(cmd);
-    const canvas = parseCanvas(caller);
+    const scoped = parseCanvas(caller) ?? parseCard(caller);
     let matched: ReturnType<typeof selected>[number] | undefined;
-    if (canvas) {
-      matched = selected(canvas.project, canvas.channel).find(app => app.name === host && app.connector === program);
+    if (scoped) {
+      matched = selected(scoped.project, scoped.channel).find(app => app.name === host && app.connector === program);
     } else {
       const agent = locateAgent(store, caller);
       const grants = store.getAgent(caller)?.targets ?? [];
@@ -449,9 +449,11 @@ export function createApps({ store, connectors, managedConnectors, cmds = () => 
 
   function resolveCallerInfo(caller: string, s = snap()) {
     const canvas = parseCanvas(caller);
-    if (canvas) {
-      const scope = { project: canvas.project, channel: canvas.channel, isCanvas: true };
-      return { isCanvas: true, isAgent: false, scope, selectedApps: selected(scope.project, scope.channel, s), hasReadyBrowser: readyBrowsers().length > 0 };
+    const card = canvas ? undefined : parseCard(caller);
+    const scoped = canvas ?? card;
+    if (scoped) {
+      const scope = { project: scoped.project, channel: scoped.channel, isCanvas: true };
+      return { isCanvas: Boolean(canvas || card), isAgent: false, scope, selectedApps: selected(scope.project, scope.channel, s), hasReadyBrowser: readyBrowsers().length > 0 };
     }
     const parsed = parseAgent(caller);
     const agent = parsed ? locateAgent(store, caller) : undefined;
@@ -613,7 +615,8 @@ export function createApps({ store, connectors, managedConnectors, cmds = () => 
         if (!events?.length || !ws || workspace || !serviceValid(service) || !store.appProjects(service.name).some(project => !store.disabledApps(project).includes(service.name))) return [];
         const endpoint = serviceEndpoint(service);
         const record = service.credential === null ? undefined : store.getCredential(service.credential);
-        return endpoint ? [{ app: service.name, endpoint, config: ws, credential_ref: record ? { id: record.id, version: record.version } : null }] : [];
+        const options = serviceConfig(service);
+        return endpoint ? [{ app: service.name, endpoint, config: ws, credential_ref: record ? { id: record.id, version: record.version } : null, ...(options ? { options } : {}) }] : [];
       });
     },
     snapshotConnector(program: string) {

@@ -8,6 +8,7 @@ import { z } from 'zod';
 import { agentAddress, parseAgent, RESTRICTED_TRIGGERER, userAccountOf } from './address.ts';
 import { openEvents } from './events.ts';
 import { openSchedules } from './schedule-store.ts';
+import { openCardActions } from './card-actions.ts';
 import { openNodeTokens } from './node-tokens.ts';
 import type { AppSchema } from './connector.ts';
 import type { ProviderSessions } from './runtime.ts';
@@ -1470,6 +1471,7 @@ export function openStore(path: string) {
   const statements = {
     getUser: db.prepare('SELECT * FROM users WHERE id = ?'),
     getUserByAccount: db.prepare('SELECT * FROM users WHERE account = ?'),
+    getUserByExternalId: db.prepare('SELECT u.* FROM users u, json_each(u.external_ids) e WHERE LOWER(e.key) = ? AND e.value = ? ORDER BY u.created_at LIMIT 1'),
     listUsers: db.prepare('SELECT * FROM users ORDER BY created_at, id'),
     addUser: db.prepare('INSERT INTO users (id, account, display_name, role, password_hash, status, external_ids, created_at, updated_at, last_login_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *'),
     activeOwnerCount: db.prepare("SELECT COUNT(*) AS n FROM users WHERE role = 'owner' AND status = 'active'"),
@@ -1914,6 +1916,7 @@ export function openStore(path: string) {
     },
     events,
     schedules: openSchedules(db),
+    cardActions: openCardActions(db),
     providerSessions: openProviderSessions(db),
     nativeOpenAiHistory: {
       get(agent: string, provider: string, session: string) {
@@ -2062,6 +2065,10 @@ export function openStore(path: string) {
       const account = userAccountOf(caller);
       if (!account) return undefined;
       const r = statements.getUserByAccount.get(account.trim().toLowerCase());
+      return r && user(r);
+    },
+    getUserByExternalId(provider: string, externalId: string): User | undefined {
+      const r = statements.getUserByExternalId.get(provider.trim().toLowerCase(), externalId.trim());
       return r && user(r);
     },
     listUsers(): User[] {

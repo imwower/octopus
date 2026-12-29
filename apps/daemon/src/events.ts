@@ -4,7 +4,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { CmdError } from '@octopus/catalog';
 import { z } from 'zod';
 import type { Register } from './index.ts';
-import { agentAddress, locateAgent, resolveTurnActor, userAccountOf, userCaller } from './address.ts';
+import { agentAddress, locateAgent, RESTRICTED_TRIGGERER, resolveTurnActor, userAccountOf, userCaller } from './address.ts';
 import type { Connector, Store } from './store.ts';
 
 const connectorUpdate = z.strictObject({ name: z.string().min(1), version: z.string() });
@@ -19,7 +19,7 @@ export const UI_CAPABILITY_EVENT_PREFIX = 'ui.capability.';
 export const systemTypes = [
   'connector.updated', 'credential.refresh_failed', 'approval.resolved', 'worker.stopped', 'channel.stopped', 'agent.paused', 'agent.interrupted', 'schedule.fired',
   'ui.version.discarded', 'ui.version.published', 'ui.version.rolled_back', 'ui.version.reset', 'ui.version.deleted',
-  'ui.capability.granted', 'ui.capability.denied', 'ui.capability.revoked',
+  'ui.capability.granted', 'ui.capability.denied', 'ui.capability.revoked', 'card.action_resolved',
 ] as const;
 export type SystemEventType = typeof systemTypes[number];
 const isUiSystemEvent = (type: string) => type.startsWith(UI_VERSION_EVENT_PREFIX) || type.startsWith(UI_CAPABILITY_EVENT_PREFIX);
@@ -50,7 +50,8 @@ const fields = {
   dedupe_key: z.string().min(1).max(256).optional(), chain_id: z.uuid().optional(),
   depth: z.int().min(0).max(MAX_EVENT_DEPTH).optional(),
 };
-export const connectorEvent = z.strictObject(fields);
+// actor_id 是外部平台上的操作人标识，仅用于按 users.external_ids 反查本地用户，不直接作为身份。
+export const connectorEvent = z.strictObject({ ...fields, actor_id: z.string().trim().min(1).max(128).optional() });
 export const connectorEventFrame = connectorEvent.extend({ type: z.literal('event') });
 export type ConnectorEvent = z.infer<typeof connectorEvent>;
 type Payload = z.infer<typeof eventPayload>;
@@ -68,6 +69,8 @@ const projectSubscription = z.object({
   project_id: z.string().min(1), channel_id: z.string().min(1), event_type: eventPattern,
   target_role: z.enum(['main', 'stream']), filter_json: z.record(z.string(), z.union([z.string(), z.number(), z.boolean(), z.null()])).optional(),
   prompt: z.string().min(1).max(4000).optional(), enabled: z.boolean().default(true),
+  // 外部操作人未映射到本地用户时的处理：ignore（默认）不投递；restricted 以受限身份投递。
+  unmapped_actor_policy: z.enum(['ignore', 'restricted']).default('ignore'),
 });
 const projectSub = projectSubscription.extend({ id: z.uuid(), cursor });
 const savedProjectSub = z.object({ id: z.uuid(), cursor, config: z.string() });
@@ -134,6 +137,9 @@ export function openEvents(db: DatabaseSync) {
       UPDATE project_event_subscriptions
         SET config = json_set(config, '$.target_role', 'main')
         WHERE json_valid(config) AND json_extract(config, '$.target_role') = 'chat';
+      UPDATE project_event_subscriptions
+        SET config = json_set(config, '$.unmapped_actor_policy', 'ignore')
+        WHERE json_valid(config) AND json_extract(config, '$.unmapped_actor_policy') IS NULL;
       UPDATE event_deliveries
         SET address = 'main.' || substr(address, 6)
         WHERE done = 0 AND address LIKE 'chat.%';
@@ -284,14 +290,16 @@ export function openEvents(db: DatabaseSync) {
     invalidateProjectSubscriptions,
     ownProject: (owner: string, id: string) => { const row = ownProject.get(id, owner); return row && parseProjectSub(row); },
     listOwned: (owner: string) => listOwned.all(owner).map(parseProjectSub),
-    subscribeProject(owner: string, config: z.infer<typeof projectSubscription>) {
-      const sub = { ...config, id: randomUUID(), cursor: position() };
-      saveProject.run(sub.id, owner, sub.cursor, JSON.stringify(config));
+    subscribeProject(owner: string, config: z.input<typeof projectSubscription>) {
+      const saved = projectSubscription.parse(config);
+      const sub = { ...saved, id: randomUUID(), cursor: position() };
+      saveProject.run(sub.id, owner, sub.cursor, JSON.stringify(saved));
       invalidateProjectSubscriptions();
       return sub;
     },
-    updateProject(owner: string, id: string, config: z.infer<typeof projectSubscription>) {
-      updateProject.run(JSON.stringify(config), id, owner);
+    updateProject(owner: string, id: string, config: z.input<typeof projectSubscription>) {
+      const saved = projectSubscription.parse(config);
+      updateProject.run(JSON.stringify(saved), id, owner);
       invalidateProjectSubscriptions();
     },
     removeProject(owner: string, id: string) {
@@ -414,6 +422,7 @@ export function distributeEvent(store: Store, event: BusEvent, triggered: (chann
     if (isUiVersionEvent && (!eventUserId || sub.owner !== eventUserId)) continue;
     if (sub.filter_json && Object.entries(sub.filter_json).some(([key, value]) => !Object.hasOwn(event.payload, key) || event.payload[key] !== value)) continue;
     if (sub.target_role !== 'stream' && !canDeliverMain) continue;
+    if (event.source_app !== null && event.triggered_by === RESTRICTED_TRIGGERER && sub.unmapped_actor_policy !== 'restricted') continue;
 
     let ch = channelCache.get(sub.channel_id);
     if (ch === undefined) {
@@ -445,11 +454,24 @@ export function distributeEvent(store: Store, event: BusEvent, triggered: (chann
 
     if (sub.target_role === 'stream') {
       store.events.reserve(event.id, sub.id, null);
-    } else if (store.events.reserve(event.id, sub.id, agentAddress('main', sub.channel_id), sub.prompt, event.triggered_by) && !shown.has(sub.channel_id)) {
+    } else if (store.events.reserve(event.id, sub.id, agentAddress('main', sub.channel_id), sub.prompt, deliveryTriggerer(store, event, sub.owner)) && !shown.has(sub.channel_id)) {
       shown.add(sub.channel_id);
       triggered(sub.channel_id);
     }
   }
+}
+
+// 外部来源事件没有操作人时按订阅创建者的身份投递，创建者不可用则受限，不留空（空值按 owner 处理）。
+function deliveryTriggerer(store: Store, event: BusEvent, subOwner: string) {
+  if (event.source_app === null || event.triggered_by !== null) return event.triggered_by;
+  const owner = store.getUserByCaller(subOwner);
+  return owner?.status === 'active' ? owner.id : RESTRICTED_TRIGGERER;
+}
+
+// 按连接器名、再按应用名反查 external_ids；未映射或已停用的外部操作人一律记为受限哨兵。
+export function externalActor(store: Store, connector: string, app: string, actorId: string) {
+  const user = store.getUserByExternalId(connector, actorId) ?? store.getUserByExternalId(app, actorId);
+  return user?.status === 'active' ? user : undefined;
 }
 
 export function emitConnectorEvent(store: Store, app: string, frame: ConnectorEvent, at: string) {
@@ -462,9 +484,11 @@ export function emitConnectorEvent(store: Store, app: string, frame: ConnectorEv
   if (frame.chain_id === undefined ? depth !== 0 : depth < 1 || !store.events.hasParent(frame.chain_id, depth - 1)) {
     throw new CmdError('INVALID_ARGUMENTS', '事件链路或深度不合法');
   }
+  const triggered_by = frame.actor_id === undefined ? undefined
+    : (externalActor(store, bound.connector.name, app, frame.actor_id)?.id ?? RESTRICTED_TRIGGERER);
   return store.events.append(frame.event_type, frame.payload, {
     origin: { caller: `app:${app}`, request_id: null, cause_id: null }, at, source_app: app,
-    dedupe_key: frame.dedupe_key, chain_id: frame.chain_id, depth,
+    dedupe_key: frame.dedupe_key, chain_id: frame.chain_id, depth, triggered_by,
   });
 }
 

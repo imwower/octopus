@@ -1,12 +1,13 @@
 import { messageAttachments } from './artifact.ts';
 // 信箱与频道：outbox.send、inbox.read/claim/ack、history.search/get、channel.list/read/post，以及写进消息表的执行记录。见 docs/design.md 第 4.6、5 节。
 import { connectorEvent, distributeEvent, emitConnectorEvent, EVENT_INGEST_KEY_ISSUE, type SystemEventType } from './events.ts';
+import { createCardActions } from './card-actions.ts';
 import { createSchedules, scheduleSummary, type PeerDiscover, type PeerSeedEventCursor, type PeerSummary } from './schedules.ts';
 import type { PauseNotice } from './store.ts';
 import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { CmdError, disabledReasons, errorCodes, type Call, type ExecuteResult, type Failure, type Journal } from '@octopus/catalog';
-import { agentAddress, agentOf, callerOf, LOCAL, locateAgent, originOf, parseAgent, parseCanvas, roleOf, rowTriggerer, sanitizeChannelBody, userAccountOf, userCaller, type Agent } from './address.ts';
+import { agentAddress, agentOf, callerOf, LOCAL, locateAgent, originOf, parseAgent, parseCanvas, parseCard, roleOf, rowTriggerer, sanitizeChannelBody, userAccountOf, userCaller, type Agent } from './address.ts';
 export { rowTriggerer, sanitizeChannelBody };
 import { appOfCmd, approvalPreview, createApprovals, ruleRef, sanitizeApprovalValue, verdict, type ApprovalChange, type GrantCommandPolicy, type Policy, type RuleChange, type RuleRef } from './approval.ts';
 import { isBrowserTargetId, staticAppOf, type ResolvedTarget } from './apps.ts';
@@ -718,20 +719,34 @@ export function createMailbox({ store, turns, maxWorkers = 5, claimTimeoutMs = 1
     after();
   }
 
+  const cards = createCardActions({
+    store, now, canSee: canSeeCaller,
+    resolvedEvent(channel, body, payload, triggeredBy) {
+      const row = store.transaction(() => systemEvent(channel, body, {
+        type: 'card.action_resolved', object: `card_action:${payload.card_action_id}`, payload, triggered_by: triggeredBy,
+      }));
+      publish(row);
+    },
+  });
+
   function ingestEvent(app: string, input: unknown) {
     const parsed = connectorEvent.safeParse(input);
     if (!parsed.success) throw new CmdError('INVALID_ARGUMENTS', '事件格式无效');
     const result = store.transaction(() => {
       const written = emitConnectorEvent(store, app, parsed.data, now().toISOString());
+      if (written.duplicate) return { id: written.id, duplicate: true as const, rows: [] as Row[], card: undefined };
       const rows: Row[] = [];
-      if (!written.duplicate) {
+      // 已绑定卡片的回调走确定性闭环，不进常规订阅分发，避免 Agent 再猜调工具。
+      const card = cards.match(app, written.event);
+      if (!card) {
         schedules.receive(written.event);
         distributeEvent(store, written.event, channel => rows.push(projectEvent(channel,
           `系统事件：${written.event.type} 已触发`, written.event.type, null)));
       }
-      return { id: written.id, duplicate: written.duplicate, rows };
+      return { id: written.id, duplicate: false as const, rows, card: card ? { row: card, event: written.event } : undefined };
     });
     for (const row of result.rows) publish(row);
+    if (result.card) cards.handle(result.card.row, result.card.event);
     return { id: result.id, duplicate: result.duplicate };
   }
 
@@ -743,6 +758,7 @@ export function createMailbox({ store, turns, maxWorkers = 5, claimTimeoutMs = 1
     chains: caller => turns?.chains(caller),
     triggeredBy: caller => turns?.triggeredBy?.(caller) ?? store.openTurn(caller)?.triggered_by ?? null,
   });
+  approvals.subscribe(change => cards.syncApproval(change));
 
   // history.search/get 的范围（第 5.1 节）；哪些角色能调用由 roles 决定。
   function recordScope(agent: Agent): Scope {
@@ -1454,6 +1470,7 @@ export function createMailbox({ store, turns, maxWorkers = 5, claimTimeoutMs = 1
           }
           const agent = locate(caller);
           const canvasOrigin = parseCanvas(caller);
+          const cardOrigin = parseCard(caller);
           const cmdPolicy = policy(name);
           const { risk } = cmdPolicy;
           let { reason } = cmdPolicy;
@@ -1551,7 +1568,7 @@ export function createMailbox({ store, turns, maxWorkers = 5, claimTimeoutMs = 1
               ? store.peerRuns.forChannel(agent.channel)?.delegation_id ?? null
               : null;
           const row = store.insert({
-            project: privateRole ? roleProject : canvasOrigin?.project ?? agent?.project ?? target?.project ?? project?.id ?? null, channel: canvasOrigin?.channel ?? agent?.channel ?? target?.id ?? null, from: caller, to: 'daemon', kind: 'call',
+            project: privateRole ? roleProject : canvasOrigin?.project ?? cardOrigin?.project ?? agent?.project ?? target?.project ?? project?.id ?? null, channel: canvasOrigin?.channel ?? cardOrigin?.channel ?? agent?.channel ?? target?.id ?? null, from: caller, to: 'daemon', kind: 'call',
             body: JSON.stringify({ arguments: publicArgs, ...scheduleFields(), ...(approval ? { approval: { ...approval, ...(externalApproval === 'delegate' ? { routed: true } : {}) } } : {}) }), replay: privateRole && request_id !== undefined ? JSON.stringify({ arguments: args }) : null,
             status: 'done', request_id: request_id ?? null, chain_id: chain, peer_run_id: callPeerRunId, hops: 0, target: host,
             credential_id: resolved?.target_id ?? null, credential_version: resolved?.credential?.version ?? null,
@@ -1583,8 +1600,9 @@ export function createMailbox({ store, turns, maxWorkers = 5, claimTimeoutMs = 1
       };
     },
 
-    register(add: Register, { executeUi, uiError, commandPolicy }: { executeUi: (name: string, args: unknown, call: Call) => unknown; uiError?: (message: string, project: string, channel?: string) => void; commandPolicy?: GrantCommandPolicy }) {
+    register(add: Register, { executeUi, uiError, commandPolicy, cards: cardDeps }: { executeUi: (name: string, args: unknown, call: Call) => unknown; uiError?: (message: string, project: string, channel?: string) => void; commandPolicy?: GrantCommandPolicy; cards?: Parameters<typeof cards.register>[1] }) {
       approvals.register(add, { commandPolicy });
+      if (cardDeps) cards.register(add, cardDeps);
       schedules.register(add);
       add({
         name: 'outbox.send',

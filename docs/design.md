@@ -317,10 +317,22 @@ inbox 和 outbox 是同一条逻辑消息的两个视图：本机不复制两份
 - `credential.refresh_failed` 仅在 `refresh_status` 转为 `failed` 时向有应用引用该凭证的每个项目各发一次。载荷仅含 `{ credential_id, credential_name, reason }`，原因已脱敏，不含密文或令牌。
 - OpenAPI 连接器用 `x-octopus.events` 声明自定义事件类型。类型必须属于已安装连接器的 `<connector>.*` 命名空间；核心类型和核心命名空间保留。WS `event` 帧和认证后的 HTTP 入站共用校验，来源身份由 daemon 绑定，payload 不决定来源、项目或频道。
 - `x-octopus.events` 是数组，条目可以是完整类型名字符串，也可以是 `{ name, description?, payload_schema? }`，两种格式可以混用。最多 100 项，名称唯一且最长 160 字符；描述去除首尾空白后最长 512 字符；`payload_schema` 是最多 8192 字节的 JSON Schema 对象，保存前移除 schema 关键字 `pattern` 和 `patternProperties`。`options_schema.events` 仍只存类型名，扩展信息另存为 `event_defs`。`event.types` 和 `schedule.list.event_types` 返回事件元数据；未声明结构时使用通用对象 schema。结构仅用于发现字段和配置 `filter_json`，不改变入站校验。
-- 声明 `x-octopus.ws` 的启用应用由 daemon 建立 WS 连接，可发送 `{"type":"event","event_type":"example.message.received","payload":{}}`。声明事件的 HTTP 应用可用 `event.ingest_key_issue` 签发专用令牌，再以 `Authorization: Bearer …` 请求 `POST /events/ingest`，请求体使用相同字段并省略 `type`。轮换或吊销立即生效，服务端只存令牌摘要。`app.list` 和 `app.get` 仅为声明事件的 HTTP 应用返回布尔值 `event_ingest_key_set`。
+- 声明 `x-octopus.ws` 的启用应用由 daemon 建立 WS 连接，建连时将应用非空选项（剔除 `base_url`）编码进 `X-Octopus-Options`（Base64URL JSON），并与主动命令执行复用同一 `credKey` 及长连接；应用选项或凭证变更时自动轮换连接。连接器可通过 WS 发送 `{"type":"event","event_type":"example.message.received","actor_id":"...","payload":{}}`（`actor_id` 可选，表示外部平台操作人 ID）。声明事件的 HTTP 应用可用 `event.ingest_key_issue` 签发专用令牌，再以 `Authorization: Bearer …` 请求 `POST /events/ingest`，请求体使用相同字段并省略 `type`。轮换或吊销立即生效，服务端只存令牌摘要。`app.list` 和 `app.get` 仅为声明事件的 HTTP 应用返回布尔值 `event_ingest_key_set`。
 - 自定义事件的 `payload` 是不超过 8 KiB 的 JSON 对象。相同来源应用、类型与 `dedupe_key` 只写一次。事件链最大深度为 5。自定义 payload 不传凭证，也不作为 Agent 指令。连接器处理 Agent 触发的请求时，从 WS `event_context` 或 HTTP `X-Octopus-Event-Chain`、`X-Octopus-Event-Depth` 获取父链，回送事件须带相同 `chain_id` 和递增后的 `depth`。独立外部事件省略链字段。
+- 外部事件身份归属与防提权：携带 `actor_id` 的外部事件按来源连接器名称反查 `users.external_ids`（大小写不敏感 provider 键）绑定活跃用户的 `triggered_by`；未映射或账号停用时记录受限哨兵 `RESTRICTED_TRIGGERER`（`__restricted__`，严格 `isOwner: false`），并按项目订阅的 `unmapped_actor_policy` 决策——默认 `'ignore'`（不投递给 Agent，旧库 `project_event_subscriptions` 启动时原位幂等迁移补齐默认值），显式配置 `'restricted'` 时以受限哨兵身份投递且永不提权；未携带 `actor_id` 的事件按订阅创建者身份投递，绝不留空。
 - 用户可按项目、频道、类型（精确或前缀 `.*`）和 payload 顶层字段等值订阅。连接器事件要求项目有对应的启用应用。`stream` 订阅按游标读取和确认；`main` 订阅即时显示频道系统项，并把结构化触发一跳直达 `main`（旧库遗留的 `target_role = 'chat'` 订阅与未结 `chat.*` 投递在打开数据库时自动迁移到 `main`），后续指令照常鉴权和确认。单次投递以事件和订阅 ID 去重，重试不会重复发信。
 - `event.list` 查询事件，`event.subscriptions` 查询订阅。无项目参数的 `event.list` 同时保留旧前端使用的 `subscriptions` 字段。现有节点订阅的快照、游标和确认合同保留。计划发布的 `schedule.fired` 以计划 ID 和触发时刻去重。
+
+#### 5.5.3 外部交互卡片确定性闭环
+
+外部平台交互卡片（如审批卡、运维确认卡）的按钮点击不交给 LLM 猜测执行，而是由服务端按事前锁定绑定确定性完成：
+
+- **绑定存储与命令（`card_actions`、`card.action_bind`）**：`card_actions` 按 `(source_app, card_id)` 唯一持久化绑定记录与状态机（`pending` → `executing` → `succeeded` / `failed`，或 `pending` → `expired` / `resolved`）。`card.action_bind` 对 `main`、`worker`、`user` 开放（`risk: 'internal'`），支持两类卡片：
+  - `kind: 'approval'`：绑定本频道待确认的 `approval_call_id`，动作仅可指定 `decision`（`approve` / `reject`），`allowed_users` 仅允许活跃 `owner`；
+  - `kind: 'command'`：动作锁定目标 `cmd`、`args` 及可选 `followup`，禁止绑定敏感/控制面命名空间命令；静态命令须允许 `user` 且非 `ownerOnly`，动态外部扩展命令须由管理员上下文绑定。
+  - 绑定同时校验来源应用已声明事件回调并在当前频道开启；可选 `update_cmd` 限定为来源连接器自身命名空间的动态命令，且 `update_base_args.host`（若提供）须与 `source_app` 一致。
+- **回调前置拦截与原子执行**：来源应用推送 `*.card.action` 或 `card.action` 事件时，入站阶段先于普通事件订阅匹配 `(source_app, out_track_id ?? card_id)`；命中已绑定卡片即跳过普通 LLM 订阅投递。回调校验活跃映射身份、`allowed_users`（空时默认仅 `owner`）、审批卡 `owner` 约束与目标频道可见性，未授权或未知 `action_id` 点击仅记日志并保持 `pending`；过期卡片直接转 `expired`。合法点击经 `WHERE state = 'pending'` 原子 CAS 抢占进入 `executing`（并发重复点击丢弃）：审批卡以点击人身份执行 `approval.decide`，命令卡按锁定参数执行主命令及可选 `followup`（动态连接器命令经受控频道上下文 `card:<id>@<project>/<channel>` 执行并沿用应用/频道开关校验；`followup` 失败直接进入终态 `failed` 并记脱敏 `ERROR` 日志，绝不回退 `pending`）。
+- **卡片刷新与状态同步**：终态落库后尽力而为调用 `update_cmd` 刷新外部卡片（自动适配 OpenAPI `body` 嵌套与扁平 schema，失败仅记脱敏 `ERROR` 日志，不回滚已生效业务结果），并发布保留系统事件 `card.action_resolved` 通知所属频道 `main`。若审批已在 Web 端处理或过期，`approval` 变更钩子同步将关联待点卡片转为 `resolved` / `expired` 并触发刷新。
 
 #### 项目计划
 
@@ -686,6 +698,13 @@ daemon 从认证上下文解析调用者，不接受参数自报身份；按 `ho
   - **期望运行态持久化与重启自动恢复**：`connector.start({ name })` 成功启动后将该连接器名称持久化写入 SQLite `meta` 表的期望运行集合；daemon 退出（`SIGINT` / `SIGTERM`）时优雅停止全部运行中的官方托管连接器并清理 `.sock`，同时**保留**期望运行集合。daemon 重启完成 HTTP 监听后，在后台非阻塞地自动拉起期望运行集合中的官方托管连接器；单个连接器恢复失败（如 Docker 不可用或启动失败）时写入脱敏 `ERROR` 日志，不崩溃 daemon、不阻塞其余连接器恢复、也不静默清除期望运行状态；恢复在途若收到显式 `connector.stop` 或 daemon 退出信号，立即中止对应启动并清理容器与 `.sock`，避免容器泄漏或误复活。
   - `connector.install` 禁止占用官方托管连接器名称；`connector.update` 与 `connector.uninstall` 拒绝修改或卸载官方托管连接器。
 
+#### 独立外部常驻连接器（DingTalk / Spug）
+
+面向持续外部长连接或独立运维体系的连接器（如 `connectors/dingtalk`、`connectors/spug`）采用独立外部常驻服务模式，与 daemon 生命周期解耦：
+
+- **独立运行与协议复用**：连接器作为独立进程部署并暴露 OpenAPI 声明与业务端点，不随 daemon 升级或重启中断长连接，也不受托管容器启停耦合影响；daemon 仅通过标准 HTTP 及 `octopus-http-ws-v1` WebSocket 协议接入。
+- **凭证与选项按需注入**：业务凭据仍由 daemon 凭证库统一持有并在 HTTP 请求或 WS 建连时注入，应用级非敏感配置经 `X-Octopus-Options` 透传（第 5.5 节），连接器本地不落库保存业务秘钥；`connectors/dingtalk` 在单进程内同时承载上游消息/卡片回调（附 `actor_id` 回推）与下行消息/卡片更新调用，`connectors/spug` 专注发布查询与受控发版接口，配合第 5.5.3 节交互卡片闭环完成外部审批与运维操作。
+
 ### 6.4 工作区
 
 - 每个本机 worker 的共享工作区为 `/home/desktop/workspace`，由 daemon 分配。Git 应用的 `dir` 从该工作区算起，`host` 选应用；`fs.*`、`artifact.save` 和初始目录下的 `shell.exec` 用 `workspace/<dir>/…` 访问同一份文件。
@@ -861,7 +880,7 @@ daemon 从认证上下文解析调用者，不接受参数自报身份；按 `ho
 
 ### 7.2 全局用户、多人群聊与统一按需/预授权模型
 
-- **双身份用户模型（`users`）**：全系统仅设两种用户身份——`owner`（管理员）与 `member`（普通成员），不引入复杂 RBAC 角色矩阵，也不引入多 Agent 群聊（每个频道固定 1 个可见 `main` + 后台 `worker` + 跨节点 `peer`）。首次启动时将默认账号 `admin` 及 `admin-password.json` 无缝迁移为首位 `owner`。认证支持分账号密码哈希与独立暴力破解限流桶；`/login` 返回 `{ account, user_id, display_name, role, expires_at }`；`user.disable` 与 `user.reset_password` 立即作废目标会话并断开其活跃 `/ws` 连接；系统保护最后一名活跃 `owner` 不可被禁用或降级，且不允许 `owner` 禁用自己。
+- **双身份用户模型（`users`）**：全系统仅设两种用户身份——`owner`（管理员）与 `member`（普通成员），不引入复杂 RBAC 角色矩阵，也不引入多 Agent 群聊（每个频道固定 1 个可见 `main` + 后台 `worker` + 跨节点 `peer`）。首次启动时将默认账号 `admin` 及 `admin-password.json` 无缝迁移为首位 `owner`。认证支持分账号密码哈希与独立暴力破解限流桶；`/login` 返回 `{ account, user_id, display_name, role, expires_at }`；`user.disable` 与 `user.reset_password` 立即作废目标会话并断开其活跃 `/ws` 连接；系统保护最后一名活跃 `owner` 不可被禁用或降级，且不允许 `owner` 禁用自己。用户支持可选 `external_ids`（外部平台身份映射，provider 键规范化为小写 `[a-z0-9_-]{1,64}`，全局 `(provider, external_id)` 唯一，冲突在 `user.create` / `user.update` 返回 `CONFLICT`），用于外部连接器事件与交互卡片回调的确定性身份归属（第 5.5 节）。
 - **用户与成员命令**：
   - 仅 `owner`（永不可预授权、永不可按需申请、永不被通配规则匹配）：`user.list`、`user.create`（支持事务内原子写入 `pregrants`）、`user.update`、`user.reset_password`、`user.disable`、`user.enable`、`rule.grant`、`rule.revoke`、`approval.decide`、`project.update`、`project.delete`、`role.get`、`role.update`、`ui.capability_revoke`、`system.config_update`、`event.ingest_key_*`、`browsers.clear_profile`、`browsers.engine_install`、`browsers.engine_update`、`peer.add`/`update`/`remove`/`probe`/`discover`、`account.*`/`provider.*`/`credential.*`/`token.grant_*`、以及含密钥配置的应用与连接器管理（`app.add/update/remove`、`connector.install/update/uninstall`）；HTTP 敏感端点（`POST /api/credentials/:id/reveal`、`DELETE /api/projects/:id`、`/browser/vnc/:id`）同样严格限于 `owner`。
   - 活跃登录用户：`user.me`、`user.set_password`、`approval.request_grant`、`channel.members`、`channel.apps_status`；`user.directory` 向 `owner` 及已创建项目的普通成员开放。其中 `channel.apps_status({ channel })` 为只读脱敏摘要接口（需具备目标频道读取权），按当前用户与频道规则实时计算项目应用及非敏感运维能力的启用状态（全局 > 频道覆盖 > 项目停用）与有效授权状态（`owner` / `allowed_all` / `allowed_read` / `partial` / `needs_approval`、作用域 `user`/`channel`/`global`、`granted_commands`、`can_request`、`global_only`、`description` 有效说明；非自定义应用的目标级通配规则归纳为 `partial` 并附脱敏目标标签），严格剔除凭证、接口地址、请求头、密钥与连接器配置；`project.list` / `project.get` 对非 `owner` 用户及非 `owner` 触发轮次的 `main` 隐藏 `project_options`；规则变更（审批落库、`rule.grant`、`rule.revoke`）经 `/ws` 向 `owner` 推送完整 `rule.updated`，对有目标项目/频道可见性的活跃受影响成员仅推送最小脱敏信号 `{ type: 'rule.updated' }`；项目应用增删停用及应用全局启停/删除向可见连接推送最小脱敏信号 `{ type: 'channel.apps_updated' }`。
