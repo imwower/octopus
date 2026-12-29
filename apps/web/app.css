@@ -198,7 +198,13 @@ ul { margin: 0; padding: 0; list-style: none; }
 
 /* 时间线 */
 .app { --chat-gutter: clamp(20px, 2.2vw, 32px); }
-.tl { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; width: 100%; padding: 24px var(--chat-gutter) 16px; }
+.tl {
+  --msg-av-offset: 42px;
+  --msg-prose-max: clamp(780px, 58%, 920px);
+  --msg-wide-max: 1440px;
+  --chat-prose-measure: 82ch;
+  display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; width: 100%; padding: 24px var(--chat-gutter) 16px;
+}
 .msg { display: flex; }
 .msg.is-new, .tl-appr.is-new, .notice.is-new { animation: octo-msg-in 240ms var(--ease-decel) both; }
 @keyframes octo-msg-in {
@@ -206,8 +212,9 @@ ul { margin: 0; padding: 0; list-style: none; }
   to { opacity: 1; transform: translateY(0); }
 }
 .msg.me { justify-content: flex-end; }
-.msg-col { display: grid; gap: 4px; max-width: min(85%, 920px); min-width: 0; }
+.msg-col { display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px; max-width: min(85%, var(--msg-prose-max)); min-width: 0; }
 .msg.me .msg-col { justify-items: end; }
+.msg.me:has(.md-table, pre) .msg-col { max-width: min(94%, var(--msg-wide-max)); }
 .meta { color: var(--muted); font-size: 12px; }
 .bubble { padding: 10px 14px; border-radius: 14px 14px 14px 4px; background: var(--surface); border: 1px solid var(--line); overflow-wrap: anywhere; line-height: 1.55; min-width: 0; max-width: 100%; }
 .msg.me .bubble { border-radius: 14px 14px 4px 14px; background: var(--me); border-color: var(--me-line); color: var(--me-ink); }
@@ -1311,18 +1318,21 @@ button.pg-item-main:focus-visible { outline-offset: -2px; }
 }
 
 
-.bubble > * { margin: 0; }
-.bubble > * + * { margin-top: 8px; }
+.bubble > *, .bubble .md > * { margin: 0; }
+.bubble > * + *, .bubble .md > * + * { margin-top: 8px; }
 .bubble h1, .bubble h2, .bubble h3, .bubble h4 { font-size: 1.12em; line-height: 1.3; }
 .bubble ul, .bubble ol { padding-inline-start: 22px; }
 .bubble pre, .bubble .md-table { max-width: 100%; overflow-x: auto; }
+.bubble .md-table { -webkit-overflow-scrolling: touch; }
 .bubble pre, .bubble :not(pre) > code { background: var(--sunken); border-radius: 5px; color: var(--ink); }
 .bubble pre { padding: 8px 10px; white-space: pre; overflow-wrap: normal; }
 .bubble :not(pre) > code { padding: 1px 3px; }
 .bubble blockquote { padding-inline-start: 10px; border-inline-start: 2px solid var(--line-strong); }
-.bubble table { border-collapse: collapse; }
-.bubble th, .bubble td { border: 1px solid var(--line); padding: 4px 8px; }
+.bubble table { border-collapse: collapse; width: auto; min-width: 100%; }
+.bubble th, .bubble td { border: 1px solid var(--line); padding: 6px 10px; text-align: start; vertical-align: top; overflow-wrap: normal; word-break: normal; }
+.bubble th { background: color-mix(in oklch, var(--ink) 4%, transparent); font-weight: 600; white-space: nowrap; }
 .bubble a { color: var(--accent-text); }
+.msg:has(.md-table, pre) .bubble .md > :is(p, ul, ol, blockquote, h1, h2, h3, h4) { max-width: min(100%, var(--chat-prose-measure)); }
 .composer.dragging .composer-box { border-color: var(--accent); background: var(--accent-soft); }
 .attachment-draft, .attachments { display: flex; flex-wrap: wrap; gap: 6px; }
 .attachment-draft { width: 100%; }
@@ -1460,7 +1470,9 @@ button.conn:active:not(:disabled) { transform: scale(0.99); }
 .msg-role { font-size: 11px; }
 .msg.other .bubble { background: var(--sunken); border-color: var(--line-strong); }
 .msg.bot { align-items: flex-start; gap: 10px; }
-.msg.bot .msg-col, .msg.other .msg-col { max-width: min(calc(85% - 42px), 878px); }
+.msg.bot .msg-col, .msg.other .msg-col { max-width: min(calc(85% - var(--msg-av-offset)), calc(var(--msg-prose-max) - var(--msg-av-offset))); }
+.msg.bot:has(.md-table, pre) .msg-col,
+.msg.other:has(.md-table, pre) .msg-col { max-width: min(calc(100% - var(--msg-av-offset)), var(--msg-wide-max)); }
 .msg-bot-av, .msg-other-av {
   flex: none; display: inline-flex; align-items: center; justify-content: center;
   width: 32px; height: 32px; margin-top: 22px; border-radius: 50%;
@@ -1796,8 +1808,10 @@ button.msg-quote:focus-visible { outline: 2px solid var(--accent); outline-offse
   .cs-member-add-row .sel, .cs-member-add-row .btn, .cs-member-add-empty .btn, .cs-subview-back { min-height: 44px; }
 }
 @media (max-width: 640px) {
+  .tl { --msg-av-offset: 36px; }
   .msg.bot, .msg.other { gap: 8px; }
-  .msg.bot .msg-col, .msg.other .msg-col { max-width: calc(100% - 36px); }
+  .msg.bot .msg-col, .msg.other .msg-col { max-width: calc(100% - var(--msg-av-offset)); }
+  .msg.me:has(.md-table, pre) .msg-col { max-width: 100%; }
   .tl-appr { margin-inline-start: 36px; max-width: calc(100% - 36px); }
   .msg-bot-av, .msg-other-av { width: 28px; height: 28px; }
   .msg-other-av { font-size: 12px; }

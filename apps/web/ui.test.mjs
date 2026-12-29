@@ -8,7 +8,7 @@ import { credentialPages } from './pages/credentials.js';
 import { approvalPages } from './pages/approvals.js';
 import { accountPages } from './pages/accounts.js';
 import assert from 'node:assert/strict';
-import { esc, dutyHtml, field, appFieldLabel, acceptsAppCredential, opHtml, modelOptions, modelLabel, modelChecks, toggleModel, managedConnectorTag } from './ui.js';
+import { esc, dutyHtml, field, appFieldLabel, acceptsAppCredential, opHtml, modelOptions, modelLabel, modelChecks, toggleModel, managedConnectorTag, markdown } from './ui.js';
 
 test('字段：值转义后写进 HTML，密码和凭证内容不写，错误挂在字段上', () => {
   const m = { form: { name: '<b>', secret: 'fake-secret-value' }, errs: { name: '已有同名凭证' } };
@@ -3900,4 +3900,27 @@ test('应用可编辑说明：新建/编辑弹窗表单、清空回退、详情�
     assert.ok(en && !/[\u3400-\u9fff]/.test(en), `en 翻译缺失: ${zh} -> ${en}`);
     assert.ok(ja && ja.length > 0, `ja 翻译缺失: ${zh} -> ${ja}`);
   }
+});
+
+test('时间线 Markdown 表格包裹与单元格自然断词契约', () => {
+  const md = [
+    '当前节点状态汇总：',
+    '',
+    '| 环境 | 别名 | 主机名 | 内网地址 | 进程数 | 状态 |',
+    '| --- | --- | --- | --- | --- | --- |',
+    '| prod | `web-01` | node-01-ubuntu | 192.0.2.10 / 198.51.100.12 | 30 RUNNING | 正常 |',
+    '',
+    '- 全部核心进程运行正常',
+  ].join('\n');
+  const html = markdown(md);
+  assert.match(html, /<p>当前节点状态汇总：<\/p><div class="md-table"><table><thead><tr><th>环境<\/th>/);
+  assert.match(html, /<td>prod<\/td><td><code>web-01<\/code><\/td>/);
+  assert.match(html, /<\/table><\/div><ul><li>全部核心进程运行正常<\/li><\/ul>/);
+
+  // CSS 不变量：表格单元格必须重置 overflow-wrap: normal / word-break: normal，防止继承 .bubble 的 overflow-wrap: anywhere 拆断短词
+  const css = readFileSync(new URL('./app.css', import.meta.url), 'utf8');
+  assert.match(css, /\.bubble th,\s*\.bubble td\s*\{[^}]*overflow-wrap:\s*normal;[^}]*word-break:\s*normal;/);
+  assert.match(css, /\.bubble th\s*\{[^}]*white-space:\s*nowrap;/);
+  assert.match(css, /\.bubble pre,\s*\.bubble \.md-table\s*\{[^}]*overflow-x:\s*auto;/);
+  assert.match(css, /\.msg:has\(\.md-table,\s*pre\)\s+\.bubble\s+\.md\s*>\s*:is\(/);
 });
