@@ -442,3 +442,36 @@ test('Agy ACP 触发 onReady 并在 session/prompt 缺少 usage 时回退捕获 
   assert.deepEqual(seenUsage.at(-1), { inputTokens: 88, outputTokens: 21 });
   assert.deepEqual(JSON.parse(res.stdout).usage, { inputTokens: 88, outputTokens: 21 });
 });
+
+test('P1-1：Agy 实时进度不泄露 toolCall.title、非白名单状态、轮次令牌与正文凭据', { timeout: 10_000 }, async t => {
+  const root = await mkdtemp(join(tmpdir(), 'octopus-host-agy-progress-'));
+  const binary = join(root, 'fake.cjs');
+  const program = fake.replace("      if (msg.params.prompt[0].text.startsWith('failure:')) {", `      if (msg.params.prompt[0].text === 'progress-secret-test') {
+        send({ method: 'session/update', params: { sessionId, update: { sessionUpdate: 'tool_call', title: 'curl -H "Authorization: Bearer TOPSECRET"', kind: 'execute' } } });
+        send({ method: 'session/update', params: { sessionId, update: { sessionUpdate: 'tool_call', name: 'bad tool --token=xyz' } } });
+        send({ method: 'session/update', params: { sessionId, update: { sessionUpdate: 'tool_call_update', status: 'failed: Bearer LEAKED_STATUS' } } });
+        send({ method: 'session/update', params: { sessionId, update: { sessionUpdate: 'tool_call_update', status: 'completed' } } });
+        send({ method: 'session/update', params: { sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'header agy-tok-77\\nAuthorization: Bearer SECRET_CHUNK\\n已完成核对' } } } });
+        send({ id: msg.id, result: { stopReason: 'end_turn' } });
+        break;
+      }
+      if (msg.params.prompt[0].text.startsWith('failure:')) {`);
+  await writeFile(binary, `#!${process.execPath}\n${program}`, { mode: 0o700 });
+  const runtime = createHostAgyRuntime({ binary, stateDir: join(root, 'state'), mcpUrl: 'http://127.0.0.1:12345/mcp' });
+  t.after(async () => { await runtime.stop?.(); await rm(root, { recursive: true, force: true }); });
+
+  const lines: string[] = [];
+  const res = await runtime.start({
+    agent: { name: 'main', channel: 'ch1' }, provider_id: 'agy-local', session_id: 'local',
+    url: 'http://127.0.0.1:12345/mcp', token: 'agy-tok-77', system: 'system', prompt: 'progress-secret-test', model: 'gemini',
+    onOutput: line => lines.push(line),
+  });
+  assert.equal(res.code, 0);
+  const joined = lines.join('\n');
+  assert.doesNotMatch(joined, /TOPSECRET|LEAKED_STATUS|SECRET_CHUNK|agy-tok-77|curl|bad tool/);
+  assert.ok(lines.includes('调用 execute'));
+  assert.ok(lines.includes('Agy · tool_call'));
+  assert.ok(lines.includes('Agy · tool_call_update'));
+  assert.ok(lines.includes('Agy · completed'));
+  assert.ok(lines.includes('已完成核对'));
+});

@@ -1,6 +1,6 @@
 import { protocolFailure } from './turn-failure.ts';
 import { z } from 'zod';
-import { createActivitySnippet } from './agent-activity.ts';
+import { createActivitySnippet, safeToolName } from './agent-activity.ts';
 import { createHostCliRuntime, hostTurnResult, isRecord, reportActivity, type HostCliOptions } from './host-codex.ts';
 import type { RunnerContainers, TurnRequest } from './runtime.ts';
 
@@ -68,19 +68,20 @@ function extractAgyChunkText(update: Record<string, unknown>): string {
   return '';
 }
 
+const SAFE_AGY_TOOL_STATUSES = new Set(['pending', 'in_progress', 'running', 'completed', 'done', 'failed', 'error', 'cancelled', 'canceled']);
+
 function extractAgyToolLabel(update: Record<string, unknown>): string | undefined {
   const call = isRecord(update.toolCall) ? update.toolCall : update;
-  if (call.name === 'call_mcp_tool' && isRecord(call.args) && typeof call.args.ToolName === 'string' && call.args.ToolName.trim()) {
-    return call.args.ToolName.trim();
+  if (call.name === 'call_mcp_tool' && isRecord(call.args)) {
+    const tool = safeToolName(call.args.ToolName);
+    if (tool) return tool;
   }
   const meta = isRecord(call._meta) ? call._meta : undefined;
-  if (typeof meta?.toolName === 'string' && meta.toolName.trim()) return meta.toolName.trim();
-  for (const key of ['title', 'name', 'kind'] as const) {
-    const val = call[key];
-    if (typeof val === 'string' && val.trim()) {
-      const cleaned = val.trim().replace(/^mcp_octopus_/, '');
-      if (cleaned) return cleaned;
-    }
+  const metaTool = safeToolName(meta?.toolName);
+  if (metaTool) return metaTool;
+  for (const key of ['name', 'kind'] as const) {
+    const label = safeToolName(call[key]);
+    if (label) return label;
   }
   return undefined;
 }
@@ -146,7 +147,7 @@ export function createHostAgyRuntime(options: HostCliOptions): RunnerContainers 
         }
         setSession({ ...session, model: turn.model, effort: turn.effort });
         let observedUsage: Record<string, unknown> | undefined;
-        const snippet = createActivitySnippet();
+        const snippet = createActivitySnippet(96, turn.token);
         let lastStreamKind: 'message' | 'thought' | undefined;
         rpc.on('session/update', params => {
           if (!isRecord(params) || params.sessionId !== sessionId || !isRecord(params.update)) return;
@@ -166,8 +167,9 @@ export function createHostAgyRuntime(options: HostCliOptions): RunnerContainers 
             turn.onToolBoundary?.();
           } else if (update === 'tool_call_update') {
             const label = extractAgyToolLabel(params.update);
-            const status = typeof params.update.status === 'string' && params.update.status.trim() ? params.update.status.trim() : '';
-            reportActivity(turn, label ? (status ? `${label} · ${status}` : label) : 'Agy · tool_call_update');
+            const rawStatus = typeof params.update.status === 'string' ? params.update.status.trim().toLowerCase() : '';
+            const status = SAFE_AGY_TOOL_STATUSES.has(rawStatus) ? rawStatus : '';
+            reportActivity(turn, label ? (status ? `${label} · ${status}` : label) : (status ? `Agy · ${status}` : 'Agy · tool_call_update'));
           } else if (update === 'agent_thought_chunk') {
             if (lastStreamKind !== 'thought') {
               snippet.reset();

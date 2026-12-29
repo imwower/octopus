@@ -4667,6 +4667,74 @@ test('条件式顶部告警条：无告警不渲染、有告警展示摘要并�
   assert.deepEqual(b.problems, ['system.alerts_dismiss EXECUTION_FAILED', 'system.alerts_dismiss EXECUTION_FAILED']);
 });
 
+test('P1-5：首页或翻页全为隐藏 ui_answer 回执时自动向前有界补页，不出现空白时间线与不可达历史', { timeout: 30000 }, async t => {
+  const { base, other } = await startDaemon(t);
+  const { channels } = await other('channel.list', {});
+  const ch = channels.find(c => c.project === 'acme-web').id;
+  const now = new Date().toISOString();
+  const makeHidden = id => ({
+    id, channel: ch, kind: 'message', hops: 0, origin: 'user', from: 'user:admin', to: `main.${ch}.local`,
+    body: `已选择：动作-${id}`, event_type: 'ui_answer', reply_to: 100, created_at: now,
+  });
+  const makeVisible = id => ({
+    id, channel: ch, kind: 'message', hops: 0, origin: 'main', from: `main.${ch}.local`, to: 'channel',
+    body: `可见历史消息-${id}`, created_at: now,
+  });
+  const readCalls = [];
+  const b = boot(base, {
+    hash: `#channel/${encodeURIComponent(ch)}`,
+    async intercept(name, response, args) {
+      if (name !== 'channel.read' || args?.channel !== ch) return response;
+      readCalls.push({ before: args.before ?? null, after: args.after ?? null });
+      if (args.before === undefined && args.after === undefined) {
+        return Response.json({ ok: true, result: {
+          name: 'general',
+          messages: [makeHidden(201), makeHidden(202), makeHidden(203)],
+          has_more: true, next_before: 201, cursor: 203,
+        } });
+      }
+      if (args.before === 201) {
+        return Response.json({ ok: true, result: {
+          name: 'general',
+          messages: [makeVisible(150), makeVisible(151)],
+          has_more: true, next_before: 150, cursor: 203,
+        } });
+      }
+      if (args.before === 150) {
+        return Response.json({ ok: true, result: {
+          name: 'general',
+          messages: [makeHidden(120), makeHidden(121)],
+          has_more: true, next_before: 120, cursor: 203,
+        } });
+      }
+      if (args.before === 120) {
+        return Response.json({ ok: true, result: {
+          name: 'general',
+          messages: [makeVisible(88)],
+          has_more: false, next_before: null, cursor: 203,
+        } });
+      }
+      return Response.json({ ok: true, result: { name: 'general', messages: [], has_more: false, next_before: null, next_after: null, cursor: 203 } });
+    },
+  });
+  await b.until(/id="login-user"/, '登录页');
+  b.fields['#login-pass'] = PASSWORD;
+  b.act('login');
+  // 首屏全为隐藏 ui_answer，应自动补拉 before=201 渲染可见消息 150/151
+  await b.until(/可见历史消息-151/, '首屏自动补页后应显示可见消息');
+  assert.match(b.html(), /可见历史消息-150/);
+  assert.doesNotMatch(b.html(), /已选择：动作-201/);
+  assert.ok(readCalls.some(c => c.before === 201), '首屏应自动补拉 before=201');
+
+  // 向上滚动触发 loadOlder：before=150 全为隐藏 ui_answer，应继续自动补拉 before=120 展示可见消息 88
+  b.scroll({ id: 'tl-scroll', dataset: { ch }, scrollTop: 0, scrollHeight: 2000, clientHeight: 500 });
+  await b.until(/可见历史消息-88/, 'loadOlder 自动跨过纯隐藏页加载到更早可见消息');
+  assert.ok(readCalls.some(c => c.before === 150));
+  assert.ok(readCalls.some(c => c.before === 120));
+  assert.deepEqual(b.problems, []);
+});
+
+
 test('系统告警弹窗在 en 与 ja 下翻译暂停原因与 daemon 错误模板，并保留 translate="no" 与动态参数', { timeout: 20000 }, async t => {
   const { base, other } = await startDaemon(t, { seedApprovals: false });
   const { channels } = await other('channel.list', {});

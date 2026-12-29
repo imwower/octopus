@@ -31,6 +31,7 @@ const C = window.OCTO_COPILOT;
 const CV = window.OCTO_CANVAS;
 const READ_PAGE = 100;
 const CHAT_PAGE = 50;
+const MAX_HIDDEN_BACKFILL_PAGES = 10;
 const MAX_CHAT_ITEMS = 120;
 const LOAD_OLDER_THRESHOLD = 80;
 const TRIM_BOTTOM_THRESHOLD = 120;
@@ -2260,12 +2261,27 @@ async function readNew(ch) {
   tl.loading = (async () => {
     try {
       if (!tl.loaded) {
-        const { messages, has_more, next_before, cursor } = await cmd('channel.read', { channel: ch, view: 'chat', limit: CHAT_PAGE });
-        if (page !== P || P.timelines[ch] !== tl) return;
-        addRows(tl, messages);
-        tl.after = Math.max(tl.after, cursor ?? 0, messages.at(-1)?.id ?? 0);
-        tl.hasOlder = !!has_more;
-        tl.nextBefore = next_before ?? (has_more && tl.rows.length ? tl.rows[0].id : null);
+        let before = null;
+        let hasMore = false;
+        let nextBefore = null;
+        let maxAfter = tl.after;
+        for (let step = 0; step < MAX_HIDDEN_BACKFILL_PAGES; step += 1) {
+          const params = before == null
+            ? { channel: ch, view: 'chat', limit: CHAT_PAGE }
+            : { channel: ch, view: 'chat', before, limit: CHAT_PAGE };
+          const { messages, has_more, next_before, cursor } = await cmd('channel.read', params);
+          if (page !== P || P.timelines[ch] !== tl) return;
+          addRows(tl, messages);
+          if (step === 0) maxAfter = Math.max(maxAfter, cursor ?? 0, messages.at(-1)?.id ?? 0);
+          hasMore = !!has_more && (messages.length > 0 || next_before != null);
+          const candidateNext = next_before ?? (hasMore ? (messages[0]?.id ?? tl.rows[0]?.id ?? null) : null);
+          nextBefore = hasMore ? candidateNext : null;
+          if (tl.rows.length > 0 || !hasMore || nextBefore == null || nextBefore === before) break;
+          before = nextBefore;
+        }
+        tl.after = maxAfter;
+        tl.hasOlder = hasMore && nextBefore != null;
+        tl.nextBefore = tl.hasOlder ? nextBefore : null;
         tl.firstUnread = firstUnreadId(tl.rows, channelOf(ch)?.unread ?? 0, myCallerOf(P));
         tl.loaded = true;
         tl.failed = false;
@@ -2302,19 +2318,29 @@ async function loadOlder(ch) {
   const tl = timelineOf(ch);
   if (!tl.loaded || !tl.hasOlder || tl.loadingOlder || tl.olderFailed || tl.nextBefore == null) return;
   const page = P;
-  const before = tl.nextBefore;
+  const initialBefore = tl.nextBefore;
   const key = channelKey(ch);
   tl.loadingOlder = true;
   tl.olderFailed = false;
   render();
   try {
-    const { messages, has_more, next_before } = await cmd('channel.read', { channel: ch, view: 'chat', before, limit: CHAT_PAGE });
-    const isTarget = P.active === ch || (P.copilotActive && dockChannel() === ch);
-    if (page !== P || P.timelines[ch] !== tl || tl.nextBefore !== before || !isTarget || channelKey(ch) !== key) return;
     const prevCount = tl.rows.length;
-    addRows(tl, messages);
-    tl.hasOlder = !!has_more && messages.length > 0;
-    tl.nextBefore = tl.hasOlder ? (next_before ?? tl.rows[0]?.id ?? null) : null;
+    let before = initialBefore;
+    let hasOlder = false;
+    let nextBefore = null;
+    for (let step = 0; step < MAX_HIDDEN_BACKFILL_PAGES; step += 1) {
+      const { messages, has_more, next_before } = await cmd('channel.read', { channel: ch, view: 'chat', before, limit: CHAT_PAGE });
+      const isTarget = P.active === ch || (P.copilotActive && dockChannel() === ch);
+      if (page !== P || P.timelines[ch] !== tl || tl.nextBefore !== initialBefore || !isTarget || channelKey(ch) !== key) return;
+      addRows(tl, messages);
+      hasOlder = !!has_more && messages.length > 0;
+      const candidateNext = next_before ?? (messages[0]?.id ?? tl.rows[0]?.id ?? null);
+      nextBefore = hasOlder ? candidateNext : null;
+      if (tl.rows.length > prevCount || !hasOlder || nextBefore == null || nextBefore === before) break;
+      before = nextBefore;
+    }
+    tl.hasOlder = hasOlder && nextBefore != null;
+    tl.nextBefore = tl.hasOlder ? nextBefore : null;
     if (tl.rows.length > prevCount) tl.pendingPrepend = key;
   } catch (error) {
     if (error instanceof SessionEnded || page !== P) return;
@@ -2604,7 +2630,6 @@ function receive(row) {
     P.streams.delete(row.channel);
     if (activeComposing() && P.view === 'channel' && P.active === row.channel) P.heldStreams.add(row.channel);
   }
-  recordUiAnswer(row);
   const unread = countsUnread(row, myCallerOf(P));
   if (unread) {
     c.unread += 1;

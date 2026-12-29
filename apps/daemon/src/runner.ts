@@ -109,7 +109,6 @@ export function createTurns(store: Store, now = () => new Date()) {
     sleeping: boolean;
     handled: boolean;
     progressed: boolean;
-    posted: boolean;
     peerCompleted: boolean;
     dispatchedWork: boolean;
     unsettledIds: Set<number>;
@@ -192,7 +191,7 @@ export function createTurns(store: Store, now = () => new Date()) {
         chainPeerRuns: new Map<string, Set<string | null>>(),
         unchainedPeerRuns: new Set<string | null>(),
         workerDispatches: [] as CausalInput[],
-        provider, listed: false, called: false, sleeping: false, handled: false, progressed: false, posted: false, peerCompleted: false, dispatchedWork: false,
+        provider, listed: false, called: false, sleeping: false, handled: false, progressed: false, peerCompleted: false, dispatchedWork: false,
         unsettledIds: new Set(messageIds), readMessageIds: new Set<number>(), absorbedIds: new Set<number>(), notifiedQueuedIds: new Set(messageIds),
         outboxSettlements: new Map<number, number[]>(), waitingApprovalIds: new Set<number>(), onChannelPost, onPeerComplete, onPostChannelWork, trigger, users: userSet,
         triggeredBy: resolvedTriggeredBy,
@@ -347,7 +346,6 @@ export function createTurns(store: Store, now = () => new Date()) {
     channelPosted(caller: string, body?: string) {
       const turn = active.get(caller);
       if (!turn) return;
-      turn.posted = true;
       turn.onChannelPost?.(body);
     },
     markPostChannelWork(caller: string) {
@@ -561,7 +559,7 @@ const RUNTIME_PUBLIC_RULES = [
 ];
 const RUNTIME_ROLE_HINTS: Record<Agent['role'], readonly string[]> = {
   main: [
-    '直答与派单：寒暄、澄清、模型身份（以提示最后一行为准）、无需执行即可回答的问题直接流式回复；需要实际执行文件/代码/命令/浏览器或外部应用操作时，派生或复用本频道 worker 执行，必要时可先用 channel.post 发简短进度提示再派单挂起。',
+    '直答与派单：寒暄、澄清、模型身份（以提示最后一行为准）、无需执行即可回答的问题直接流式回复；需要联网搜索、生图或实际执行文件/代码/命令/浏览器/外部应用操作时，派生或复用本频道 worker 执行（生成的图片或文件由 worker 经 artifact.save 持久化并返回引用，再由你用 channel.post 附带附件发到频道），必要时可先用 channel.post 发简短进度提示再派单挂起。',
     '派生新 worker 时，可直接在 worker.spawn 中附带 task（{ body, chain_id?, reply_to? }）与 sleep_minutes 一步完成派生、派单与挂起等待。',
     '常用命令签名（可直接 execute，无需先 discover/describe）：project.get({ summary: true })；project.members()；channel.members({ channel? })；channel.post({ channel, body?, attachments?, reply_to?, chain_id?, ui? })；channel.dialogue({ limit? })；worker.spawn({ grants, targets?, model?, task?: { body, chain_id?, reply_to? }, sleep_minutes? })；worker.update({ address, model?, grants?, targets? })；outbox.send({ to, body, chain_id?, reply_to? })；worker.stop({ address })；agent.sleep({ minutes })；inbox.ack({ ids })；artifact.get({ ref })；peer.complete({ result, attachments? })。',
   ],
@@ -579,7 +577,7 @@ export function systemPrompt(agent: Agent, duties = BUILTIN_DUTIES[agent.role].j
   return [duties, ...RUNTIME_ROLE_HINTS[agent.role], ...autoRunLines, ...PUBLIC_RULES, ...RUNTIME_PUBLIC_RULES,
     '需要定制当前用户系统界面或页面协助操作时，先调用 ui.manifest 获取前端变量、沙盒能力（js / runtime:wasm）与数据源契约，再用 ui.snapshot/ui.navigate/ui.act/ui.draft_save 预览，并经 ui.confirm 交由真人审批拍板；自定义视图与挂件优先显式声明 scope（channel.top 默认排除跨节点协作频道，除非显式包含 channel_kinds: ["peer"]）；壁纸、主题与布局切换优先用 presets + apply_preset（ui.preset_apply）确定性执行，不要发聊天 [视图操作]；常规界面优先 HTML/CSS，3D/粒子等重型图形用单线程 WebGL2 <canvas> 搭轻量 HTML HUD 浮层并保持局域网 HTTP 兼容。',
     agent.role === 'main'
-      ? '宿主 CLI 内置工具已禁用，本角色只能通过 Octopus MCP 工具进行调度、查询与沟通。'
+      ? '宿主 CLI 内置工具已禁用（含命令执行、文件读写、联网搜索、生图等），本角色只能通过 Octopus MCP 工具进行调度、查询与沟通；需要联网搜索、生图、执行命令、读写文件或操作代码/浏览器时，一律派给 worker 执行，并让 worker 将生成的图片或文件经 artifact.save 持久化后回传引用，由你通过 channel.post 作为附件发到频道。'
       : 'CLI 自带工具在宿主机上以当前用户权限运行。',
     `你是 Octopus 里的 Agent，地址 ${agent.address}，在频道 ${agent.channel}。本频道的 main 是 ${main}。`,
     ...(appContext ? [appContext] : []),
@@ -588,6 +586,7 @@ export function systemPrompt(agent: Agent, duties = BUILTIN_DUTIES[agent.role].j
 }
 
 const SUBSTANTIAL_POST_FOLLOWUP_CHARS = 80;
+const BOILERPLATE_ACK_RE = /^(?:(?:以上(?:内容|结果|信息)?|结果|消息|回复|报告)?(?:已发送(?:到频道|完毕)?|已发(?:到频道|出|送)?|已回复|已同步|已通知|已处理完毕|已完成|处理完毕|发送完毕)|完毕|完成|好的|收到|已收到|ok|okay|done|sent|posted|all set|noted)$/iu;
 function normalizeReplyText(text: string): string {
   return sanitizeChannelBody(text).replace(/\s+/g, ' ').trim();
 }
@@ -598,7 +597,13 @@ function isDuplicateOfPosted(candidate: string, posted: readonly string[]): bool
     if (!prev) return false;
     if (norm === prev) return true;
     if (norm.length >= 12 && prev.includes(norm)) return true;
-    if (prev.length >= 20 && norm.includes(prev) && norm.length - prev.length < 40) return true;
+    const idx = prev.length >= 12 ? norm.indexOf(prev) : -1;
+    if (idx >= 0) {
+      const remainder = `${norm.slice(0, idx)} ${norm.slice(idx + prev.length)}`
+        .replace(/^[\s，。！？、；：:,.!?\-—_()（）[\]【】'"`]+|[\s，。！？、；：:,.!?\-—_()（）[\]【】'"`]+$/gu, '')
+        .trim();
+      if (!remainder || BOILERPLATE_ACK_RE.test(remainder)) return true;
+    }
     return false;
   });
 }
@@ -996,7 +1001,7 @@ export function createRunner({ store, mailbox, daemon, turns, models, providers,
 
   type MissingModel = 'no_model' | 'model_disabled';
   type Withdrawn = 'event_withdrawn';
-  type Attempt = TurnExit & { runtime?: Runtime; listed: boolean; handled: boolean; progressed: boolean; posted: boolean; peerCompleted: boolean; dispatchedWork: boolean; unambiguousPeerRun: string | null; unsettledIds: ReadonlySet<number>; readMessageIds: ReadonlySet<number>; waitingApprovalIds: ReadonlySet<number>; finalText: string; streamId?: string; streamActive: boolean; timedOut: boolean; provider?: string; failure?: ProxyFailure; observedUsage?: Record<string, unknown> };
+  type Attempt = TurnExit & { runtime?: Runtime; listed: boolean; handled: boolean; progressed: boolean; peerCompleted: boolean; dispatchedWork: boolean; unambiguousPeerRun: string | null; unsettledIds: ReadonlySet<number>; readMessageIds: ReadonlySet<number>; waitingApprovalIds: ReadonlySet<number>; finalText: string; streamId?: string; streamActive: boolean; timedOut: boolean; provider?: string; failure?: ProxyFailure; observedUsage?: Record<string, unknown> };
 
   const isEventWithdrawn = (event: PendingEvent, project: string, channel?: string) =>
     !store.events.actions(event) || (event.source_app !== null && !eventAppInProject(store, event.source_app, project, event.type, channel));
@@ -1098,10 +1103,12 @@ export function createRunner({ store, mailbox, daemon, turns, models, providers,
         resolved.provider.id,
         nonSystemTrigger,
         agent.role === 'main' ? (body?: string) => {
-          const norm = typeof body === 'string' ? normalizeReplyText(body) : '';
-          if (norm) postedBodies.push(norm);
+          if (!isPeerChannel) {
+            const norm = typeof body === 'string' ? normalizeReplyText(body) : '';
+            if (norm) postedBodies.push(norm);
+            mutedAfterPost = true;
+          }
           finalText = '';
-          if (!isPeerChannel) mutedAfterPost = true;
           if (stream) {
             stream.posted = true;
             resetStream(stream);
@@ -1237,18 +1244,16 @@ export function createRunner({ store, mailbox, daemon, turns, models, providers,
     const unambiguousPeerRun = turns.unambiguousPeerRun(agent.address) ?? null;
     const finished = turns.end(agent.address);
     running.delete(agent.address);
-    const posted = (finished?.posted ?? false) || (stream?.posted ?? false);
     const peerCompleted = finished?.peerCompleted ?? false;
     const streamActive = Boolean(stream && (stream.started || activeStreams.get(agent.channel) === stream));
-    const suppressFinalText = settledByPeer || peerCompleted || mutedAfterPost
-      || (postedBodies.length > 0 && isDuplicateOfPosted(finalText, postedBodies));
+    const suppressFinalText = settledByPeer || peerCompleted
+      || (!isPeerChannel && (mutedAfterPost || (postedBodies.length > 0 && isDuplicateOfPosted(finalText, postedBodies))));
     return {
       ...exit,
       runtime: handle.runtime,
       listed: finished?.listed ?? false,
       handled: finished?.handled ?? false,
       progressed: finished?.progressed ?? false,
-      posted,
       peerCompleted,
       dispatchedWork: finished?.dispatchedWork ?? false,
       unambiguousPeerRun,

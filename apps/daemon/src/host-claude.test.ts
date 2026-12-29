@@ -65,6 +65,13 @@ const report = (prompt, workerPid) => fs.writeFileSync(__dirname + '/report.json
     process.exitCode = 1;
     return;
   }
+  if (prompt === 'progress-secret-test') {
+    console.log(JSON.stringify({ type: 'stream_event', event: { type: 'content_block_start', content_block: { type: 'tool_use', name: 'mcp__octopus__execute' } } }));
+    console.log(JSON.stringify({ type: 'stream_event', event: { type: 'content_block_start', content_block: { type: 'tool_use', name: 'curl -H "Authorization: Bearer TOPSECRET"' } } }));
+    console.log(JSON.stringify({ type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'text_delta', text: 'Bearer SECRET_CLAUDE_TOKEN\\ntest-turn-bearer\\n{"secret":"x"}\\n核对完成' } } }));
+    console.log(JSON.stringify({ type: 'result', subtype: 'success', terminal_reason: 'completed', is_error: false }));
+    return;
+  }
   if (prompt === 'stream-utf8-split') {
     const line1 = Buffer.from(JSON.stringify({ type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'text_delta', text: '你好🦑世界' } } }) + '\\n', 'utf8');
     const emojiIdx = line1.indexOf(Buffer.from('🦑', 'utf8'));
@@ -353,4 +360,19 @@ test('终态 result.usage 全为 0 时不覆盖此前已上报的正数步骤用
   }));
   assert.equal(exit.code, 0);
   assert.deepEqual(usages.at(-1), { input_tokens: 80, output_tokens: 20 });
+});
+
+test('P1-1：Claude 实时进度不泄露非法工具名、轮次令牌与正文凭据', async t => {
+  const f = await fixture(t, oauth);
+  const lines: string[] = [];
+  const exit = await f.runtime.start(f.turn({
+    prompt: 'progress-secret-test',
+    onOutput: line => lines.push(line),
+  }));
+  assert.equal(exit.code, 0);
+  const joined = lines.join('\n');
+  assert.doesNotMatch(joined, /TOPSECRET|SECRET_CLAUDE_TOKEN|test-turn-bearer|curl|"secret"/);
+  assert.ok(lines.includes('调用 execute'));
+  assert.ok(lines.includes('调用工具'));
+  assert.ok(lines.includes('核对完成'));
 });

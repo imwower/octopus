@@ -1031,7 +1031,7 @@ test('personal mode sends only limit/offset (never page/page_size); web mode kee
   assert.equal(versionsRes.status, 200);
   assert.equal((await versionsRes.json()).has_more, true);
 
-  const requestsRes = await fetch(`http://127.0.0.1:${port}/requests?app=demo_api&env=staging&status=0&mine=true&limit=2&offset=4`, { headers: personalHeaders });
+  const requestsRes = await fetch(`http://127.0.0.1:${port}/requests?app=demo_api&env=staging&mine=true&limit=2&offset=4`, { headers: personalHeaders });
   assert.equal(requestsRes.status, 200);
   const requestsBody = await requestsRes.json();
   assert.equal(requestsBody.items.length, 1);
@@ -1067,4 +1067,128 @@ test('personal mode sends only limit/offset (never page/page_size); web mode kee
   assert.equal(webReq.params.page_size, '2');
   assert.equal(webReq.params.limit, '2');
   assert.equal(webReq.params.offset, '4');
+});
+
+test('P1-6 与 P1-7：personal 模式支持 >100 批拉、跨页 resolveTarget 及 status 跨页扫描分页', async t => {
+  const allTargets = Array.from({ length: 150 }, (_, idx) => ({
+    deploy_id: idx + 1,
+    app_key: idx === 124 ? 'svc_deep' : idx === 140 ? 'dup_app' : idx === 5 ? 'dup_app' : `app_${idx + 1}`,
+    app_name: `App ${idx + 1}`,
+    env_key: idx === 124 || idx === 140 || idx === 5 ? 'prod' : 'staging',
+    env_name: idx === 124 || idx === 140 || idx === 5 ? 'Prod' : 'Staging',
+    is_audit: false,
+  }));
+  const allRequests = Array.from({ length: 130 }, (_, idx) => ({
+    id: 1000 + idx,
+    deploy_id: 1,
+    app_key: 'demo_api',
+    env_key: 'staging',
+    branch: 'main',
+    commit: COMMIT_A,
+    status: idx === 105 || idx === 118 || idx === 125 ? '3' : '0',
+  }));
+  const seen = [];
+  const upstream = createServer(async (req, res) => {
+    const url = new URL(req.url, 'http://127.0.0.1');
+    const send = (status, data) => {
+      res.writeHead(status, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(data));
+    };
+    const params = Object.fromEntries(url.searchParams.entries());
+    seen.push({ path: url.pathname, params });
+    for (const bad of ['page', 'page_size', 'status']) {
+      if (url.searchParams.has(bad)) {
+        send(400, { error: `unsupported param ${bad}` });
+        return;
+      }
+    }
+    const reqLimit = Number(url.searchParams.get('limit') || '20');
+    const reqOffset = Number(url.searchParams.get('offset') || '0');
+    if (reqLimit > 100) {
+      send(400, { error: 'limit cannot exceed 100' });
+      return;
+    }
+    if (url.pathname === '/api/apis/personal/targets/') {
+      const slice = allTargets.slice(reqOffset, reqOffset + reqLimit);
+      send(200, {
+        data: { items: slice, limit: reqLimit, offset: reqOffset, has_more: reqOffset + slice.length < allTargets.length },
+        error: '',
+      });
+      return;
+    }
+    if (url.pathname === '/api/apis/personal/requests/') {
+      const slice = allRequests.slice(reqOffset, reqOffset + reqLimit);
+      send(200, {
+        data: { items: slice, limit: reqLimit, offset: reqOffset, has_more: reqOffset + slice.length < allRequests.length },
+        error: '',
+      });
+      return;
+    }
+    if (req.method === 'POST' && url.pathname === '/api/apis/personal/deploy/') {
+      let raw = '';
+      for await (const chunk of req) raw += chunk;
+      const body = JSON.parse(raw || '{}');
+      const matchedTarget = allTargets.find(item => item.app_key === body.app && item.env_key === body.env);
+      send(200, {
+        data: { id: 9001, deploy_id: body.deploy_id ?? matchedTarget?.deploy_id ?? null, app_key: body.app, env_key: body.env, branch: body.branch, commit: body.commit, status: '0' },
+        error: '',
+      });
+      return;
+    }
+    send(404, { error: 'not found' });
+  });
+  const upPort = await listen(t, upstream);
+  const spugServer = createSpugServer({ allowHosts: ['127.0.0.1'] });
+  const port = await listen(t, spugServer);
+  const headers = {
+    authorization: `Bearer ${PERSONAL_TOKEN}`,
+    'x-octopus-options': encodeOptions({ upstream_url: `http://127.0.0.1:${upPort}`, api_mode: 'personal' }),
+  };
+
+  // 1) P1-6：/targets?limit=150&offset=0 分批按 <=100 拉取，不漏 101..150
+  const listRes = await fetch(`http://127.0.0.1:${port}/targets?limit=150&offset=0`, { headers });
+  assert.equal(listRes.status, 200);
+  const listBody = await listRes.json();
+  assert.equal(listBody.items.length, 150);
+  assert.equal(listBody.items[0].deploy_id, 1);
+  assert.equal(listBody.items[149].deploy_id, 150);
+  assert.equal(listBody.has_more, false);
+  const targetCalls = seen.filter(e => e.path === '/api/apis/personal/targets/');
+  assert.deepEqual(targetCalls.map(c => c.params), [
+    { limit: '100', offset: '0' },
+    { limit: '50', offset: '100' },
+  ]);
+
+  // 2) P1-6：deploy_submit 内 resolveTarget 翻页越过第 100 条精准命中 #125；跨页多匹配返回 409
+  const resolveRes = await fetch(`http://127.0.0.1:${port}/deploy/submit`, {
+    method: 'POST',
+    headers: { ...headers, 'content-type': 'application/json' },
+    body: JSON.stringify({ app: 'svc_deep', env: 'prod', branch: 'main', commit: COMMIT_A, dedupe_open: false }),
+  });
+  assert.equal(resolveRes.status, 201);
+  const resolveBody = await resolveRes.json();
+  assert.equal(resolveBody.request.deploy_id, 125);
+  assert.equal(resolveBody.request.app_key, 'svc_deep');
+
+  const conflictRes = await fetch(`http://127.0.0.1:${port}/deploy/submit`, {
+    method: 'POST',
+    headers: { ...headers, 'content-type': 'application/json' },
+    body: JSON.stringify({ app: 'dup_app', env: 'prod', branch: 'main', commit: COMMIT_A, dedupe_open: false }),
+  });
+  assert.equal(conflictRes.status, 409);
+
+  // 3) P1-7：/requests?status=3 跨过首页全为 status=0 的 100 条记录，准确返回后续命中项与分页状态
+  const reqPage1 = await fetch(`http://127.0.0.1:${port}/requests?status=3&limit=2&offset=0`, { headers });
+  assert.equal(reqPage1.status, 200);
+  const body1 = await reqPage1.json();
+  assert.deepEqual(body1.items.map(item => item.id), ['1105', '1118']);
+  assert.equal(body1.limit, 2);
+  assert.equal(body1.offset, 0);
+  assert.equal(body1.has_more, true);
+
+  const reqPage2 = await fetch(`http://127.0.0.1:${port}/requests?status=3&limit=2&offset=2`, { headers });
+  assert.equal(reqPage2.status, 200);
+  const body2 = await reqPage2.json();
+  assert.deepEqual(body2.items.map(item => item.id), ['1125']);
+  assert.equal(body2.has_more, false);
 });

@@ -486,35 +486,76 @@ export function createSpugClient({ fetchImpl = fetch, pollWaitMs = 3000, request
     };
   }
 
+  const PERSONAL_MAX_BATCH = 100;
+  const PERSONAL_MAX_SCAN_PAGES = 20;
+
+  function normalizeTarget(item) {
+    const clean = stripSensitive(item ?? {});
+    return {
+      deploy_id: clean.deploy_id ?? clean.id ?? null,
+      app_id: clean.app_id ?? clean.app?.id ?? null,
+      app_key: String(clean.app_key ?? clean.app?.key ?? clean.app_name ?? ''),
+      app_name: String(clean.app_name ?? clean.app?.name ?? ''),
+      env_id: clean.env_id ?? clean.env?.id ?? null,
+      env_key: String(clean.env_key ?? clean.env?.key ?? clean.env_name ?? ''),
+      env_name: String(clean.env_name ?? clean.env?.name ?? ''),
+      is_audit: Boolean(clean.is_audit),
+      extend: clean.extend ?? '1',
+    };
+  }
+
+  async function fetchPersonalPage(options, auth, path, baseQuery, { limit, offset }) {
+    const pageSize = Math.max(1, limit);
+    const normalizedOffset = Math.max(0, offset);
+    if (pageSize <= PERSONAL_MAX_BATCH) {
+      const { data } = await upstreamCall(options, auth, 'GET', path, {
+        query: { ...baseQuery, limit: pageSize, offset: normalizedOffset },
+      });
+      const rawItems = toArray(data);
+      const upstreamMore = upstreamHasMore(data, normalizedOffset, rawItems.length, pageSize);
+      return { rawItems, upstreamMore };
+    }
+    const collected = [];
+    let cursorOffset = normalizedOffset;
+    let lastBatchMore = false;
+    for (let page = 0; page < PERSONAL_MAX_SCAN_PAGES && collected.length < pageSize; page += 1) {
+      const batchLimit = Math.min(PERSONAL_MAX_BATCH, pageSize - collected.length);
+      const { data } = await upstreamCall(options, auth, 'GET', path, {
+        query: { ...baseQuery, limit: batchLimit, offset: cursorOffset },
+      });
+      const rawItems = toArray(data);
+      const batchMore = upstreamHasMore(data, cursorOffset, rawItems.length, batchLimit);
+      if (batchMore === null) {
+        return { rawItems: collected.length ? [...collected, ...rawItems] : rawItems, upstreamMore: null };
+      }
+      collected.push(...rawItems);
+      lastBatchMore = batchMore;
+      if (!batchMore || rawItems.length === 0) break;
+      cursorOffset += rawItems.length;
+    }
+    return { rawItems: collected, upstreamMore: collected.length > pageSize ? true : lastBatchMore };
+  }
+
   async function targetsList(options, auth, { app, env, limit = 50, offset = 0 } = {}) {
     const isPersonal = options.api_mode === 'personal';
     const path = isPersonal ? `${prefixOf(options)}/targets/` : '/api/app/deploy/';
     const pageSize = Math.max(1, limit);
     const normalizedOffset = Math.max(0, offset);
-    const query = isPersonal
-      ? { app, env, limit: Math.min(pageSize, 100), offset: normalizedOffset }
-      : { app, env };
-    const { data } = await upstreamCall(options, auth, 'GET', path, { query });
-    const rawItems = toArray(data).map(item => {
-      const clean = stripSensitive(item ?? {});
-      return {
-        deploy_id: clean.deploy_id ?? clean.id ?? null,
-        app_id: clean.app_id ?? clean.app?.id ?? null,
-        app_key: String(clean.app_key ?? clean.app?.key ?? clean.app_name ?? ''),
-        app_name: String(clean.app_name ?? clean.app?.name ?? ''),
-        env_id: clean.env_id ?? clean.env?.id ?? null,
-        env_key: String(clean.env_key ?? clean.env?.key ?? clean.env_name ?? ''),
-        env_name: String(clean.env_name ?? clean.env?.name ?? ''),
-        is_audit: Boolean(clean.is_audit),
-        extend: clean.extend ?? '1',
-      };
-    });
+    let rawItems;
+    let upstreamMore = null;
+    if (isPersonal) {
+      const fetched = await fetchPersonalPage(options, auth, path, { app, env }, { limit: pageSize, offset: normalizedOffset });
+      rawItems = fetched.rawItems.map(normalizeTarget);
+      upstreamMore = fetched.upstreamMore;
+    } else {
+      const { data } = await upstreamCall(options, auth, 'GET', path, { query: { app, env } });
+      rawItems = toArray(data).map(normalizeTarget);
+    }
     const filtered = rawItems.filter(item => {
       if (app && item.app_key !== app && item.app_name !== app) return false;
       if (env && item.env_key !== env && item.env_name !== env) return false;
       return true;
     });
-    const upstreamMore = isPersonal ? upstreamHasMore(data, normalizedOffset, rawItems.length, pageSize) : null;
     if (upstreamMore !== null) {
       return {
         items: filtered.slice(0, pageSize),
@@ -534,12 +575,16 @@ export function createSpugClient({ fetchImpl = fetch, pollWaitMs = 3000, request
       : `/api/app/deploy/${encodedId}/versions/`;
     const pageSize = Math.max(1, limit);
     const normalizedOffset = Math.max(0, offset);
-    const query = isPersonal
-      ? { kind, ref, ref_type, limit: Math.min(pageSize, 100), offset: normalizedOffset }
-      : { kind, ref, ref_type };
-    const { data } = await upstreamCall(options, auth, 'GET', path, { query });
-    const rawItems = toArray(data).map(item => stripSensitive(item));
-    const upstreamMore = isPersonal ? upstreamHasMore(data, normalizedOffset, rawItems.length, pageSize) : null;
+    let rawItems;
+    let upstreamMore = null;
+    if (isPersonal) {
+      const fetched = await fetchPersonalPage(options, auth, path, { kind, ref, ref_type }, { limit: pageSize, offset: normalizedOffset });
+      rawItems = fetched.rawItems.map(item => stripSensitive(item));
+      upstreamMore = fetched.upstreamMore;
+    } else {
+      const { data } = await upstreamCall(options, auth, 'GET', path, { query: { kind, ref, ref_type } });
+      rawItems = toArray(data).map(item => stripSensitive(item));
+    }
     const page = upstreamMore !== null
       ? { items: rawItems.slice(0, pageSize), limit, offset: normalizedOffset, has_more: upstreamMore }
       : paginate(rawItems, pageSize, normalizedOffset);
@@ -572,24 +617,54 @@ export function createSpugClient({ fetchImpl = fetch, pollWaitMs = 3000, request
 
   async function resolveTarget(options, auth, rawSelector) {
     const selector = validateTargetSelector(rawSelector);
-    const targets = await targetsList(options, auth, {
-      app: selector.app,
-      env: selector.env,
-      limit: 200,
-      offset: 0,
-    });
-    if (selector.deploy_id !== undefined) {
-      const target = targets.items.find(item => String(item.deploy_id) === String(selector.deploy_id));
-      if (!target) throw new HttpError(404, 'Matching Spug deploy target not found');
-      return target;
+    const matches = [];
+    const seenKeys = new Set();
+    const inspectItems = items => {
+      for (const item of items) {
+        const key = item.deploy_id !== null && item.deploy_id !== undefined
+          ? `id:${item.deploy_id}`
+          : `ae:${item.app_key}\0${item.env_key}\0${item.app_name}\0${item.env_name}`;
+        if (seenKeys.has(key)) continue;
+        seenKeys.add(key);
+        if (selector.deploy_id !== undefined) {
+          if (String(item.deploy_id) === String(selector.deploy_id)) return item;
+        } else if (
+          (item.app_key === selector.app || item.app_name === selector.app)
+          && (item.env_key === selector.env || item.env_name === selector.env)
+        ) {
+          matches.push(item);
+          if (matches.length > 1) {
+            throw new HttpError(409, 'Multiple Spug deploy targets matched app and env; specify deploy_id');
+          }
+        }
+      }
+      return null;
+    };
+
+    if (options.api_mode === 'personal') {
+      const path = `${prefixOf(options)}/targets/`;
+      let scanOffset = 0;
+      for (let page = 0; page < PERSONAL_MAX_SCAN_PAGES; page += 1) {
+        const { data } = await upstreamCall(options, auth, 'GET', path, {
+          query: { app: selector.app, env: selector.env, limit: PERSONAL_MAX_BATCH, offset: scanOffset },
+        });
+        const rawItems = toArray(data);
+        const found = inspectItems(rawItems.map(normalizeTarget));
+        if (found) return found;
+        const batchMore = upstreamHasMore(data, scanOffset, rawItems.length, PERSONAL_MAX_BATCH);
+        if (!batchMore || rawItems.length === 0) break;
+        scanOffset += rawItems.length;
+      }
+    } else {
+      const { data } = await upstreamCall(options, auth, 'GET', '/api/app/deploy/', {
+        query: { app: selector.app, env: selector.env },
+      });
+      const found = inspectItems(toArray(data).map(normalizeTarget));
+      if (found) return found;
     }
-    const matches = targets.items.filter(item => (
-      (item.app_key === selector.app || item.app_name === selector.app)
-      && (item.env_key === selector.env || item.env_name === selector.env)
-    ));
-    if (matches.length === 0) throw new HttpError(404, 'Matching Spug deploy target not found');
-    if (matches.length > 1) {
-      throw new HttpError(409, 'Multiple Spug deploy targets matched app and env; specify deploy_id');
+
+    if (selector.deploy_id !== undefined || matches.length === 0) {
+      throw new HttpError(404, 'Matching Spug deploy target not found');
     }
     return matches[0];
   }
@@ -654,31 +729,93 @@ export function createSpugClient({ fetchImpl = fetch, pollWaitMs = 3000, request
     const path = isPersonal ? `${prefixOf(options)}/requests/` : '/api/deploy/request/';
     const pageSize = Math.max(1, limit);
     const normalizedOffset = Math.max(0, offset);
-    // Personal API accepts only limit/offset (limit 1-100); web API paginates with page/page_size.
-    const query = isPersonal
-      ? {
-          app,
-          env,
-          mine: mine ? '1' : undefined,
-          limit: Math.min(pageSize, 100),
-          offset: normalizedOffset,
+    const hasStatusFilter = status !== undefined && status !== null && status !== '';
+
+    // Personal API accepts only limit/offset (limit 1-100) and rejects status/page/page_size.
+    if (isPersonal && hasStatusFilter) {
+      const targetStatus = String(status);
+      const matched = [];
+      const seenIds = new Set();
+      const needed = normalizedOffset + pageSize + 1;
+      let scanOffset = 0;
+      let lastBatchMore = false;
+      let hitScanCap = false;
+      for (let page = 0; page < PERSONAL_MAX_SCAN_PAGES; page += 1) {
+        const { data } = await upstreamCall(options, auth, 'GET', path, {
+          query: {
+            app,
+            env,
+            mine: mine ? '1' : undefined,
+            limit: PERSONAL_MAX_BATCH,
+            offset: scanOffset,
+          },
+        });
+        const rawItems = toArray(data);
+        for (const raw of rawItems) {
+          const item = normalizeRequest(raw);
+          if (item.id !== null && item.id !== undefined) {
+            if (seenIds.has(item.id)) continue;
+            seenIds.add(item.id);
+          }
+          if (app && item.app_key !== app) continue;
+          if (env && item.env_key !== env) continue;
+          if (item.status !== targetStatus) continue;
+          matched.push(item);
         }
-      : {
-          app,
-          env,
-          status: status !== undefined && status !== null ? String(status) : undefined,
-          mine: mine !== undefined ? String(Boolean(mine)) : undefined,
-          limit: pageSize,
+        const batchMore = upstreamHasMore(data, scanOffset, rawItems.length, PERSONAL_MAX_BATCH);
+        lastBatchMore = batchMore === true;
+        if (matched.length >= needed || !batchMore || rawItems.length === 0) break;
+        scanOffset += rawItems.length;
+        if (page === PERSONAL_MAX_SCAN_PAGES - 1) hitScanCap = true;
+      }
+      return {
+        items: matched.slice(normalizedOffset, normalizedOffset + pageSize),
+        limit,
+        offset: normalizedOffset,
+        has_more: matched.length > normalizedOffset + pageSize || (hitScanCap && lastBatchMore),
+      };
+    }
+
+    if (isPersonal) {
+      const fetched = await fetchPersonalPage(
+        options,
+        auth,
+        path,
+        { app, env, mine: mine ? '1' : undefined },
+        { limit: pageSize, offset: normalizedOffset },
+      );
+      const normalized = fetched.rawItems.map(normalizeRequest).filter(item => {
+        if (app && item.app_key !== app) return false;
+        if (env && item.env_key !== env) return false;
+        return true;
+      });
+      if (fetched.upstreamMore !== null) {
+        return {
+          items: normalized.slice(0, pageSize),
+          limit,
           offset: normalizedOffset,
-          page: Math.floor(normalizedOffset / pageSize) + 1,
-          page_size: pageSize,
+          has_more: fetched.upstreamMore,
         };
+      }
+      return paginate(normalized, pageSize, normalizedOffset);
+    }
+
+    const query = {
+      app,
+      env,
+      status: status !== undefined && status !== null ? String(status) : undefined,
+      mine: mine !== undefined ? String(Boolean(mine)) : undefined,
+      limit: pageSize,
+      offset: normalizedOffset,
+      page: Math.floor(normalizedOffset / pageSize) + 1,
+      page_size: pageSize,
+    };
     const { data } = await upstreamCall(options, auth, 'GET', path, { query });
     const rawItems = toArray(data);
     const normalized = rawItems.map(normalizeRequest).filter(item => {
       if (app && item.app_key !== app) return false;
       if (env && item.env_key !== env) return false;
-      if (status !== undefined && status !== null && status !== '' && item.status !== String(status)) return false;
+      if (hasStatusFilter && item.status !== String(status)) return false;
       return true;
     });
     const upstreamMore = upstreamHasMore(data, normalizedOffset, rawItems.length, pageSize);

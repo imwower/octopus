@@ -747,13 +747,13 @@ daemon 从认证上下文解析调用者，不接受参数自报身份；按 `ho
 | 接入 | 首版协议 |
 | --- | --- |
 | Claude（宿主已登录） | `claude -p --output-format stream-json`，首轮 `--session-id`，续轮 `--resume`，按配置传 `--effort`，通过 `--mcp-config` 接入 Octopus，以 `--permission-mode bypassPermissions` 无头运行；`main` 额外传 `--tools '' --strict-mcp-config` 禁用宿主内置工具。继承宿主 HOME 与 Keychain，不传 `--bare`。后续增加 Claude Agent SDK 模式。 |
-| Codex（宿主已登录） | `codex app-server --listen stdio://`，复用 JSON-RPC 的 thread/start、thread/resume、turn/start、turn/interrupt 和通知处理；`main` 强制 `sandbox: 'read-only'`、`approvalPolicy: 'never'` 并关闭 `features.shell_tool`/`features.unified_exec` 且拒绝一切非只读审批。 |
+| Codex（宿主已登录） | `codex app-server --listen stdio://`，复用 JSON-RPC 的 thread/start、thread/resume、turn/start、turn/interrupt 和通知处理；`main` 强制 `sandbox: 'read-only'`、`approvalPolicy: 'never'`，关闭 `features.shell_tool`/`features.unified_exec`/`features.image_generation`/`features.view_image` 并设置 `web_search: 'disabled'`，且拒绝一切非只读审批。 |
 | Antigravity（宿主已登录） | `agy acp --process-per-session --disable-telemetry --include-default-customizations=false`，复用 ACP 初始化、会话新建与续接、提示及取消；`worker` 传 `--dangerously-skip-permissions`，`main` 省略该参数并关闭 `fs`/`terminal` 能力，在 `session/request_permission` 回调中仅放行 Octopus `/mcp` 工具、拒绝其余宿主内置工具。 |
 | 第三方 API Key | Anthropic 兼容走宿主 `claude`、独立配置和 loopback 模型代理；OpenAI 兼容走 daemon 原生工具循环。隔离和协议见第 8.2 节。 |
 
 #### 6.7.3 内置工具和宿主权限
 
-按角色实施最小权限：`main` 仅负责对话协调与任务派发，**强制禁用宿主 CLI 内置工具**（`disableBuiltinTools: true`），只保留 Octopus `/mcp` 入口，无法绕过 `worker`、审批与记录直接在宿主机执行命令或读写文件。`worker` 默认启用各自的宿主 CLI 内置工具，同时挂载 Octopus `/mcp`：Claude 以无头权限模式运行，Codex 沿用本机工具与沙箱配置，Antigravity 跳过交互式授权并在 ACP 回调中为当前活跃会话选择单次放行。各协议都只在本轮有效时放行相应审批。
+按角色实施最小权限：`main` 仅负责对话协调与任务派发，**强制禁用全部宿主 CLI 内置工具**（`disableBuiltinTools: true`，含命令执行、文件读写、联网搜索与生图等），只保留 Octopus `/mcp` 入口，无法绕过 `worker`、审批与记录直接在宿主机执行命令、读写文件或发起外部工具调用。需要联网搜索、生图以及命令/代码/文件/浏览器执行时，统一由 `main` 派给 `worker` 执行；生成的图片或文件由 `worker` 经 `artifact.save` 持久化并回传引用，再由 `main` 通过 `channel.post` 作为附件发到频道。`worker` 默认启用各自的宿主 CLI 内置工具，同时挂载 Octopus `/mcp`：Claude 以无头权限模式运行，Codex 沿用本机工具与沙箱配置，Antigravity 跳过交互式授权并在 ACP 回调中为当前活跃会话选择单次放行。各协议都只在本轮有效时放行相应审批。
 
 空工作目录用于隔离会话和项目配置，无法提供操作系统级隔离。API Key 模式继续隔离认证配置和环境变量，Octopus MCP 继续使用本轮令牌和原有审批。
 
@@ -937,7 +937,7 @@ daemon 从认证上下文解析调用者，不接受参数自报身份；按 `ho
 
 - 系统提示由角色职责和不可覆盖的公共规则组成，含可信地址/频道、工具、工作台、幂等及来源边界，不含凭据和令牌。轮次提示最后一行写实际的 `当前模型：<提供商 id>/<模型>`；main 可直接回答模型问题。每次新会话附按项目、频道、`grants`/`targets` 和应用开关裁剪的应用索引（UTF-8 ≤ 8 KiB），只写用途、命令前缀/数量、目标、安全白名单配置和自定义事件，不写密钥、请求头、代理、URL 或完整 schema。
 - 普通频道（`source.kind !== 'peer'`）中，`main` 的常规最终正文按第 4.2.1 节暂态流式推送，成功后经内部标识脱敏自动落库（单一非空链路时写入 `chain_id`）；附件、显式 `reply_to`、交互块 `ui` 或多条独立消息用 `channel.post`（支持可选 `chain_id` 或按 `reply_to` / 本轮单一非空链路继承）。调用 `channel.post` 后只结算该次已发消息并重置当前流预览、抑制紧随其后的简短客套尾随文本或与已发内容重复的回显，不永久锁死本轮：若 `main` 随后继续调用非收尾工具（如派单、查询、执行应用命令）或产出明显全新的非重复长正文，则恢复实时流式推送并在轮末自动落库；工具边界清预览，空回复不落库。回复用户时不暴露内部 worker 地址、desktop ID、page_id，产物引用照原样。跨节点协作频道（`source.kind === 'peer'`）关闭时间线流式推送，由 `main` 通过 `peer.complete({result, attachments?})` 显式结单回传（未调用 `peer.complete`、未派发任务且未 `agent.sleep` 时，若唯一对应活动 `peer_run_id` 则以脱敏最终正文兜底结单，见第 6.8 节）。
-- `main` 先用 `project.get({summary: true})` 找本频道可复用的未停、未暂停且授权足够的 worker，否则用 `worker.spawn` 派生；独立只读查询可并发。调度经 `worker.*`、`outbox.send`、`agent.sleep`，计划经 `schedule.*`。`worker` 在自己的 desktop 经 `fs.*` / `shell.*` 执行，成果经 `git.push` 或 `artifact.save` 持久化，结果用 `outbox.send` 交回 `main`。
+- `main` 先用 `project.get({summary: true})` 找本频道可复用的未停、未暂停且授权足够的 worker，否则用 `worker.spawn` 派生；独立只读查询可并发。联网搜索、生图以及命令/代码/文件/浏览器执行均派给 `worker`。调度经 `worker.*`、`outbox.send`、`agent.sleep`，计划经 `schedule.*`。`worker` 在自己的 desktop 经 `fs.*` / `shell.*` 或自身宿主能力执行，成果（含生成的图片与文件）经 `git.push` 或 `artifact.save` 持久化，结果与产物引用用 `outbox.send` 交回 `main`，由 `main` 经 `channel.post` 作为附件发到频道。
 - 领信、内联及回读见第 5 节；提示元数据含 `id/from/kind/chain_id/created_at/attachments_count`，事件另有 `event_type/event_object/timeline`，暂停带原因码。`inbox.read` 的 `ids` 为 1–100 个不同正整数，按 MCP 返回预算分出 `remaining_ids`，单封过大截断正文并保留附件。轮内不暴露 `inbox.claim`，`inbox.ack` 只确认本轮信件，轮外仅可确认自己的已领或已结单信件。手工领取可回收过期的领取，运行中不回收。
 - 单链路轮次 `outbox.send` 可省略 `chain_id`，多链路必填且须属本轮，无链路时可新建；不能靠漏填绕过 worker 上限或来源标记。
 - **结单与推进分离**：`inbox.ack` 只结指定信件，`outbox.send` 只结当时已读信件。`main` 的 `channel.post`、正式自动回帖、`peer.complete`（含协作频道安全文本兜底）或 `agent.sleep` 也可结单；`main` 派活、`worker` 执行与有结果的只读工具只推进，不误结单。`inbox.read/claim`、`discover/describe`、工具错误、无实际恢复的 `agent.resume` 与重复确认不计推进。轮内新邮件在成功 MCP 响应末尾提示，`inbox.read` 可将其加入本轮已领、链路与待结单集合。

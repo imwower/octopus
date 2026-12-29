@@ -5452,3 +5452,64 @@ test('Must-fix 4：事件触发计划在轮次执行中途被禁用来源应用�
   assert.equal(run.status, 'failed');
   assert.equal(run.summary, '来源应用不可用');
 });
+
+test('P1-2/P1-3/P1-4：main 提示词委派搜网与生图、普通频道不吞含短新结论的终稿、Peer 频道兜底不受本地 channel.post 去重影响', async t => {
+  const w = world(t);
+  const d = await w.boot({ coalesceMs: 120 });
+  const mainMessages = () => d.store.search({ project: 'p1', channel: 'ch1' }, { kind: 'message' }, { limit: 100, offset: 0, order: 'asc' }).rows
+    .filter(r => r.origin === 'main' && r.to === 'channel');
+
+  // 1) P1-2 + P1-3：检查 main 系统提示词明确将联网搜索/生图委派给 worker，且含短新结论的终稿不被 isDuplicateOfPosted 吞掉
+  let capturedSystem = '';
+  w.script('main.ch1', async run => {
+    capturedSystem = run.request.system;
+    await run.list();
+    await run.call('channel.post', { channel: 'ch1', body: '本次巡检初步核对结果如下：' });
+    await run.call('project.get', { summary: true });
+    run.request.onTextDelta?.('本次巡检初步核对结果如下：全部节点健康。');
+    return COMPLETED;
+  });
+  const m1 = z.object({ id: z.number() }).parse(await d.post('检查并报结论'));
+  await until(() => statusOf(d.store, m1.id) === 'done' && idle0(d.store, 'main.ch1.local')(), 'P1-3 短新结论完成');
+  assert.match(capturedSystem, /联网搜索/);
+  assert.match(capturedSystem, /生图/);
+  assert.match(capturedSystem, /artifact\.save/);
+  assert.deepEqual(mainMessages().map(m => m.body), ['本次巡检初步核对结果如下：', '本次巡检初步核对结果如下：全部节点健康。']);
+
+  // 1b) P1-3 对照：channel.post（>=12字）+ 纯客套尾随仍去重
+  w.script('main.ch1', async run => {
+    await run.list();
+    await run.call('channel.post', { channel: 'ch1', body: '本次巡检报告正文已经完整确认。' });
+    await run.call('project.get', { summary: true });
+    run.request.onTextDelta?.('本次巡检报告正文已经完整确认。已发送。');
+    return COMPLETED;
+  });
+  const m2 = z.object({ id: z.number() }).parse(await d.post('发报告'));
+  await until(() => statusOf(d.store, m2.id) === 'done' && idle0(d.store, 'main.ch1.local')(), 'P1-3 纯客套去重完成');
+  assert.deepEqual(mainMessages().map(m => m.body), ['本次巡检初步核对结果如下：', '本次巡检初步核对结果如下：全部节点健康。', '本次巡检报告正文已经完整确认。']);
+
+  // 2) P1-4：Peer 协作频道混批轮次中，channel.post 回复本地消息后，面向远端委派输出相同文本的兜底回复不得被本地去重吞掉
+  d.store.nodeTokens.setInboundEnabled(true);
+  const grant = d.store.transaction(() => d.store.nodeTokens.issue('协作令牌', { projects: ['p1'], connectors: [], apps: [] }, 'local'));
+  const peerHost = grant.token.id.replaceAll('_', '-');
+  const dSameText = randomUUID();
+  const chSame = `p1-collab-${createHash('sha256').update(JSON.stringify([peerHost, 'source-same-fb'])).digest('hex').slice(0, 24)}`;
+  const mainSame = agentAddress('main', chSame);
+  let localChain = '';
+  w.script(`main.${chSame}`, async run => {
+    await run.list();
+    await run.call('channel.post', { channel: chSame, body: '已同步完成', chain_id: localChain });
+    run.request.onTextDelta?.('已同步完成');
+    return COMPLETED;
+  });
+  assert.equal((await fetch(new URL('/node/v1/delegate', d.url), {
+    method: 'POST',
+    headers: { authorization: `Bearer ${grant.key}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ delegation_id: dSameText, project: 'p1', chain_id: randomUUID(), from: 'main.source-same-fb.local', request_id: 'same-fb-1', body: '同文案远端任务', hops: 1 }),
+  })).status, 200);
+  const localPosted = sent.parse(ok(await d.user('channel.post', { channel: chSame, body: '[视图操作] 本地同文案消息' })));
+  localChain = localPosted.chain_id;
+
+  await until(() => d.store.peerRuns.get(dSameText)?.state === 'completed' && idle0(d.store, mainSame)(), 'Peer 同文案兜底完成');
+  assert.equal(d.store.peerRuns.get(dSameText)?.result, '已同步完成');
+});

@@ -36,26 +36,89 @@ export function toolSummary(tool: string, cmd?: string, args?: unknown) {
   return cmd;
 }
 
-export function createActivitySnippet(maxChars = 96) {
-  let buffer = '';
+const TOOL_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/;
+const MAX_SNIPPET_RAW_LINE = 4096;
+
+export function safeToolName(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const cleaned = stripVTControlCharacters(raw)
+    .trim()
+    .replace(/^(?:mcp__octopus__|mcp_octopus_)/, '');
+  if (!cleaned || !TOOL_NAME_RE.test(cleaned)) return undefined;
+  return cleaned;
+}
+
+function cleanActivityText(raw: string): string {
+  return stripVTControlCharacters(raw).replace(/[\p{Cc}\p{Cf}]/gu, ' ').trim();
+}
+
+function normalizeSnippetLine(raw: string): string {
+  return cleanActivityText(raw)
+    .replace(/^\s*(?:[#>*\-+]+|\d+\.)\s+/, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function isUnsafeActivityText(raw: string, token?: string): boolean {
+  const clean = cleanActivityText(raw);
+  if (!clean) return false;
+  if (/^[{["']/.test(clean) || sensitive.test(clean) || Boolean(token && clean.includes(token))) return true;
+  const normalized = normalizeSnippetLine(raw);
+  if (!normalized) return false;
+  return /^[{["']/.test(normalized) || sensitive.test(normalized) || Boolean(token && normalized.includes(token));
+}
+
+export function createActivitySnippet(maxChars = 96, token?: string) {
+  let currentRaw = '';
+  let currentTainted = false;
+  let lastSafeLine = '';
+
+  const formatTruncated = (text: string): string | undefined => {
+    if (!text || isUnsafeActivityText(text, token)) return undefined;
+    const chars = Array.from(text);
+    return chars.length > maxChars ? `…${chars.slice(-(maxChars - 1)).join('')}` : text;
+  };
+
   return {
     reset() {
-      buffer = '';
+      currentRaw = '';
+      currentTainted = false;
+      lastSafeLine = '';
     },
     push(chunk: string): string | undefined {
       if (!chunk) return undefined;
-      buffer = (buffer + chunk).slice(-360);
-      const lines = buffer
-        .split(/\r?\n/)
-        .map(line => line.replace(/^\s*(?:[#>*\-+]+|\d+\.)\s+/, '').replace(/\s+/g, ' ').trim())
-        .filter(Boolean);
-      if (lines.length === 0) return undefined;
-      let text = lines.at(-1)!;
-      if (text.length < 4 && lines.length >= 2) text = `${lines.at(-2)!} ${text}`;
-      text = text.replace(/^[{["']+/, '').trim();
-      if (!text) return undefined;
-      const chars = Array.from(text);
-      return chars.length > maxChars ? `…${chars.slice(-(maxChars - 1)).join('')}` : text;
+      const parts = chunk.split(/\r?\n/);
+      for (let i = 0; i < parts.length; i += 1) {
+        const part = parts[i];
+        if (!currentTainted) {
+          if (currentRaw.length + part.length > MAX_SNIPPET_RAW_LINE) {
+            currentTainted = true;
+            currentRaw = '';
+          } else {
+            currentRaw += part;
+            if (isUnsafeActivityText(currentRaw, token)) currentTainted = true;
+          }
+        }
+        if (i < parts.length - 1) {
+          if (currentTainted) {
+            lastSafeLine = '';
+          } else {
+            const normalized = normalizeSnippetLine(currentRaw);
+            if (normalized) lastSafeLine = normalized;
+          }
+          currentRaw = '';
+          currentTainted = false;
+        }
+      }
+      if (currentTainted) return undefined;
+      const currentNormalized = normalizeSnippetLine(currentRaw);
+      if (currentNormalized) {
+        const combined = currentNormalized.length < 4 && lastSafeLine
+          ? `${lastSafeLine} ${currentNormalized}`
+          : currentNormalized;
+        return formatTruncated(combined);
+      }
+      return lastSafeLine ? formatTruncated(lastSafeLine) : undefined;
     },
   };
 }

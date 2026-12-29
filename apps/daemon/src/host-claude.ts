@@ -5,7 +5,7 @@ import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { z } from 'zod';
-import { activityChunks, createActivitySnippet, safeActivityLine } from './agent-activity.ts';
+import { activityChunks, createActivitySnippet, safeActivityLine, safeToolName } from './agent-activity.ts';
 import type { ProviderRepository } from './ai-provider.ts';
 import { agentId, ensureIsolatedWorkDir, hostTurnRegistry, resolveHostBinary, signalGroup } from './host-cli.ts';
 import { MODEL_PROXY_PREFIX } from './model-proxy.ts';
@@ -168,9 +168,9 @@ function handleClaudeStreamLine(line: string, turn: Pick<TurnRequest, 'onTextDel
   if (event.type === 'content_block_start' && isObject(event.content_block) && event.content_block.type === 'tool_use') {
     turn.onToolBoundary?.();
     snippet?.reset();
-    if (turn.onOutput && typeof event.content_block.name === 'string' && event.content_block.name.trim()) {
-      const toolName = event.content_block.name.trim().replace(/^mcp__octopus__/, '');
-      const safe = safeActivityLine(`调用 ${toolName}`, turn.token);
+    if (turn.onOutput) {
+      const toolName = safeToolName(event.content_block.name);
+      const safe = safeActivityLine(toolName ? `调用 ${toolName}` : '调用工具', turn.token);
       if (safe) turn.onOutput(safe);
     }
   } else if (event.type === 'content_block_delta' && isObject(event.delta)) {
@@ -202,7 +202,7 @@ function runClaude(bin: string, args: string[], env: NodeJS.ProcessEnv, cwd: str
   let streamBuf = '';
   const streamDecoder = new StringDecoder('utf8');
   const usageTracker = createClaudeUsageTracker();
-  const snippet = turn.onOutput ? createActivitySnippet() : undefined;
+  const snippet = turn.onOutput ? createActivitySnippet(96, turn.token) : undefined;
   child.stdout.on('data', (chunk: Buffer) => {
     streamBuf += streamDecoder.write(chunk);
     let nl: number;

@@ -190,6 +190,9 @@ test('Codex stdio permissions, resume and cancellation', { timeout: 10_000 }, as
   assert.equal(chatThread.sandbox, 'read-only');
   assert.equal(chatThread.config['features.shell_tool'], false);
   assert.equal(chatThread.config['features.unified_exec'], false);
+  assert.equal(chatThread.config['features.image_generation'], false);
+  assert.equal(chatThread.config['features.view_image'], false);
+  assert.equal(chatThread.config.web_search, 'disabled');
   assert.deepEqual(chatRows.find(row => row.method === 'turn/start').params.sandboxPolicy, { type: 'readOnly', networkAccess: false });
   for (const id of ['shell', 'patch']) assert.deepEqual(chatRows.find(row => row.id === id).result, { decision: 'decline' });
   for (const id of ['legacy', 'legacy-other']) assert.deepEqual(chatRows.find(row => row.id === id).result, { decision: 'abort' });
@@ -443,4 +446,34 @@ test('旧版 Codex 不支持 skip_host_skill_discovery 时不附加 --enable 参
   assert.equal(exit.code, 0);
   const [launch] = await rows();
   assert.deepEqual(launch.args, ['app-server', '--listen', 'stdio://']);
+});
+
+test('P1-1：Codex 实时进度不泄露命令参数、非法工具名、轮次令牌与正文凭据', async t => {
+  const program = fake.replace("      if (msg.params.input[0].text === 'stream-demo') {", `      if (msg.params.input[0].text === 'progress-secret-test') {
+        send({ method: 'item/started', params: { threadId, turnId, item: { id: 'cmd1', type: 'commandExecution', command: 'curl -H "Authorization: Bearer TOPSECRET" https://example.test' } } });
+        send({ method: 'item/started', params: { threadId, turnId, item: { id: 'img1', type: 'imageGeneration' } } });
+        send({ method: 'item/started', params: { threadId, turnId, item: { id: 'mcp1', type: 'mcpToolCall', server: 'octopus', tool: 'execute' } } });
+        send({ method: 'item/started', params: { threadId, turnId, item: { id: 'mcp2', type: 'mcpToolCall', server: 'bad server', tool: 'cmd --secret=1' } } });
+        send({ method: 'item/agentMessage/delta', params: { threadId, turnId, itemId: 'm1', delta: 'Bearer SECRET_LINE_TOKEN' } });
+        send({ method: 'item/agentMessage/delta', params: { threadId, turnId, itemId: 'm1', delta: '\\ntoken=turn-tok-42\\n{"secret":"abc"}\\n正在汇总结果' } });
+        finish('completed');
+        break;
+      }
+      if (msg.params.input[0].text === 'stream-demo') {`);
+  const { runtime, turn } = await codexFixture(t, program);
+  const lines: string[] = [];
+  const exit = await runtime.start({
+    ...turn,
+    token: 'turn-tok-42',
+    prompt: 'progress-secret-test',
+    onOutput: line => lines.push(line),
+  });
+  assert.equal(exit.code, 0);
+  const joined = lines.join('\n');
+  assert.doesNotMatch(joined, /TOPSECRET|SECRET_LINE_TOKEN|turn-tok-42|curl|bad server|"secret"/);
+  assert.ok(lines.includes('执行命令'));
+  assert.ok(lines.includes('生成图片'));
+  assert.ok(lines.includes('调用 execute'));
+  assert.ok(lines.includes('调用工具'));
+  assert.ok(lines.includes('正在汇总结果'));
 });
