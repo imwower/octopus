@@ -5,7 +5,7 @@ import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { z } from 'zod';
-import { activityChunks, safeActivityLine } from './agent-activity.ts';
+import { activityChunks, createActivitySnippet, safeActivityLine } from './agent-activity.ts';
 import type { ProviderRepository } from './ai-provider.ts';
 import { agentId, ensureIsolatedWorkDir, hostTurnRegistry, resolveHostBinary, signalGroup } from './host-cli.ts';
 import { MODEL_PROXY_PREFIX } from './model-proxy.ts';
@@ -124,7 +124,7 @@ function recordClaudeStepUsage(tracker: ClaudeUsageTracker, key: string, raw: Re
   return total;
 }
 
-function handleClaudeStreamLine(line: string, turn: Pick<TurnRequest, 'onTextDelta' | 'onToolBoundary' | 'onUsage'>, onSession?: (sessionId: string) => void, usageTracker?: ClaudeUsageTracker) {
+function handleClaudeStreamLine(line: string, turn: Pick<TurnRequest, 'onTextDelta' | 'onToolBoundary' | 'onUsage' | 'onOutput' | 'token'>, onSession?: (sessionId: string) => void, usageTracker?: ClaudeUsageTracker, snippet?: ReturnType<typeof createActivitySnippet>) {
   const trimmed = line.trim();
   if (!trimmed || !trimmed.startsWith('{')) return;
   let parsed: unknown;
@@ -167,8 +167,27 @@ function handleClaudeStreamLine(line: string, turn: Pick<TurnRequest, 'onTextDel
   }
   if (event.type === 'content_block_start' && isObject(event.content_block) && event.content_block.type === 'tool_use') {
     turn.onToolBoundary?.();
-  } else if (event.type === 'content_block_delta' && isObject(event.delta) && event.delta.type === 'text_delta' && typeof event.delta.text === 'string' && event.delta.text) {
-    turn.onTextDelta?.(event.delta.text);
+    snippet?.reset();
+    if (turn.onOutput && typeof event.content_block.name === 'string' && event.content_block.name.trim()) {
+      const toolName = event.content_block.name.trim().replace(/^mcp__octopus__/, '');
+      const safe = safeActivityLine(`调用 ${toolName}`, turn.token);
+      if (safe) turn.onOutput(safe);
+    }
+  } else if (event.type === 'content_block_delta' && isObject(event.delta)) {
+    if (event.delta.type === 'text_delta' && typeof event.delta.text === 'string' && event.delta.text) {
+      turn.onTextDelta?.(event.delta.text);
+      const next = snippet?.push(event.delta.text);
+      if (next) {
+        const safe = safeActivityLine(next, turn.token);
+        if (safe) turn.onOutput?.(safe);
+      }
+    } else if (event.delta.type === 'thinking_delta' && typeof event.delta.thinking === 'string' && event.delta.thinking) {
+      const next = snippet?.push(event.delta.thinking);
+      if (next) {
+        const safe = safeActivityLine(next, turn.token);
+        if (safe) turn.onOutput?.(safe);
+      }
+    }
   }
 }
 
@@ -183,11 +202,12 @@ function runClaude(bin: string, args: string[], env: NodeJS.ProcessEnv, cwd: str
   let streamBuf = '';
   const streamDecoder = new StringDecoder('utf8');
   const usageTracker = createClaudeUsageTracker();
+  const snippet = turn.onOutput ? createActivitySnippet() : undefined;
   child.stdout.on('data', (chunk: Buffer) => {
     streamBuf += streamDecoder.write(chunk);
     let nl: number;
     while ((nl = streamBuf.indexOf('\n')) !== -1) {
-      handleClaudeStreamLine(streamBuf.slice(0, nl), turn, onSession, usageTracker);
+      handleClaudeStreamLine(streamBuf.slice(0, nl), turn, onSession, usageTracker, snippet);
       streamBuf = streamBuf.slice(nl + 1);
     }
   });
@@ -220,11 +240,11 @@ function runClaude(bin: string, args: string[], env: NodeJS.ProcessEnv, cwd: str
       streamBuf += streamDecoder.end();
       let nl: number;
       while ((nl = streamBuf.indexOf('\n')) !== -1) {
-        handleClaudeStreamLine(streamBuf.slice(0, nl), turn, onSession, usageTracker);
+        handleClaudeStreamLine(streamBuf.slice(0, nl), turn, onSession, usageTracker, snippet);
         streamBuf = streamBuf.slice(nl + 1);
       }
       if (streamBuf) {
-        handleClaudeStreamLine(streamBuf, turn, onSession, usageTracker);
+        handleClaudeStreamLine(streamBuf, turn, onSession, usageTracker, snippet);
         streamBuf = '';
       }
       try {

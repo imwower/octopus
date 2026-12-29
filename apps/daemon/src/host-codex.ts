@@ -5,7 +5,7 @@ import { createServer, request as httpRequest, type IncomingHttpHeaders } from '
 import { request as httpsRequest } from 'node:https';
 import { mkdir, realpath, rm } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
-import { activityChunks, safeActivityLine } from './agent-activity.ts';
+import { activityChunks, createActivitySnippet, safeActivityLine } from './agent-activity.ts';
 import { hostTurnRegistry, signalGroup } from './host-cli.ts';
 import { createJsonRpc, JsonRpcError, type JsonRpc } from './jsonrpc-stdio.ts';
 import { protocolFailure, type PauseCode } from './turn-failure.ts';
@@ -130,6 +130,7 @@ export function createHostCodexRuntime(options: HostCliOptions): RunnerContainer
       }
     });
     const itemPhases = new Map<string, string>();
+    const snippet = createActivitySnippet();
     let activeMessageId: string | undefined;
     let activeMessageText = '';
     let hasFinalAnswer = false;
@@ -142,9 +143,31 @@ export function createHostCodexRuntime(options: HostCliOptions): RunnerContainer
       activeMessageText = '';
       if (hadText) turn.onToolBoundary?.();
     };
+    const itemActivityLabel = (item: Record<string, unknown>): string => {
+      const type = typeof item.type === 'string' ? item.type : '';
+      if (type === 'mcpToolCall') {
+        const tool = typeof item.tool === 'string' && item.tool.trim()
+          ? item.tool.trim()
+          : (typeof item.name === 'string' && item.name.trim() ? item.name.trim() : '');
+        return tool ? `调用 ${tool.replace(/^mcp__octopus__/, '')}` : '调用工具';
+      }
+      if (type === 'commandExecution') {
+        const raw = typeof item.command === 'string'
+          ? item.command
+          : (Array.isArray(item.command) ? item.command.filter((x): x is string => typeof x === 'string').join(' ') : '');
+        const cmd = raw.trim().replace(/\s+/g, ' ');
+        return cmd ? `执行 ${cmd}` : '执行命令';
+      }
+      if (type === 'fileChange') return '编辑文件';
+      if (type === 'webSearch') return '搜索网页';
+      if (type === 'reasoning') return '思考中…';
+      if (type === 'agentMessage') return '正在回复…';
+      return `Codex · ${type}`;
+    };
     rpc.on('item/started', params => {
       if (!isRecord(params) || !isCurrentTurn(params) || !isRecord(params.item) || typeof params.item.type !== 'string') return;
-      reportActivity(turn, `Codex · ${params.item.type}`);
+      snippet.reset();
+      reportActivity(turn, itemActivityLabel(params.item));
       if (params.item.type === 'agentMessage') {
         const itemId = typeof params.item.id === 'string' ? params.item.id : undefined;
         const phase = typeof params.item.phase === 'string' ? params.item.phase : undefined;
@@ -162,9 +185,19 @@ export function createHostCodexRuntime(options: HostCliOptions): RunnerContainer
         turn.onToolBoundary?.();
       }
     });
+    const pushReasoningActivity = (params: unknown) => {
+      if (!isRecord(params) || !isCurrentTurn(params)) return;
+      if (typeof params.delta !== 'string' || !params.delta) return;
+      const next = snippet.push(params.delta);
+      if (next) reportActivity(turn, next);
+    };
+    rpc.on('item/reasoning/summaryTextDelta', pushReasoningActivity);
+    rpc.on('item/reasoning/textDelta', pushReasoningActivity);
     rpc.on('item/agentMessage/delta', params => {
       if (!isRecord(params) || !isCurrentTurn(params)) return;
       if (typeof params.delta !== 'string' || !params.delta) return;
+      const next = snippet.push(params.delta);
+      if (next) reportActivity(turn, next);
       const itemId = typeof params.itemId === 'string' ? params.itemId : undefined;
       const phase = itemId ? itemPhases.get(itemId) : undefined;
       if (phase === 'commentary') return;

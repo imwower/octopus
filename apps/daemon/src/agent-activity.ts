@@ -35,3 +35,27 @@ export function toolSummary(tool: string, cmd?: string, args?: unknown) {
   }
   return cmd;
 }
+
+export function createActivitySnippet(maxChars = 96) {
+  let buffer = '';
+  return {
+    reset() {
+      buffer = '';
+    },
+    push(chunk: string): string | undefined {
+      if (!chunk) return undefined;
+      buffer = (buffer + chunk).slice(-360);
+      const lines = buffer
+        .split(/\r?\n/)
+        .map(line => line.replace(/^\s*(?:[#>*\-+]+|\d+\.)\s+/, '').replace(/\s+/g, ' ').trim())
+        .filter(Boolean);
+      if (lines.length === 0) return undefined;
+      let text = lines.at(-1)!;
+      if (text.length < 4 && lines.length >= 2) text = `${lines.at(-2)!} ${text}`;
+      text = text.replace(/^[{["']+/, '').trim();
+      if (!text) return undefined;
+      const chars = Array.from(text);
+      return chars.length > maxChars ? `…${chars.slice(-(maxChars - 1)).join('')}` : text;
+    },
+  };
+}

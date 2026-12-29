@@ -2984,7 +2984,19 @@ function agentFrame({ type, ...agent }) {
   return true;
 }
 
-function activityFrame({ channel, address, kind, summary, at }) {
+function patchRunbarLive(ch) {
+  if (P.view !== 'channel' || ch !== P.active) return;
+  const el = $('#runbar-live');
+  if (!el) return;
+  const activities = P.agentActivity.get(ch);
+  const running = latestRunningAgent(agentsOf(ch), activities);
+  const line = running && !P.agentsFailed[ch] && !P.runMsg[ch]
+    ? (activities?.get(running.address)?.line ?? '')
+    : '';
+  if (el.textContent !== line) el.textContent = line;
+}
+
+function activityFrame({ channel, address, kind, summary, line, at }) {
   const dockActive = P.copilotActive && channel === dockChannel();
   if (channel !== P.active && !dockActive) return false;
   if (!P.agentActivity.has(channel)) P.agentActivity.set(channel, new Map());
@@ -2994,9 +3006,11 @@ function activityFrame({ channel, address, kind, summary, at }) {
     const visible = (P.view === 'channel' || dockActive) && !P.agentsFailed[channel] && !P.runMsg[channel];
     const agents = visible ? agentsOf(channel) : [];
     const previous = latestRunningAgent(agents, activity);
-    activity.set(address, { ...current, at });
+    const nextLine = typeof line === 'string' && line.trim() ? line.trim() : current.line;
+    activity.set(address, { ...current, ...(nextLine ? { line: nextLine } : {}), at });
     const swapped = previous !== latestRunningAgent(agents, activity);
     if (swapped && dockActive) syncCopilotDock();
+    if (!swapped && P.view === 'channel' && channel === P.active) patchRunbarLive(channel);
     return swapped && P.view === 'channel' && channel === P.active;
   }
   if (kind === 'clear') activity.delete(address);
@@ -3711,7 +3725,7 @@ function scheduleRetryRefresh() {
 }
 
 function runbarStatus(ch, { withElapsedId = true } = {}) {
-  if (!ch) return { state: 'idle', detailHtml: '<span class="runbar-note">空闲</span>', paused: [] };
+  if (!ch) return { state: 'idle', detailHtml: '<span class="runbar-note">空闲</span>', paused: [], liveText: '' };
   const agents = agentsOf(ch);
   const activities = P.agentActivity.get(ch);
   const running = latestRunningAgent(agents, activities);
@@ -3720,8 +3734,11 @@ function runbarStatus(ch, { withElapsedId = true } = {}) {
   const sleeping = agents.find(a => agentState(a) === 'sleeping');
   const state = running ? 'running' : paused.length ? 'paused' : retrying ? 'sleeping' : sleeping ? 'sleeping' : 'idle';
   let detailHtml = '<span class="runbar-note">空闲</span>';
+  let liveText = '';
   if (running) {
-    const summary = activities?.get(running.address)?.summary;
+    const act = activities?.get(running.address);
+    const summary = act?.summary;
+    liveText = act?.line ?? '';
     const since = Date.parse(running.running_since);
     detailHtml = `<span class="runbar-note runbar-running"><span class="runbar-core"><code translate="no">${esc(agentName(running.address))}</code> <span>处理中</span></span>${summary ? `<span class="runbar-summary" translate="no">· ${esc(summary)}</span>` : ''}<span class="runbar-elapsed">· <span${withElapsedId ? ' id="elapsed"' : ''} data-elapsed="1" data-since="${since}">${fmtDur(Date.now() - since)}</span></span></span>`;
   } else if (paused.length) {
@@ -3733,13 +3750,19 @@ function runbarStatus(ch, { withElapsedId = true } = {}) {
   } else if (sleeping) {
     detailHtml = `<span class="runbar-note"><code translate="no">${esc(agentName(sleeping.address))}</code> · ${time(sleeping.sleep_until)}</span>`;
   }
-  if (P.agentsFailed[ch]) detailHtml = '<span class="runbar-note">无法读取处理状态。</span><button class="btn sm" data-act="run-retry">重试</button>';
-  if (P.runMsg[ch] && !P.agentsFailed[ch]) detailHtml = `<span class="runbar-note" role="alert">${P.runMsg[ch]}</span>`;
-  return { state, detailHtml, paused };
+  if (P.agentsFailed[ch]) {
+    detailHtml = '<span class="runbar-note">无法读取处理状态。</span><button class="btn sm" data-act="run-retry">重试</button>';
+    liveText = '';
+  }
+  if (P.runMsg[ch] && !P.agentsFailed[ch]) {
+    detailHtml = `<span class="runbar-note" role="alert">${P.runMsg[ch]}</span>`;
+    liveText = '';
+  }
+  return { state, detailHtml, paused, liveText };
 }
 
 function runbar(ch, { dock = false } = {}) {
-  const { state, detailHtml, paused } = runbarStatus(ch, { withElapsedId: !dock });
+  const { state, detailHtml, paused, liveText } = runbarStatus(ch, { withElapsedId: !dock });
   const { busy, canPause, canStop, paused: canResume } = channelControl(ch);
   const icon = (act, label, glyph, kind = '', disabled = false, tip = false, aiId = '') => `<button type="button" class="icon${kind ? ` ${kind}` : ''}"${dock ? '' : ` id="${act}"`} data-act="${act}" aria-label="${label}"${tip ? ` title="${label}"` : ''}${!dock && aiId ? ` data-ai-id="${aiId}"` : ''}${disabled ? ' disabled' : ''}>${glyph}</button>`;
   const rec = CAP?.recording();
@@ -3751,8 +3774,10 @@ function runbar(ch, { dock = false } = {}) {
     : `${shot ? icon('run-shot', '取消截屏', I.x, 'is-active', false, true) : icon('run-shot', '截屏', I.scissors, '', !CAP || CAP.busy())}${icon('run-record', '录屏', I.record, '', !CAP || CAP.busy())}`;
   const compactBtn = dock ? '' : icon('chat-compact', '小窗', I.compactChat);
   const modelBtn = dock ? '' : icon('run-model', '频道设置', I.sliders, paused.some(a => providerPause(a) || ['no_model', 'model_unrecognized'].includes(a.pause_code)) ? 'is-warning' : '', false, false, 'channel.settings');
-  return `<div class="runbar${dock ? ' is-dock' : ''}">
-    <div class="runbar-detail"><span class="runbar-indicator is-${state}" aria-hidden="true"></span>${detailHtml}</div>
+  const showLive = !dock && state === 'running' && !P.agentsFailed[ch] && !P.runMsg[ch];
+  const liveHtml = showLive ? `<span class="runbar-live" id="runbar-live" translate="no">${esc(liveText)}</span>` : '';
+  return `<div class="runbar${dock ? ' is-dock' : ''}${showLive ? ' is-running' : ''}">
+    <div class="runbar-detail"><span class="runbar-indicator is-${state}" aria-hidden="true"></span>${detailHtml}</div>${liveHtml}
     <div class="runbar-actions">${capture}${compactBtn}<span class="runbar-sep" aria-hidden="true"></span>${modelBtn}${icon('run-pause', '暂停当前对话', I.pause, '', busy || !canPause)}${icon('run-resume', '恢复', I.play, canResume ? 'is-ready' : '', busy || !canResume)}${icon('run-emergency', '紧急急停', I.stop, 'is-danger', !canStop || P.busy[`emergency:${ch}`])}</div>
   </div>`;
 }

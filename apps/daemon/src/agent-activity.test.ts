@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { activityChunks, safeActivityLine, toolSummary } from './agent-activity.ts';
+import { activityChunks, createActivitySnippet, safeActivityLine, toolSummary } from './agent-activity.ts';
 
 test('活动行去控制字符、截断并过滤跨块凭据', () => {
   const lines: string[] = [];
@@ -35,4 +35,14 @@ test('工具摘要只展示命令名与允许的 shell 可执行文件', () => {
   assert.equal(toolSummary('execute', 'shell.exec', { command: 'curl https://example.test -H "Authorization: Bearer private"' }), 'shell.exec · curl');
   assert.equal(toolSummary('execute', 'shell.exec', { command: 'private-executable arg' }), 'shell.exec');
   assert.equal(toolSummary('execute', 'credential.add', { password: 'private' }), 'credential.add');
+});
+
+test('滚动进度片段提取最新可读单行、去 Markdown 前缀并在超长时左截断', () => {
+  const snippet = createActivitySnippet(24);
+  assert.equal(snippet.push('### 1. 正在检查'), '1. 正在检查');
+  assert.equal(snippet.push('日志\n- OK'), '1. 正在检查日志 OK');
+  assert.equal(snippet.push('\n> 第二阶段：开始汇总全部巡检结果与异常明细并输出最终结论报告'), '…始汇总全部巡检结果与异常明细并输出最终结论报告');
+  snippet.reset();
+  assert.equal(snippet.push('   \n  '), undefined);
+  assert.equal(snippet.push('重新开始'), '重新开始');
 });

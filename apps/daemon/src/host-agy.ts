@@ -1,5 +1,6 @@
 import { protocolFailure } from './turn-failure.ts';
 import { z } from 'zod';
+import { createActivitySnippet } from './agent-activity.ts';
 import { createHostCliRuntime, hostTurnResult, isRecord, reportActivity, type HostCliOptions } from './host-codex.ts';
 import type { RunnerContainers, TurnRequest } from './runtime.ts';
 
@@ -67,6 +68,23 @@ function extractAgyChunkText(update: Record<string, unknown>): string {
   return '';
 }
 
+function extractAgyToolLabel(update: Record<string, unknown>): string | undefined {
+  const call = isRecord(update.toolCall) ? update.toolCall : update;
+  if (call.name === 'call_mcp_tool' && isRecord(call.args) && typeof call.args.ToolName === 'string' && call.args.ToolName.trim()) {
+    return call.args.ToolName.trim();
+  }
+  const meta = isRecord(call._meta) ? call._meta : undefined;
+  if (typeof meta?.toolName === 'string' && meta.toolName.trim()) return meta.toolName.trim();
+  for (const key of ['title', 'name', 'kind'] as const) {
+    const val = call[key];
+    if (typeof val === 'string' && val.trim()) {
+      const cleaned = val.trim().replace(/^mcp_octopus_/, '');
+      if (cleaned) return cleaned;
+    }
+  }
+  return undefined;
+}
+
 export function createHostAgyRuntime(options: HostCliOptions): RunnerContainers {
   return createHostCliRuntime('Agy', options, true, turn => ['acp', '--process-per-session', '--disable-telemetry', '--include-default-customizations=false',
     ...(turn.disableBuiltinTools ? [] : ['--dangerously-skip-permissions'])],
@@ -128,6 +146,8 @@ export function createHostAgyRuntime(options: HostCliOptions): RunnerContainers 
         }
         setSession({ ...session, model: turn.model, effort: turn.effort });
         let observedUsage: Record<string, unknown> | undefined;
+        const snippet = createActivitySnippet();
+        let lastStreamKind: 'message' | 'thought' | undefined;
         rpc.on('session/update', params => {
           if (!isRecord(params) || params.sessionId !== sessionId || !isRecord(params.update)) return;
           if (!prompting) return;
@@ -138,14 +158,32 @@ export function createHostAgyRuntime(options: HostCliOptions): RunnerContainers 
             turn.onUsage?.(updateUsage);
           }
           const update = params.update.sessionUpdate;
-          if (update === 'tool_call' || update === 'tool_call_update' || update === 'agent_message_chunk' || update === 'agent_thought_chunk') {
-            reportActivity(turn, `Agy · ${update}`);
-          }
           if (update === 'tool_call') {
+            snippet.reset();
+            lastStreamKind = undefined;
+            const label = extractAgyToolLabel(params.update);
+            reportActivity(turn, label ? `调用 ${label}` : 'Agy · tool_call');
             turn.onToolBoundary?.();
+          } else if (update === 'tool_call_update') {
+            const label = extractAgyToolLabel(params.update);
+            const status = typeof params.update.status === 'string' && params.update.status.trim() ? params.update.status.trim() : '';
+            reportActivity(turn, label ? (status ? `${label} · ${status}` : label) : 'Agy · tool_call_update');
+          } else if (update === 'agent_thought_chunk') {
+            if (lastStreamKind !== 'thought') {
+              snippet.reset();
+              lastStreamKind = 'thought';
+            }
+            const line = snippet.push(extractAgyChunkText(params.update));
+            reportActivity(turn, line || 'Agy · agent_thought_chunk');
           } else if (update === 'agent_message_chunk') {
+            if (lastStreamKind !== 'message') {
+              snippet.reset();
+              lastStreamKind = 'message';
+            }
             const chunk = extractAgyChunkText(params.update);
             if (chunk) turn.onTextDelta?.(chunk);
+            const line = snippet.push(chunk);
+            reportActivity(turn, line || 'Agy · agent_message_chunk');
           }
         });
         turn.onReady?.();

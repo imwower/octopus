@@ -594,10 +594,13 @@ test('运行：有消息就唤醒，同一 Agent 串行，忙时来的消息再�
   assert.deepEqual(promptIds(two.prompt), [again.id]);
   assert.equal(one.session_id, two.session_id);
   assert.equal(one.model, 'm1');
-  // 请求里只有提供商 id 和本轮令牌，真实 key 留在 daemon（第 6.7.3 节）；自带工具总是保留
+  // 请求里只有提供商 id 和本轮令牌，真实 key 留在 daemon（第 6.7.3 节）；main 禁用宿主自带工具，worker 保留
   assert.equal(one.provider_id, 'prov');
-  assert.equal(one.disableBuiltinTools, false);
+  assert.equal(one.disableBuiltinTools, true);
   assert.equal(w.startsOf('w1.ch1')[0].disableBuiltinTools, false);
+  assert.ok(one.system.includes('宿主 CLI 内置工具已禁用'));
+  assert.ok(!one.system.includes('CLI 自带工具在宿主机上以当前用户权限运行'));
+  assert.ok(w.startsOf('w1.ch1')[0].system.includes('CLI 自带工具在宿主机上以当前用户权限运行'));
   assert.ok(!('key' in one) && !('base_url' in one) && !('builtin_tools' in one));
   assert.ok(one.system.includes(PUBLIC_RULES[0]) && one.system.includes(PUBLIC_RULES[1]));
   assert.ok(!JSON.stringify([one, two]).includes('fake-key'));
@@ -3169,6 +3172,102 @@ test('main 真流式输出：工具边界重置、正常完成自动落库与标
   assert.equal(workerHasTextDelta, true);
   assert.ok(d.store.lastTurn(worker)?.first_delta_at !== null, 'worker 也应记录 first_delta_at');
   assert.deepEqual(pushed.slice(wsBeforeWorker).filter(entry => String(entry.frame.type ?? '').startsWith('stream.')), [], 'worker 不得推送任何 WS stream 帧');
+});
+
+test('main 轮内先 channel.post 后继续干活或产出全新长终稿时恢复流式与自动落库，且不重复发复述或短尾随', async t => {
+  const w = world(t);
+  const d = await w.boot();
+  const pushed: Array<Record<string, unknown>> = [];
+  const origPush = d.daemon.sockets.push.bind(d.daemon.sockets);
+  d.daemon.sockets.push = (text, allow) => {
+    try { pushed.push(JSON.parse(text)); } catch {}
+    return origPush(text, allow);
+  };
+  const mainMessages = () => d.store.search({ project: 'p1', channel: 'ch1' }, { kind: 'message' }, { limit: 100, offset: 0, order: 'asc' }).rows
+    .filter(r => r.origin === 'main' && r.to === 'channel');
+  const streamedText = () => pushed.filter(f => f.type === 'stream.delta').map(f => String(f.delta ?? '')).join('');
+
+  // Case A1: channel.post + inbox.ack（收尾 housekeeping）+ 短尾随 -> 静默抑制
+  pushed.length = 0;
+  w.script('main.ch1', async run => {
+    await run.list();
+    await run.call('channel.post', { channel: 'ch1', body: '最终结论已发送' });
+    await run.call('inbox.ack', { ids: promptIds(run.request.prompt) });
+    run.request.onTextDelta?.('已处理完毕');
+    return COMPLETED;
+  });
+  const m1 = z.object({ id: z.number() }).parse(await d.post('用例A1'));
+  await until(() => statusOf(d.store, m1.id) === 'done' && idle0(d.store, 'main.ch1.local')(), 'A1完成');
+  assert.deepEqual(mainMessages().map(m => m.body), ['最终结论已发送']);
+  assert.equal(streamedText(), '');
+
+  // Case A2: channel.post 长文案 + 紧跟重复复述（>=80字）-> 防重复，不流式不二次落库
+  pushed.length = 0;
+  const longPosted = '这是通过 channel.post 已经完整发给频道的正式巡检报告正文，包含全部节点状态、磁盘余量、核心服务健康检查与告警统计，字数足够长以触发重复检测阈值。';
+  w.script('main.ch1', async run => {
+    await run.list();
+    await run.call('channel.post', { channel: 'ch1', body: longPosted });
+    run.request.onTextDelta?.(longPosted);
+    return COMPLETED;
+  });
+  const m2 = z.object({ id: z.number() }).parse(await d.post('用例A2'));
+  await until(() => statusOf(d.store, m2.id) === 'done' && idle0(d.store, 'main.ch1.local')(), 'A2完成');
+  assert.deepEqual(mainMessages().map(m => m.body), ['最终结论已发送', longPosted]);
+  assert.equal(streamedText(), '');
+
+  // Case B1: channel.post 中间回执 + 后续实质工作（project.get）+ 新终稿 -> 恢复实时流式并自动落库终稿
+  pushed.length = 0;
+  w.script('main.ch1', async run => {
+    await run.list();
+    await run.call('channel.post', { channel: 'ch1', body: '收到，正在巡检' });
+    await run.call('project.get', { summary: true });
+    run.request.onTextDelta?.('巡检完成：');
+    await pause(40);
+    run.request.onTextDelta?.('全部服务健康。');
+    await pause(40);
+    return COMPLETED;
+  });
+  const m3 = z.object({ id: z.number() }).parse(await d.post('用例B1'));
+  await until(() => statusOf(d.store, m3.id) === 'done' && idle0(d.store, 'main.ch1.local')(), 'B1完成');
+  const msgsAfterB1 = mainMessages();
+  assert.deepEqual(msgsAfterB1.map(m => m.body), ['最终结论已发送', longPosted, '收到，正在巡检', '巡检完成：全部服务健康。']);
+  assert.equal(streamedText(), '巡检完成：全部服务健康。');
+  const endB1 = [...pushed].reverse().find(f => f.type === 'stream.end');
+  assert.equal(endB1?.message_id, msgsAfterB1[3].id);
+
+  // Case B2: channel.post 中间回执 + 无额外工具但产出全新实质长终稿（>=80字且不重复）-> 恢复流式并自动落库
+  pushed.length = 0;
+  const freshReport = '以下是完整分析报告：一、过去 24 小时核心接口响应耗时均低于 80 毫秒；二、数据库连接池峰值占用 34%，无慢查询堆积；三、队列消费无积压，本次巡检未发现阻塞项。';
+  w.script('main.ch1', async run => {
+    await run.list();
+    await run.call('channel.post', { channel: 'ch1', body: '收到，开始汇总分析' });
+    run.request.onTextDelta?.(freshReport.slice(0, 40));
+    run.request.onTextDelta?.(freshReport.slice(40));
+    await pause(40);
+    return COMPLETED;
+  });
+  const m4 = z.object({ id: z.number() }).parse(await d.post('用例B2'));
+  await until(() => statusOf(d.store, m4.id) === 'done' && idle0(d.store, 'main.ch1.local')(), 'B2完成');
+  const msgsAfterB2 = mainMessages();
+  assert.equal(msgsAfterB2[msgsAfterB2.length - 1].body, freshReport);
+  assert.equal(streamedText(), freshReport);
+
+  // Case B3: channel.post 中间回执 + 实质工作 + 再次 channel.post 终稿 + 短尾随 -> 不重复发短尾随
+  pushed.length = 0;
+  w.script('main.ch1', async run => {
+    await run.list();
+    await run.call('channel.post', { channel: 'ch1', body: '开始复核' });
+    await run.call('project.get', { summary: true });
+    run.request.onTextDelta?.('准备发送终稿');
+    await run.call('channel.post', { channel: 'ch1', body: '二次显式发送的终稿' });
+    run.request.onTextDelta?.('已发到频道');
+    return COMPLETED;
+  });
+  const m5 = z.object({ id: z.number() }).parse(await d.post('用例B3'));
+  await until(() => statusOf(d.store, m5.id) === 'done' && idle0(d.store, 'main.ch1.local')(), 'B3完成');
+  const msgsAfterB3 = mainMessages();
+  assert.deepEqual(msgsAfterB3.slice(-2).map(m => m.body), ['开始复核', '二次显式发送的终稿']);
+  assert.ok(!pushed.some(f => f.type === 'stream.delta' && f.delta === '已发到频道'));
 });
 
 test('P1-1：事件生成期间被取消订阅时安全结单且外层 finally 清理流气泡，不卡死频道 main', async t => {

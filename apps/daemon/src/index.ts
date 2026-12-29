@@ -382,7 +382,7 @@ function decodeSafeParam(raw: string): string | null {
 // 一个实例服务所有调用者：用户凭登录会话，Agent 凭 daemon 签发的令牌，都由服务端认定，不从请求内容读取。
 // 带 vnc 时 /browser/vnc/<id> 升级为二进制 WebSocket，和 /ws 一样只认同源的用户会话。
 export function createDaemon({ auth, mailbox, web, pingMs, turns, onMcpCall, onAgentTool, onSocketOpen, uiBridge, uiStore, log, peer, dynamic, enabled, disabledReason, visible = () => true, discoverScope, version = () => BUILTIN_VERSION, modelProxy, vnc, assets, maxUploadBytes, revealCredential }: {
-  auth: Auth; mailbox?: Mailbox; web?: string; pingMs?: number; turns?: Pick<Turns, 'allows' | 'listed' | 'called' | 'handled'> & Partial<Pick<Turns, 'channelPosted' | 'markPeerCompleted' | 'markDispatchedWork' | 'settle' | 'settleChannelPost' | 'settleOutbox' | 'markProgressed' | 'markWaitingApproval' | 'newQueued' | 'isSleeping' | 'triggeredBy'>>; onMcpCall?: (call: McpCall) => void; log?: Pick<Log, 'write'>; modelProxy?: ModelProxy;
+  auth: Auth; mailbox?: Mailbox; web?: string; pingMs?: number; turns?: Pick<Turns, 'allows' | 'listed' | 'called' | 'handled'> & Partial<Pick<Turns, 'channelPosted' | 'markPostChannelWork' | 'markPeerCompleted' | 'markDispatchedWork' | 'settle' | 'settleChannelPost' | 'settleOutbox' | 'markProgressed' | 'markWaitingApproval' | 'newQueued' | 'isSleeping' | 'triggeredBy'>>; onMcpCall?: (call: McpCall) => void; log?: Pick<Log, 'write'>; modelProxy?: ModelProxy;
   assets?: { store: Store; root: string };
   maxUploadBytes?: () => number;
   revealCredential?: (id: string) => RevealedCredential | null;
@@ -791,8 +791,10 @@ export function createDaemon({ auth, mailbox, web, pingMs, turns, onMcpCall, onA
 
   // 信箱读取/领取只是接单动作，不视作业务推进；inbox.ack 只在真把 claimed 改成 done 时由信箱记推进，重复 ack 不算。
   const NON_PROGRESS_CMDS = new Set(['inbox.read', 'inbox.claim', 'inbox.ack']);
+  // channel.post 之后仅做收尾/结单类的调用不恢复流式与自动落库，其余实质调用则恢复。
+  const POST_CHANNEL_HOUSEKEEPING = new Set(['channel.post', 'inbox.ack', 'agent.sleep', 'peer.complete']);
 
-  function recordAction(name: string, caller: string, signal: AbortSignal | undefined, result?: unknown) {
+  function recordAction(name: string, caller: string, signal: AbortSignal | undefined, result?: unknown, args?: unknown) {
     if (signal?.aborted) return;
     const role = roleOf(caller);
     if (isSettlementAction(name, role)) {
@@ -808,7 +810,12 @@ export function createDaemon({ auth, mailbox, web, pingMs, turns, onMcpCall, onA
     } else if (!NON_PROGRESS_CMDS.has(name) && (name !== 'agent.resume' || (isObject(result) && result.resumed === true))) {
       turns?.markProgressed?.(caller);
     }
-    if (role === 'main' && name === 'channel.post') turns?.channelPosted?.(caller);
+    if (role === 'main' && name === 'channel.post') {
+      const postedBody = isObject(args) && typeof args.body === 'string' ? args.body : undefined;
+      turns?.channelPosted?.(caller, postedBody);
+    } else if (role === 'main' && !POST_CHANNEL_HOUSEKEEPING.has(name)) {
+      turns?.markPostChannelWork?.(caller);
+    }
     if (role === 'main' && name === 'peer.complete') turns?.markPeerCompleted?.(caller);
     if (role === 'main' && (name === 'worker.spawn' || name === 'peer.delegate')) turns?.markDispatchedWork?.(caller);
   }
@@ -857,15 +864,18 @@ export function createDaemon({ auth, mailbox, web, pingMs, turns, onMcpCall, onA
         return invalidArgs('query 须为字符串，limit 须为正整数，offset 须为非负整数');
       }
       result = catalog.discover({ query, limit, offset }, caller);
+      if (!signal?.aborted && roleOf(caller) === 'main') turns?.markPostChannelWork?.(caller);
     } else if (entry === 'describe') {
       if (body.host !== undefined && (typeof body.host !== 'string' || !body.host)) return invalidArgs('host 须为非空字符串');
       const host = body.host;
       const hasName = body.name !== undefined;
       const hasNames = body.names !== undefined;
       if (hasName === hasNames) return invalidArgs('name 和 names 须二选一');
+      let hasSubstantiveDescribe = false;
       if (hasName) {
         if (typeof body.name !== 'string' || !body.name.trim()) return invalidArgs('name 须为非空字符串');
         result = catalog.describe(body.name, caller, host);
+        hasSubstantiveDescribe = !('error' in result) && !POST_CHANNEL_HOUSEKEEPING.has(body.name);
       } else {
         if (!Array.isArray(body.names) || body.names.length < 1 || body.names.length > BATCH_MAX ||
             body.names.some(item => typeof item !== 'string' || !item.trim())) {
@@ -879,7 +889,9 @@ export function createDaemon({ auth, mailbox, web, pingMs, turns, onMcpCall, onA
               : { name: itemName, ok: true as const, command: described };
           }),
         }, fits);
+        hasSubstantiveDescribe = body.names.some(itemName => !POST_CHANNEL_HOUSEKEEPING.has(itemName));
       }
+      if (!signal?.aborted && hasSubstantiveDescribe && roleOf(caller) === 'main') turns?.markPostChannelWork?.(caller);
     } else if (entry === 'execute_batch') {
       const { calls, mode = 'parallel', batch_id } = body;
       if (mode !== 'parallel' && mode !== 'sequential') return invalidArgs('mode 须为 parallel 或 sequential');
@@ -919,7 +931,7 @@ export function createDaemon({ auth, mailbox, web, pingMs, turns, onMcpCall, onA
           const uncertain = res.error.uncertain === true;
           return { index, name: callItem.name, request_id: requestId, ok: false, ...(uncertain ? { state: 'uncertain' as const, uncertain: true as const } : {}), error: res.error };
         }
-        recordAction(callItem.name, caller, signal, res.result);
+        recordAction(callItem.name, caller, signal, res.result, callItem.arguments);
         return { index, name: callItem.name, request_id: requestId, ok: true, data: res.result };
       };
       let results: BatchItemResult[];
@@ -953,7 +965,7 @@ export function createDaemon({ auth, mailbox, web, pingMs, turns, onMcpCall, onA
       } else {
         result = executed.res;
         if (!('error' in result)) {
-          recordAction(name, caller, signal, result.result);
+          recordAction(name, caller, signal, result.result, args);
         }
       }
     }

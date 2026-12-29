@@ -183,7 +183,7 @@ export function activityPanel(ctx, tools) {
       ? (resolvedErr?.messageIsErr ? '' : translateReason(a.pause_message))
       : needsRetry
         ? (stopErr ? '' : translateReason(persistedReason))
-        : activity?.summary;
+        : (activity?.summary || activity?.line);
     const desk = a.role === 'worker' && desktops?.find(d => d.owner === a.address);
     const wake = st === 'sleeping' ? fmtTime(a.sleep_until) : '';
     const desktopStatus = desk ? (desk.status === 'running' ? '工作台运行中' : '工作台已停止') : '';

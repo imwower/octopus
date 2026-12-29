@@ -197,6 +197,21 @@ function boot(base, { hash = '', search = '', lang = 'zh', cookie: session = '',
     const vnc = fakeRfb && /data-vnc="([^"]+)" data-br-name="([^"]+)" data-scope="([^"]*)"/.exec(root.innerHTML);
     return vnc ? { dataset: { vnc: vnc[1], brName: vnc[2], scope: vnc[3] }, append() {} } : null;
   };
+  const runbarLiveNode = () => {
+    const re = /(<span class="runbar-live" id="runbar-live" translate="no">)([\s\S]*?)(<\/span>)/;
+    if (!re.test(root.innerHTML)) return null;
+    const decode = s => s.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&amp;/g, '&');
+    const encode = s => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+    return {
+      get textContent() {
+        const m = re.exec(root.innerHTML);
+        return m ? decode(m[2]) : '';
+      },
+      set textContent(value) {
+        root.innerHTML = root.innerHTML.replace(re, (_, open, _old, close) => `${open}${encode(value)}${close}`);
+      },
+    };
+  };
   const autoSlot = () => {
     const html = root.innerHTML;
     const match = /data-br-autostart="([^"]+)"/.exec(html);
@@ -236,7 +251,7 @@ function boot(base, { hash = '', search = '', lang = 'zh', cookie: session = '',
         const props = new Map();
         return { dataset: {}, lang: '', style: { setProperty: (k, v) => props.set(k, String(v)), removeProperty: k => props.delete(k), getPropertyValue: k => props.get(k) || '' } };
       })(), title: '', activeElement: null, visibilityState: 'visible',
-      querySelector: s => (s === '#root' ? root : s === '#tl-scroll' ? (typeof tlScroll === 'function' ? tlScroll(root.innerHTML) : tlScroll) : s === '[data-vnc]' ? slot() : s === '[data-br-autostart]' ? autoSlot() : s === '.panel-body' && root.innerHTML.includes('id="activity-body"') ? panelNode() : s === '.modal-pg .pg-items, .app-wizard-list' ? pgListNode() : querySelector?.(s, root.innerHTML) ?? (s in fields || (/^#(?:side-(?:open|close)|prov-[\w-]+)$/.test(s) && root.innerHTML.includes(`id="${s.slice(1)}"`)) ? node(s) : null)), querySelectorAll: () => [], getElementById: () => null, addEventListener: (k, f) => { docOn[k] = f; },
+      querySelector: s => (s === '#root' ? root : s === '#runbar-live' ? runbarLiveNode() : s === '#tl-scroll' ? (typeof tlScroll === 'function' ? tlScroll(root.innerHTML) : tlScroll) : s === '[data-vnc]' ? slot() : s === '[data-br-autostart]' ? autoSlot() : s === '.panel-body' && root.innerHTML.includes('id="activity-body"') ? panelNode() : s === '.modal-pg .pg-items, .app-wizard-list' ? pgListNode() : querySelector?.(s, root.innerHTML) ?? (s in fields || (/^#(?:side-(?:open|close)|prov-[\w-]+)$/.test(s) && root.innerHTML.includes(`id="${s.slice(1)}"`)) ? node(s) : null)), querySelectorAll: () => [], getElementById: () => null, addEventListener: (k, f) => { docOn[k] = f; },
     },
     navigator: { clipboard: { async writeText(text) { copied.push(text); } } },
     console: { log() {}, warn: (...a) => problems.push(a.join(' ')), error: (...a) => problems.push(a.map(String).join(' ')) },
@@ -860,9 +875,10 @@ test('频道状态栏：角色强度、活动推送、暂停恢复和急停', { 
   b.push(frame);
   b.push({ ...activity, kind: 'output', line: '<done>' });
   b.flushFrame();
-  assert.equal(b.html(), `${beforeOutput}<!-- 保留本地 DOM -->`);
+  assert.ok(b.html().endsWith('<!-- 保留本地 DOM -->'), 'output 活动帧应局部更新 #runbar-live，不重建整页 DOM');
   assert.match(b.html(), /is-running[^]*class="runbar-core"><code translate="no">main<\/code> <span>处理中<\/span><\/span><span class="runbar-summary" translate="no">· 读取文档<\/span><span class="runbar-elapsed">· <span id="elapsed"/);
-  assert.doesNotMatch(b.html(), /&lt;done&gt;|runbar-output/);
+  assert.match(b.html(), /<span class="runbar-live" id="runbar-live" translate="no">&lt;done&gt;<\/span>/);
+  assert.equal(b.html().replace('&lt;done&gt;', ''), `${beforeOutput}<!-- 保留本地 DOM -->`);
 
   // 仅 worker 运行中、main 空闲未暂停时，#run-pause 保持可点击
   const workerAddr = `w1.${channel}.local`;
@@ -892,6 +908,10 @@ test('频道状态栏：角色强度、活动推送、暂停恢复和急停', { 
   b.push({ ...frame, running_since: null, sleep_until: new Date(Date.now() + 60_000).toISOString() });
   b.flushFrame();
   assert.match(b.html(), /is-sleeping[^]*>main<\/code> · <span translate="no">[^<]+<\/span>/);
+  assert.doesNotMatch(b.html(), /runbar-live/);
+  b.push({ ...frame, running_since: null, sleep_until: null, paused_report: null });
+  b.flushFrame();
+  assert.doesNotMatch(b.html(), /runbar-live/);
   for (const pause_code of ['manual', 'no_model', 'model_unrecognized', 'auth_required', 'auth_expired', 'quota_exceeded']) {
     b.push({ ...frame, running_since: null, paused_report: 12345, pause_code, pause_message: '提供商认证失败' });
     b.flushFrame();

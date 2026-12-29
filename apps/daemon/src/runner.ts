@@ -118,8 +118,9 @@ export function createTurns(store: Store, now = () => new Date()) {
     notifiedQueuedIds: Set<number>;
     outboxSettlements: Map<number, number[]>;
     waitingApprovalIds: Set<number>;
-    onChannelPost?: () => void;
+    onChannelPost?: (body?: string) => void;
     onPeerComplete?: () => void;
+    onPostChannelWork?: () => void;
     trigger?: PendingEvent;
     failure?: ProxyFailure;
     users: Set<string>;
@@ -168,7 +169,7 @@ export function createTurns(store: Store, now = () => new Date()) {
     }
   }
   return {
-    begin(address: string, id: number, chains: string[], provider?: string, trigger?: PendingEvent, onChannelPost?: () => void, messageIds: readonly number[] = [], users: readonly string[] = [], causalInputs?: readonly CausalInput[], onPeerComplete?: () => void, triggeredBy?: string | null) {
+    begin(address: string, id: number, chains: string[], provider?: string, trigger?: PendingEvent, onChannelPost?: (body?: string) => void, messageIds: readonly number[] = [], users: readonly string[] = [], causalInputs?: readonly CausalInput[], onPeerComplete?: () => void, triggeredBy?: string | null, onPostChannelWork?: () => void) {
       const userSet = new Set<string>(users.filter(u => u.startsWith('user:')));
       if (userSet.size === 0) {
         for (const mid of messageIds) {
@@ -193,7 +194,7 @@ export function createTurns(store: Store, now = () => new Date()) {
         workerDispatches: [] as CausalInput[],
         provider, listed: false, called: false, sleeping: false, handled: false, progressed: false, posted: false, peerCompleted: false, dispatchedWork: false,
         unsettledIds: new Set(messageIds), readMessageIds: new Set<number>(), absorbedIds: new Set<number>(), notifiedQueuedIds: new Set(messageIds),
-        outboxSettlements: new Map<number, number[]>(), waitingApprovalIds: new Set<number>(), onChannelPost, onPeerComplete, trigger, users: userSet,
+        outboxSettlements: new Map<number, number[]>(), waitingApprovalIds: new Set<number>(), onChannelPost, onPeerComplete, onPostChannelWork, trigger, users: userSet,
         triggeredBy: resolvedTriggeredBy,
       };
       if (causalInputs) {
@@ -343,11 +344,16 @@ export function createTurns(store: Store, now = () => new Date()) {
       for (const row of fresh) turn.notifiedQueuedIds.add(row.id);
       return fresh.map(row => ({ id: row.id, from: row.from }));
     },
-    channelPosted(caller: string) {
+    channelPosted(caller: string, body?: string) {
       const turn = active.get(caller);
       if (!turn) return;
       turn.posted = true;
-      turn.onChannelPost?.();
+      turn.onChannelPost?.(body);
+    },
+    markPostChannelWork(caller: string) {
+      const turn = active.get(caller);
+      if (!turn) return;
+      turn.onPostChannelWork?.();
     },
     markPeerCompleted(caller: string) {
       const turn = active.get(caller);
@@ -572,11 +578,29 @@ export function systemPrompt(agent: Agent, duties = BUILTIN_DUTIES[agent.role].j
     : [];
   return [duties, ...RUNTIME_ROLE_HINTS[agent.role], ...autoRunLines, ...PUBLIC_RULES, ...RUNTIME_PUBLIC_RULES,
     '需要定制当前用户系统界面或页面协助操作时，先调用 ui.manifest 获取前端变量、沙盒能力（js / runtime:wasm）与数据源契约，再用 ui.snapshot/ui.navigate/ui.act/ui.draft_save 预览，并经 ui.confirm 交由真人审批拍板；自定义视图与挂件优先显式声明 scope（channel.top 默认排除跨节点协作频道，除非显式包含 channel_kinds: ["peer"]）；壁纸、主题与布局切换优先用 presets + apply_preset（ui.preset_apply）确定性执行，不要发聊天 [视图操作]；常规界面优先 HTML/CSS，3D/粒子等重型图形用单线程 WebGL2 <canvas> 搭轻量 HTML HUD 浮层并保持局域网 HTTP 兼容。',
-    'CLI 自带工具在宿主机上以当前用户权限运行。',
+    agent.role === 'main'
+      ? '宿主 CLI 内置工具已禁用，本角色只能通过 Octopus MCP 工具进行调度、查询与沟通。'
+      : 'CLI 自带工具在宿主机上以当前用户权限运行。',
     `你是 Octopus 里的 Agent，地址 ${agent.address}，在频道 ${agent.channel}。本频道的 main 是 ${main}。`,
     ...(appContext ? [appContext] : []),
     ...(skillContext ? [skillContext] : []),
   ].join('\n');
+}
+
+const SUBSTANTIAL_POST_FOLLOWUP_CHARS = 80;
+function normalizeReplyText(text: string): string {
+  return sanitizeChannelBody(text).replace(/\s+/g, ' ').trim();
+}
+function isDuplicateOfPosted(candidate: string, posted: readonly string[]): boolean {
+  const norm = normalizeReplyText(candidate);
+  if (!norm) return true;
+  return posted.some(prev => {
+    if (!prev) return false;
+    if (norm === prev) return true;
+    if (norm.length >= 12 && prev.includes(norm)) return true;
+    if (prev.length >= 20 && norm.includes(prev) && norm.length - prev.length < 40) return true;
+    return false;
+  });
 }
 
 export function createRunner({ store, mailbox, daemon, turns, models, providers, config, runtimes, shell, apps, url, scanMs = 30_000, heartbeatMs = 30_000, coalesceMs, userCoalesceMs = coalesceMs ?? 30, internalCoalesceMs = coalesceMs ?? 20, maxBatchSize = 20, turnTimeoutMs = 30 * 60_000, unhandledRetries = 1, streamFlushMs = 30, backoffMs = DEFAULT_BACKOFF_MS, unreachableBackoffMs = UNREACHABLE_BACKOFF_MS, now = () => new Date(), log, completePeerRun, onPresenceClear }: RunnerOptions) {
@@ -999,7 +1023,9 @@ export function createRunner({ store, mailbox, daemon, turns, models, providers,
     let timedOut = false;
     let observedUsage: Record<string, unknown> | undefined;
     let finalText = '';
-    let settledExplicitly = false;
+    let settledByPeer = false;
+    let mutedAfterPost = false;
+    const postedBodies: string[] = [];
     const isPeerChannel = store.getChannel(agent.channel)?.source?.kind === 'peer';
     const stream: ActiveStream | undefined = streamEnabled
       ? { project: agent.project, channel: agent.channel, stream_id: `turn_${turn.id}`, from: agent.address, seq: 0, text: '', emittedText: '', pendingDelta: '', posted: false, started: false }
@@ -1071,9 +1097,11 @@ export function createRunner({ store, mailbox, daemon, turns, models, providers,
         turnChains,
         resolved.provider.id,
         nonSystemTrigger,
-        agent.role === 'main' ? () => {
-          if (!isPeerChannel) settledExplicitly = true;
+        agent.role === 'main' ? (body?: string) => {
+          const norm = typeof body === 'string' ? normalizeReplyText(body) : '';
+          if (norm) postedBodies.push(norm);
           finalText = '';
+          if (!isPeerChannel) mutedAfterPost = true;
           if (stream) {
             stream.posted = true;
             resetStream(stream);
@@ -1083,11 +1111,20 @@ export function createRunner({ store, mailbox, daemon, turns, models, providers,
         triggerUsers,
         causalInputs,
         agent.role === 'main' ? () => {
-          settledExplicitly = true;
+          settledByPeer = true;
           finalText = '';
           if (stream) resetStream(stream);
         } : undefined,
         turn.triggered_by,
+        agent.role === 'main' ? () => {
+          if (settledByPeer || !mutedAfterPost) return;
+          mutedAfterPost = false;
+          finalText = '';
+          if (stream) {
+            stream.posted = false;
+            resetStream(stream);
+          }
+        } : undefined,
       );
       if (inlinedIds.length) turns.markRead(agent.address, inlinedIds);
       // 停止意图可能在上面的 await 期间提交了：这时不启动 CLI。
@@ -1122,8 +1159,22 @@ export function createRunner({ store, mailbox, daemon, turns, models, providers,
             firstDeltaMarked = true;
             store.markFirstDelta(turn.id, now().toISOString());
           }
-          if (agent.role !== 'main' || settledExplicitly) return;
+          if (agent.role !== 'main' || settledByPeer) return;
           finalText += chunk;
+          if (mutedAfterPost) {
+            const normalized = normalizeReplyText(finalText);
+            if (normalized.length < SUBSTANTIAL_POST_FOLLOWUP_CHARS || isDuplicateOfPosted(finalText, postedBodies)) {
+              return;
+            }
+            mutedAfterPost = false;
+            if (stream) {
+              stream.posted = false;
+              stream.text = finalText;
+              stream.pendingDelta = finalText;
+              flushStream(stream);
+            }
+            return;
+          }
           if (!stream || stream.posted) return;
           stream.text += chunk;
           stream.pendingDelta += chunk;
@@ -1141,7 +1192,7 @@ export function createRunner({ store, mailbox, daemon, turns, models, providers,
           observedUsage = usage;
         };
         const onToolBoundary = agent.role === 'main' ? () => {
-          if (settledExplicitly || revoked) return;
+          if (settledByPeer || revoked) return;
           finalText = '';
           if (stream && !stream.posted) resetStream(stream);
         } : undefined;
@@ -1162,7 +1213,7 @@ export function createRunner({ store, mailbox, daemon, turns, models, providers,
             }
           : undefined;
         const execution = selected.start({
-          signal: abort.signal, disableBuiltinTools: false, agent, provider_id: resolved.provider.id, session_id: record.session_id, model: resolved.model, effort, system: systemPrompt(agent, duties, buildAppIndex(store, agent, appAvailability), autoRun, buildSkillIndex(store, agent.project)), url: url(), token, prompt, revoke,
+          signal: abort.signal, disableBuiltinTools: agent.role === 'main', agent, provider_id: resolved.provider.id, session_id: record.session_id, model: resolved.model, effort, system: systemPrompt(agent, duties, buildAppIndex(store, agent, appAvailability), autoRun, buildSkillIndex(store, agent.project)), url: url(), token, prompt, revoke,
           onReady,
           onOutput: line => { if (activity.get(agent.address) === live) output(agent.address, line); },
           onTextDelta,
@@ -1189,6 +1240,8 @@ export function createRunner({ store, mailbox, daemon, turns, models, providers,
     const posted = (finished?.posted ?? false) || (stream?.posted ?? false);
     const peerCompleted = finished?.peerCompleted ?? false;
     const streamActive = Boolean(stream && (stream.started || activeStreams.get(agent.channel) === stream));
+    const suppressFinalText = settledByPeer || peerCompleted || mutedAfterPost
+      || (postedBodies.length > 0 && isDuplicateOfPosted(finalText, postedBodies));
     return {
       ...exit,
       runtime: handle.runtime,
@@ -1202,7 +1255,7 @@ export function createRunner({ store, mailbox, daemon, turns, models, providers,
       unsettledIds: finished?.unsettledIds ?? new Set<number>(),
       readMessageIds: finished?.readMessageIds ?? new Set<number>(),
       waitingApprovalIds: finished?.waitingApprovalIds ?? new Set<number>(),
-      finalText: (isPeerChannel ? peerCompleted : (posted || peerCompleted)) ? '' : finalText,
+      finalText: suppressFinalText ? '' : finalText,
       streamId: stream?.stream_id,
       streamActive,
       timedOut,
@@ -1499,7 +1552,7 @@ export function createRunner({ store, mailbox, daemon, turns, models, providers,
             || exit.waitingApprovalIds.size > 0
             || store.waitingCalls().some(r => r.from === address && r.authorization === null);
           const rawReply = !hasWaitingApproval && !eventWithdrawn && agent.role === 'main'
-            && (isPeerChannel ? !exit.peerCompleted : !exit.posted && !exit.peerCompleted)
+            && !exit.peerCompleted
             ? exit.finalText.trim()
             : '';
           const sanitizedReply = rawReply ? sanitizeChannelBody(rawReply) : '';
