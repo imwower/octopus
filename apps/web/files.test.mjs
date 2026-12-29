@@ -5836,6 +5836,8 @@ test('全局用户、多人群聊与按需授权：三语文案覆盖且 EN/JA �
     ['3 条授权', '3 grants', '権限 3 件'],
     ['2 位成员', '2 members', 'メンバー 2 人'],
     ['2人', '2', '2人'],
+    ['单人频道', 'Private channel', 'プライベートチャンネル'],
+    ['多人频道（2人）', 'Shared channel (2)', '共有チャンネル（2人）'],
     ['Alice 申请创建项目权限', 'Alice requests permission to create projects', 'Alice がプロジェクト作成権限を申請しています'],
     ['Alice 申请创建频道权限', 'Alice requests permission to create channels', 'Alice がチャンネル作成権限を申請しています'],
     ['Alice 申请创建定时任务权限', 'Alice requests "Create schedules" permission', 'Alice が定期タスク作成権限を申請しています'],

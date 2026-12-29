@@ -7194,7 +7194,8 @@ test('全局用户、多人群聊与统一预授权/审批端到端烟测', { ti
   ownerUi.push({ type: 'channel.updated', channel: normalCh });
   await ownerUi.until(/^(?![^]*助手已静音（人工接管中）)/, '恢复正常群聊模式');
   assert.doesNotMatch(ownerUi.html(), /composer-group-bar|直接发送仅成员可见|composer-mention|data-act="mention-bot"/, '正常群聊不显示提示行且已移除固定 @机器人 按钮');
-  assert.match(ownerUi.html(), /class="ch-badge"[^>]*>2人<\/span>/);
+  assert.doesNotMatch(ownerUi.html(), /class="ch-badge"[^>]*>\d+人<\/span>/, '侧栏频道不再显示人数胶囊');
+  assert.match(ownerUi.html(), new RegExp(`data-id="${acmeCh.id}"[^>]*>\\s*<span class="hash is-shared" role="img" aria-label="多人频道（2人）" title="多人频道（2人）">#<\\/span>`), '多人频道侧栏前缀显示 #');
 
   // 右侧抽屉「成员」页签：多人频道排首位并展示机器人/成员/管理按钮；单人频道不渲染成员页签并回退状态
   ownerUi.act('panel');
@@ -7208,6 +7209,8 @@ test('全局用户、多人群聊与统一预授权/审批端到端烟测', { ti
   await other('channel.post', { channel: billingCh.id, body: '单人频道自发消息' });
   ownerUi.act('open', { id: billingCh.id });
   await ownerUi.until(/class="msg me"[^]*class="msg-sender"[^>]*>Admin<\/strong>[^]*单人频道自发消息/, '单人频道自己消息同样显示发送者名称');
+  assert.doesNotMatch(ownerUi.html(), /class="ch-badge"[^>]*>\d+人<\/span>/, '单人频道侧栏不显示人数胶囊');
+  assert.match(ownerUi.html(), new RegExp(`data-id="${billingCh.id}"[^>]*>\\s*<span class="hash is-private" role="img" aria-label="单人频道" title="单人频道"><svg\\b`), '单人频道侧栏前缀显示锁图标');
   ownerUi.act('panel');
   await ownerUi.until(/id="activity-tab-status"[^>]*aria-selected="true"/, '单人频道抽屉默认状态页签');
   assert.doesNotMatch(ownerUi.html(), /id="activity-tab-members"/, '单人频道不显示成员页签');

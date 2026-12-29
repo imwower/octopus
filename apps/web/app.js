@@ -3246,10 +3246,13 @@ function sidebar(entering = false, projPanelEntering = false, sideExpanding = fa
       ${p ? `<div class="nav-sect"><span>频道</span><button class="icon" id="newch-btn" data-act="newch" data-ai-id="sidebar.new_channel" data-ai-safe-click="open_form" aria-label="新建频道">${I.plus}</button></div>
       ${activeChannelsOf(p.id).map(c => {
         const pinned = isPinnedChannel(c);
-        const groupBadge = (c.member_count ?? 0) > 1 ? `<span class="ch-badge" aria-label="${c.member_count} 位成员">${c.member_count}人</span>` : '';
+        const memberCount = Number(c.member_count) || 0;
+        const chPrefix = memberCount > 1
+          ? `<span class="hash is-shared" role="img" aria-label="多人频道（${memberCount}人）" title="多人频道（${memberCount}人）">#</span>`
+          : `<span class="hash is-private" role="img" aria-label="单人频道" title="单人频道">${I.lock}</span>`;
         const mutedBadge = c.trigger_mode === 'muted' ? '<span class="ch-badge is-muted" aria-label="已静音">静音</span>' : '';
         return `<div class="nav-ch-row${pinned ? ' is-pinned' : ''}"><button class="nav-item ch" data-act="open" data-id="${esc(c.id)}" aria-current="${P.view === 'channel' && P.active === c.id && !P.canvasStage ? 'page' : 'false'}">
-        <span class="hash">#</span><span class="ellip" translate="no">${esc(c.name)}</span>${groupBadge}${mutedBadge}${isRunning(c.id) ? '<span class="pulse channel-running" aria-label="处理中"></span>' : ''}${c.unread ? `<span class="count" aria-label="${c.unread} 条未读">${c.unread}</span>` : ''}</button>${canManageProj ? `<button type="button" class="icon ch-pin-btn" data-act="ch-pin" data-id="${esc(c.id)}" aria-label="${pinned ? '取消固定' : '固定频道'}" aria-pressed="${pinned}"${P.busy[`ch-pin:${c.id}`] ? ' disabled' : ''}>${I.pin}</button>` : ''}</div>`;
+        ${chPrefix}<span class="ellip" translate="no">${esc(c.name)}</span>${mutedBadge}${isRunning(c.id) ? '<span class="pulse channel-running" aria-label="处理中"></span>' : ''}${c.unread ? `<span class="count" aria-label="${c.unread} 条未读">${c.unread}</span>` : ''}</button>${canManageProj ? `<button type="button" class="icon ch-pin-btn" data-act="ch-pin" data-id="${esc(c.id)}" aria-label="${pinned ? '取消固定' : '固定频道'}" aria-pressed="${pinned}"${P.busy[`ch-pin:${c.id}`] ? ' disabled' : ''}>${I.pin}</button>` : ''}</div>`;
       }).join('')}
       ${(() => {
         const pinned = P.pinnedCanvasesByProject[p.id]?.items ?? [];
