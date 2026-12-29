@@ -4000,25 +4000,34 @@ test('Gen UI 聊天内交互块：渲染、决策点击锁定、表单校验与�
   assert.match(b.html(), /class="genui-bar-svg"/);
   assert.doesNotMatch(b.html(), /class="genui[^"]*"[^>]*style=/);
 
-  // 点击决策按钮：立即锁定并回流用户回复消息
+  const meBubbles = html => html.split('<div class="msg ').slice(1).filter(s => /^me(?:\s|")/.test(s));
+  const initialMeCount = meBubbles(b.html()).length;
+
+  // 点击决策按钮：立即锁定卡片状态栏，不额外渲染独立用户回显气泡
   b.act('genui-action', { msg: String(actionMsg.id), action: 'canary' });
   await b.until(new RegExp(`class="genui is-locked" data-genui-msg="${actionMsg.id}"`), '决策块锁定');
   assert.match(b.html(), /已选择：灰度发布/);
+  assert.equal(meBubbles(b.html()).length, initialMeCount);
+  assert.equal(meBubbles(b.html()).some(s => s.includes('已选择：灰度发布')), false);
 
   // 表单缺必填项：显示校验错误且不锁定
   b.act('genui-submit', { msg: String(formMsg.id) });
   assert.match(b.html(), /请填写必填项/);
 
-  // 填写必填项并提交：锁定并回流用户回复消息
+  // 填写必填项并提交：原地锁定卡片，不额外渲染独立用户回显气泡
   b.root.on.input({ target: { value: '紧急修复', dataset: { genuiField: 'reason', genuiType: 'text' }, closest: s => (s === '[data-genui-form]' ? { dataset: { genuiForm: String(formMsg.id) }, closest: () => null } : null) } });
   b.act('genui-submit', { msg: String(formMsg.id) });
   await b.until(new RegExp(`class="genui is-locked" data-genui-msg="${formMsg.id}"`), '表单块锁定');
   assert.match(b.html(), /已提交：说明：紧急修复；通知：否/);
+  assert.equal(meBubbles(b.html()).length, initialMeCount);
+  assert.equal(meBubbles(b.html()).some(s => s.includes('已提交：说明：紧急修复')), false);
 
-  // 模拟刷新页面：重新加载时间线后两块都保持锁定态
+  // 模拟刷新页面：重新加载时间线后两块都保持锁定态，且不渲染重复的 ui_answer 用户气泡
   const b2 = boot(base, { cookie: b.cookie });
   await b2.until(new RegExp(`class="genui is-locked" data-genui-msg="${actionMsg.id}"`), '刷新后决策块保持锁定');
   assert.match(b2.html(), new RegExp(`class="genui is-locked" data-genui-msg="${formMsg.id}"`));
+  assert.equal(meBubbles(b2.html()).length, initialMeCount);
+  assert.equal(meBubbles(b2.html()).some(s => s.includes('已选择：灰度发布') || s.includes('已提交：说明：紧急修复')), false);
   assert.deepEqual(b.problems, []);
   assert.deepEqual(b2.problems, []);
 });
@@ -4088,6 +4097,31 @@ test('界面：Gen UI 乱序 message.update、旧历史快照不倒退锁定态�
   b.push({ type: 'message.update', message: { id: msg.id, channel: ch.id, kind: 'message', from: `chat.${ch.id}.local`, body: '请选择策略', created_at: msg.created_at, origin: 'chat', ui: msg.ui } });
   b.flushFrame();
   assert.match(b.html(), new RegExp(`class="genui is-locked" data-genui-msg="${msg.id}"`));
+
+  // 2.5) 另一窗口仅推送 ui_answer 的 WS message（不带 message.update）：仍原地更新原卡锁定态，且不渲染独立用户回显气泡
+  const wsCardId = msg.id + 200;
+  b.push({
+    type: 'message',
+    message: {
+      id: wsCardId, channel: ch.id, kind: 'message', from: `main.${ch.id}.local`, to: 'channel', hops: 0,
+      body: '请确认审批', created_at: msg.created_at, origin: 'main',
+      ui: { version: 1, blocks: [{ type: 'actions', items: [{ id: 'approve', label: '同意通过', style: 'primary' }] }] },
+    },
+  });
+  b.flushFrame();
+  assert.match(b.html(), new RegExp(`class="genui" data-genui-msg="${wsCardId}"`));
+  b.push({
+    type: 'message',
+    message: {
+      id: wsCardId + 1, channel: ch.id, kind: 'message', from: 'user:admin', to: `main.${ch.id}.local`, hops: 0,
+      body: '已选择：同意通过', created_at: msg.created_at, origin: 'user', reply_to: wsCardId, event_type: 'ui_answer',
+      ui_response: { kind: 'action', action_id: 'approve', label: '同意通过' },
+    },
+  });
+  b.flushFrame();
+  assert.match(b.html(), new RegExp(`class="genui is-locked" data-genui-msg="${wsCardId}"`));
+  assert.match(b.html(), /已选择：同意通过/);
+  assert.doesNotMatch(b.html(), new RegExp(`data-mark="${wsCardId + 1}"`));
 
   // 3) gen-ui.js 导出不包含未使用的 hasInteractiveUi，且 collectUiForm 返回无原型对象并忽略保留字段名
   const genCtx = { window: {} };

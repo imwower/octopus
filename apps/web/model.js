@@ -167,9 +167,10 @@ export function userAccountError(raw) {
 }
 
 // 消息表里时间线上能看到的五种：当前用户消息（me）、其他成员消息（other）、main（含历史 chat）的回复（chat）、daemon 的系统通知（notice）、已撤回消息（recalled）。
-// 只进 inbox 的系统事件 channel 为空，channel.read 读不到；执行记录和 Agent 之间的消息不上时间线。
+// 只进 inbox 的系统事件 channel 为空，channel.read 读不到；执行记录、Agent 之间的消息以及交互卡片作答回执（ui_answer，仅更新原卡锁定态）不上时间线。
 export function timelineKind(row, myCaller = null) {
   if (!row) return null;
+  if (row.event_type === 'ui_answer' || row.ui_response) return null;
   if (row.recalled_at) return 'recalled';
   if (row.kind === 'report') return row.channel ? 'notice' : null;
   if (row.kind !== 'message' || row.hops !== 0) return null;

@@ -1586,13 +1586,13 @@ export function openStore(path: string) {
     markRead: db.prepare(`INSERT INTO channel_reads (reader, channel, last_read) VALUES (?, ?, ?)
       ON CONFLICT (reader, channel) DO UPDATE SET last_read = excluded.last_read WHERE excluded.last_read > channel_reads.last_read`),
     lastRead: db.prepare('SELECT last_read FROM channel_reads WHERE reader = ? AND channel = ?'),
-    // 时间线上的行与 search 的频道范围相同：hops 为 0 的消息（用户消息、chat 的回复）和系统通知。
+    // 时间线上的行与 search 的频道范围相同：hops 为 0 的消息（用户消息、chat 的回复）和系统通知，不含已撤回与交互卡作答回执（ui_answer）。
     unread: db.prepare(`SELECT COUNT(*) AS n FROM messages WHERE project = ? AND channel = ? AND (kind = 'report' OR (kind = 'message' AND hops = 0))
-      AND recalled_at IS NULL AND "from" <> ? AND id > COALESCE((SELECT last_read FROM channel_reads WHERE reader = ? AND channel = ?), 0)`),
+      AND recalled_at IS NULL AND (event_type IS NULL OR event_type <> 'ui_answer') AND "from" <> ? AND id > COALESCE((SELECT last_read FROM channel_reads WHERE reader = ? AND channel = ?), 0)`),
     unreadByChannel: db.prepare(`SELECT m.channel AS channel, COUNT(*) AS n FROM messages m
       LEFT JOIN channel_reads r ON r.reader = ? AND r.channel = m.channel
       WHERE m.channel IS NOT NULL AND (m.kind = 'report' OR (m.kind = 'message' AND m.hops = 0))
-      AND m.recalled_at IS NULL AND m."from" <> ? AND m.id > COALESCE(r.last_read, 0) GROUP BY m.channel`),
+      AND m.recalled_at IS NULL AND (m.event_type IS NULL OR m.event_type <> 'ui_answer') AND m."from" <> ? AND m.id > COALESCE(r.last_read, 0) GROUP BY m.channel`),
     sleepers: db.prepare('SELECT address, wake_at AS until FROM agent_sleep ORDER BY address'),
     activeSleepers: db.prepare(`SELECT s.address, s.wake_at AS until FROM agent_sleep s JOIN agents a ON a.address = s.address
       WHERE s.woken_by IS NULL AND a.paused_report IS NULL AND a.stopped_at IS NULL

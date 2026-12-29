@@ -2604,19 +2604,21 @@ function receive(row) {
     P.streams.delete(row.channel);
     if (activeComposing() && P.view === 'channel' && P.active === row.channel) P.heldStreams.add(row.channel);
   }
+  recordUiAnswer(row);
   const unread = countsUnread(row, myCallerOf(P));
   if (unread) {
     c.unread += 1;
     P.directoryRefresh?.unreadChanged.add(c.id);
   }
+  const updatesUiCard = Boolean(row.ui_response && row.reply_to && tl?.ids.has(row.reply_to));
   if (tl) {
     const postKey = `post:${row.channel}`, tab = tabOf(row.channel);
-    if (tab && row.request_id && P.busy[postKey] && P.writes[postKey]?.id === row.request_id) tab.forceBottom = true;
+    if (tab && keep(row) && row.request_id && P.busy[postKey] && P.writes[postKey]?.id === row.request_id) tab.forceBottom = true;
     addRows(tl, [row]);
     if (tl.loaded) maybeTrimChannel(row.channel);
   }
   if (row.kind === 'report' && showsChannel(row.channel)) refreshAgents({ channel: row.channel });
-  return unread || (P.view === 'channel' && P.active === row.channel && keep(row));
+  return unread || (P.view === 'channel' && P.active === row.channel && (keep(row) || updatesUiCard));
 }
 
 // 消息实际显示在可视区域里才算读到；切到频道不立即清零（design.md 第 5.3 节）。
@@ -4590,7 +4592,7 @@ async function respondUi(msgId, payload, chOverride = null) {
     const t = tabOf(ch);
     if (res?.target) addRows(tl, [res.target]);
     if (res?.message) {
-      if (t && !tl.ids.has(res.message.id)) t.forceBottom = true;
+      if (t && keep(res.message) && !tl.ids.has(res.message.id)) t.forceBottom = true;
       addRows(tl, [res.message]);
     }
     if (res.execution?.mode === 'executed' && res.execution.cmd.startsWith('ui.version_')) {

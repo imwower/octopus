@@ -468,3 +468,37 @@ test('旧库 apps 表缺失 description 列时启动自动补列且幂等保留�
   t.after(() => s2.close());
   assert.equal(s2.getApp('git_legacy')?.description, '核心业务仓库');
 });
+
+test('unread 与 unreadByChannel 不将交互卡作答回执 ui_answer 计入他人未读', t => {
+  const store = openStore(':memory:');
+  t.after(() => store.close());
+  const at = '2026-12-29T06:00:00.000Z';
+  store.addProject({ id: 'p1', name: 'p1', kind: 'user', auto_run: false, created_at: at });
+  store.addChannel({ id: 'ch1', project: 'p1', name: 'general', created_at: at });
+  const ch = store.getChannel('ch1');
+  assert.ok(ch);
+
+  const botCard = store.insert({
+    project: 'p1', channel: 'ch1', from: 'main.ch1.local', to: 'channel', kind: 'message',
+    body: '请确认发布', status: 'done', request_id: null, chain_id: null, hops: 0, created_at: at, origin: 'main',
+  });
+  store.markRead('user:bob', 'ch1', botCard.id);
+  assert.equal(store.unread('user:bob', ch), 0);
+
+  // Alice 点击卡片写入 ui_answer 回执：不应使 Bob 产生无法清零的幽灵未读
+  store.insert({
+    project: 'p1', channel: 'ch1', from: 'user:alice', to: 'main.ch1.local', kind: 'message',
+    body: '已选择：同意通过', status: 'queued', request_id: null, chain_id: null, hops: 0, created_at: at, origin: 'user',
+    reply_to: botCard.id, event_type: 'ui_answer',
+  });
+  assert.equal(store.unread('user:bob', ch), 0);
+  assert.equal(store.unreadByChannel('user:bob').get('ch1') ?? 0, 0);
+
+  // Alice 发送的普通消息（即便正文以「已选择：」开头）仍正常计入 Bob 未读
+  store.insert({
+    project: 'p1', channel: 'ch1', from: 'user:alice', to: 'main.ch1.local', kind: 'message',
+    body: '已选择：同意通过', status: 'queued', request_id: null, chain_id: null, hops: 0, created_at: at, origin: 'user',
+  });
+  assert.equal(store.unread('user:bob', ch), 1);
+  assert.equal(store.unreadByChannel('user:bob').get('ch1'), 1);
+});

@@ -3933,6 +3933,29 @@ test('时间线内嵌画布预览卡宽气泡自适应不变量', () => {
   assert.match(css, /\.msg:has\(\.canvas-card\)\s+\.msg-col\s*\{[^}]*flex:\s*1 1 auto;/);
   assert.match(css, /\.msg:has\(\.canvas-card\)\s+\.bubble-row\s*\{[^}]*width:\s*100%;/);
   assert.match(css, /\.msg:has\(\.canvas-card\)\s+\.bubble\s*\{[^}]*flex:\s*1 1 auto;/);
-  // .genui 紧凑上限不应截断同时包含 .canvas-card 的消息气泡
-  assert.match(css, /\.bubble:has\(\.genui\):not\(:has\(\.canvas-card\)\)\s*\{/);
+  // 移除 .genui 560px 硬上限后，不应截断同时包含 .canvas-card 的消息气泡
+  assert.doesNotMatch(css, /\.bubble:has\(\.genui\)[^{]*\{[^}]*560px/);
+  assert.doesNotMatch(css, /\.genui[^{]*\{[^}]*560px/);
+});
+
+test('交互卡片自适应宽度不设 560px 硬上限且放宽正文自适应阅读宽度，ui_answer 不生成独立时间线气泡', async () => {
+  const { timelineKind, countsUnread } = await import('./model.js');
+  const css = readFileSync(new URL('./app.css', import.meta.url), 'utf8');
+
+  // 1) .bubble:has(.genui) 移除 560px 硬上限并随气泡列自适应延展，--msg-prose-max 放宽自适应阅读上限
+  assert.doesNotMatch(css, /\.bubble:has\(\.genui\)\s*\{[^}]*560px/);
+  assert.match(css, /\.msg:has\(\.genui\)\s+\.msg-col\s*\{[^}]*flex:\s*1\s+1\s+auto;/);
+  assert.match(css, /\.bubble:has\(\.genui\)\s*\{[^}]*flex:\s*1\s+1\s+auto;/);
+  const proseMatch = css.match(/--msg-prose-max:\s*clamp\(\s*(\d+)px\s*,\s*(\d+)%\s*,\s*(\d+)px\s*\)/);
+  assert.ok(proseMatch, '--msg-prose-max 应使用 clamp(min, pct, max) 自适应范围');
+  assert.ok(Number(proseMatch[1]) >= 840 && Number(proseMatch[2]) >= 65 && Number(proseMatch[3]) >= 1100);
+
+  // 2) ui_answer 仅按结构字段过滤，不误伤普通手打「已选择：...」消息
+  const uiAnswer = { id: 21, channel: 'ch1', kind: 'message', hops: 0, origin: 'user', from: 'user:admin', to: 'main.ch1.local', event_type: 'ui_answer', reply_to: 20, body: '已选择：同意通过', ui_response: { kind: 'action', action_id: 'approve', label: '同意通过' } };
+  const plainUser = { id: 22, channel: 'ch1', kind: 'message', hops: 0, origin: 'user', from: 'user:admin', to: 'main.ch1.local', body: '已选择：同意通过' };
+  assert.equal(timelineKind(uiAnswer, 'user:admin'), null);
+  assert.equal(timelineKind(uiAnswer, 'user:bob'), null);
+  assert.equal(countsUnread(uiAnswer, 'user:bob'), false);
+  assert.equal(timelineKind(plainUser, 'user:admin'), 'me');
+  assert.equal(timelineKind(plainUser, 'user:bob'), 'other');
 });

@@ -57,6 +57,19 @@ test('时间线：只有用户的消息、main（含历史 chat）的回复和�
   assert.equal(firstUnreadId(rows, 3), 2);
   // 未读数比时间线上能找到的多（只读了一部分）时，从第一条算起
   assert.equal(firstUnreadId(rows, 9), 2);
+
+  // 交互卡片作答回执（ui_answer / ui_response）不作为独立用户气泡上时间线、不计未读；普通手动消息文本以「已选择：」开头不受影响
+  const uiAnswerByEvent = msg(9, 'user:alice', 'main.ch1.local', { origin: 'user', event_type: 'ui_answer', reply_to: 2, body: '已选择：同意通过' });
+  const uiAnswerByPayload = msg(10, 'user:alice', 'main.ch1.local', { origin: 'user', reply_to: 2, body: '已选择：同意通过', ui_response: { kind: 'action', action_id: 'approve', label: '同意通过' } });
+  const manualPrefixMsg = msg(11, 'user:alice', 'main.ch1.local', { origin: 'user', body: '已选择：同意通过' });
+  assert.equal(timelineKind(uiAnswerByEvent, 'user:alice'), null);
+  assert.equal(timelineKind(uiAnswerByEvent, 'user:bob'), null);
+  assert.equal(timelineKind(uiAnswerByPayload, 'user:bob'), null);
+  assert.equal(countsUnread(uiAnswerByEvent, 'user:bob'), false);
+  assert.equal(countsUnread(uiAnswerByPayload, 'user:bob'), false);
+  assert.equal(timelineKind(manualPrefixMsg, 'user:alice'), 'me');
+  assert.equal(timelineKind(manualPrefixMsg, 'user:bob'), 'other');
+  assert.equal(countsUnread(manualPrefixMsg, 'user:bob'), true);
 });
 
 test('地址、目标名和时长', () => {

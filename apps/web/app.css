@@ -201,7 +201,7 @@ ul { margin: 0; padding: 0; list-style: none; }
 .app { --chat-gutter: clamp(20px, 2.2vw, 32px); }
 .tl {
   --msg-av-offset: 42px;
-  --msg-prose-max: clamp(780px, 58%, 920px);
+  --msg-prose-max: clamp(840px, 68%, 1160px);
   --msg-wide-max: 1440px;
   --chat-prose-measure: 82ch;
   display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; width: 100%; padding: 24px var(--chat-gutter) 16px;
@@ -213,7 +213,7 @@ ul { margin: 0; padding: 0; list-style: none; }
   to { opacity: 1; transform: translateY(0); }
 }
 .msg.me { justify-content: flex-end; }
-.msg-col { display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px; max-width: min(85%, var(--msg-prose-max)); min-width: 0; }
+.msg-col { display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px; max-width: min(88%, var(--msg-prose-max)); min-width: 0; }
 .msg.me .msg-col { justify-items: end; }
 .msg.me:has(.md-table, pre, .canvas-card) .msg-col { max-width: min(94%, var(--msg-wide-max)); }
 .meta { color: var(--muted); font-size: 12px; }
@@ -1487,7 +1487,7 @@ button.conn:active:not(:disabled) { transform: scale(0.99); }
 .msg-role { font-size: 11px; }
 .msg.other .bubble { background: var(--sunken); border-color: var(--line-strong); }
 .msg.bot { align-items: flex-start; gap: 10px; }
-.msg.bot .msg-col, .msg.other .msg-col { max-width: min(calc(85% - var(--msg-av-offset)), calc(var(--msg-prose-max) - var(--msg-av-offset))); }
+.msg.bot .msg-col, .msg.other .msg-col { max-width: min(calc(88% - var(--msg-av-offset)), calc(var(--msg-prose-max) - var(--msg-av-offset))); }
 .msg.bot:has(.md-table, pre, .canvas-card) .msg-col,
 .msg.other:has(.md-table, pre, .canvas-card) .msg-col { max-width: min(calc(100% - var(--msg-av-offset)), var(--msg-wide-max)); }
 .msg:has(.canvas-card) .msg-col { flex: 1 1 auto; }
@@ -1946,8 +1946,8 @@ button.msg-quote:focus-visible { outline: 2px solid var(--accent); outline-offse
 @media (max-width: 900px) { .schedule-split { grid-template-columns: minmax(0, 1fr); } }
 
 /* 聊天内声明式交互块（Gen UI Phase 1） */
-.bubble:has(.genui):not(:has(.canvas-card)) { max-width: min(560px, 100%); }
-.bubble:has(.canvas-card) .genui { max-width: min(560px, 100%); }
+.msg:has(.genui) .msg-col { flex: 1 1 auto; }
+.bubble:has(.genui) { flex: 1 1 auto; }
 .genui { display: grid; gap: 10px; margin-top: 8px; min-width: 0; }
 .md:empty + .genui { margin-top: 0; }
 .genui-title { font-size: 14px; font-weight: 600; color: var(--ink); }
@@ -2007,7 +2007,7 @@ button.msg-quote:focus-visible { outline: 2px solid var(--accent); outline-offse
 .genui-legend-val { flex: none; color: var(--muted); font-variant-numeric: tabular-nums; }
 .genui-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .genui-actions .btn.is-picked, .genui-actions .btn.is-active, .genui-actions .btn[aria-pressed="true"] { border-color: var(--accent); background: var(--accent-soft); color: var(--accent-text); opacity: 1; }
-.genui-form { display: grid; gap: 10px; }
+.genui-form { display: grid; gap: 10px; width: 100%; max-width: min(640px, 100%); }
 .genui-textarea { min-height: 60px; }
 .genui-radios { border: 0; margin: 0; padding: 0; }
 .genui-radio-list { display: flex; flex-wrap: wrap; gap: 8px 14px; }
