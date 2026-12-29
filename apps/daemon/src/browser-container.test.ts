@@ -77,7 +77,7 @@ function fakeDocker() {
       }
       if (a === 'run') {
         if (args.includes('--network') && args[args.indexOf('--network') + 1] === 'none') return state.helperFails ? res(1, '', 'rm failed') : res(0);
-        if (!state.image) return res(125, '', 'Error response from daemon: No such image: octopus-browser-chrome:2');
+        if (!state.image) return res(125, '', `Error response from daemon: No such image: ${BROWSER_CHROME_IMAGE}`);
         containers.set(args[args.indexOf('--name') + 1], { running: true, image: args.at(-5), labels: labelsOf(args) });
         return res(0, 'cid\n');
       }
@@ -179,14 +179,14 @@ test('升级替换运行中或停止的旧 tmpfs 容器、引擎不匹配的容�
   }
 });
 
-test('镜像升级：运行中和停止的 :1 容器按 :2 重建，保留原卷', async () => {
+test('镜像升级：运行中和停止的旧版容器按新版镜像重建，保留原卷', async () => {
   for (const running of [true, false]) {
     const w = setup();
     const oldProfile = w.own('service', 'web');
     w.volumes.set(VOL, oldProfile);
     const labels = { ...oldProfile, 'octopus.browser.persist': 'true', 'octopus.browser.engine': 'container:chrome' };
-    w.containers.set(SVC, { running, image: 'octopus-browser-chrome:1', labels });
-    assert.deepEqual(await w.c.listOwned(), [{ name: SVC, running, service: 'web', window: null, persistent: true, image: 'octopus-browser-chrome:1' }]);
+    w.containers.set(SVC, { running, image: 'octopus-browser-chrome:2', labels });
+    assert.deepEqual(await w.c.listOwned(), [{ name: SVC, running, service: 'web', window: null, persistent: true, image: 'octopus-browser-chrome:2' }]);
     assert.equal(await w.c.isRunning(SVC, BROWSER_CHROME_IMAGE), false);
     assert.deepEqual(await w.c.ensureApp('web'), { name: SVC, started: true });
     assert.deepEqual(w.runs.filter(a => ['start', 'rm', 'run'].includes(a[0])).map(a => a[0]), ['rm', 'run']);

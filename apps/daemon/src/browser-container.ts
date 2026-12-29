@@ -8,7 +8,7 @@ import { dockerClientEnv, instanceTag } from './desktop.ts';
 import type { BinarySocket } from './ws.ts';
 
 // 改镜像内容时同步改这个标签和 package.json 对应的浏览器镜像脚本。
-export const BROWSER_CHROME_IMAGE = 'octopus-browser-chrome:2';
+export const BROWSER_CHROME_IMAGE = 'octopus-browser-chrome:3';
 export const BROWSER_FIREFOX_IMAGE = 'octopus-browser-firefox:2';
 export type ContainerEngine = 'container:chrome' | 'container:firefox';
 export const BROWSER_DOCKERFILE_DIR = resolve(import.meta.dirname, '../../../images/browser-chrome');

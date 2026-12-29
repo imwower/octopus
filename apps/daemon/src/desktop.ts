@@ -13,7 +13,7 @@ export const DESKTOP_IMAGE = 'octopus-desktop:1';
 const WORKSPACE_CLEANUP_FALLBACK_IMAGES = [
   'octopus-connector-git:latest',
   'octopus-connector-ssh:latest',
-  'octopus-browser-chrome:2',
+  'octopus-browser-chrome:3',
   'octopus-browser-firefox:2',
 ] as const;
 const WORKSPACE_REMOVE_SCRIPT = `case "$1" in ''|*[!0-9a-f]*) exit 2 ;; esac

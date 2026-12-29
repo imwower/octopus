@@ -4,7 +4,7 @@ FROM debian:trixie-slim
 
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
-      chromium xvfb openbox x11vnc nodejs fonts-noto-cjk ca-certificates \
+      chromium xvfb openbox x11vnc nodejs tini fonts-noto-cjk ca-certificates \
  && rm -rf /var/lib/apt/lists/*
 
 RUN groupadd --gid 1000 browser \
@@ -15,4 +15,5 @@ COPY bridge.mjs /opt/octopus/bridge.mjs
 ENV LANG=C.UTF-8
 USER browser
 WORKDIR /home/browser
+ENTRYPOINT ["/usr/bin/tini", "-s", "--"]
 CMD ["node", "/opt/octopus/bridge.mjs", "serve", "--service"]

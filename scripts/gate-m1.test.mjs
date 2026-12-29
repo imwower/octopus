@@ -207,7 +207,7 @@ test('前置检查：没有 Docker、Docker 没运行、缺镜像时报错，不
   const cases = [
     [{ fake: { FAKE_DOCKER_DOWN: '1' } }, /Docker 没有运行/],
     [{ fake: { FAKE_DOCKER_MISSING_IMAGE: 'octopus-desktop:1' } }, /镜像 octopus-desktop:1 不存在，请先运行 pnpm desktop-image/],
-    [{ fake: { FAKE_DOCKER_MISSING_IMAGE: 'octopus-browser-chrome:2' } }, /镜像 octopus-browser-chrome:2 不存在，请先运行 pnpm browser-image/],
+    [{ fake: { FAKE_DOCKER_MISSING_IMAGE: 'octopus-browser-chrome:3' } }, /镜像 octopus-browser-chrome:3 不存在，请先运行 pnpm browser-image/],
   ];
   for (const [extra, message] of cases) {
     r = await w.gate(run, extra);
@@ -243,7 +243,7 @@ test('完整流程通过：断言、agent_turns 汇总，结束后只删这次�
   assert.deepEqual(w.left(), FOREIGN);
   assert.deepEqual(w.tmpLeft(), []);
   // 浏览器服务 chrome 的容器由 daemon 按需起（不保留登录态，没有卷），桥经 docker exec 应答；daemon 退出后留着，收尾按实例标签删掉。
-  const browser = /^run -d .*--name (octopus-browser-[0-9a-f]{16}-svc-chrome) .*--label octopus\.browser\.service=chrome .*-v octopus-browser-[0-9a-f]{16}-chrome:\/home\/browser octopus-browser-chrome:2 node \/opt\/octopus\/bridge\.mjs serve --service$/m.exec(w.docker());
+  const browser = /^run -d .*--name (octopus-browser-[0-9a-f]{16}-svc-chrome) .*--label octopus\.browser\.service=chrome .*-v octopus-browser-[0-9a-f]{16}-chrome:\/home\/browser octopus-browser-chrome:3 node \/opt\/octopus\/bridge\.mjs serve --service$/m.exec(w.docker());
   assert.ok(browser, w.docker());
   assert.match(w.docker(), new RegExp(`^exec -i -u 1000 ${browser[1]} node /opt/octopus/bridge\\.mjs rpc$`, 'm'));
   assert.match(w.docker(), new RegExp(`^ps -a --filter label=octopus\\.browser=[0-9a-f]{16} --format \\{\\{\\.Names\\}\\}$`, 'm'));

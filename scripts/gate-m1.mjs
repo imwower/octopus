@@ -1,7 +1,7 @@
 // M1 端到端门禁（design.md 第 8.3 节）：频道 → main → worker 用 browser.screenshot 截图 → 结果经 main 回到频道。
 // 会真实调用模型、产生费用，不进 pnpm test；不带 --real-model 直接退出。
 // 用法：node scripts/gate-m1.mjs --real-model --from claude-o|claude-d
-// 需要宿主机 Claude CLI、Docker 和镜像 octopus-desktop:1、octopus-browser-chrome:2；worker 在内置浏览器 chrome 上截图。
+// 需要宿主机 Claude CLI、Docker 和镜像 octopus-desktop:1、octopus-browser-chrome:3；worker 在内置浏览器 chrome 上截图。
 // 用临时状态目录、新库和空闲端口另起一个 daemon，不碰别的 daemon 的库和容器；结束时只删这次实例标签下的容器、卷和临时目录。
 import { execFile, spawn } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
