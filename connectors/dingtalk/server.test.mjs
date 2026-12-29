@@ -710,6 +710,7 @@ test('Inbound robot messages map sessionWebhook to opaque session_ref, cap paylo
     const msgEv = await waitFor(() => active.frames.find(f => f.event_type === 'dingtalk.message.received'));
     const parsed = connectorEventFrame.safeParse(msgEv);
     assert.equal(parsed.success, true, `invalid event frame: ${JSON.stringify(parsed)}`);
+    assert.equal(msgEv.actor_id, 'u_01');
     assert.ok(Buffer.byteLength(JSON.stringify(msgEv.payload), 'utf8') <= 8192);
     assert.equal(msgEv.payload.truncated, true);
     assert.ok(msgEv.payload.session_ref.startsWith('sref_'));
@@ -857,6 +858,7 @@ test('TOPIC_CARD extracts strict action_id, fast non-mutating ACK online (<100ms
 
     const cardEv = await waitFor(() => active.frames.find(f => f.event_type === 'dingtalk.card.action'));
     assert.equal(connectorEventFrame.safeParse(cardEv).success, true);
+    assert.equal(cardEv.actor_id, 'u_01');
     assert.equal(cardEv.payload.action_id, 'approve');
     assert.equal(cardEv.payload.out_track_id, 'track_01');
 

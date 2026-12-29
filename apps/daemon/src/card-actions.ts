@@ -143,6 +143,22 @@ function buildRefreshArgs(
     additionalAllowed: boolean,
     entries: [string, string][],
   ) => {
+    const cardDataSchema = targetProps && isObj(targetProps.card_data) ? targetProps.card_data : undefined;
+    if (cardDataSchema && cardDataSchema.type === 'object') {
+      // 类似钉钉 POST /cards/update 的结构化协议：卡片标识写顶层，终态状态写入 card_data。
+      if ('out_track_id' in targetProps!) target.out_track_id = row.card_id;
+      else if ('card_id' in targetProps!) target.card_id = row.card_id;
+      const baseCardData = isObj(target.card_data) ? { ...target.card_data } : {};
+      target.card_data = {
+        ...baseCardData,
+        state,
+        status: state,
+        summary,
+        ...(actionId === undefined ? {} : { action_id: actionId }),
+        ...(actor ? { actor_name: actor.display_name } : {}),
+      };
+      return;
+    }
     for (const [k, v] of entries) {
       if (!targetProps || k in targetProps || additionalAllowed) target[k] = v;
     }

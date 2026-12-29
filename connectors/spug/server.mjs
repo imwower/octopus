@@ -362,6 +362,7 @@ function sendJson(res, status, payload) {
 }
 
 function buildSpugEventFrame(eventType, dedupeKey, req, actorId) {
+  const topActorId = actorId ? String(actorId).trim().slice(0, 128) : '';
   const payload = {
     request_id: String(req.id),
     ...(typeof req.deploy_id === 'number' ? { deploy_id: req.deploy_id } : {}),
@@ -374,7 +375,7 @@ function buildSpugEventFrame(eventType, dedupeKey, req, actorId) {
     terminal: req.terminal,
     success: req.success,
     reason: (req.reason || '').slice(0, 512),
-    ...(actorId ? { actor_id: String(actorId) } : {}),
+    ...(topActorId ? { actor_id: topActorId } : {}),
   };
   if (Buffer.byteLength(JSON.stringify(payload)) > MAX_EVENT_PAYLOAD_BYTES) {
     payload.reason = '';
@@ -383,6 +384,7 @@ function buildSpugEventFrame(eventType, dedupeKey, req, actorId) {
     type: 'event',
     event_type: eventType,
     dedupe_key: dedupeKey,
+    ...(topActorId ? { actor_id: topActorId } : {}),
     payload,
   };
 }

@@ -902,6 +902,7 @@ window.OCTO_I18N = (() => {
     ['从已确认游标后读取本地事件。', 'Read local events after the acknowledged cursor.', '確認済みカーソル以降のローカルイベントを読み取ります。'],
     ['依序确认订阅的下一条事件。', 'Acknowledge the next event in a subscription in order.', '購読内の次のイベントを順番に確認（ACK）します。'],
     ['取消自己的本地事件订阅。', 'Cancel one of your local event subscriptions.', '自身のローカルイベント購読を解除します。'],
+    ['为外部交互卡片绑定确定性动作：点击回调不经 Agent，由系统按绑定以点击人身份执行审批或白名单命令并刷新卡片。', 'Bind deterministic actions to an external interactive card: click callbacks bypass the agent and execute the bound approval or allowlisted command as the clicker, then refresh the card.', '外部インタラクティブカードに確定的アクションを紐付けます。クリックコールバックはエージェントを経由せず、クリックしたユーザー権限で承認または許可済みコマンドを実行してカードを更新します。'],
     ['为可发布事件的应用签发新入站令牌，原令牌随即失效。', 'Issue a new event ingest token for an event-capable app, invalidating any previous token.', 'イベント発行可能なアプリに新しい着信トークンを発行します（旧トークンは即時失効します）。'],
     ['吊销应用的事件入站令牌。', 'Revoke an app event ingest token.', 'アプリのイベント着信トークンを失効させます。'],
     ['读系统运行日志，按项目、最低级别、来源、时间和关键字过滤，新的在前。业务项目的 Agent 与普通成员只能读所属业务项目日志。', 'Read system runtime logs filtered by project, minimum level, source, time, and keyword, newest first; project agents and members can only read their own project logs.', 'システム実行ログをプロジェクト・最低レベル・ソース・時刻・キーワードで絞り込み、新しい順に取得します。プロジェクトのエージェントと一般メンバーは所属プロジェクトのログのみ閲覧できます。'],

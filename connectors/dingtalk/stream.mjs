@@ -246,11 +246,13 @@ export function createStreamHub({
     const downloadCode = extractRobotDownloadCode(msg);
     const fileName = msg.content && typeof msg.content.fileName === 'string' ? msg.content.fileName : '';
     const dedupeKey = `dingtalk:msg:${msgId}`;
+    const actorId = String(msg.senderStaffId || msg.senderId || '').trim().slice(0, 128);
 
     const eventFrame = {
       type: 'event',
       event_type: 'dingtalk.message.received',
       dedupe_key: dedupeKey,
+      ...(actorId ? { actor_id: actorId } : {}),
       payload: fitEventPayload({
         msg_id: msgId,
         msg_type: String(msg.msgtype || 'text'),
@@ -309,13 +311,15 @@ export function createStreamHub({
       : {};
 
     const outTrackId = String(data.outTrackId || '');
-    const userId = String(data.userId || '');
+    const userId = String(data.userId || '').trim();
+    const actorId = userId.slice(0, 128);
     const dedupeKey = `dingtalk:card:${messageId || `${outTrackId}:${userId}:${actionId}:${Date.now()}`}`;
 
     const eventFrame = {
       type: 'event',
       event_type: 'dingtalk.card.action',
       dedupe_key: dedupeKey,
+      ...(actorId ? { actor_id: actorId } : {}),
       payload: fitEventPayload({
         message_id: String(messageId),
         out_track_id: outTrackId,

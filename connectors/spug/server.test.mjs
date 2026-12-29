@@ -638,9 +638,11 @@ test('WebSocket octopus-http-ws-v1 supports http_request and polling event emiss
   const byType = new Map(events.map(e => [e.event_type, e]));
   assert.ok(byType.has('spug.request.created'));
   assert.equal(byType.get('spug.request.created').dedupe_key, 'spug:req:200:created');
+  assert.equal(byType.get('spug.request.created').actor_id, 'alice');
   assert.equal(byType.get('spug.request.created').payload.actor_id, 'alice');
   assert.ok(byType.has('spug.request.reviewed'));
   assert.equal(byType.get('spug.request.reviewed').dedupe_key, 'spug:req:100:reviewed:1');
+  assert.equal(byType.get('spug.request.reviewed').actor_id, 'lead_a');
   assert.equal(byType.get('spug.request.reviewed').payload.actor_id, 'lead_a');
   assert.ok(byType.has('spug.deploy.finished'));
   assert.equal(byType.get('spug.deploy.finished').dedupe_key, 'spug:req:101:finished:3');
