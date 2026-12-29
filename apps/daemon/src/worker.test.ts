@@ -200,7 +200,7 @@ test('授予：没授予的 worker 看不到也调不了；没登记和已停止
   assert.deepEqual(granted('w1'), ['shell.close', 'shell.exec']);
   assert.deepEqual(granted('w2'), [
     'browser.click', 'browser.close', 'browser.navigate', 'browser.new_page', 'browser.press',
-    'browser.screenshot', 'browser.scroll', 'browser.snapshot', 'browser.type', 'browser.wait_for',
+    'browser.renew', 'browser.screenshot', 'browser.scroll', 'browser.snapshot', 'browser.type', 'browser.wait_for',
   ]);
   assert.deepEqual(granted('w3'), []);
   // 不用授予的 cmd 都有

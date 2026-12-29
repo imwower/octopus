@@ -7,10 +7,18 @@ import { saveArtifact } from './artifact.ts';
 import { BROWSER_CHROME_IMAGE, BROWSER_FIREFOX_IMAGE, type BuildProgress, BrowserRpcError, BrowserRpcLost, type BrowserContainers, type BrowserPageInfo } from './browser-container.ts';
 import type { Register, VncAttach } from './index.ts';
 import { BUILTIN_BROWSERS, builtinBrowserTarget, type BuiltinBrowserTarget, type BrowserEngineStatus, type Apps } from './apps.ts';
+import type { Log } from './log.ts';
 import type { Store } from './store.ts';
 import { ensureActive } from './worker.ts';
 
 export const MAX_SCREENSHOT_BYTES = 8 * 1024 * 1024;
+const IDLE_TTL_MS = 60 * 60_000;
+interface BrowserLease {
+  expiresAt: number;
+  inFlightOps: number;
+  viewers: number;
+  timer?: ReturnType<typeof setTimeout>;
+}
 
 export const BROWSER_ENGINES = [
   { id: 'container:chrome', kind: 'container', browser: 'chrome', label: '容器 Chrome', displayLabel: 'Chrome', image: BROWSER_CHROME_IMAGE, supported: true },
@@ -26,6 +34,7 @@ export interface BrowserEngineEvent { type: 'browser.engine'; engine: BrowserEng
 export interface BrowserAppItem {
   name: string; label: string; engine: string; vnc_id: string; pages: BrowserPageInfo[];
   status: 'running' | 'stopped' | 'engine_disabled' | 'engine_unavailable';
+  expires_at: string | null;
 }
 export interface BrowserOptions {
   store: Store;
@@ -35,6 +44,8 @@ export interface BrowserOptions {
   emit?: (event: BrowserEngineEvent) => void;
   emitAsset?: (channel: string) => void;
   maxBytes?: number;
+  idleTtlMs?: number;
+  log?: Pick<Log, 'write'>;
   now?: () => Date;
 }
 
@@ -130,7 +141,8 @@ const pageGone = () => new CmdError('INVALID_ARGUMENTS', '页面不存在或已�
 const errorText = (e: unknown) => e instanceof Error ? e.message : String(e);
 
 
-export function createBrowser({ store, artifacts, container, emit = () => {}, emitAsset = () => {}, maxBytes = MAX_SCREENSHOT_BYTES, now = () => new Date() }: BrowserOptions) {
+export function createBrowser({ store, artifacts, container, log, emit = () => {}, emitAsset = () => {}, maxBytes = MAX_SCREENSHOT_BYTES, idleTtlMs = IDLE_TTL_MS, now = () => new Date() }: BrowserOptions) {
+  const leases = new Map<string, BrowserLease>();
   // 浏览器服务名 → 页面 → 打开它的 worker。只在内存里：服务容器重启后页面都不在了。
   const pages = new Map<string, Map<string, string>>();
   const installed = new Map<string, boolean>();
@@ -235,8 +247,10 @@ export function createBrowser({ store, artifacts, container, emit = () => {}, em
   }
   function serviceItem(service: BuiltinBrowserTarget, running: boolean, pages: BrowserPageInfo[] = []): BrowserAppItem {
     const status = engineStatus(service.engine);
+    const lease = running && leases.get(service.name);
     return {
       ...service, vnc_id: `svc:${service.name}`, pages,
+      expires_at: lease ? new Date(deadline(lease, now().getTime())).toISOString() : null,
       status: status === 'disabled' ? 'engine_disabled' : status !== 'ready' ? 'engine_unavailable' : running ? 'running' : 'stopped',
     };
   }
@@ -251,9 +265,60 @@ export function createBrowser({ store, artifacts, container, emit = () => {}, em
     return result;
   }
 
+  function forgetLease(name: string) {
+    clearTimeout(leases.get(name)?.timer);
+    leases.delete(name);
+  }
+
   async function stopApp(name: string, ownedName?: string) {
     await container.stopApp(name, ownedName);
+    forgetLease(name);
     pages.delete(name);
+  }
+
+  // 连接和操作期间持续算作使用，只在最后一次释放后计时，不为每帧 VNC 数据重置定时器。
+  function deadline(lease: BrowserLease, at: number) {
+    return lease.inFlightOps || lease.viewers ? Math.max(lease.expiresAt, at + idleTtlMs) : lease.expiresAt;
+  }
+
+  function scheduleExpiry(name: string, lease: BrowserLease) {
+    clearTimeout(lease.timer);
+    if (stopped || lease.inFlightOps || lease.viewers) return;
+    lease.timer = setTimeout(() => {
+      void serviceTask(name, async () => {
+        // 排队期间可能已续期，或手动停掉后重新启动了同名实例。
+        if (leases.get(name) !== lease || lease.inFlightOps || lease.viewers) return;
+        if (lease.expiresAt > now().getTime()) return scheduleExpiry(name, lease);
+        try {
+          await stopApp(name);
+        } catch {
+          log?.write('error', 'browser', `空闲浏览器 ${name} 自动停止失败`);
+          if (!stopped) extendLease(name);
+          return;
+        }
+        log?.write('info', 'browser', `浏览器 ${name} 空闲到期，已停止并保留登录态`);
+      });
+    }, lease.expiresAt - now().getTime()).unref();
+  }
+
+  function extendLease(name: string, ttlMs = idleTtlMs, kind?: 'inFlightOps' | 'viewers') {
+    const at = now().getTime();
+    const lease = leases.get(name) ?? { expiresAt: at + idleTtlMs, inFlightOps: 0, viewers: 0 };
+    if (kind) lease[kind]++;
+    lease.expiresAt = Math.max(deadline(lease, at), at + ttlMs);
+    if (!stopped) {
+      leases.set(name, lease);
+      scheduleExpiry(name, lease);
+    }
+    return lease;
+  }
+
+  function beginUse(name: string, kind: 'inFlightOps' | 'viewers') {
+    const lease = extendLease(name, idleTtlMs, kind);
+    return () => {
+      lease[kind]--;
+      if (leases.get(name) === lease) extendLease(name);
+    };
   }
 
   async function ownedContainers() {
@@ -275,21 +340,30 @@ export function createBrowser({ store, artifacts, container, emit = () => {}, em
         if (c.service === null) continue;
         const service = builtinBrowserTarget(c.service);
         if (!service || !c.persistent || c.image !== knownEngine(service.engine).image) await stopApp(c.service, c.name);
+        else if (c.running && c.name === container.serviceName(service.name)) extendLease(service.name);
       }
       containersRecovered = true;
     })().finally(() => { recovery = undefined; });
     return recovery;
   }
 
-  async function running(service: BuiltinBrowserTarget): Promise<string> {
+  async function withRunning<T>(service: BuiltinBrowserTarget, run: (target: string) => Promise<T>) {
     if (!containersRecovered) await refreshInstalled();
-    return serviceTask(service.name, async () => {
+    const { target, release } = await serviceTask(service.name, async () => {
       readyEngine(service.engine);
-      const { name, started } = await container.ensureApp(service.name, service.engine);
+      const { name } = await container.ensureApp(service.name, service.engine, () => {
+        pages.delete(service.name);
+        forgetLease(service.name);
+        extendLease(service.name);
+      });
       readyEngine(service.engine);
-      if (started) pages.delete(service.name);
-      return name;
+      return { target: name, release: beginUse(service.name, 'inFlightOps') };
     });
+    try {
+      return await run(target);
+    } finally {
+      release();
+    }
   }
 
   function owned(service: string, page_id: string, caller: string) {
@@ -337,9 +411,14 @@ export function createBrowser({ store, artifacts, container, emit = () => {}, em
     return serviceTask(found.name, async () => {
       const name = container.serviceName(found.name);
       if (!(await container.isRunning(name, knownEngine(found.engine).image))) throw new CmdError('INVALID_ARGUMENTS', '浏览器未启动');
-      const reply = await operate(found.name, name, method, { page_id }, result, true);
-      if (method === 'close_page') forget(found.name, page_id);
-      return reply;
+      const release = beginUse(found.name, 'inFlightOps');
+      try {
+        const reply = await operate(found.name, name, method, { page_id }, result, true);
+        if (method === 'close_page') forget(found.name, page_id);
+        return reply;
+      } finally {
+        release();
+      }
     });
   }
 
@@ -392,10 +471,11 @@ export function createBrowser({ store, artifacts, container, emit = () => {}, em
         const agent = agentOf(store, caller);
         const found = service(caller, name, cmdName);
         owned(found.name, page_id, caller);
-        const target = await running(found);
-        owned(found.name, page_id, caller);
-        ensureActive(store, caller, signal);
-        return fn({ agent, found, target });
+        return withRunning(found, target => {
+          owned(found.name, page_id, caller);
+          ensureActive(store, caller, signal);
+          return fn({ agent, found, target });
+        });
       }
 
       add({
@@ -410,14 +490,15 @@ export function createBrowser({ store, artifacts, container, emit = () => {}, em
           const { allow_domains, deny_domains } = browserDomainPolicy(store);
           checkBrowserUrl(url, allow_domains, deny_domains);
           ensureActive(store, caller, signal);
-          const target = await running(found);
-          ensureActive(store, caller, signal);
-          const page = await operate(found.name, target, 'new_page', { url }, pageResult, true);
-          await enforcePageUrl(found.name, target, page.page_id, page.url);
-          const own = pages.get(found.name) ?? new Map<string, string>();
-          own.set(page.page_id, caller);
-          pages.set(found.name, own);
-          return page;
+          return withRunning(found, async target => {
+            ensureActive(store, caller, signal);
+            const page = await operate(found.name, target, 'new_page', { url }, pageResult, true);
+            await enforcePageUrl(found.name, target, page.page_id, page.url);
+            const own = pages.get(found.name) ?? new Map<string, string>();
+            own.set(page.page_id, caller);
+            pages.set(found.name, own);
+            return page;
+          });
         },
       });
 
@@ -571,6 +652,27 @@ export function createBrowser({ store, artifacts, container, emit = () => {}, em
       });
 
       add({
+        name: 'browser.renew',
+        description: '从现在起延长运行中浏览器的保留时间（默认 60 分钟，1 到 180 分钟），不缩短已有期限。返回 running、expires_at 和 remaining_sec，已停止时不会启动。',
+        schema: z.strictObject({ host: serviceNameSchema, minutes: z.int().min(1).max(180).optional() }),
+        roles: ['worker'], risk: 'recoverable', grantable: true,
+        async execute({ host, minutes }, { caller, signal }) {
+          agentOf(store, caller);
+          const found = service(caller, host, 'browser.renew');
+          return serviceTask(found.name, async () => {
+            const up = await container.isRunning(container.serviceName(found.name), knownEngine(found.engine).image);
+            ensureActive(store, caller, signal);
+            if (!up) {
+              forgetLease(found.name);
+              return { ok: true, running: false, expires_at: null, remaining_sec: 0 };
+            }
+            const { expiresAt } = extendLease(found.name, minutes === undefined ? idleTtlMs : minutes * 60_000);
+            return { ok: true, running: true, expires_at: new Date(expiresAt).toISOString(), remaining_sec: Math.ceil((expiresAt - now().getTime()) / 1000) };
+          });
+        },
+      });
+
+      add({
         name: 'browsers.engines',
         description: '列出容器浏览器引擎的安装和启用状态。',
         schema: z.strictObject({}),
@@ -655,6 +757,7 @@ export function createBrowser({ store, artifacts, container, emit = () => {}, em
           const apps = await Promise.all(BUILTIN_BROWSERS.filter(s => engineStatus(s.engine) === 'ready').map(async s => {
             const target = container.serviceName(s.name);
             const up = live.get(target) === knownEngine(s.engine).image;
+            if (up && !leases.has(s.name)) extendLease(s.name);
             return serviceItem(s, up, up ? await publicPages(target) : []);
           }));
           return { apps };
@@ -694,8 +797,7 @@ export function createBrowser({ store, artifacts, container, emit = () => {}, em
           await refreshInstalled();
           const found = browserAppNamed(name);
           readyEngine(found.engine);
-          await running(found);
-          return serviceItem(found, true);
+          return withRunning(found, async () => serviceItem(found, true));
         },
       });
 
@@ -722,6 +824,7 @@ export function createBrowser({ store, artifacts, container, emit = () => {}, em
           await serviceTask(name, async () => {
             pages.delete(name);
             await container.clearAppState(name, found.engine);
+            forgetLease(name);
           });
           return serviceItem(found, false);
         },
@@ -734,8 +837,13 @@ export function createBrowser({ store, artifacts, container, emit = () => {}, em
       const found = match && builtinBrowserTarget(match[1]);
       if (!found || engineStatus(found.engine) !== 'ready') return null;
       const target = container.serviceName(found.name);
-      if (!(await container.isRunning(target, knownEngine(found.engine).image))) return null;
-      return ws => container.attachVnc(target, ws);
+      return serviceTask<VncAttach | null>(found.name, async () => {
+        if (!(await container.isRunning(target, knownEngine(found.engine).image))) return null;
+        return ws => {
+          ws.onClose(beginUse(found.name, 'viewers'));
+          container.attachVnc(target, ws);
+        };
+      });
     },
 
     // worker 停止时调用：关掉它在各浏览器服务里打开的页面。容器没在运行的页面已经不在了；连接中断时抛错，页面留着下次再关。
@@ -743,24 +851,28 @@ export function createBrowser({ store, artifacts, container, emit = () => {}, em
       for (const [name, own] of pages) {
         const mine = [...own].filter(([, owner]) => owner === worker).map(([page]) => page);
         if (!mine.length) continue;
-        const target = container.serviceName(name);
-        const alive = await container.isRunning(target);
-        for (const page_id of mine) {
-          if (alive) {
-            try {
-              await container.rpc(target, 'close_page', { page_id });
-            } catch (e) {
-              if (!(e instanceof BrowserRpcError)) throw e;
+        await serviceTask(name, async () => {
+          if (pages.get(name) !== own) return;
+          const target = container.serviceName(name);
+          const alive = await container.isRunning(target);
+          for (const page_id of mine) {
+            if (alive) {
+              try {
+                await container.rpc(target, 'close_page', { page_id });
+              } catch (e) {
+                if (!(e instanceof BrowserRpcError)) throw e;
+              }
             }
+            own.delete(page_id);
           }
-          own.delete(page_id);
-        }
+        });
       }
     },
 
     // daemon 退出时：断开 RPC 连接；服务容器留着，下次用到时接着用。
     async stopAll() {
       stopped = true;
+      for (const name of leases.keys()) forgetLease(name);
       const active = [...activeInstalls.values()];
       for (const install of active) install.abort.abort();
       await Promise.allSettled([...serviceTasks.values(), ...active.map(install => install.settled), recovery]);

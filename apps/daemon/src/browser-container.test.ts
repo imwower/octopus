@@ -211,7 +211,9 @@ test('持久化浏览器更换不匹配的容器时沿用命名卷', async () =>
 test('浏览器就绪失败时保留挂卷容器供重试', async () => {
   const w = setup({ readyTimeoutMs: 1 });
   w.state.mode = 'down';
-  await assert.rejects(w.c.ensureApp('web'), /没能启动/);
+  let started = false;
+  await assert.rejects(w.c.ensureApp('web', 'container:chrome', () => { started = true; }), /没能启动/);
+  assert.equal(started, true);
   assert.ok(w.containers.has(SVC));
   assert.ok(w.volumes.has(VOL));
 });

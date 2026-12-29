@@ -291,7 +291,7 @@ export function createBrowserContainers({ instance, database, docker = dockerSea
     clients.get(container)?.close();
   }
 
-  async function bringApp(name: string, engine: ContainerEngine): Promise<{ name: string; started: boolean }> {
+  async function bringApp(name: string, engine: ContainerEngine, onStarted?: () => void): Promise<{ name: string; started: boolean }> {
     const container = serviceName(name);
     const expected = { [`${BROWSER_LABEL}.persist`]: 'true', [`${BROWSER_LABEL}.engine`]: engine };
     const { image } = containerImages[engine];
@@ -323,6 +323,8 @@ export function createBrowserContainers({ instance, database, docker = dockerSea
         image, 'node', BRIDGE, 'serve', '--service',
       ]);
     }
+    // 桥就绪超时也会保留运行中的容器，先交给空闲计时器管理。
+    onStarted?.();
     await waitReady(container);
     verifiedApps.set(container, engine);
     return { name: container, started: true };
@@ -443,7 +445,7 @@ export function createBrowserContainers({ instance, database, docker = dockerSea
 
     // 服务容器：创建或复用匹配的容器，等桥就绪。started 表示这次是新起的（之前的页面都不在了）。并发的调用共用同一次。
     // 常驻 RPC 连接已建立且引擎匹配时直接走快路径，跳过重复的 docker container inspect。
-    ensureApp(name: string, engine: ContainerEngine = 'container:chrome') {
+    ensureApp(name: string, engine: ContainerEngine = 'container:chrome', onStarted?: () => void) {
       const found = ensuring.get(name);
       if (found) return found;
       const container = serviceName(name);
@@ -451,7 +453,7 @@ export function createBrowserContainers({ instance, database, docker = dockerSea
       if (client && !client.dead && verifiedApps.get(container) === engine) {
         return Promise.resolve({ name: container, started: false });
       }
-      const task = bringApp(name, engine).finally(() => ensuring.delete(name));
+      const task = bringApp(name, engine, onStarted).finally(() => ensuring.delete(name));
       ensuring.set(name, task);
       return task;
     },

@@ -27,7 +27,7 @@ const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x01, 0
 const page = z.strictObject({ page_id: z.string(), url: z.string(), title: z.string(), snapshot: z.string() });
 const shot = z.strictObject({ page_id: z.string(), mime: z.literal('image/png'), ref: z.string(), project: z.string(), channel: z.string(), name: z.string(), size: z.number(), saved_by: z.string(), saved_at: z.string() });
 const pageInfo = z.strictObject({ page_id: z.string(), title: z.string(), url: z.string(), active: z.boolean() });
-const serviceItem = z.strictObject({ name: z.string(), label: z.string(), engine: z.string(), vnc_id: z.string(), status: z.string(), pages: z.array(pageInfo) });
+const serviceItem = z.strictObject({ name: z.string(), label: z.string(), engine: z.string(), vnc_id: z.string(), status: z.string(), expires_at: z.iso.datetime().nullable(), pages: z.array(pageInfo) });
 const engineView = z.strictObject({ id: z.string(), kind: z.string(), browser: z.string(), label: z.string(), target: z.string().nullable(),
   supported: z.literal(true), installed: z.boolean(), enabled: z.boolean(), status: z.string(), install: z.object({ state: z.string(), percent: z.number(), error: z.string().optional() }).optional() });
 
@@ -61,12 +61,16 @@ function fakeContainers() {
       fake.installed = true;
     },
     imageInstalled: async () => fake.installed,
-    async ensureApp(name) {
+    async ensureApp(name, _engine, onStarted) {
       const c = `svc-${name}`;
       const started = !running.has(c);
+      if (started) {
+        calls.push(`start ${name}`);
+        images.set(c, defaultImage(c));
+        running.add(c);
+        onStarted?.();
+      }
       if (fake.ensureFault) throw fake.ensureFault;
-      if (started) { calls.push(`start ${name}`); images.set(c, defaultImage(c)); }
-      running.add(c);
       return { name: c, started };
     },
     async stopApp(name) { calls.push(`stop ${name}`); fake.stopFault?.(); fake.restart(name); images.delete(`svc-${name}`); },
@@ -121,7 +125,8 @@ function world(t: TestContext, o: { maxBytes?: number; now?: () => Date; approve
   const { fake, container } = fakeContainers();
   const artifacts = join(dir, 'artifacts');
   const events: BrowserEngineEvent[] = [];
-  const browser = createBrowser({ store, artifacts, container, now: () => new Date(AT), emit: event => {
+  const logs: string[] = [];
+  const browser = createBrowser({ store, artifacts, container, log: { write(level, source, message) { logs.push(`${level} ${source} ${message}`); } }, now: () => new Date(AT), emit: event => {
     events.push(event);
     daemon.emitBrowserEngine(event);
   }, ...options });
@@ -143,7 +148,7 @@ function world(t: TestContext, o: { maxBytes?: number; now?: () => Date; approve
     assert.ok(row, '应在等确认');
     return { id: row.id, result };
   }
-  return { dir, store, fake, browser, apps, mailbox, daemon, exec, user, waiting, artifacts, events };
+  return { dir, store, fake, container, browser, apps, mailbox, daemon, exec, user, waiting, artifacts, events, logs };
 }
 
 test('引擎：只注册两个容器引擎，停用时关闭对应容器，并使待确认请求失效', async t => {
@@ -308,7 +313,144 @@ test('已下线的浏览器命令不可调用', async t => {
   for (const cmd of ['browsers.renew', 'browsers.new_tab', 'browsers.new_page', 'browsers.clear_state']) {
     assert.equal(failed(await w.user(cmd, { name: 'chrome' })).code, 'NOT_FOUND');
   }
-  assert.equal(failed(await w.exec(W1, 'browser.renew', { host: 'chrome' })).code, 'NOT_FOUND');
+  assert.equal(failed(await w.user('browser.renew', { host: 'chrome' })).code, 'NOT_FOUND');
+});
+
+const HOUR = 3_600_000;
+function leaseWorld(t: TestContext) {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.parse(AT) });
+  const w = world(t, { now: () => new Date(), approved: ['browser.new_page'] });
+  const advance = async (ms: number) => {
+    t.mock.timers.tick(ms);
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  const list = async () => z.object({ apps: z.array(serviceItem) }).parse(ok(await w.user('browsers.list', {}))).apps;
+  return { ...w, advance, list };
+}
+
+test('手动启动后空闲一小时仅删除容器，轮询不续期，下次开页按需启动', async t => {
+  const w = leaseWorld(t);
+  w.fake.volumes.add('chrome');
+  const started = serviceItem.parse(ok(await w.user('browsers.start', { name: 'chrome' })));
+  assert.equal(started.expires_at, new Date(Date.now() + HOUR).toISOString());
+  await w.advance(HOUR - 1);
+  assert.equal((await w.list())[0].expires_at, started.expires_at);
+  await w.advance(1);
+  assert.equal((await w.list())[0].expires_at, null);
+  assert.deepEqual(w.fake.calls.filter(c => /^(stop|clear) /.test(c)), ['stop chrome']);
+  assert.ok(w.fake.volumes.has('chrome'));
+  ok(await w.exec(W1, 'browser.new_page', { host: 'chrome', url: 'https://example.com' }));
+  assert.equal(w.fake.calls.filter(c => c === 'start chrome').length, 2);
+});
+
+test('桥未就绪也会回收已启动的容器，停止失败记错并在下个空闲周期重试', async t => {
+  const w = leaseWorld(t);
+  w.fake.ensureFault = new Error('桥未就绪');
+  failed(await w.user('browsers.start', { name: 'chrome' }));
+  w.fake.stopFault = () => { throw new Error('private error'); };
+  await w.advance(HOUR);
+  assert.ok(w.fake.running.has('svc-chrome'));
+  assert.match(w.logs[0], /^error browser .*chrome/);
+  assert.doesNotMatch(w.logs[0], /private error/);
+  w.fake.stopFault = undefined;
+  await w.advance(HOUR);
+  assert.equal(w.fake.running.size, 0);
+  assert.match(w.logs[1], /^info browser .*chrome/);
+});
+
+test('启动接管和后续发现的实例独立计时，工具调用顺延，过期清除页面归属', async t => {
+  const w = leaseWorld(t);
+  w.fake.running.add('svc-firefox');
+  await w.browser.startup();
+  await w.advance(HOUR / 2);
+  w.fake.running.add('svc-chrome');
+  const [chrome, firefox] = await w.list();
+  assert.equal(firefox.expires_at, new Date(Date.parse(AT) + HOUR).toISOString());
+  assert.equal(chrome.expires_at, new Date(Date.now() + HOUR).toISOString());
+  const { page_id } = page.parse(ok(await w.exec(W1, 'browser.new_page', { host: 'chrome', url: 'https://example.com' })));
+  await w.advance(HOUR / 2);
+  assert.deepEqual([...w.fake.running], ['svc-chrome']);
+  const snapshot = () => w.exec(W1, 'browser.snapshot', { host: 'chrome', page_id });
+  ok(await snapshot());
+  await w.advance(HOUR - 1);
+  assert.ok(w.fake.running.has('svc-chrome'));
+  await w.advance(1);
+  assert.equal(failed(await snapshot()).code, 'INVALID_ARGUMENTS');
+  assert.equal(w.fake.running.size, 0);
+});
+
+test('browser.renew 只延长当前租期，默认一小时，校验分钟数，停止时不拉起', async t => {
+  const w = leaseWorld(t);
+  await w.browser.startup();
+  const renew = (minutes?: number) => w.exec(W1, 'browser.renew', { host: 'firefox', ...(minutes === undefined ? {} : { minutes }) });
+  assert.deepEqual(ok(await renew()), { ok: true, running: false, expires_at: null, remaining_sec: 0 });
+  assert.equal(w.fake.running.size, 0);
+  ok(await w.user('browsers.start', { name: 'firefox' }));
+  await w.advance(HOUR / 2);
+  assert.deepEqual(ok(await renew()), { ok: true, running: true, expires_at: new Date(Date.now() + HOUR).toISOString(), remaining_sec: 3600 });
+  const extended = { ok: true, running: true, expires_at: new Date(Date.now() + 3 * HOUR).toISOString(), remaining_sec: 10800 };
+  assert.deepEqual(ok(await renew(180)), extended);
+  assert.deepEqual(ok(await renew(1)), extended);
+  for (const minutes of [0, -1, 1.5, 181, NaN]) assert.equal(failed(await renew(minutes)).code, 'INVALID_ARGUMENTS');
+  await w.advance(HOUR);
+  ok(await w.user('browsers.start', { name: 'firefox' }));
+  assert.equal((await w.list())[1].expires_at, extended.expires_at);
+  await w.advance(2 * HOUR);
+  assert.equal(w.fake.running.size, 0);
+});
+
+test('在途操作不被回收，完成后重新计时', async t => {
+  const w = leaseWorld(t);
+  await w.browser.startup();
+  const entered = Promise.withResolvers<void>();
+  const done = Promise.withResolvers<void>();
+  const rpc = w.container.rpc;
+  w.container.rpc = async (...args) => {
+    entered.resolve();
+    await done.promise;
+    return rpc(...args);
+  };
+  const call = w.exec(W1, 'browser.new_page', { host: 'chrome', url: 'https://example.com' });
+  await entered.promise;
+  await w.advance(2 * HOUR);
+  assert.ok(w.fake.running.has('svc-chrome'));
+  done.resolve();
+  ok(await call);
+  await w.advance(HOUR - 1);
+  assert.ok(w.fake.running.has('svc-chrome'));
+  await w.advance(1);
+  assert.equal(w.fake.running.size, 0);
+});
+
+test('noVNC 最后一人断开后才开始计算空闲时间', async t => {
+  const w = leaseWorld(t);
+  ok(await w.user('browsers.start', { name: 'chrome' }));
+  const attach = await w.browser.vnc('svc:chrome');
+  assert.ok(attach);
+  const disconnect: (() => void)[] = [];
+  for (let i = 0; i < 2; i++) {
+    attach({ sendBinary: () => true, onData() {}, onDrain() {}, onClose(fn) { disconnect.push(fn); }, close() {}, closed: false });
+  }
+  disconnect[0]();
+  await w.advance(2 * HOUR);
+  assert.equal((await w.list())[0].expires_at, new Date(Date.now() + HOUR).toISOString());
+  disconnect[1]();
+  await w.advance(HOUR - 1);
+  assert.ok(w.fake.running.has('svc-chrome'));
+  await w.advance(1);
+  assert.equal(w.fake.running.size, 0);
+});
+
+test('daemon 退出取消回收，保留容器供下次接管', async t => {
+  const w = leaseWorld(t);
+  w.fake.running.add('svc-firefox');
+  await w.browser.startup();
+  const clear = t.mock.method(globalThis, 'clearTimeout');
+  await w.browser.stopAll();
+  assert.ok(clear.mock.calls.some(call => call.arguments[0] !== undefined));
+  await w.advance(2 * HOUR);
+  assert.deepEqual(w.fake.calls, ['cleanup', 'close-rpc']);
+  assert.ok(w.fake.running.has('svc-firefox'));
 });
 
 test('启动恢复清理旧镜像，不动新镜像或持久化登录态，重新启动使用新镜像', async t => {
@@ -459,7 +601,7 @@ test('持久化浏览器开页、点击和输入始终先检查确认，自动�
 });
 
 
-test('内置 browser 固定列出，五条指令可开关且停用时使待确认请求失效', async t => {
+test('内置 browser 固定列出，指令可开关且停用时使待确认请求失效', async t => {
   const w = world(t, { approved: ['browser.new_page'] });
   await w.browser.startup();
   const view = z.object({ name: z.string(), kind: z.literal('builtin'), builtin: z.literal(true),
@@ -469,7 +611,7 @@ test('内置 browser 固定列出，五条指令可开关且停用时使待确�
   const cmds = browser.cmds.map(c => c.name).sort();
   assert.deepEqual(cmds, [
     'browser.click', 'browser.close', 'browser.navigate', 'browser.new_page',
-    'browser.press', 'browser.screenshot', 'browser.scroll', 'browser.snapshot',
+    'browser.press', 'browser.renew', 'browser.screenshot', 'browser.scroll', 'browser.snapshot',
     'browser.type', 'browser.wait_for',
   ]);
   assert.ok(browser.cmds.every(c => c.enabled));
