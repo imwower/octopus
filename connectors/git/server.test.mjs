@@ -48,16 +48,23 @@ function ok(response) {
 
 const git = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
 
-async function gitRemote(t, dir) {
+async function gitRemote(t, dir, { danglingHead = false, extraBranches = [], empty = false } = {}) {
   const bare = join(dir, 'remote.git');
   git(dir, 'init', '--bare', '-b', 'main', bare);
   git(bare, 'config', 'http.receivepack', 'true');
-  const seed = join(dir, 'seed');
-  git(dir, 'init', '-b', 'main', seed);
-  writeFileSync(join(seed, 'README.md'), 'first\n');
-  git(seed, 'add', 'README.md');
-  git(seed, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@localhost', 'commit', '-m', 'initial');
-  git(seed, 'push', bare, 'main');
+  if (!empty) {
+    const seed = join(dir, 'seed');
+    git(dir, 'init', '-b', 'main', seed);
+    writeFileSync(join(seed, 'README.md'), 'first\n');
+    git(seed, 'add', 'README.md');
+    git(seed, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@localhost', 'commit', '-m', 'initial');
+    git(seed, 'push', bare, 'main');
+    for (const branch of extraBranches) {
+      git(seed, 'branch', branch);
+      git(seed, 'push', bare, branch);
+    }
+    if (danglingHead) git(bare, 'symbolic-ref', 'HEAD', 'refs/heads/master');
+  }
   const server = createServer(async (request, response) => {
     const url = new URL(request.url, 'http://localhost');
     const child = execFile('git', ['http-backend'], {
@@ -153,6 +160,32 @@ test('真实 Git 经本机 HTTP 完成克隆、工作树编辑、提交、拉取
   mkdirSync(join(root, 'worker-b'));
   assert.equal((await call('/status?dir=remote', { key: 'worker-b' })).status, 404);
   assert.deepEqual(readdirSync(tempRoot), []);
+});
+
+test('远端 HEAD 悬空时浅克隆与完整克隆均自动检出可用分支', async t => {
+  const { call, dir, workspace } = await world(t);
+  const { bare, url } = await gitRemote(t, dir, { danglingHead: true, extraBranches: ['dev'] });
+  assert.equal(git(bare, 'symbolic-ref', 'HEAD').trim(), 'refs/heads/master');
+
+  ok(await call('/clone', { body: { url, depth: 1, dir: 'shallow' } }));
+  assert.equal(readFileSync(join(workspace, 'shallow', 'README.md'), 'utf8'), 'first\n');
+  assert.match(ok(await call('/status?dir=shallow')), /## main\.\.\.origin\/main/);
+  assert.match(ok(await call('/log?dir=shallow&limit=1')), /initial/);
+
+  ok(await call('/clone', { body: { url, dir: 'full' } }));
+  assert.equal(readFileSync(join(workspace, 'full', 'README.md'), 'utf8'), 'first\n');
+  assert.match(ok(await call('/status?dir=full')), /## main\.\.\.origin\/main/);
+  assert.match(ok(await call('/branches?dir=full&all=true')), /dev/);
+});
+
+test('远端为空仓库时 clone 正常返回且保持空工作树', async t => {
+  const { call, dir, workspace } = await world(t);
+  const { url } = await gitRemote(t, dir, { empty: true });
+  ok(await call('/clone', { body: { url, depth: 1, dir: 'empty-shallow' } }));
+  assert.deepEqual(readdirSync(join(workspace, 'empty-shallow')), []);
+  ok(await call('/status?dir=empty-shallow'));
+  ok(await call('/clone', { body: { url, dir: 'empty-full' } }));
+  assert.deepEqual(readdirSync(join(workspace, 'empty-full')), []);
 });
 
 test('认证限制到指定的远端，运行期间注入并清理私钥与 askpass，过滤输出', async t => {

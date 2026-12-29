@@ -397,9 +397,19 @@ async function operate(name, input, root, data, settings) {
         }
         try {
           const result = await git(temp, ['clone', '--no-checkout', '--separate-git-dir', metadata,
-            ...(input.branch ? ['--branch', input.branch] : []), ...(input.depth ? ['--depth', String(input.depth)] : []), '--', repositoryUrl, join(temp, 'clone')]);
+            ...(input.branch ? ['--branch', input.branch] : []),
+            ...(input.depth ? [...(input.branch ? [] : ['--no-single-branch']), '--depth', String(input.depth)] : []),
+            '--', repositoryUrl, join(temp, 'clone')]);
           const checkout = await inRepo(['for-each-ref', '--count=1', 'refs/heads']);
-          if (checkout.stdout) await inRepo(['reset', '--hard', 'HEAD']);
+          if (checkout.stdout) {
+            await inRepo(['reset', '--hard', 'HEAD']);
+          } else {
+            // 远端 HEAD 悬空时 clone 不会生成本地分支，回退检出可用的远端分支。
+            const remoteBranches = (await inRepo(['for-each-ref', '--format=%(refname:lstrip=3)', 'refs/remotes/origin'])).stdout
+              .split('\n').map(name => name.trim()).filter(name => name && name !== 'HEAD');
+            const branchName = ['main', 'master'].find(name => remoteBranches.includes(name)) ?? remoteBranches[0];
+            if (branchName) await inRepo(['checkout', '-b', branchName, '--track', `refs/remotes/origin/${branchName}`]);
+          }
           writeFileSync(storedRemote, repositoryUrl, { mode: 0o600 });
           return result;
         } catch (error) {
